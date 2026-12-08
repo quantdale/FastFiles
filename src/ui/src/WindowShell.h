@@ -77,7 +77,7 @@ private:
     bool DispatchShortcut(const MSG& message, ShortcutScope scope, bool nativeEditFocused);
     bool QueueTransfer(const std::vector<std::wstring>& paths, const std::wstring& destination, FileOperationKind kind);
     void BeginInlineRename(const std::wstring& path);
-    void FinishInlineRename(bool commit);
+    void FinishInlineRename(bool commit, bool restoreFocus = true, bool allowModalError = true);
     int Scaled(int dipValue) const;
     float CurrentDpiScale() const;
     void ShowContextMenu(POINT screenPoint);

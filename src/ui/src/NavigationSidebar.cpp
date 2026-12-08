@@ -173,11 +173,12 @@ struct RailLayout {
     RECT expand{};
 };
 
-RailLayout ComputeRailLayout(const RECT& client) {
-    const int side = Scaled(UiMetrics::kTargetMinSize);
-    const int gap = Scaled(UiMetrics::kSpaceXs);
+RailLayout ComputeRailLayout(const RECT& client, float dpiScale) {
+    const auto scalePx = [dpiScale](float dip) { return static_cast<int>(dip * dpiScale + 0.5f); };
+    const int side = scalePx(UiMetrics::kTargetMinSize);
+    const int gap = scalePx(UiMetrics::kSpaceXs);
     const int x = (std::max)(0, static_cast<int>(((client.right - client.left) - side) / 2));
-    int y = Scaled(UiMetrics::kSpaceS);
+    int y = scalePx(UiMetrics::kSpaceS);
     RailLayout rail;
     rail.home = RECT{x, y, x + side, y + side};
     y += side + gap;
@@ -641,7 +642,7 @@ void NavigationSidebar::RefreshTools(const RECT& client) {
     };
     const bool collapsed = workspace_ != nullptr && workspace_->State().sidebarCollapsed;
     if (collapsed) {
-        const RailLayout rail = ComputeRailLayout(client);
+        const RailLayout rail = ComputeRailLayout(client, UiDpiScaleForWindow(owner_ ? owner_ : window_));
         addTool(kToolRailHome, rail.home);
         addTool(kToolRailSearch, rail.search);
         addTool(kToolRailStorage, rail.storage);
@@ -665,7 +666,7 @@ void NavigationSidebar::ToggleSection(int section) {
 
 void NavigationSidebar::DrawRail(HDC dc, const RECT& client, const UiTheme& theme, bool highContrast,
                                  COLORREF background) {
-    const RailLayout rail = ComputeRailLayout(client);
+    const RailLayout rail = ComputeRailLayout(client, UiDpiScaleForWindow(owner_ ? owner_ : window_));
     const int radius = Scaled(UiMetrics::kRadiusSmall);
     const RECT* rects[4] = {&rail.home, &rail.search, &rail.storage, &rail.expand};
     const RailHit hits[4] = {RailHit::Home, RailHit::Search, RailHit::Storage, RailHit::Expand};
@@ -871,7 +872,7 @@ void NavigationSidebar::Draw(HDC dc, const RECT& client) {
 }
 
 NavigationSidebar::RailHit NavigationSidebar::HitTestRail(const POINT& point, const RECT& client) const {
-    const RailLayout rail = ComputeRailLayout(client);
+    const RailLayout rail = ComputeRailLayout(client, UiDpiScaleForWindow(owner_ ? owner_ : window_));
     if (PtInRect(&rail.home, point)) return RailHit::Home;
     if (PtInRect(&rail.search, point)) return RailHit::Search;
     if (PtInRect(&rail.storage, point)) return RailHit::Storage;
@@ -923,9 +924,12 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
                     InvalidateRect(window_, nullptr, FALSE);
                 }
             } else {
-                const int row = HitTestRow(point);
-                if (row != hoveredRow_) {
+                const bool inHeader = point.y < Scaled(UiMetrics::kControlHeight);
+                const bool collapseHover = PtInRect(&collapseButtonRect_, point) != FALSE;
+                const int row = inHeader ? -1 : HitTestRow(point);
+                if (row != hoveredRow_ || collapseHover != collapseHovered_) {
                     hoveredRow_ = row;
+                    collapseHovered_ = collapseHover;
                     InvalidateRect(window_, nullptr, FALSE);
                 }
             }
@@ -934,9 +938,10 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
             return 0;
         }
         case WM_MOUSELEAVE: {
-            if (hoveredRow_ != -1 || hoveredRail_ != RailHit::None) {
+            if (hoveredRow_ != -1 || hoveredRail_ != RailHit::None || collapseHovered_) {
                 hoveredRow_ = -1;
                 hoveredRail_ = RailHit::None;
+                collapseHovered_ = false;
                 InvalidateRect(window_, nullptr, FALSE);
             }
             return 0;
@@ -969,10 +974,8 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
                     return 0;
                 }
                 if (message == WM_MBUTTONDOWN) {
-                    // Middle click keeps the old immediate expand semantic.
-                    workspace_->State().sidebarCollapsed = false;
-                    workspace_->MarkStateDirty();
-                    Refresh();
+                    // Middle click keeps the old immediate expand semantic and notifies shell layout.
+                    ToggleCollapsed();
                     return 0;
                 }
                 pressedRail_ = hit;
@@ -984,6 +987,11 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
                 collapsePressed_ = true;
                 SetCapture(hwnd);
                 InvalidateRect(window_, nullptr, FALSE);
+                return 0;
+            }
+            // Reject clicks in the top header band outside the collapse button
+            // so rows scrolled underneath the header cannot be activated.
+            if (point.y < Scaled(UiMetrics::kControlHeight)) {
                 return 0;
             }
             for (size_t index = 0; index < rows_.size(); ++index) {
@@ -999,6 +1007,17 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
                     ActivateRow(static_cast<int>(index), message == WM_MBUTTONDOWN);
                 }
                 return 0;
+            }
+            return 0;
+        }
+        case WM_MBUTTONUP: {
+            if (GetCapture() == hwnd) {
+                ReleaseCapture();
+            }
+            if (pressedRow_ != -1 || pressedRail_ != RailHit::None) {
+                pressedRow_ = -1;
+                pressedRail_ = RailHit::None;
+                InvalidateRect(window_, nullptr, FALSE);
             }
             return 0;
         }

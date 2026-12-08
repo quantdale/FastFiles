@@ -50,7 +50,10 @@ public:
     void Hide();
     void SetDarkTheme(bool dark);
     void OnDpiChanged();
-    void SetRetainHistory(bool retain) { retainHistory_ = retain; }
+    void SetRetainHistory(bool retain) {
+        retainHistory_ = retain;
+        historyStore_.SetRecordingEnabled(retain);
+    }
     bool Visible() const { return visible_; }
     std::vector<SelectionItem> ActiveSelectionItems() const;
     bool ActiveSelectionRect(RECT& screenRect) const;

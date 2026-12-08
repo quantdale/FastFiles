@@ -199,6 +199,7 @@ WindowShell::WindowShell() : previewController_([this](uint64_t requestId, Previ
             case PreviewState::TooLarge: columnView_.SetUiaDetailsStatus(L"Preview: Too large"); break;
             case PreviewState::PermissionDenied: columnView_.SetUiaDetailsStatus(L"Preview: Permission denied"); break;
             case PreviewState::Unavailable: columnView_.SetUiaDetailsStatus(L"Preview: Unavailable"); break;
+            case PreviewState::CloudPlaceholder: columnView_.SetUiaDetailsStatus(L"Preview: Cloud-only file"); break;
             case PreviewState::Disabled: columnView_.SetUiaDetailsStatus(L"Preview: Disabled"); break;
             case PreviewState::Loading: columnView_.SetUiaDetailsStatus(L"Preview: Loading"); break;
             case PreviewState::Unsupported: columnView_.SetUiaDetailsStatus(L"Preview: Unsupported"); break;
@@ -842,7 +843,9 @@ LRESULT CALLBACK WindowShell::InlineRenameProc(HWND hwnd, UINT message, WPARAM w
         }
     }
     if (message == WM_KILLFOCUS && shell != nullptr && shell->inlineRename_ == hwnd) {
-        shell->FinishInlineRename(true);
+        // Do not steal focus back from the newly focused control/app and do
+        // not spawn a modal MessageBox synchronously inside WM_KILLFOCUS.
+        shell->FinishInlineRename(true, /*restoreFocus=*/false, /*allowModalError=*/false);
         return 0;
     }
     return DefSubclassProc(hwnd, message, wParam, lParam);
@@ -891,7 +894,7 @@ void WindowShell::BeginInlineRename(const std::wstring& path) {
     SetFocus(inlineRename_);
 }
 
-void WindowShell::FinishInlineRename(bool commit) {
+void WindowShell::FinishInlineRename(bool commit, bool restoreFocus, bool allowModalError) {
     if (inlineRename_ == nullptr) return;
     const HWND edit = inlineRename_;
     inlineRename_ = nullptr;
@@ -905,19 +908,25 @@ void WindowShell::FinishInlineRename(bool commit) {
         inlineRenameFont_ = nullptr;
     }
     const std::wstring path = std::exchange(inlineRenamePath_, {});
-    SetFocus(hwnd_);
+    if (restoreFocus) {
+        SetFocus(hwnd_);
+    }
     if (!commit || value == std::filesystem::path(path).filename().wstring()) return;
     std::wstring reason;
     const auto sibling = std::filesystem::path(path).parent_path() / value;
     if (!IsValidFileName(value, &reason)) {
-        MessageBoxW(hwnd_, reason.c_str(), L"Invalid name", MB_OK | MB_ICONWARNING);
-        BeginInlineRename(path);
+        if (allowModalError) {
+            MessageBoxW(hwnd_, reason.c_str(), L"Invalid name", MB_OK | MB_ICONWARNING);
+            BeginInlineRename(path);
+        }
         return;
     }
     const bool caseOnlyRename = _wcsicmp(value.c_str(), std::filesystem::path(path).filename().c_str()) == 0;
     if (!caseOnlyRename && GetFileAttributesW(ExtendedLengthPath(sibling.wstring()).c_str()) != INVALID_FILE_ATTRIBUTES) {
-        MessageBoxW(hwnd_, L"An item with that name already exists in this folder.", L"Rename", MB_OK | MB_ICONWARNING);
-        BeginInlineRename(path);
+        if (allowModalError) {
+            MessageBoxW(hwnd_, L"An item with that name already exists in this folder.", L"Rename", MB_OK | MB_ICONWARNING);
+            BeginInlineRename(path);
+        }
         return;
     }
     fileOperations_.Enqueue({FileOperationKind::Rename, {path}, {}, value, true});
@@ -3223,11 +3232,12 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 const int column = columnView_.FocusedColumnIndex();
                 const int item = columnView_.FocusedItemIndex();
                 const float rowHeight = BrowseRowHeight();
-                point = {static_cast<LONG>(ffui::UiScale(shellLayout.contentRect.left +
-                                                        column * ColumnView::kColumnWidth - scrollOffset_ + 24.0f)),
-                         static_cast<LONG>(ffui::UiScale(shellLayout.contentRect.top +
-                                                        ColumnView::kBadgeHeight +
-                                                        static_cast<float>((std::max)(0, item)) * rowHeight + rowHeight))};
+                const float scale = CurrentDpiScale();
+                point = {static_cast<LONG>((shellLayout.contentRect.left +
+                                            column * ColumnView::kColumnWidth - scrollOffset_ + 24.0f) * scale + 0.5f),
+                         static_cast<LONG>((shellLayout.contentRect.top +
+                                            ColumnView::kBadgeHeight +
+                                            static_cast<float>((std::max)(0, item)) * rowHeight + rowHeight) * scale + 0.5f)};
                 ClientToScreen(hwnd_, &point);
             }
             ShowContextMenu(point);

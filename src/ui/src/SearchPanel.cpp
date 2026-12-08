@@ -839,8 +839,8 @@ void SearchPanel::Reposition(const ShellLayoutRect& surfaceRect) {
     const ShellLayoutRect listRect{left, listTop, right,
                                    (std::max)(listTop, surfaceRect.bottom - kListBottomMarginDip)};
 
-    const auto scaledDip = [](float dip) {
-        return static_cast<int>(std::lround(ffui::UiScale(dip)));
+    const auto scaledDip = [this](float dip) {
+        return static_cast<int>(std::lround(ffui::UiScaleForWindow(owner_, dip)));
     };
     // Moves a control into DIP-space rect; visibility is applied after the
     // move so a shown control never flashes at its stale position.
@@ -1817,6 +1817,7 @@ void SearchPanel::PaintSearchEdit(HWND hwnd) {
         if (!isPlaceholder && searchWriteFactory_ && searchFormat_) {
             SendMessageW(hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
         }
+        std::vector<D2D1_RECT_F> hcSelectionRects;
         if (!isPlaceholder && selEnd > selStart && selStart < text.size() && searchWriteFactory_ && searchFormat_) {
             const UINT32 clampedEnd = static_cast<UINT32>((std::min)(static_cast<size_t>(selEnd), text.size()));
             ComPtr<IDWriteTextLayout> layout;
@@ -1837,8 +1838,10 @@ void SearchPanel::PaintSearchEdit(HWND hwnd) {
                         if (SUCCEEDED(searchTarget_->CreateSolidColorBrush(selColor, &selBrush))) {
                             for (UINT32 i = 0; i < hitCount; ++i) {
                                 const auto& m = metrics[i];
-                                searchTarget_->FillRectangle(
-                                    D2D1::RectF(m.left, m.top, m.left + m.width, m.top + m.height), selBrush.Get());
+                                const D2D1_RECT_F selRect =
+                                    D2D1::RectF(m.left, m.top, m.left + m.width, m.top + m.height);
+                                searchTarget_->FillRectangle(selRect, selBrush.Get());
+                                if (highContrast) hcSelectionRects.push_back(selRect);
                             }
                         }
                     }
@@ -1847,6 +1850,18 @@ void SearchPanel::PaintSearchEdit(HWND hwnd) {
         }
         searchTarget_->DrawText(text.c_str(), static_cast<UINT32>(text.size()), searchFormat_.Get(), textRect,
                                 textBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (highContrast && !hcSelectionRects.empty()) {
+            ComPtr<ID2D1SolidColorBrush> hcSelTextBrush;
+            if (SUCCEEDED(searchTarget_->CreateSolidColorBrush(
+                    ffui::ToD2DColor(GetSysColor(COLOR_HIGHLIGHTTEXT)), &hcSelTextBrush))) {
+                for (const D2D1_RECT_F& selRect : hcSelectionRects) {
+                    searchTarget_->PushAxisAlignedClip(selRect, D2D1_ANTIALIAS_MODE_ALIASED);
+                    searchTarget_->DrawText(text.c_str(), static_cast<UINT32>(text.size()), searchFormat_.Get(),
+                                            textRect, hcSelTextBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    searchTarget_->PopAxisAlignedClip();
+                }
+            }
+        }
     }
     const HRESULT drawResult = searchTarget_->EndDraw();
     if (FAILED(drawResult) && drawResult == D2DERR_RECREATE_TARGET) {

@@ -9,6 +9,7 @@
 
 #include "EngineClient.h"
 #include "NativeChrome.h"
+#include "OwnedMessageDrain.h"
 #include "UITheme.h"
 #include "UiComponents.h"
 #include "ffprotocol/IndexHealth.h"
@@ -73,8 +74,13 @@ BOOL CALLBACK SetChildBodyFont(HWND child, LPARAM lParam) {
 SettingsDialog::~SettingsDialog() {
     if (alive_) alive_->store(false, std::memory_order_release);
     Hide();
-    if (dialog_ != nullptr && IsWindow(dialog_)) {
-        DestroyWindow(dialog_);
+    if (dialog_ != nullptr) {
+        DrainOwnedMessages(dialog_, WM_APP_VOLUME_STATUS, [](const MSG& message) {
+            delete reinterpret_cast<std::vector<ffprotocol::VolumeStatusRecord>*>(message.lParam);
+        });
+        if (IsWindow(dialog_)) {
+            DestroyWindow(dialog_);
+        }
         dialog_ = nullptr;
     }
     if (themeBrush_) {
@@ -422,6 +428,23 @@ LRESULT SettingsDialog::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LP
             FinishCategoryEdit(false);
             Hide();
             return 0;
+        case WM_DPICHANGED: {
+            const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+            if (suggested != nullptr) {
+                SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                             suggested->right - suggested->left, suggested->bottom - suggested->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            OnDpiChanged();
+            return 0;
+        }
+        case WM_NCDESTROY: {
+            if (alive_) alive_->store(false, std::memory_order_release);
+            DrainOwnedMessages(hwnd, WM_APP_VOLUME_STATUS, [](const MSG& message) {
+                delete reinterpret_cast<std::vector<ffprotocol::VolumeStatusRecord>*>(message.lParam);
+            });
+            break;
+        }
         case WM_APP_VOLUME_STATUS: {
             std::unique_ptr<std::vector<ffprotocol::VolumeStatusRecord>> records(
                 reinterpret_cast<std::vector<ffprotocol::VolumeStatusRecord>*>(lParam));
