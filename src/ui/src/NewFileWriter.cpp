@@ -1,5 +1,6 @@
 #include "NewFileWriter.h"
 
+#include <algorithm>
 #include <array>
 #include <cwctype>
 
@@ -9,11 +10,13 @@ NewFileWriteResult WriteNewFile(const std::wstring& path, IStream* stream) {
     if (stream == nullptr) return {E_POINTER};
     HRESULT result = stream->Seek({}, STREAM_SEEK_SET, nullptr);
     if (FAILED(result)) return {result};
-    std::wstring extended = path;
-    if (path.rfind(L"\\\\?\\", 0) != 0) {
-        if (path.rfind(L"\\\\", 0) == 0) extended = L"\\\\?\\UNC\\" + path.substr(2);
-        else if (path.size() >= 3 && std::iswalpha(path[0]) != 0 && path[1] == L':' &&
-                 (path[2] == L'\\' || path[2] == L'/')) extended = L"\\\\?\\" + path;
+    std::wstring normalized = path;
+    std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
+    std::wstring extended = normalized;
+    if (normalized.rfind(L"\\\\?\\", 0) != 0) {
+        if (normalized.rfind(L"\\\\", 0) == 0) extended = L"\\\\?\\UNC\\" + normalized.substr(2);
+        else if (normalized.size() >= 3 && std::iswalpha(normalized[0]) != 0 && normalized[1] == L':' &&
+                 normalized[2] == L'\\') extended = L"\\\\?\\" + normalized;
     }
     // prevent-shortcut-creation-overwrite: CREATE_NEW is the write boundary;
     // DELETE access permits cleanup of this exact file, never a raced path.

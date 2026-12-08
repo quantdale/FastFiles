@@ -309,11 +309,15 @@ int main() {
             performedMedium.pUnkForRelease = nullptr;
             Check(SUCCEEDED(effectObject->SetData(&performed, &performedMedium, TRUE)),
                   "the data object did not accept the target's performed drop effect");
-            Check(PerformedDropEffectFromDataObject(effectObject) == DROPEFFECT_MOVE,
+            Check(PerformedDropEffectFromDataObject(effectObject) == std::optional<DWORD>(DROPEFFECT_MOVE),
                   "the performed drop effect was not read back from the data object");
         }
         effectObject->Release();
     }
+    Check(DetermineDropEffect(0, DROPEFFECT_COPY | DROPEFFECT_MOVE, {}, L"C:\\target") == DROPEFFECT_NONE,
+          "empty source list must produce DROPEFFECT_NONE");
+    Check(DetermineDropEffect(0, DROPEFFECT_COPY | DROPEFFECT_MOVE, {L"C:\\one.txt"}, L"") == DROPEFFECT_NONE,
+          "empty destination must produce DROPEFFECT_NONE");
     Check(DetermineDropEffect(0, DROPEFFECT_COPY | DROPEFFECT_MOVE, {L"C:\\one.txt"}, L"C:\\target") == DROPEFFECT_MOVE,
           "same-volume default drag effect wrong");
     Check(DetermineDropEffect(0, DROPEFFECT_COPY | DROPEFFECT_MOVE, {L"C:\\one.txt"}, L"D:\\target") == DROPEFFECT_COPY,

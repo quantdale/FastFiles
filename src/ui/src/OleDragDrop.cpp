@@ -166,6 +166,7 @@ public:
             // Unsupported: the caller keeps ownership of the medium.
             return E_NOTIMPL;
         }
+        if (GlobalSize(medium->hGlobal) < sizeof(DWORD)) return E_FAIL;
         void* data = GlobalLock(medium->hGlobal);
         if (data == nullptr) return E_FAIL;
         performedDropEffect_ = *static_cast<const DWORD*>(data);
@@ -318,39 +319,52 @@ DWORD BeginFileDrag(const std::vector<std::wstring>& paths) {
 DWORD BeginFileDrag(const std::vector<std::wstring>& paths, DWORD keyState) {
     // complete-ole-drag-source-move-effect D2: the modifier state is advertised
     // as the preferred effect (Ctrl=copy, Shift=move, Ctrl+Shift=link).
-    const DWORD preferred = DetermineDropEffect(keyState, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
-                                                paths, std::wstring{});
+    DWORD preferred = DROPEFFECT_NONE;
+    if ((keyState & MK_CONTROL) != 0 && (keyState & MK_SHIFT) != 0) preferred = DROPEFFECT_LINK;
+    else if ((keyState & MK_CONTROL) != 0) preferred = DROPEFFECT_COPY;
+    else if ((keyState & MK_SHIFT) != 0) preferred = DROPEFFECT_MOVE;
     IDataObject* object = nullptr;
     if (FAILED(CreateFileDataObject(paths, preferred, &object))) return DROPEFFECT_NONE;
     auto* source = new FileDropSource();
     DWORD effect = DROPEFFECT_NONE;
-    DoDragDrop(object, source, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &effect);
-    // The target's published performed effect is more authoritative than the
-    // DoDragDrop return value; honor it when present (D1).
-    const DWORD performed = PerformedDropEffectFromDataObject(object);
-    if (performed != DROPEFFECT_NONE) effect = performed;
+    const HRESULT dragResult = DoDragDrop(
+        object, source, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &effect);
+    if (dragResult != DRAGDROP_S_DROP) {
+        effect = DROPEFFECT_NONE;
+    } else if (const auto performed = PerformedDropEffectFromDataObject(object)) {
+        // Explicit DROPEFFECT_NONE (e.g. Shell optimized move) overrides
+        // DoDragDrop's returned effect so the source never double-deletes.
+        effect = *performed;
+    }
     source->Release();
     object->Release();
     return effect;
 }
 
-DWORD PerformedDropEffectFromDataObject(IDataObject* object) {
-    if (object == nullptr) return DROPEFFECT_NONE;
-    const UINT format = PerformedDropEffectFormat();
-    if (format == 0) return DROPEFFECT_NONE;
-    FORMATETC query{static_cast<CLIPFORMAT>(format), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
-    STGMEDIUM medium{};
-    if (FAILED(object->GetData(&query, &medium))) return DROPEFFECT_NONE;
-    DWORD effect = DROPEFFECT_NONE;
-    if (medium.tymed == TYMED_HGLOBAL && medium.hGlobal != nullptr) {
-        void* data = GlobalLock(medium.hGlobal);
-        if (data != nullptr) {
-            effect = *static_cast<const DWORD*>(data);
-            GlobalUnlock(medium.hGlobal);
+std::optional<DWORD> PerformedDropEffectFromDataObject(IDataObject* object) {
+    if (object == nullptr) return std::nullopt;
+    auto readDwordFormat = [object](UINT format) -> std::optional<DWORD> {
+        if (format == 0) return std::nullopt;
+        FORMATETC query{static_cast<CLIPFORMAT>(format), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        STGMEDIUM medium{};
+        if (FAILED(object->GetData(&query, &medium))) return std::nullopt;
+        std::optional<DWORD> effect;
+        if (medium.tymed == TYMED_HGLOBAL && medium.hGlobal != nullptr &&
+            GlobalSize(medium.hGlobal) >= sizeof(DWORD)) {
+            void* data = GlobalLock(medium.hGlobal);
+            if (data != nullptr) {
+                effect = *static_cast<const DWORD*>(data);
+                GlobalUnlock(medium.hGlobal);
+            }
         }
+        ReleaseStgMedium(&medium);
+        return effect;
+    };
+    if (auto performed = readDwordFormat(PerformedDropEffectFormat())) {
+        return performed;
     }
-    ReleaseStgMedium(&medium);
-    return effect;
+    static const UINT logicalFormat = RegisterClipboardFormatW(CFSTR_LOGICALPERFORMEDDROPEFFECT);
+    return readDwordFormat(logicalFormat);
 }
 
 std::vector<std::wstring> SourcePathsToDeleteAfterDrag(DWORD effect, const std::vector<std::wstring>& sourcePaths,
@@ -365,11 +379,14 @@ std::vector<std::wstring> SourcePathsToDeleteAfterDrag(DWORD effect, const std::
 
 DWORD DetermineDropEffect(DWORD keyState, DWORD allowedEffects, const std::vector<std::wstring>& sourcePaths,
                           const std::wstring& destination) {
+    if (sourcePaths.empty() || destination.empty()) {
+        return DROPEFFECT_NONE;
+    }
     DWORD preferred = DROPEFFECT_NONE;
     if ((keyState & MK_CONTROL) != 0 && (keyState & MK_SHIFT) != 0) preferred = DROPEFFECT_LINK;
     else if ((keyState & MK_CONTROL) != 0) preferred = DROPEFFECT_COPY;
     else if ((keyState & MK_SHIFT) != 0) preferred = DROPEFFECT_MOVE;
-    else if (!sourcePaths.empty() && !destination.empty()) {
+    else {
         const std::wstring sourceRoot = std::filesystem::path(sourcePaths.front()).root_name().wstring();
         const std::wstring destinationRoot = std::filesystem::path(destination).root_name().wstring();
         preferred = _wcsicmp(sourceRoot.c_str(), destinationRoot.c_str()) == 0 ? DROPEFFECT_MOVE : DROPEFFECT_COPY;

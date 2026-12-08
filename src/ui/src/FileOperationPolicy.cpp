@@ -253,6 +253,10 @@ void OperationHistory::PushRecycleDelete(std::vector<ReversiblePath> paths) {
     if (!paths.empty()) entries_.push_back({ReversibleOperationKind::RecycleDelete, std::move(paths)});
 }
 
+void OperationHistory::Push(ReversibleOperation operation) {
+    if (!operation.paths.empty()) entries_.push_back(std::move(operation));
+}
+
 bool OperationHistory::Empty() const noexcept { return entries_.empty(); }
 size_t OperationHistory::Size() const noexcept { return entries_.size(); }
 

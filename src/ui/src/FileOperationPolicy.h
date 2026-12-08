@@ -90,6 +90,7 @@ public:
     void PushRename(std::wstring originalPath, std::wstring resultingPath);
     void PushMove(std::vector<ReversiblePath> paths);
     void PushRecycleDelete(std::vector<ReversiblePath> paths);
+    void Push(ReversibleOperation operation);
     bool Empty() const noexcept;
     size_t Size() const noexcept;
     std::optional<ReversibleOperation> Pop();

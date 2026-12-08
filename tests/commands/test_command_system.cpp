@@ -283,6 +283,15 @@ void TestAlternateWorkspaceTargets() {
     const auto rows = ffui::SearchCommands(registry, ffui::ShortcutMap{}, emptyTool, L"Paste");
     Check(!rows.empty() && !rows.front().enabled, "palette agrees that tool workspace has no paste destination");
 
+    // FF-P2-07 & FF-P1-32: folder-targeted creation/paste remain enabled with any
+    // selection when a browse destination exists, and item.properties accepts multi-selection.
+    const ffui::CommandContext singleFileBrowse{ffui::SelectionKind::SingleFile, true, true};
+    const ffui::CommandContext multiBrowse{ffui::SelectionKind::MultipleFiles, true, true};
+    Check(registry.Invoke(L"file.new-folder", singleFileBrowse, {}), "new-folder enabled when file is selected");
+    Check(registry.Invoke(L"file.new-file", singleFileBrowse, {}), "new-file enabled when file is selected");
+    Check(registry.Invoke(L"file.paste", multiBrowse, {}), "paste enabled with multi-selection");
+    Check(registry.Invoke(L"item.properties", multiBrowse, {}), "item.properties enabled with multi-selection");
+
     const auto root = std::filesystem::temp_directory_path() /
         (L"FastFiles-command-targets-" + std::to_wstring(GetCurrentProcessId()));
     std::filesystem::create_directories(root);

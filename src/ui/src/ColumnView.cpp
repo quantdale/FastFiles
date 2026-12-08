@@ -643,7 +643,97 @@ void ColumnView::OnMouseDown(D2D1_POINT_2F clientPoint, float scrollOffset, floa
     }
     const auto hit = ComputeColumnHitTest(clientPoint, effectiveScrollOffset, verticalScrollOffset,
                                           contentTopInset, viewportWidth, dualPane_, activePane_);
+    pendingCollapsePane_ = -1;
+    pendingCollapseColumn_ = -1;
+    pendingCollapseItem_ = -1;
+    if (!control && !shift && hit.columnIndex >= 0 && hit.itemIndex >= 0) {
+        std::lock_guard<std::mutex> lock(columnsMutex_);
+        const auto& columns = ActiveColumns();
+        if (hit.columnIndex < static_cast<int>(columns.size())) {
+            const auto& col = columns[static_cast<size_t>(hit.columnIndex)];
+            if (col.selectedIndices.size() > 1 && col.selectedIndices.count(hit.itemIndex) > 0) {
+                pendingCollapsePane_ = activePane_;
+                pendingCollapseColumn_ = hit.columnIndex;
+                pendingCollapseItem_ = hit.itemIndex;
+                return;
+            }
+        }
+    }
     ActivateItem(hit.columnIndex, hit.itemIndex, control, shift);
+}
+
+void ColumnView::OnLeftMouseUp(bool dragStarted) {
+    const int pane = pendingCollapsePane_;
+    const int col = pendingCollapseColumn_;
+    const int item = pendingCollapseItem_;
+    pendingCollapsePane_ = -1;
+    pendingCollapseColumn_ = -1;
+    pendingCollapseItem_ = -1;
+    if (!dragStarted && pane == activePane_ && col >= 0 && item >= 0) {
+        ActivateItem(col, item, false, false);
+    }
+}
+
+void ColumnView::OnRightMouseDown(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth) {
+    pendingCollapsePane_ = -1;
+    pendingCollapseColumn_ = -1;
+    pendingCollapseItem_ = -1;
+    if (clientPoint.y < kBadgeHeight || clientPoint.x < 0.0f || clientPoint.x >= viewportWidth) {
+        return;
+    }
+    if (dualPane_) {
+        const float paneWidth = viewportWidth / 2.0f;
+        const int clickedPane = clientPoint.x < paneWidth ? 0 : 1;
+        if (clickedPane != activePane_) {
+            ActivatePane(clickedPane);
+        }
+    }
+    const int pane = activePane_;
+    if (homePane_[pane]) {
+        // Right-clicking on Home must never activate Home items or Clear links.
+        return;
+    }
+    const float effectiveScrollOffset = activePane_ == 0 ? scrollOffset : scrollOffset2_;
+    const float verticalScrollOffset = activePane_ == 0 ? verticalScrollOffset_ : verticalScrollOffset2_;
+    float contentTopInset = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(columnsMutex_);
+        const int columnIndex = ComputeColumnIndexAtX(clientPoint, effectiveScrollOffset,
+                                                      viewportWidth, dualPane_, activePane_);
+        const auto& columns = ActiveColumns();
+        if (columnIndex >= 0 && columnIndex < static_cast<int>(columns.size())) {
+            contentTopInset = ColumnContentTopInset(columns[static_cast<size_t>(columnIndex)].freshness.state);
+        }
+    }
+    const auto hit = ComputeColumnHitTest(clientPoint, effectiveScrollOffset, verticalScrollOffset,
+                                          contentTopInset, viewportWidth, dualPane_, activePane_);
+    UiaSelectionSnapshot before;
+    {
+        std::lock_guard<std::mutex> lock(columnsMutex_);
+        before = CaptureUiaSelectionLocked(pane, ActiveFocusedColumnIndex());
+        auto& columns = ActiveColumns();
+        if (hit.columnIndex < 0 || hit.columnIndex >= static_cast<int>(columns.size())) {
+            return;
+        }
+        int& focusedCol = ActiveFocusedColumnIndex();
+        focusedCol = hit.columnIndex;
+        auto& col = columns[static_cast<size_t>(hit.columnIndex)];
+        if (hit.itemIndex < 0 || hit.itemIndex >= static_cast<int>(col.items.size())) {
+            col.selectedIndices.clear();
+            col.focusIndex = -1;
+            col.selectionAnchor = -1;
+        } else if (col.selectedIndices.count(hit.itemIndex) > 0) {
+            // Preserve existing multi-selection; only move focus to the clicked item.
+            col.focusIndex = hit.itemIndex;
+        } else {
+            // Select the right-clicked item in-place without opening child columns.
+            col.selectedIndices.clear();
+            col.selectedIndices.insert(hit.itemIndex);
+            col.focusIndex = hit.itemIndex;
+            col.selectionAnchor = hit.itemIndex;
+        }
+    }
+    NotifyUiaSelectionTransition(before, pane);
 }
 
 bool ColumnView::SetCutPaths(std::vector<std::wstring> paths) {

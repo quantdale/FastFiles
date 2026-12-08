@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 #include <windows.h>
@@ -54,9 +55,11 @@ DWORD BeginFileDrag(const std::vector<std::wstring>& paths);
 // CFSTR_PERFORMEDDROPEFFECT when the target published one, else the effect
 // DoDragDrop returned.
 DWORD BeginFileDrag(const std::vector<std::wstring>& paths, DWORD keyState);
-// Reads CFSTR_PERFORMEDDROPEFFECT from the source's data object (the effect the
-// target reports it actually performed), or DROPEFFECT_NONE when absent.
-DWORD PerformedDropEffectFromDataObject(IDataObject* object);
+// Reads CFSTR_PERFORMEDDROPEFFECT (or CFSTR_LOGICALPERFORMEDDROPEFFECT) from
+// the source's data object. Returns std::nullopt when neither format was
+// written, and std::optional<DWORD>{DROPEFFECT_NONE} when the target
+// explicitly reported an optimized move or no-op.
+std::optional<DWORD> PerformedDropEffectFromDataObject(IDataObject* object);
 // complete-ole-drag-source-move-effect D1: returns the drag-out source paths
 // that must be Recycle-Bin deleted to complete a MOVE. COPY and LINK never
 // delete; MOVE deletes only sources that still exist (a target that moved the
