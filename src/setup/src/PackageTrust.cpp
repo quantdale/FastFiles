@@ -817,14 +817,18 @@ std::optional<std::vector<uint8_t>> SerializePackageManifest(const PackageManife
 }
 
 std::optional<PackageManifest> ReadPackageManifest(const std::wstring& path) noexcept {
-    const auto bytes = ReadManifestBytes(path);
-    if (!bytes) return std::nullopt;
-    const std::string text(bytes->begin(), bytes->end());
-    auto manifest = ParseManifestBytes(text);
-    if (!manifest) return std::nullopt;
-    const auto canonical = SerializePackageManifest(*manifest);
-    if (!canonical || *canonical != *bytes) return std::nullopt;
-    return manifest;
+    try {
+        const auto bytes = ReadManifestBytes(path);
+        if (!bytes) return std::nullopt;
+        const std::string text(bytes->begin(), bytes->end());
+        auto manifest = ParseManifestBytes(text);
+        if (!manifest) return std::nullopt;
+        const auto canonical = SerializePackageManifest(*manifest);
+        if (!canonical || *canonical != *bytes) return std::nullopt;
+        return manifest;
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 std::optional<PackageManifest> ReadAuthenticatedPackageManifest(
@@ -995,14 +999,18 @@ bool ValidateTrustedPackageSet(const std::wstring& packageRoot, const PackageMan
 }
 
 std::optional<Sha256Digest> ComputeSha256FileAtPath(const std::wstring& path) noexcept {
-    HANDLE handle = OpenRegularFile(path);
-    if (handle == INVALID_HANDLE_VALUE || !IsRegularNonReparseFile(handle)) {
+    try {
+        HANDLE handle = OpenRegularFile(path);
+        if (handle == INVALID_HANDLE_VALUE || !IsRegularNonReparseFile(handle)) {
+            CloseHandleIfValid(handle);
+            return std::nullopt;
+        }
+        const auto digest = HashHandle(handle);
         CloseHandleIfValid(handle);
+        return digest;
+    } catch (...) {
         return std::nullopt;
     }
-    const auto digest = HashHandle(handle);
-    CloseHandleIfValid(handle);
-    return digest;
 }
 
 TrustedPackageFile::~TrustedPackageFile() {
@@ -1031,112 +1039,137 @@ TrustedPackageFile& TrustedPackageFile::operator=(TrustedPackageFile&& other) no
 std::optional<TrustedPackageFile> OpenTrustedPackageFile(
     const std::wstring& packageRoot, const std::wstring& fileName, const PackageManifestEntry& expected,
     const std::vector<Thumbprint>& approvedSigners, const PackageSignatureVerifier& verifier) noexcept {
-    if (!IsValidManifestFileName(fileName) || _wcsicmp(fileName.c_str(), expected.fileName.c_str()) != 0) {
+    try {
+        if (!IsValidManifestFileName(fileName) || _wcsicmp(fileName.c_str(), expected.fileName.c_str()) != 0) {
+            return std::nullopt;
+        }
+        const auto finalRoot = GetFinalDirectoryPath(packageRoot);
+        if (!finalRoot) return std::nullopt;
+        const std::wstring path = packageRoot + L"\\" + fileName;
+        auto inspection = InspectPath(path, expected, approvedSigners, verifier);
+        if (!inspection || !IsWithinDirectory(*finalRoot, inspection->finalPath)) {
+            if (inspection) CloseHandleIfValid(inspection->handle);
+            return std::nullopt;
+        }
+        TrustedPackageFile trusted;
+        trusted.handle_ = inspection->handle;
+        trusted.identity_ = inspection->identity;
+        trusted.sha256_ = inspection->sha256;
+        trusted.sizeBytes_ = inspection->sizeBytes;
+        trusted.finalPath_ = std::move(inspection->finalPath);
+        return trusted;
+    } catch (...) {
         return std::nullopt;
     }
-    const auto finalRoot = GetFinalDirectoryPath(packageRoot);
-    if (!finalRoot) return std::nullopt;
-    const std::wstring path = packageRoot + L"\\" + fileName;
-    auto inspection = InspectPath(path, expected, approvedSigners, verifier);
-    if (!inspection || !IsWithinDirectory(*finalRoot, inspection->finalPath)) {
-        if (inspection) CloseHandleIfValid(inspection->handle);
-        return std::nullopt;
-    }
-    TrustedPackageFile trusted;
-    trusted.handle_ = inspection->handle;
-    trusted.identity_ = inspection->identity;
-    trusted.sha256_ = inspection->sha256;
-    trusted.sizeBytes_ = inspection->sizeBytes;
-    trusted.finalPath_ = std::move(inspection->finalPath);
-    return trusted;
 }
 
 bool CopyTrustedPackageFile(TrustedPackageFile& source, const std::wstring& destinationPath) noexcept {
-    if (source.Handle() == INVALID_HANDLE_VALUE) return false;
-    HANDLE destination = CreateFileW(destinationPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW,
-                                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH,
-                                     nullptr);
-    if (destination == INVALID_HANDLE_VALUE) return false;
+    HANDLE destination = INVALID_HANDLE_VALUE;
+    try {
+        if (source.Handle() == INVALID_HANDLE_VALUE) return false;
+        destination = CreateFileW(destinationPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW,
+                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH,
+                                  nullptr);
+        if (destination == INVALID_HANDLE_VALUE) return false;
 
-    bool copied = false;
-    do {
-        LARGE_INTEGER zero{};
-        if (!SetFilePointerEx(source.Handle(), zero, nullptr, FILE_BEGIN)) break;
-        std::vector<uint8_t> buffer(kIoBufferBytes);
-        bool readSucceeded = true;
-        for (;;) {
-            DWORD bytesRead = 0;
-            if (!ReadFile(source.Handle(), buffer.data(), static_cast<DWORD>(buffer.size()), &bytesRead, nullptr)) {
-                readSucceeded = false;
-                break;
-            }
-            if (bytesRead == 0) break;
-            DWORD offset = 0;
-            while (offset < bytesRead) {
-                DWORD bytesWritten = 0;
-                if (!WriteFile(destination, buffer.data() + offset, bytesRead - offset, &bytesWritten, nullptr) ||
-                    bytesWritten == 0) {
+        bool copied = false;
+        do {
+            LARGE_INTEGER zero{};
+            if (!SetFilePointerEx(source.Handle(), zero, nullptr, FILE_BEGIN)) break;
+            std::vector<uint8_t> buffer(kIoBufferBytes);
+            bool readSucceeded = true;
+            for (;;) {
+                DWORD bytesRead = 0;
+                if (!ReadFile(source.Handle(), buffer.data(), static_cast<DWORD>(buffer.size()), &bytesRead, nullptr)) {
                     readSucceeded = false;
                     break;
                 }
-                offset += bytesWritten;
+                if (bytesRead == 0) break;
+                DWORD offset = 0;
+                while (offset < bytesRead) {
+                    DWORD bytesWritten = 0;
+                    if (!WriteFile(destination, buffer.data() + offset, bytesRead - offset, &bytesWritten, nullptr) ||
+                        bytesWritten == 0) {
+                        readSucceeded = false;
+                        break;
+                    }
+                    offset += bytesWritten;
+                }
+                if (!readSucceeded) break;
             }
-            if (!readSucceeded) break;
-        }
-        copied = readSucceeded && FlushFileBuffers(destination) != FALSE;
-    } while (false);
-    CloseHandleIfValid(destination);
+            copied = readSucceeded && FlushFileBuffers(destination) != FALSE;
+        } while (false);
+        CloseHandleIfValid(destination);
+        destination = INVALID_HANDLE_VALUE;
 
-    const auto identity = GetIdentity(source.Handle());
-    const auto digest = HashHandle(source.Handle());
-    if (!identity || !digest || !SameIdentity(*identity, source.Identity()) || *digest != source.Sha256()) copied = false;
-    if (!copied) DeleteFileW(destinationPath.c_str());
-    return copied;
+        const auto identity = GetIdentity(source.Handle());
+        const auto digest = HashHandle(source.Handle());
+        if (!identity || !digest || !SameIdentity(*identity, source.Identity()) || *digest != source.Sha256()) copied = false;
+        if (!copied) DeleteFileW(destinationPath.c_str());
+        return copied;
+    } catch (...) {
+        CloseHandleIfValid(destination);
+        DeleteFileW(destinationPath.c_str());
+        return false;
+    }
 }
 
 bool VerifyPackageFileAtPath(const std::wstring& path, const PackageManifestEntry& expected,
                              const std::vector<Thumbprint>& approvedSigners,
                              const PackageSignatureVerifier& verifier) noexcept {
-    auto inspection = InspectPath(path, expected, approvedSigners, verifier);
-    if (!inspection) return false;
-    CloseHandleIfValid(inspection->handle);
-    return true;
+    try {
+        auto inspection = InspectPath(path, expected, approvedSigners, verifier);
+        if (!inspection) return false;
+        CloseHandleIfValid(inspection->handle);
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 bool PromoteVerifiedPackageFile(const std::wstring& stagedPath, const std::wstring& destinationPath,
                                 const PackageManifestEntry& expected, const std::vector<Thumbprint>& approvedSigners,
                                 const PackageSignatureVerifier& verifier) noexcept {
-    if (!VerifyPackageFileAtPath(stagedPath, expected, approvedSigners, verifier)) {
+    try {
+        if (!VerifyPackageFileAtPath(stagedPath, expected, approvedSigners, verifier)) {
+            DeleteFileW(stagedPath.c_str());
+            return false;
+        }
+        if (!DestinationParentIsSafe(destinationPath) || !ExistingDestinationIsSafe(destinationPath)) {
+            DeleteFileW(stagedPath.c_str());
+            return false;
+        }
+        // No MOVEFILE_COPY_ALLOWED: promotion must remain same-volume rename,
+        // never silently degrade into a path-based copy/delete operation.
+        if (!MoveFileExW(stagedPath.c_str(), destinationPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileW(stagedPath.c_str());
+            return false;
+        }
+        if (!VerifyPackageFileAtPath(destinationPath, expected, approvedSigners, verifier)) {
+            DeleteFileW(destinationPath.c_str());
+            return false;
+        }
+        return true;
+    } catch (...) {
         DeleteFileW(stagedPath.c_str());
         return false;
     }
-    if (!DestinationParentIsSafe(destinationPath) || !ExistingDestinationIsSafe(destinationPath)) {
-        DeleteFileW(stagedPath.c_str());
-        return false;
-    }
-    // No MOVEFILE_COPY_ALLOWED: promotion must remain same-volume rename,
-    // never silently degrade into a path-based copy/delete operation.
-    if (!MoveFileExW(stagedPath.c_str(), destinationPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(stagedPath.c_str());
-        return false;
-    }
-    if (!VerifyPackageFileAtPath(destinationPath, expected, approvedSigners, verifier)) {
-        DeleteFileW(destinationPath.c_str());
-        return false;
-    }
-    return true;
 }
 
 std::vector<Thumbprint> ApprovedPackageSigners() noexcept {
-    std::vector<Thumbprint> result;
-    if (!IsPlaceholderThumbprint(kExpectedEngineSignatureThumbprint)) result.push_back(kExpectedEngineSignatureThumbprint);
-    if (!IsPlaceholderThumbprint(kExpectedIndexSvcSignatureThumbprint) &&
-        std::none_of(result.begin(), result.end(), [&](const Thumbprint& value) {
-            return ConstantTimeThumbprintEqual(value, kExpectedIndexSvcSignatureThumbprint);
-        })) {
-        result.push_back(kExpectedIndexSvcSignatureThumbprint);
+    try {
+        std::vector<Thumbprint> result;
+        if (!IsPlaceholderThumbprint(kExpectedEngineSignatureThumbprint)) result.push_back(kExpectedEngineSignatureThumbprint);
+        if (!IsPlaceholderThumbprint(kExpectedIndexSvcSignatureThumbprint) &&
+            std::none_of(result.begin(), result.end(), [&](const Thumbprint& value) {
+                return ConstantTimeThumbprintEqual(value, kExpectedIndexSvcSignatureThumbprint);
+            })) {
+            result.push_back(kExpectedIndexSvcSignatureThumbprint);
+        }
+        return result;
+    } catch (...) {
+        return {};
     }
-    return result;
 }
 
 } // namespace ffsetup

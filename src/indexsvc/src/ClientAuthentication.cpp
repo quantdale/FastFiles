@@ -41,6 +41,29 @@ HANDLE OpenImpersonatedClientProcess(HANDLE pipeHandle, ULONG clientPid) noexcep
     return processHandle;
 }
 
+struct ScopedHandle {
+    HANDLE handle = nullptr;
+    ~ScopedHandle() {
+        if (handle != nullptr) {
+            CloseHandle(handle);
+        }
+    }
+    HANDLE Release() noexcept {
+        HANDLE out = handle;
+        handle = nullptr;
+        return out;
+    }
+};
+
+struct ImpersonationGuard {
+    bool active = false;
+    ~ImpersonationGuard() {
+        if (active && !RevertToSelf()) {
+            __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+        }
+    }
+};
+
 // Case-insensitive peer image-path check (design.md D4 "Symmetric Mutual
 // Authentication"): ffsetup::IsExpectedInstalledBinary (PeerImageMatch.h)
 // is the single implementation both the service and the engine call.
@@ -48,15 +71,16 @@ std::optional<std::vector<uint8_t>> GetImpersonatedClientUserSid(HANDLE pipeHand
     if (!ImpersonateNamedPipeClient(pipeHandle)) {
         return std::nullopt;
     }
+    ImpersonationGuard impersonation{true};
 
     std::optional<std::vector<uint8_t>> result;
-    HANDLE threadToken = nullptr;
-    if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &threadToken)) {
+    ScopedHandle threadToken{};
+    if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &threadToken.handle)) {
         DWORD needed = 0;
-        GetTokenInformation(threadToken, TokenUser, nullptr, 0, &needed);
+        GetTokenInformation(threadToken.handle, TokenUser, nullptr, 0, &needed);
         if (needed > 0) {
             std::vector<uint8_t> tokenUserBuffer(needed);
-            if (GetTokenInformation(threadToken, TokenUser, tokenUserBuffer.data(), needed, &needed)) {
+            if (GetTokenInformation(threadToken.handle, TokenUser, tokenUserBuffer.data(), needed, &needed)) {
                 const TOKEN_USER* tokenUser = reinterpret_cast<const TOKEN_USER*>(tokenUserBuffer.data());
                 const DWORD sidLength = GetLengthSid(tokenUser->User.Sid);
                 std::vector<uint8_t> sidCopy(sidLength);
@@ -65,12 +89,8 @@ std::optional<std::vector<uint8_t>> GetImpersonatedClientUserSid(HANDLE pipeHand
                 }
             }
         }
-        CloseHandle(threadToken);
     }
 
-    if (!RevertToSelf()) {
-        __fastfail(FAST_FAIL_FATAL_APP_EXIT);
-    }
     return result;
 }
 
@@ -94,21 +114,19 @@ std::optional<ClientIdentity> VerifyClientAtHandshake(
         return std::nullopt;
     }
 
-    HANDLE processHandle = OpenImpersonatedClientProcess(pipeHandle, clientPid);
-    if (processHandle == nullptr) {
+    ScopedHandle processHandle{OpenImpersonatedClientProcess(pipeHandle, clientPid)};
+    if (processHandle.handle == nullptr) {
         outRejectReasonIfFailed = ffprotocol::HandshakeRejectReason::UnverifiedImagePath;
         return std::nullopt;
     }
 
-    auto imagePath = GetProcessImagePath(processHandle);
+    auto imagePath = GetProcessImagePath(processHandle.handle);
     if (!imagePath || !ffsetup::IsExpectedInstalledBinary(*imagePath, installDir, ffsetup::kEngineExeName)) {
-        CloseHandle(processHandle);
         outRejectReasonIfFailed = ffprotocol::HandshakeRejectReason::UnverifiedImagePath;
         return std::nullopt;
     }
 
     if (!ffsetup::VerifyPinnedSignature(*imagePath, ffsetup::kExpectedEngineSignatureThumbprint)) {
-        CloseHandle(processHandle);
         outRejectReasonIfFailed = ffprotocol::HandshakeRejectReason::UnverifiedSignature;
         return std::nullopt;
     }
@@ -116,13 +134,12 @@ std::optional<ClientIdentity> VerifyClientAtHandshake(
     auto userSid = GetImpersonatedClientUserSid(pipeHandle);
     if (!userSid || !ffsetup::IsUserInAuthorizedClientGroup(
         const_cast<PSID>(static_cast<const void*>(userSid->data())))) {
-        CloseHandle(processHandle);
         outRejectReasonIfFailed = ffprotocol::HandshakeRejectReason::NotAuthorizedGroup;
         return std::nullopt;
     }
 
     ClientIdentity identity;
-    identity.processHandle = processHandle;
+    identity.processHandle = processHandle.Release();
     identity.userSidBuffer = std::move(*userSid);
     return identity;
     } catch (...) {

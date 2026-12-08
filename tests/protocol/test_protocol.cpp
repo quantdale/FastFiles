@@ -261,6 +261,22 @@ void TestMftV2RoundTripAndLegacyLayoutsUnchanged() {
           "MFT V2 trailing bytes reject the whole batch");
     Check(!ParseMftBatchV2(nullptr, sizeof(MftRecordFixedV2), 1).has_value(),
           "a null MFT V2 buffer is rejected before dereference");
+
+    // SerializeBatch reports exact serialized count when invalid records are skipped.
+    MftRecordV2 validRec{};
+    validRec.fixed.fileReferenceNumber = 42;
+    validRec.fileName = u"ok.txt";
+    validRec.fixed.fileNameLengthChars = static_cast<uint16_t>(validRec.fileName.size());
+    MftRecordV2 invalidRec{};
+    invalidRec.fixed.fileReferenceNumber = 43;
+    invalidRec.fileName = u"bad.txt";
+    invalidRec.fixed.fileNameLengthChars = 99; // mismatched length
+    uint32_t serializedCount = 0;
+    const auto mixedPayload = SerializeMftBatchV2({validRec, invalidRec}, &serializedCount);
+    const auto parsedMixed = ParseMftBatchV2(mixedPayload.data(), mixedPayload.size(), serializedCount);
+    Check(serializedCount == 1 && parsedMixed.has_value() && parsedMixed->size() == 1 &&
+              (*parsedMixed)[0].fixed.fileReferenceNumber == 42,
+          "SerializeMftBatchV2 reports exact serialized count excluding skipped invalid records");
 }
 
 void TestUsnV3PresenceMaskRoundTripAndDowngradePolicy() {

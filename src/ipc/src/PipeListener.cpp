@@ -81,7 +81,13 @@ bool PipeListener::Start(const std::wstring& pipeName, const SECURITY_ATTRIBUTES
     running_ = true;
 
     acceptThread_ = std::thread([this, firstInstance] {
-        OwnedHandlePtr currentInstance = std::make_shared<OwnedHandle>(firstInstance);
+        OwnedHandlePtr currentInstance;
+        try {
+            currentInstance = std::make_shared<OwnedHandle>(firstInstance);
+        } catch (...) {
+            CloseHandle(firstInstance);
+            return;
+        }
 
         // Every path through this loop either transfers currentInstance's
         // ownership to onConnect_'s thread, or closes it before the loop is
@@ -158,7 +164,12 @@ bool PipeListener::Start(const std::wstring& pipeName, const SECURITY_ATTRIBUTES
                 if (replacement == INVALID_HANDLE_VALUE) {
                     break;
                 }
-                currentInstance = std::make_shared<OwnedHandle>(replacement);
+                try {
+                    currentInstance = std::make_shared<OwnedHandle>(replacement);
+                } catch (...) {
+                    CloseHandle(replacement);
+                    break;
+                }
                 continue;
             }
 
@@ -215,31 +226,34 @@ bool PipeListener::Start(const std::wstring& pipeName, const SECURITY_ATTRIBUTES
                 std::lock_guard<std::mutex> lock(connectionMutex_);
                 connectionHandles_.push_back(cancellation);
                 try {
-                    connectionThreads_.push_back(ConnectionThread{
-                        std::thread([this, acceptedConnection, cancellation, finished] {
-                            try {
-                                onConnect_(acceptedConnection);
-                            } catch (...) {
-                                // Isolate throwing callbacks so LocalSystem
-                                // never terminates on a connection-level fault.
-                            }
-                            {
-                                std::lock_guard<std::mutex> innerLock(connectionMutex_);
-                                for (auto it = connectionHandles_.begin(); it != connectionHandles_.end(); ++it) {
-                                    if (*it == cancellation) {
-                                        connectionHandles_.erase(it);
-                                        break;
-                                    }
+                    connectionThreads_.push_back(ConnectionThread{{}, finished});
+                    connectionThreads_.back().thread = std::thread([this, acceptedConnection, cancellation, finished] {
+                        try {
+                            onConnect_(acceptedConnection);
+                        } catch (...) {
+                            // Isolate throwing callbacks so LocalSystem
+                            // never terminates on a connection-level fault.
+                        }
+                        {
+                            std::lock_guard<std::mutex> innerLock(connectionMutex_);
+                            for (auto it = connectionHandles_.begin(); it != connectionHandles_.end(); ++it) {
+                                if (*it == cancellation) {
+                                    connectionHandles_.erase(it);
+                                    break;
                                 }
                             }
-                            // Published after the handle deregistration: a reaper
-                            // that observes this flag is guaranteed to join a
-                            // thread whose shared state is quiescent.
-                            finished->store(true, std::memory_order_release);
-                        }),
-                        finished});
+                        }
+                        // Published after the handle deregistration: a reaper
+                        // that observes this flag is guaranteed to join a
+                        // thread whose shared state is quiescent.
+                        finished->store(true, std::memory_order_release);
+                    });
                     threadStarted = true;
                 } catch (...) {
+                    if (!connectionThreads_.empty() && connectionThreads_.back().finished == finished &&
+                        !connectionThreads_.back().thread.joinable()) {
+                        connectionThreads_.pop_back();
+                    }
                     if (!connectionHandles_.empty() && connectionHandles_.back() == cancellation) {
                         connectionHandles_.pop_back();
                     }

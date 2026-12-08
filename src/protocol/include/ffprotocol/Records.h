@@ -239,10 +239,15 @@ UsnDeltaV1 DowngradeUsnDeltaV3ToV1(const UsnDeltaV3& record);
 // the wire-format layer, not the semantic-validity layer), but this
 // keeps the two directions symmetric under fuzzing/round-trip tests
 // rather than emitting a frame the receiver's own parser would reject.
-std::vector<uint8_t> SerializeMftBatch(const std::vector<MftRecordV1>& records);
-std::vector<uint8_t> SerializeMftBatchV2(const std::vector<MftRecordV2>& records);
-std::vector<uint8_t> SerializeUsnDeltaBatch(const std::vector<UsnDeltaV1>& records);
-std::vector<uint8_t> SerializeUsnDeltaV2Batch(const std::vector<UsnDeltaV2>& records);
-std::vector<uint8_t> SerializeUsnDeltaV3Batch(const std::vector<UsnDeltaV3>& records);
+std::vector<uint8_t> SerializeMftBatch(const std::vector<MftRecordV1>& records,
+                                       uint32_t* outSerializedCount = nullptr);
+std::vector<uint8_t> SerializeMftBatchV2(const std::vector<MftRecordV2>& records,
+                                         uint32_t* outSerializedCount = nullptr);
+std::vector<uint8_t> SerializeUsnDeltaBatch(const std::vector<UsnDeltaV1>& records,
+                                            uint32_t* outSerializedCount = nullptr);
+std::vector<uint8_t> SerializeUsnDeltaV2Batch(const std::vector<UsnDeltaV2>& records,
+                                              uint32_t* outSerializedCount = nullptr);
+std::vector<uint8_t> SerializeUsnDeltaV3Batch(const std::vector<UsnDeltaV3>& records,
+                                              uint32_t* outSerializedCount = nullptr);
 
 } // namespace ffprotocol

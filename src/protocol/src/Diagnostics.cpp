@@ -455,9 +455,12 @@ bool ParseLogLine(const std::wstring& line, LogLine& out) {
         if (markerStart == std::wstring::npos) return {};
         const size_t valueStart = markerStart + 5;
         if (valueStart >= line.size()) return {};
-        size_t valueEnd = line.find(L" volume=", valueStart);
-        if (valueEnd == std::wstring::npos) {
-            valueEnd = line.find(L" state=", valueStart);
+        size_t valueEnd = line.rfind(L" volume=");
+        if (valueEnd == std::wstring::npos || valueEnd < valueStart) {
+            valueEnd = line.rfind(L" state=");
+            if (valueEnd != std::wstring::npos && valueEnd < valueStart) {
+                valueEnd = std::wstring::npos;
+            }
         }
         return line.substr(valueStart, valueEnd == std::wstring::npos ? std::wstring::npos : valueEnd - valueStart);
     };
@@ -500,6 +503,17 @@ bool ExportDiagnosticBundle(const std::wstring& destinationPath, bool includeLit
     input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     if (!input) {
         return false;
+    }
+    if (readOffset > 0) {
+        // Seeking into the tail can land mid-UTF-8-sequence or mid-line inside
+        // a path=... field. Discard the partial leading line so unredacted
+        // trailing path fragments are never copied into the exported bundle.
+        const size_t firstNewline = bytes.find('\n');
+        if (firstNewline == std::string::npos) {
+            bytes.clear();
+        } else {
+            bytes.erase(0, firstNewline + 1);
+        }
     }
 
     // AppendDiagnostic writes UTF-8. Decode with the matching code page so a
@@ -562,9 +576,12 @@ bool ExportDiagnosticBundle(const std::wstring& destinationPath, bool includeLit
                 const size_t marker = (spaced != std::wstring::npos) ? (spaced + 1) : line.find(L"path=");
                 if (marker != std::wstring::npos) {
                     const size_t valueStart = marker + 5;
-                    size_t valueEnd = line.find(L" volume=", valueStart);
-                    if (valueEnd == std::wstring::npos) {
-                        valueEnd = line.find(L" state=", valueStart);
+                    size_t valueEnd = line.rfind(L" volume=");
+                    if (valueEnd == std::wstring::npos || valueEnd < valueStart) {
+                        valueEnd = line.rfind(L" state=");
+                        if (valueEnd != std::wstring::npos && valueEnd < valueStart) {
+                            valueEnd = std::wstring::npos;
+                        }
                     }
                     const size_t end = valueEnd == std::wstring::npos ? line.size() : valueEnd;
                     line.replace(valueStart, end - valueStart, redacted);

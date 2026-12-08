@@ -72,49 +72,63 @@ bool DeleteByHandle(HANDLE handle) noexcept {
     return SetFileInformationByHandle(handle, FileDispositionInfo, &legacy, sizeof(legacy)) != FALSE;
 }
 
-bool DeleteChildTreeByPath(const std::wstring& path) noexcept {
-    HANDLE dirHandle = CreateFileW(
-        path.c_str(),
-        FILE_READ_ATTRIBUTES | DELETE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-        nullptr);
-    if (dirHandle == INVALID_HANDLE_VALUE) {
-        const DWORD err = GetLastError();
-        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+struct ScopedFindHandle {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    ~ScopedFindHandle() {
+        if (handle != INVALID_HANDLE_VALUE) {
+            FindClose(handle);
+        }
     }
+};
 
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(dirHandle, &info) ||
-        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-        CloseHandle(dirHandle);
-        return false;
-    }
-    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        // Delete the reparse point itself, NEVER traverse into its target.
-        const bool removed = DeleteByHandle(dirHandle);
-        CloseHandle(dirHandle);
-        return removed;
-    }
-
+bool DeleteOpenDirectoryTree(HANDLE dirHandle, const std::wstring& path) noexcept {
     bool allRemoved = true;
     try {
         const std::wstring pattern = path + L"\\*";
         WIN32_FIND_DATAW findData{};
-        HANDLE findHandle = FindFirstFileExW(
-            pattern.c_str(), FindExInfoBasic, &findData, FindExSearchNameMatch, nullptr, 0);
-        if (findHandle != INVALID_HANDLE_VALUE) {
+        ScopedFindHandle findGuard{FindFirstFileExW(
+            pattern.c_str(), FindExInfoBasic, &findData, FindExSearchNameMatch, nullptr, 0)};
+        if (findGuard.handle != INVALID_HANDLE_VALUE) {
             do {
                 if (wcscmp(findData.cFileName, L".") == 0 || wcscmp(findData.cFileName, L"..") == 0) {
                     continue;
                 }
                 const std::wstring child = path + L"\\" + findData.cFileName;
                 if ((findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                    if (!DeleteChildTreeByPath(child)) {
+                    HANDLE childDir = CreateFileW(
+                        child.c_str(),
+                        FILE_READ_ATTRIBUTES | DELETE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        nullptr,
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                        nullptr);
+                    if (childDir == INVALID_HANDLE_VALUE) {
+                        const DWORD err = GetLastError();
+                        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+                            allRemoved = false;
+                        }
+                        continue;
+                    }
+                    BY_HANDLE_FILE_INFORMATION childInfo{};
+                    if (!GetFileInformationByHandle(childDir, &childInfo) ||
+                        (childInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                        CloseHandle(childDir);
+                        allRemoved = false;
+                        continue;
+                    }
+                    if ((childInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                        // Delete the reparse point itself, NEVER traverse into its target.
+                        if (!DeleteByHandle(childDir)) {
+                            allRemoved = false;
+                        }
+                        CloseHandle(childDir);
+                        continue;
+                    }
+                    if (!DeleteOpenDirectoryTree(childDir, child)) {
                         allRemoved = false;
                     }
+                    CloseHandle(childDir);
                 } else {
                     HANDLE fileHandle = CreateFileW(
                         child.c_str(),
@@ -136,15 +150,13 @@ bool DeleteChildTreeByPath(const std::wstring& path) noexcept {
                         }
                     }
                 }
-            } while (FindNextFileW(findHandle, &findData));
-            FindClose(findHandle);
+            } while (FindNextFileW(findGuard.handle, &findData));
         }
     } catch (...) {
         allRemoved = false;
     }
 
     const bool dirDeleted = DeleteByHandle(dirHandle);
-    CloseHandle(dirHandle);
     return allRemoved && dirDeleted;
 }
 
@@ -245,7 +257,7 @@ HANDLE OpenConfinedLogFile(const std::wstring& dirPath,
                            const std::wstring& fileName,
                            bool enforceAdminOwner) noexcept {
     if (dirPath.empty() || fileName.empty() ||
-        fileName.find_first_of(L"\\/") != std::wstring::npos) {
+        fileName.find_first_of(L"\\/:") != std::wstring::npos) {
         return INVALID_HANDLE_VALUE;
     }
     if (!EnsureHardenedDirectory(dirPath, enforceAdminOwner)) {
@@ -289,9 +301,12 @@ HANDLE OpenConfinedLogFile(const std::wstring& dirPath,
         }
     }
 
+    const DWORD desiredAccess = enforceAdminOwner
+        ? (FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | WRITE_OWNER)
+        : (FILE_APPEND_DATA | FILE_READ_ATTRIBUTES);
     HANDLE file = CreateFileW(
         fullPath.c_str(),
-        FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+        desiredAccess,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         descriptor ? &descriptor->attributes : nullptr,
         OPEN_ALWAYS,
@@ -312,6 +327,31 @@ HANDLE OpenConfinedLogFile(const std::wstring& dirPath,
         CloseHandle(file);
         return INVALID_HANDLE_VALUE;
     }
+
+    if (enforceAdminOwner) {
+        PACL dacl = nullptr;
+        BOOL daclPresent = FALSE;
+        BOOL daclDefaulted = FALSE;
+        const auto adminSid = GetBuiltinAdministratorsSid();
+        if (!adminSid
+            || !GetSecurityDescriptorDacl(descriptor->attributes.lpSecurityDescriptor, &daclPresent, &dacl, &daclDefaulted)
+            || !daclPresent || dacl == nullptr) {
+            CloseHandle(file);
+            return INVALID_HANDLE_VALUE;
+        }
+        SECURITY_INFORMATION secInfo = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        PSID newOwner = nullptr;
+        if (!CheckHandleOwnerTrusted(file)) {
+            secInfo |= OWNER_SECURITY_INFORMATION;
+            newOwner = adminSid->Get();
+        }
+        const DWORD setResult = SetSecurityInfo(
+            file, SE_FILE_OBJECT, secInfo, newOwner, nullptr, dacl, nullptr);
+        if (setResult != ERROR_SUCCESS || !CheckHandleOwnerTrusted(file)) {
+            CloseHandle(file);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
     return file;
 }
 
@@ -321,8 +361,8 @@ bool DeleteDirectoryTreeSafe(const std::wstring& rootPath, bool requireAdminOwne
     }
     HANDLE rootHandle = CreateFileW(
         rootPath.c_str(),
-        FILE_READ_ATTRIBUTES | READ_CONTROL,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr,
         OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -336,11 +376,13 @@ bool DeleteDirectoryTreeSafe(const std::wstring& rootPath, bool requireAdminOwne
         && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
         && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0
         && (!requireAdminOwner || CheckHandleOwnerTrusted(rootHandle));
-    CloseHandle(rootHandle);
     if (!validRoot) {
+        CloseHandle(rootHandle);
         return false;
     }
-    return DeleteChildTreeByPath(rootPath);
+    const bool deleted = DeleteOpenDirectoryTree(rootHandle, rootPath);
+    CloseHandle(rootHandle);
+    return deleted;
 }
 
 } // namespace ffsetup

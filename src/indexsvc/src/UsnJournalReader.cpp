@@ -78,10 +78,11 @@ bool SendJournalBatch(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId 
                 legacyRecords.push_back(ffprotocol::DowngradeUsnDeltaV3ToV1(record));
             }
         }
-        const std::vector<uint8_t> serializedRecords = ffprotocol::SerializeUsnDeltaBatch(legacyRecords);
+        uint32_t serializedCount = 0;
+        const std::vector<uint8_t> serializedRecords = ffprotocol::SerializeUsnDeltaBatch(legacyRecords, &serializedCount);
         ffprotocol::JournalRecordBatchHeader header{};
         header.volumeId = volumeId;
-        header.recordCount = static_cast<uint32_t>(legacyRecords.size());
+        header.recordCount = serializedCount;
         header.latestUsn = latestUsn;
 
         std::vector<uint8_t> payload;
@@ -107,10 +108,11 @@ bool SendJournalBatch(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId 
                 v2Records.push_back(ffprotocol::DowngradeUsnDeltaV3(record));
             }
         }
-        const std::vector<uint8_t> serializedRecords = ffprotocol::SerializeUsnDeltaV2Batch(v2Records);
+        uint32_t serializedCount = 0;
+        const std::vector<uint8_t> serializedRecords = ffprotocol::SerializeUsnDeltaV2Batch(v2Records, &serializedCount);
         ffprotocol::JournalRecordBatchV2Header header{};
         header.volumeId = volumeId;
-        header.recordCount = static_cast<uint32_t>(v2Records.size());
+        header.recordCount = serializedCount;
         header.latestUsn = latestUsn;
         header.recordFormatVersion = 2;
 
@@ -125,11 +127,12 @@ bool SendJournalBatch(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId 
                                       payload.data(), static_cast<uint32_t>(payload.size()), transportFailed);
     }
 
-    const std::vector<uint8_t> serializedRecords = ffprotocol::SerializeUsnDeltaV3Batch(records);
+    uint32_t serializedCount = 0;
+    const std::vector<uint8_t> serializedRecords = ffprotocol::SerializeUsnDeltaV3Batch(records, &serializedCount);
 
     ffprotocol::JournalRecordBatchV3Header header{};
     header.volumeId = volumeId;
-    header.recordCount = static_cast<uint32_t>(records.size());
+    header.recordCount = serializedCount;
     header.latestUsn = latestUsn;
     header.recordFormatVersion = 3;
 

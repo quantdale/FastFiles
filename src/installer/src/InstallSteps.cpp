@@ -616,7 +616,9 @@ bool BackupServiceState(const std::wstring& installDir,
     stateFile << L"schema=2\n";
     stateFile << L"type=" << static_cast<int>(priorAccount.type) << L"\n";
     stateFile << L"name=" << priorAccount.userName << L"\n";
-    if (!stateFile) {
+    const bool writeOk = static_cast<bool>(stateFile);
+    stateFile.close();
+    if (!writeOk) {
         DeleteKnownTree(backupDir);
         return false;
     }

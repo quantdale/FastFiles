@@ -27,6 +27,7 @@
 #include "ffprotocol/Records.h"
 #include "ffprotocol/SnapshotFormat.h"
 #include "ffprotocol/UiProtocol.h"
+#include "../../src/protocol/src/SettingsJson.h"
 #include "../TestSupport.h"
 
 using namespace fftest;
@@ -281,6 +282,43 @@ void FuzzIndexedSearchRequest(std::mt19937& rng) {
     }
 }
 
+void FuzzSettingsJsonReader(std::mt19937& rng) {
+    // Adversarial/fuzz coverage for SettingsJsonReader: random UTF-16 payloads,
+    // deeply nested objects/arrays, broken escapes, and oversized numbers.
+    const std::vector<std::wstring> edgeCases = {
+        L"",
+        L"{}",
+        L"[]",
+        L"{\"a\":\"\\u123\"}",
+        L"{\"a\":\"\\uZZZZ\"}",
+        L"{\"a\":1e9999999999999999999}",
+        std::wstring(256, L'{') + std::wstring(256, L'}'),
+        L"{\"x\":" + std::wstring(256, L'[') + std::wstring(256, L']') + L"}",
+        L"{\"k\":\"\\n\\t\\r\\\"\\\\\\/\\b\\f\\u0041\"}",
+    };
+    for (const auto& sample : edgeCases) {
+        (void)ffprotocol::detail::SettingsJsonReader(sample).Read();
+    }
+
+    static constexpr wchar_t kAlphabet[] =
+        L"{}[]:,\"\\0123456789.-+eEtruefalsn \t\r\nuABCD\x0001";
+    std::uniform_int_distribution<size_t> lenDist(0, 512);
+    std::uniform_int_distribution<size_t> chDist(0, (sizeof(kAlphabet) / sizeof(kAlphabet[0])) - 2);
+    for (int i = 0; i < kIterationsPerFuzzer; ++i) {
+        const size_t len = lenDist(rng);
+        std::wstring text;
+        text.reserve(len);
+        for (size_t j = 0; j < len; ++j) {
+            text.push_back(kAlphabet[chDist(rng)]);
+        }
+        const auto parsed = ffprotocol::detail::SettingsJsonReader(text).Read();
+        if (parsed.has_value()) {
+            Check(parsed->kind == ffprotocol::detail::SettingsJsonValue::Kind::Object,
+                  "SettingsJsonReader only accepts top-level JSON objects");
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -299,6 +337,7 @@ int main(int argc, char** argv) {
     FuzzIndexedSearchResponseV2(rng);
     FuzzIndexedSearchResponseLegacy(rng);
     FuzzIndexedSearchRequest(rng);
+    FuzzSettingsJsonReader(rng);
 
     if (fftest::FailureCount() > 0) {
         std::fprintf(stderr, "\n%d fuzz check(s) failed (seed 0x%08X)\n", fftest::FailureCount(), seed);

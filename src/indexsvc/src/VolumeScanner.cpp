@@ -62,11 +62,15 @@ bool SendScanBatch(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId vol
                     const std::vector<ffprotocol::MftRecordV1>& records, uint64_t nextFileReference,
                     std::atomic<bool>* transportFailed) {
     const std::vector<uint8_t> cursor = EncodeCursor(nextFileReference);
-    const std::vector<uint8_t> serializedRecords = ffprotocol::SerializeMftBatch(records);
+    uint32_t serializedCount = 0;
+    const std::vector<uint8_t> serializedRecords = ffprotocol::SerializeMftBatch(records, &serializedCount);
+    if (serializedCount == 0 && !records.empty()) {
+        return true;
+    }
 
     ffprotocol::ScanRecordBatchHeader header{};
     header.volumeId = volumeId;
-    header.recordCount = static_cast<uint32_t>(records.size());
+    header.recordCount = serializedCount;
     header.resumeCursorLengthBytes = static_cast<uint16_t>(cursor.size());
 
     std::vector<uint8_t> payload;
@@ -90,11 +94,15 @@ bool SendScanBatchV2(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId v
                      const std::vector<ffprotocol::MftRecordV2>& records, uint64_t nextFileReference,
                      std::atomic<bool>* transportFailed) {
     const std::vector<uint8_t> cursor = EncodeCursor(nextFileReference);
-    const std::vector<uint8_t> serializedRecords = ffprotocol::SerializeMftBatchV2(records);
+    uint32_t serializedCount = 0;
+    const std::vector<uint8_t> serializedRecords = ffprotocol::SerializeMftBatchV2(records, &serializedCount);
+    if (serializedCount == 0 && !records.empty()) {
+        return true;
+    }
 
     ffprotocol::ScanRecordBatchV2Header header{};
     header.volumeId = volumeId;
-    header.recordCount = static_cast<uint32_t>(records.size());
+    header.recordCount = serializedCount;
     header.resumeCursorLengthBytes = static_cast<uint16_t>(cursor.size());
     header.recordFormatVersion = 2;
 

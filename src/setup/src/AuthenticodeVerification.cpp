@@ -82,28 +82,35 @@ std::optional<Thumbprint> VerifyAuthenticodeAndGetThumbprint(
 
 std::optional<Thumbprint> VerifyAuthenticodeAndGetThumbprintAtPath(
     const std::wstring& filePath) noexcept {
+    struct ScopedFileHandle {
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        ~ScopedFileHandle() {
+            if (handle != INVALID_HANDLE_VALUE) {
+                CloseHandle(handle);
+            }
+        }
+    };
     try {
-    HANDLE file = CreateFileW(filePath.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES,
-                              FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-                              nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
+    ScopedFileHandle fileGuard{CreateFileW(filePath.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES,
+                                           FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                                           nullptr)};
+    if (fileGuard.handle == INVALID_HANDLE_VALUE) {
         return std::nullopt;
     }
 
     BY_HANDLE_FILE_INFORMATION information{};
-    const bool regular = GetFileInformationByHandle(file, &information) != FALSE &&
+    const bool regular = GetFileInformationByHandle(fileGuard.handle, &information) != FALSE &&
                          (information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
                          (information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
     if (!regular) {
-        CloseHandle(file);
         return std::nullopt;
     }
 
     std::vector<wchar_t> buffer(512);
     std::optional<std::wstring> canonicalPath;
     for (size_t attempt = 0; attempt < 4; ++attempt) {
-        const DWORD length = GetFinalPathNameByHandleW(file, buffer.data(),
+        const DWORD length = GetFinalPathNameByHandleW(fileGuard.handle, buffer.data(),
                                                        static_cast<DWORD>(buffer.size()),
                                                        FILE_NAME_NORMALIZED);
         if (length == 0 || length >= 32768) {
@@ -116,11 +123,9 @@ std::optional<Thumbprint> VerifyAuthenticodeAndGetThumbprintAtPath(
         buffer.resize(static_cast<size_t>(length) + 1);
     }
 
-    const auto result = canonicalPath
-        ? VerifyAuthenticodeAndGetThumbprint(file, *canonicalPath)
+    return canonicalPath
+        ? VerifyAuthenticodeAndGetThumbprint(fileGuard.handle, *canonicalPath)
         : std::optional<Thumbprint>{};
-    CloseHandle(file);
-    return result;
     } catch (...) {
         return std::nullopt;
     }
