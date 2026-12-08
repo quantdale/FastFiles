@@ -7,6 +7,7 @@
 
 #include "NavigationWorkspace.h"
 #include "UITheme.h"
+#include "UiaProviderBase.h"
 
 namespace ffui {
 
@@ -26,11 +27,15 @@ public:
     };
     using NavigateHandler = std::function<void(const NavigationTarget&)>;
 
+    ~NavigationSidebar();
     bool Initialize(HWND owner, NavigationWorkspace* workspace, NavigateHandler navigate);
     void Reposition();
     void Refresh();
     int Width() const;
+    HWND Window() const { return window_; }
     void SetDarkTheme(bool dark);
+    void OnDpiChanged();
+    void SetLayoutChangedCallback(std::function<void()> cb) { layoutChanged_ = std::move(cb); }
     // ui-v3 hardening: true only when the selected glyph font maps the codepoint.
     bool GlyphMapped(wchar_t glyph);
     // quick-access-home 5.1: invoked after the context-menu bookmark edits
@@ -70,10 +75,14 @@ private:
     // ui-v3 sidebar: density-driven row metrics (physical pixels).
     int ItemHeightPx() const;
     int SectionHeightPx() const;
+    int Scaled(int dipValue) const;
+    int Scaled(float dipValue) const;
     int HitTestRow(const POINT& point) const;
-    // quick-access-home 5.1 selection identity: true when the row's path is the
-    // browsed location (or an ancestor of it); Home matches a Home context.
+    int CurrentRowIndex() const;
     bool IsRowCurrent(const Row& row) const;
+    void EnsureRowVisible(int index);
+    void ClampScroll(int clientHeight);
+    void ToggleCollapsed();
     void ActivateRow(int index, bool openInNewTab);
     int NextItemRow(int current, int direction) const;
     void DrawRail(HDC dc, const RECT& client, const UiTheme& theme, bool highContrast, COLORREF background);
@@ -89,12 +98,20 @@ private:
     NavigationWorkspace* workspace_ = nullptr;
     NavigateHandler navigate_;
     std::function<void()> bookmarksChanged_;
+    std::function<void()> layoutChanged_;
     std::vector<Row> rows_;
     bool darkTheme_ = false;
     int hoveredRow_ = -1;
     // ui-v3 sidebar: transient press feedback and keyboard-focus tracking.
     int pressedRow_ = -1;
     int focusedRow_ = -1;
+    int scrollY_ = 0;
+    int contentHeight_ = 0;
+    RECT collapseButtonRect_{};
+    bool collapseHovered_ = false;
+    bool collapsePressed_ = false;
+    UiaOwnerStatePtr uiaState_;
+    IRawElementProviderSimple* uiaProvider_ = nullptr;
     RailHit hoveredRail_ = RailHit::None;
     RailHit pressedRail_ = RailHit::None;
     // ui-v3 sidebar: shared GDI fonts (body/caption/glyph), recreated on DPI change.

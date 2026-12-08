@@ -259,7 +259,28 @@ inline float UiDpiScale() {
     return static_cast<float>(dpi) / 96.0f;
 }
 
+// Per-window DPI scale factor (1.0 at 96 DPI) for multi-monitor heterogeneous
+// DPI correctness (FF-P1-28). Falls back to UiDpiScale() when hwnd is null or
+// GetDpiForWindow is unavailable.
+inline float UiDpiScaleForWindow(HWND hwnd) {
+    if (hwnd != nullptr && IsWindow(hwnd)) {
+        HMODULE user32 = GetModuleHandleW(L"user32.dll");
+        if (user32) {
+            using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+            auto getDpi = reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(user32, "GetDpiForWindow"));
+            if (getDpi) {
+                const UINT dpi = getDpi(hwnd);
+                if (dpi != 0) {
+                    return static_cast<float>(dpi) / 96.0f;
+                }
+            }
+        }
+    }
+    return UiDpiScale();
+}
+
 inline float UiScale(float dipValue) { return dipValue * UiDpiScale(); }
+inline float UiScaleForWindow(HWND hwnd, float dipValue) { return dipValue * UiDpiScaleForWindow(hwnd); }
 
 inline COLORREF ToColorRef(D2D1_COLOR_F color) {
     auto clampByte = [](float channel) -> BYTE {

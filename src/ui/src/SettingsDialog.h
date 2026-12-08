@@ -1,7 +1,9 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <vector>
 #include <windows.h>
@@ -49,6 +51,7 @@ public:
     // flag, re-creates the themed background brush, re-applies the DWM dark
     // title bar, and repaints the dialog + its controls.
     void SetDarkTheme(bool dark);
+    void OnDpiChanged();
 
 private:
     static LRESULT CALLBACK WndProcThunk(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
@@ -63,6 +66,8 @@ private:
     // §5.4: shared WM_CTLCOLOR* helper — sets DC text/bk colors from the active
     // theme and returns the themed background brush for the control/dialog.
     HBRUSH ThemeControlColor(HDC hdc);
+    int Scaled(int dipValue) const;
+    void RebuildFonts();
 
     void CreateControls(HWND hwnd);
     void PopulateGeneralPage();
@@ -188,6 +193,9 @@ private:
     HWND shortcutEdit_ = nullptr;
     int shortcutEditRow_ = -1;
     std::wstring shortcutEditCommand_;
+    // Shared lifetime token guarding async RequestVolumeStatus callbacks
+    // against use-after-free when the dialog is destroyed while in flight.
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 };
 
 } // namespace ffui

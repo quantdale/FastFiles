@@ -9,6 +9,7 @@
 
 #include "EngineClient.h"
 #include "NativeChrome.h"
+#include "OwnedMessageDrain.h"
 #include "UITheme.h"
 #include "UiComponents.h"
 #include "ffprotocol/IndexHealth.h"
@@ -71,7 +72,17 @@ BOOL CALLBACK SetChildBodyFont(HWND child, LPARAM lParam) {
 } // namespace
 
 SettingsDialog::~SettingsDialog() {
+    if (alive_) alive_->store(false, std::memory_order_release);
     Hide();
+    if (dialog_ != nullptr) {
+        DrainOwnedMessages(dialog_, WM_APP_VOLUME_STATUS, [](const MSG& message) {
+            delete reinterpret_cast<std::vector<ffprotocol::VolumeStatusRecord>*>(message.lParam);
+        });
+        if (IsWindow(dialog_)) {
+            DestroyWindow(dialog_);
+        }
+        dialog_ = nullptr;
+    }
     if (themeBrush_) {
         DeleteObject(themeBrush_);
         themeBrush_ = nullptr;
@@ -79,6 +90,30 @@ SettingsDialog::~SettingsDialog() {
     if (bodyFont_) {
         DeleteObject(bodyFont_);
         bodyFont_ = nullptr;
+    }
+}
+
+int SettingsDialog::Scaled(int dipValue) const {
+    return static_cast<int>(ffui::UiScaleForWindow(dialog_ ? dialog_ : owner_, static_cast<float>(dipValue)) + 0.5f);
+}
+
+void SettingsDialog::RebuildFonts() {
+    if (bodyFont_) {
+        DeleteObject(bodyFont_);
+        bodyFont_ = nullptr;
+    }
+    bodyFont_ = CreateFontW(-Scaled(static_cast<int>(ffui::UiTypeSize(ffui::UiTypeRole::Body))), 0, 0, 0,
+                            FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    if (dialog_ != nullptr && bodyFont_ != nullptr) {
+        EnumChildWindows(dialog_, SetChildBodyFont, reinterpret_cast<LPARAM>(bodyFont_));
+    }
+}
+
+void SettingsDialog::OnDpiChanged() {
+    RebuildFonts();
+    if (dialog_ != nullptr) {
+        RedrawWindow(dialog_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
 }
 
@@ -152,15 +187,7 @@ bool SettingsDialog::Initialize(HWND owner, ffprotocol::Settings* settings,
     PopulateStoragePage();
     PopulateShortcutsPage();
 
-    // ui-v3 settings: one DPI-scaled Segoe UI body format for all children —
-    // labels, edits, combos, buttons, lists — replacing the system default.
-    bodyFont_ = CreateFontW(-static_cast<int>(UiScale(ffui::UiTypeSize(ffui::UiTypeRole::Body))), 0, 0, 0,
-                            FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    if (bodyFont_ != nullptr) {
-        EnumChildWindows(dialog_, SetChildBodyFont,
-                         reinterpret_cast<LPARAM>(bodyFont_));
-    }
+    RebuildFonts();
 
     SwitchPage(0);
     ApplyNativeControlThemes();
@@ -239,12 +266,15 @@ void SettingsDialog::ApplyNativeControlThemes() {
                        excludeRuleCheck_}) {
         ApplyNativeExplorerTheme(check, dark);
     }
+    const bool highContrast = ffui::UiSystemHighContrast();
     for (HWND list : {volumeList_, ruleList_, categoryList_, shortcutList_}) {
         if (list == nullptr) continue;
         const UiTheme theme = GetUiTheme(dark);
-        ListView_SetBkColor(list, ToColorRef(theme.background));
-        ListView_SetTextColor(list, ToColorRef(theme.text));
-        ListView_SetTextBkColor(list, ToColorRef(theme.background));
+        const COLORREF bg = highContrast ? GetSysColor(COLOR_WINDOW) : ToColorRef(theme.background);
+        const COLORREF fg = highContrast ? GetSysColor(COLOR_WINDOWTEXT) : ToColorRef(theme.text);
+        ListView_SetBkColor(list, bg);
+        ListView_SetTextColor(list, fg);
+        ListView_SetTextBkColor(list, bg);
         AttachThemedListHeader(list);
     }
 }
@@ -254,7 +284,10 @@ void SettingsDialog::UpdateThemeBrush() {
         DeleteObject(themeBrush_);
         themeBrush_ = nullptr;
     }
-    themeBrush_ = CreateSolidBrush(ToColorRef(GetUiTheme(darkTheme_).background));
+    const COLORREF bg = ffui::UiSystemHighContrast()
+        ? GetSysColor(COLOR_WINDOW)
+        : ToColorRef(GetUiTheme(darkTheme_).background);
+    themeBrush_ = CreateSolidBrush(bg);
 }
 
 void SettingsDialog::ApplyDwmDarkTitleBar() {
@@ -273,6 +306,11 @@ void SettingsDialog::ApplyDwmDarkTitleBar() {
 }
 
 HBRUSH SettingsDialog::ThemeControlColor(HDC hdc) {
+    if (ffui::UiSystemHighContrast()) {
+        SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+        SetBkColor(hdc, GetSysColor(COLOR_WINDOW));
+        return GetSysColorBrush(COLOR_WINDOW);
+    }
     const UiTheme theme = GetUiTheme(darkTheme_);
     SetTextColor(hdc, ToColorRef(theme.text));
     SetBkColor(hdc, ToColorRef(theme.background));
@@ -390,6 +428,23 @@ LRESULT SettingsDialog::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LP
             FinishCategoryEdit(false);
             Hide();
             return 0;
+        case WM_DPICHANGED: {
+            const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+            if (suggested != nullptr) {
+                SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                             suggested->right - suggested->left, suggested->bottom - suggested->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            OnDpiChanged();
+            return 0;
+        }
+        case WM_NCDESTROY: {
+            if (alive_) alive_->store(false, std::memory_order_release);
+            DrainOwnedMessages(hwnd, WM_APP_VOLUME_STATUS, [](const MSG& message) {
+                delete reinterpret_cast<std::vector<ffprotocol::VolumeStatusRecord>*>(message.lParam);
+            });
+            break;
+        }
         case WM_APP_VOLUME_STATUS: {
             std::unique_ptr<std::vector<ffprotocol::VolumeStatusRecord>> records(
                 reinterpret_cast<std::vector<ffprotocol::VolumeStatusRecord>*>(lParam));
@@ -405,12 +460,28 @@ LRESULT SettingsDialog::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LP
                 if (info->iItem >= 0 && info->iSubItem == 1) BeginShortcutEdit(info->iItem);
                 return 0;
             }
+            if (hdr->hwndFrom == shortcutList_ && hdr->code == LVN_KEYDOWN) {
+                const auto* key = reinterpret_cast<NMLVKEYDOWN*>(lParam);
+                if (key->wVKey == VK_RETURN || key->wVKey == VK_F2) {
+                    const int selected = ListView_GetNextItem(shortcutList_, -1, LVNI_SELECTED);
+                    if (selected >= 0) BeginShortcutEdit(selected);
+                    return 0;
+                }
+            }
             if (hdr->hwndFrom == categoryList_ && hdr->code == NM_DBLCLK) {
                 const auto* info = reinterpret_cast<NMITEMACTIVATE*>(lParam);
                 if (info->iItem >= 0 && (info->iSubItem == 0 || info->iSubItem == 1)) {
                     BeginCategoryEdit(info->iItem, info->iSubItem);
                 }
                 return 0;
+            }
+            if (hdr->hwndFrom == categoryList_ && hdr->code == LVN_KEYDOWN) {
+                const auto* key = reinterpret_cast<NMLVKEYDOWN*>(lParam);
+                if (key->wVKey == VK_RETURN || key->wVKey == VK_F2) {
+                    const int selected = ListView_GetNextItem(categoryList_, -1, LVNI_SELECTED);
+                    if (selected >= 0) BeginCategoryEdit(selected, 0);
+                    return 0;
+                }
             }
             if (hdr->hwndFrom == tabControl_ && hdr->code == TCN_SELCHANGE) {
                 SwitchPage(TabCtrl_GetCurSel(tabControl_));
@@ -497,49 +568,49 @@ void SettingsDialog::PopulateGeneralPage() {
                         Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(66), Scaled(90), Scaled(20),
                         dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
         themeCombo_ = CreateWindowExW(0, L"COMBOBOX", L"",
-                                      WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                      Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(62), Scaled(200), Scaled(200),
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                      Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(60), Scaled(200), Scaled(200),
                                       dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
         SendMessageW(themeCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Light"));
         SendMessageW(themeCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Dark"));
         SendMessageW(themeCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Follow System"));
         densityLabel_ = CreateWindowExW(0, L"STATIC", L"Density:", WS_CHILD | WS_VISIBLE,
-                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(98), Scaled(90), Scaled(20),
+                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(100), Scaled(90), Scaled(20),
                         dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
         densityCombo_ = CreateWindowExW(0, L"COMBOBOX", L"",
-                                        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                        Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(94), Scaled(200), Scaled(200),
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                        Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(96), Scaled(200), Scaled(200),
                                         dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
         SendMessageW(densityCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Compact"));
         SendMessageW(densityCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Comfortable"));
         appearanceHint_ = CreateWindowExW(0, L"STATIC",
                         L"Theme and row density apply to every workspace.",
                         WS_CHILD | WS_VISIBLE,
-                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(122), Scaled(460), Scaled(18),
+                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(134), Scaled(460), Scaled(18),
                         dialog_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSettingsHelperTextId)),
                         GetModuleHandleW(nullptr), nullptr);
         previewHeader_ = CreateWindowExW(0, L"STATIC", L"Preview", WS_CHILD | WS_VISIBLE,
-                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(154), Scaled(200), Scaled(18),
+                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(162), Scaled(200), Scaled(18),
                         dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
         previewSizeLabel_ = CreateWindowExW(0, L"STATIC", L"Automatic preview size limit (bytes):", WS_CHILD | WS_VISIBLE,
-                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(214), Scaled(240), Scaled(20),
+                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(216), Scaled(240), Scaled(20),
                         dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
         previewSizeEdit_ = CreateWindowExW(0, L"EDIT", L"",
-                                           WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_NUMBER,
+                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL | ES_NUMBER,
                                            Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(240),
                                            Scaled(200), Scaled(kControlHeight),
                                            dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
         previewSizeHint_ = CreateWindowExW(0, L"STATIC",
                         L"Maximum bytes read when generating a preview; enter a positive integer.",
                         WS_CHILD | WS_VISIBLE,
-                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(268), Scaled(460), Scaled(18),
+                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(278), Scaled(460), Scaled(18),
                         dialog_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSettingsHelperTextId)),
                         GetModuleHandleW(nullptr), nullptr);
     }
     if (!previewCheck_) {
         previewCheck_ = CreateWindowExW(0, L"BUTTON", L"Enable automatic preview",
-                                        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                        Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(182), Scaled(220), Scaled(20),
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                        Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(188), Scaled(220), Scaled(22),
                                         dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
     }
 
@@ -558,7 +629,7 @@ void SettingsDialog::PopulateGeneralPage() {
 void SettingsDialog::PopulateSearchPage() {
     if (!searchScopeCombo_) {
         searchScopeCombo_ = CreateWindowExW(0, L"COMBOBOX", L"",
-                                             WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
                                              Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(30), Scaled(200), Scaled(200),
                                              dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
         SendMessageW(searchScopeCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Current Folder"));
@@ -569,8 +640,8 @@ void SettingsDialog::PopulateSearchPage() {
     }
     if (!retainHistoryCheck_) {
         retainHistoryCheck_ = CreateWindowExW(0, L"BUTTON", L"Retain search history",
-                                              WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                              Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(60), Scaled(200), Scaled(20),
+                                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                              Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(72), Scaled(220), Scaled(22),
                                               dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
     }
 
@@ -595,15 +666,15 @@ void SettingsDialog::PopulateNavigationPage() {
                         Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(30), Scaled(160), Scaled(20),
                         dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
         startupPathEdit_ = CreateWindowExW(0, L"EDIT", L"",
-                                           WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
                                            Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(55),
                                            Scaled(300), Scaled(kControlHeight),
                                            dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
     }
     if (!restoreSessionCheck_) {
         restoreSessionCheck_ = CreateWindowExW(0, L"BUTTON", L"Restore previous session on startup",
-                                               WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                               Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(85), Scaled(250), Scaled(20),
+                                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                               Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(96), Scaled(260), Scaled(22),
                                                dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
     }
 
@@ -820,11 +891,14 @@ void SettingsDialog::RefreshVolumeStatuses() {
     }
     volumeStatusReceived_ = false;
     UpdateVolumeList();
-    engineClient_->RequestVolumeStatus([this](std::vector<ffprotocol::VolumeStatusRecord> records) {
+    auto alive = alive_;
+    const HWND target = dialog_;
+    engineClient_->RequestVolumeStatus([alive, target](std::vector<ffprotocol::VolumeStatusRecord> records) {
+        if (!alive || !alive->load(std::memory_order_acquire) || target == nullptr || !IsWindow(target)) {
+            return;
+        }
         auto owned = std::make_unique<std::vector<ffprotocol::VolumeStatusRecord>>(std::move(records));
-        const HWND target = dialog_;
-        if (target != nullptr
-            && PostMessageW(target, WM_APP_VOLUME_STATUS, 0, reinterpret_cast<LPARAM>(owned.get()))) {
+        if (PostMessageW(target, WM_APP_VOLUME_STATUS, 0, reinterpret_cast<LPARAM>(owned.get()))) {
             owned.release();
         }
     });
@@ -1048,8 +1122,8 @@ void SettingsDialog::PopulateIndexingPage() {
                                        dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
         ListView_SetExtendedListViewStyle(volumeList_, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT);
         // §7.3: Status column shows the derived per-volume index health.
-        InsertColumn(volumeList_, 0, kDialogWidth - 2 * kPagePadding - 240, L"Volume");
-        InsertColumn(volumeList_, 1, 130, L"Status");
+        InsertColumn(volumeList_, 0, Scaled(kDialogWidth - 2 * kPagePadding - 240), L"Volume");
+        InsertColumn(volumeList_, 1, Scaled(130), L"Status");
 
         statusDetail_ = CreateWindowExW(0, L"STATIC", L"",
                                          WS_CHILD | WS_VISIBLE | SS_LEFT,
@@ -1062,36 +1136,36 @@ void SettingsDialog::PopulateIndexingPage() {
                                     Scaled(kDialogWidth) - 2 * Scaled(kPagePadding) - Scaled(128), Scaled(142),
                                     dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
         ListView_SetExtendedListViewStyle(ruleList_, LVS_EX_FULLROWSELECT);
-        InsertColumn(ruleList_, 0, 70, L"Rule");
-        InsertColumn(ruleList_, 1, kDialogWidth - 2 * kPagePadding - 210, L"Path");
+        InsertColumn(ruleList_, 0, Scaled(70), L"Rule");
+        InsertColumn(ruleList_, 1, Scaled(kDialogWidth - 2 * kPagePadding - 210), L"Path");
 
         // §9.1/§9.3: control-plane actions. Pause is transient engine
         // state; the button label toggles from the status flags.
         pauseAllCheck_ = CreateWindowExW(0, L"BUTTON", L"Pause indexing (all volumes)",
-                                         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                         Scaled(kPagePadding), Scaled(kPagePadding + 264), Scaled(220), Scaled(20),
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                         Scaled(kPagePadding), Scaled(kPagePadding + 264), Scaled(220), Scaled(22),
                                          dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
 
-        addRuleButton_ = CreateWindowExW(0, L"BUTTON", L"Add Rule", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        addRuleButton_ = CreateWindowExW(0, L"BUTTON", L"Add Rule", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                                           rightColumnX, Scaled(kPagePadding + 30), rightColumnWidth, Scaled(kControlHeight),
                                           dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
-        excludeRuleCheck_ = CreateWindowExW(0, L"BUTTON", L"Exclude rule", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                            rightColumnX, Scaled(kPagePadding + 264), rightColumnWidth + Scaled(16), Scaled(20),
+        excludeRuleCheck_ = CreateWindowExW(0, L"BUTTON", L"Exclude rule", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                            rightColumnX, Scaled(kPagePadding + 264), rightColumnWidth + Scaled(16), Scaled(22),
                                             dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
-        removeRuleButton_ = CreateWindowExW(0, L"BUTTON", L"Remove", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                             rightColumnX, Scaled(kPagePadding + 62), rightColumnWidth, Scaled(kControlHeight),
+        removeRuleButton_ = CreateWindowExW(0, L"BUTTON", L"Remove", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                             rightColumnX, Scaled(kPagePadding + 66), rightColumnWidth, Scaled(kControlHeight),
                                              dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
-        moveUpButton_ = CreateWindowExW(0, L"BUTTON", L"Up", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                         rightColumnX, Scaled(kPagePadding + 94), rightColumnWidth, Scaled(kControlHeight),
+        moveUpButton_ = CreateWindowExW(0, L"BUTTON", L"Up", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                         rightColumnX, Scaled(kPagePadding + 102), rightColumnWidth, Scaled(kControlHeight),
                                          dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
-        moveDownButton_ = CreateWindowExW(0, L"BUTTON", L"Down", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                           rightColumnX, Scaled(kPagePadding + 126), rightColumnWidth, Scaled(kControlHeight),
+        moveDownButton_ = CreateWindowExW(0, L"BUTTON", L"Down", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                           rightColumnX, Scaled(kPagePadding + 138), rightColumnWidth, Scaled(kControlHeight),
                                            dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
-        pauseResumeButton_ = CreateWindowExW(0, L"BUTTON", L"Pause", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                              rightColumnX, Scaled(kPagePadding + 158), rightColumnWidth, Scaled(kControlHeight),
+        pauseResumeButton_ = CreateWindowExW(0, L"BUTTON", L"Pause", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                              rightColumnX, Scaled(kPagePadding + 174), rightColumnWidth, Scaled(kControlHeight),
                                               dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
-        addToIndexingButton_ = CreateWindowExW(0, L"BUTTON", L"Add to Indexing", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                                rightColumnX, Scaled(kPagePadding + 190), rightColumnWidth, Scaled(kControlHeight),
+        addToIndexingButton_ = CreateWindowExW(0, L"BUTTON", L"Add to Indexing", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                                rightColumnX, Scaled(kPagePadding + 210), rightColumnWidth, Scaled(kControlHeight),
                                                 dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
     }
     UpdateVolumeList();
@@ -1104,15 +1178,15 @@ void SettingsDialog::PopulateStoragePage() {
                                          WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | WS_TABSTOP,
                                          Scaled(kPagePadding), Scaled(kPagePadding + 30), Scaled(kDialogWidth) - 2 * Scaled(kPagePadding) - Scaled(100), Scaled(200),
                                          dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
-        InsertColumn(categoryList_, 0, 150, L"Category");
-        InsertColumn(categoryList_, 1, kDialogWidth - 2 * kPagePadding - 260, L"Extensions");
+        InsertColumn(categoryList_, 0, Scaled(150), L"Category");
+        InsertColumn(categoryList_, 1, Scaled(kDialogWidth - 2 * kPagePadding - 260), L"Extensions");
         ListView_SetExtendedListViewStyle(categoryList_, LVS_EX_FULLROWSELECT);
         
-        addCategoryButton_ = CreateWindowExW(0, L"BUTTON", L"Add", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        addCategoryButton_ = CreateWindowExW(0, L"BUTTON", L"Add", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                                               Scaled(kDialogWidth) - Scaled(90), Scaled(kPagePadding + 30), Scaled(80), Scaled(kControlHeight),
                                               dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
-        removeCategoryButton_ = CreateWindowExW(0, L"BUTTON", L"Remove", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                                 Scaled(kDialogWidth) - Scaled(90), Scaled(kPagePadding + 60), Scaled(80), Scaled(kControlHeight),
+        removeCategoryButton_ = CreateWindowExW(0, L"BUTTON", L"Remove", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                                 Scaled(kDialogWidth) - Scaled(90), Scaled(kPagePadding + 68), Scaled(80), Scaled(kControlHeight),
                                                  dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
     }
     
@@ -1138,11 +1212,11 @@ void SettingsDialog::PopulateShortcutsPage() {
                                          WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | WS_TABSTOP,
                                          Scaled(kPagePadding), Scaled(kPagePadding + 30), Scaled(kDialogWidth) - 2 * Scaled(kPagePadding) - Scaled(100), Scaled(200),
                                          dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
-        InsertColumn(shortcutList_, 0, 200, L"Command");
-        InsertColumn(shortcutList_, 1, 150, L"Shortcut");
+        InsertColumn(shortcutList_, 0, Scaled(200), L"Command");
+        InsertColumn(shortcutList_, 1, Scaled(150), L"Shortcut");
         ListView_SetExtendedListViewStyle(shortcutList_, LVS_EX_FULLROWSELECT);
         
-        resetShortcutsButton_ = CreateWindowExW(0, L"BUTTON", L"Reset Defaults", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        resetShortcutsButton_ = CreateWindowExW(0, L"BUTTON", L"Reset Defaults", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                                                   Scaled(kDialogWidth) - Scaled(90), Scaled(kPagePadding + 30), Scaled(80), Scaled(kControlHeight),
                                                   dialog_, reinterpret_cast<HMENU>(40001), GetModuleHandleW(nullptr), nullptr);
     }

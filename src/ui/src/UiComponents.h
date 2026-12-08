@@ -260,38 +260,88 @@ inline void DrawUiStatusChip(ID2D1DeviceContext* ctx, D2D1_RECT_F rect, IDWriteT
 // owning input or hit-testing.
 inline float DrawUiStatePanel(ID2D1DeviceContext* ctx, D2D1_RECT_F rect, IDWriteTextFormat* titleFormat,
                               const wchar_t* title, IDWriteTextFormat* bodyFormat, const wchar_t* message,
-                              const UiTheme& theme, bool highContrast, UiBrushCache* brushes) {
-    if (ctx == nullptr || brushes == nullptr) {
+                              const UiTheme& theme, bool highContrast, UiBrushCache* brushes,
+                              IDWriteFactory* dwriteFactory = nullptr) {
+    if (ctx == nullptr || brushes == nullptr || rect.right <= rect.left || rect.bottom <= rect.top) {
         return rect.bottom;
     }
-    const float centerX = (rect.left + rect.right) * 0.5f;
-    const float centerY = (rect.top + rect.bottom) * 0.5f;
+    const float maxWidth = (std::max)(1.0f, rect.right - rect.left);
+    const float maxHeight = (std::max)(1.0f, rect.bottom - rect.top);
     const D2D1_COLOR_F titleColor =
         highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.text;
     const D2D1_COLOR_F bodyColor =
         highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.textSecondary;
-    float y = centerY;
-    if (title != nullptr && title[0] != L'\0' && titleFormat != nullptr) {
-        const float titleHeight = titleFormat->GetFontSize() * 1.4f;
-        y -= titleHeight * 0.5f;
+
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> titleLayout;
+    float titleHeight = 0.0f;
+    const bool hasTitle = title != nullptr && title[0] != L'\0' && titleFormat != nullptr;
+    if (hasTitle) {
+        if (dwriteFactory != nullptr &&
+            SUCCEEDED(dwriteFactory->CreateTextLayout(title, static_cast<UINT32>(wcslen(title)), titleFormat,
+                                                      maxWidth, maxHeight, &titleLayout))) {
+            titleLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            DWRITE_TEXT_METRICS metrics{};
+            if (SUCCEEDED(titleLayout->GetMetrics(&metrics))) {
+                titleHeight = metrics.height;
+            }
+        }
+        if (titleHeight <= 0.0f) {
+            titleHeight = titleFormat->GetFontSize() * 1.4f;
+        }
+    }
+
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> bodyLayout;
+    float bodyHeight = 0.0f;
+    const bool hasBody = message != nullptr && message[0] != L'\0' && bodyFormat != nullptr;
+    if (hasBody) {
+        const float remainingH = (std::max)(1.0f, maxHeight - (hasTitle ? titleHeight + UiMetrics::kSpaceXs : 0.0f));
+        if (dwriteFactory != nullptr &&
+            SUCCEEDED(dwriteFactory->CreateTextLayout(message, static_cast<UINT32>(wcslen(message)), bodyFormat,
+                                                      maxWidth, remainingH, &bodyLayout))) {
+            bodyLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            DWRITE_TEXT_METRICS metrics{};
+            if (SUCCEEDED(bodyLayout->GetMetrics(&metrics))) {
+                bodyHeight = metrics.height;
+            }
+        }
+        if (bodyHeight <= 0.0f) {
+            bodyHeight = bodyFormat->GetFontSize() * 1.4f;
+        }
+    }
+
+    const float totalHeight =
+        (hasTitle ? titleHeight : 0.0f) + (hasTitle && hasBody ? UiMetrics::kSpaceXs : 0.0f) + (hasBody ? bodyHeight : 0.0f);
+    float y = rect.top + (std::max)(0.0f, (maxHeight - totalHeight) * 0.5f);
+
+    ctx->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    if (hasTitle) {
         if (SUCCEEDED(UiEnsureSolidBrush(ctx, titleColor, &brushes->text))) {
-            const D2D1_RECT_F layout{rect.left, y, rect.right, y + titleHeight};
-            ctx->DrawTextW(title, static_cast<UINT32>(wcslen(title)), titleFormat, layout,
-                           brushes->text.Get());
+            if (titleLayout) {
+                ctx->DrawTextLayout(D2D1::Point2F(rect.left, y), titleLayout.Get(), brushes->text.Get(),
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            } else {
+                const D2D1_RECT_F layout{rect.left, y, rect.right, (std::min)(rect.bottom, y + titleHeight)};
+                ctx->DrawTextW(title, static_cast<UINT32>(wcslen(title)), titleFormat, layout,
+                               brushes->text.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
         }
         y += titleHeight + UiMetrics::kSpaceXs;
     }
-    if (message != nullptr && message[0] != L'\0' && bodyFormat != nullptr) {
-        const float bodyHeight = bodyFormat->GetFontSize() * 1.4f;
+    if (hasBody) {
         if (SUCCEEDED(UiEnsureSolidBrush(ctx, bodyColor, &brushes->text))) {
-            const D2D1_RECT_F layout{rect.left, y, rect.right, y + bodyHeight};
-            ctx->DrawTextW(message, static_cast<UINT32>(wcslen(message)), bodyFormat, layout,
-                           brushes->text.Get());
+            if (bodyLayout) {
+                ctx->DrawTextLayout(D2D1::Point2F(rect.left, y), bodyLayout.Get(), brushes->text.Get(),
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            } else {
+                const D2D1_RECT_F layout{rect.left, y, rect.right, (std::min)(rect.bottom, y + bodyHeight)};
+                ctx->DrawTextW(message, static_cast<UINT32>(wcslen(message)), bodyFormat, layout,
+                               brushes->text.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
         }
         y += bodyHeight;
     }
-    (void)centerX;
-    return y + UiMetrics::kSpaceS;
+    ctx->PopAxisAlignedClip();
+    return (std::min)(rect.bottom, y + UiMetrics::kSpaceS);
 }
 
 // Progress surface for operations/analysis. Bounded mode: fraction in [0,1].
@@ -370,7 +420,7 @@ inline void ApplyNativeExplorerTheme(HWND hwnd, bool dark,
     }
     HMODULE module = GetModuleHandleW(L"uxtheme.dll");
     if (module == nullptr) {
-        module = LoadLibraryW(L"uxtheme.dll");
+        module = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
     if (module == nullptr) {
         return;
@@ -397,7 +447,7 @@ inline void DisableNativeWindowTheme(HWND hwnd) {
     }
     HMODULE module = GetModuleHandleW(L"uxtheme.dll");
     if (module == nullptr) {
-        module = LoadLibraryW(L"uxtheme.dll");
+        module = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
     if (module == nullptr) {
         return;

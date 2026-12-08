@@ -15,6 +15,10 @@
 #include "ShutdownDiagnostics.h"
 
 int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, _In_ int showCommand) {
+    // Restrict implicit DLL search paths to System32 before any dynamic load
+    // (defense against DLL search-order hijacking, design.md D4 / FF-P1-04).
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+
     // Gallery is debug-only: refuse in release even if the flag is present.
     if (ffui::IsGalleryRequested() && !ffui::IsGalleryAllowed()) {
         std::fwprintf(stderr, L"FastFiles: --gallery is only available in debug builds.\n");

@@ -28,6 +28,7 @@ public:
     bool HandleMessage(const MSG& message);
     bool HandleOwnerCommand(WPARAM wParam, LPARAM lParam);
     void SetDarkTheme(bool dark);
+    void OnDpiChanged();
     // WM_DRAWITEM from the owner window for the palette's owner-drawn list box.
     bool HandleDrawItem(LPARAM lParam);
     // WM_CTLCOLOREDIT / WM_CTLCOLORLISTBOX from the owner window; returns the
@@ -40,6 +41,8 @@ private:
     void RefreshResults();
     void ExecuteSelected();
     void ApplyDensityMetrics();
+    void RebuildFonts();
+    int Scaled(int dipValue) const;
 
     HWND owner_ = nullptr;
     HWND edit_ = nullptr;

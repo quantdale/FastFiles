@@ -160,7 +160,7 @@ bool IconCache::Get(ID2D1DeviceContext* context, const std::wstring& key, ID2D1B
     // bitmap layer so the icons re-resolve at the current scale on demand.
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const float scale = UiDpiScale();
+        const float scale = UiDpiScaleForWindow(owner_);
         if (dpiScale_ != scale) {
             bitmaps_.clear();
             lru_.Clear();
@@ -207,7 +207,7 @@ void IconCache::Flush() {
     std::lock_guard<std::mutex> lock(mutex_);
     bitmaps_.clear();
     lru_.Clear();
-    dpiScale_ = UiDpiScale();
+    dpiScale_ = UiDpiScaleForWindow(owner_);
 }
 
 float IconCache::DpiScale() const {
@@ -223,7 +223,7 @@ HRESULT IconCache::EnsureWicFactory() {
 }
 
 bool IconCache::ConvertPendingIcon(ID2D1DeviceContext* context, const std::wstring& key, HICON icon) {
-    UINT targetPx = static_cast<UINT>(UiMetrics::kIconSize * UiDpiScale() + 0.5f);
+    UINT targetPx = static_cast<UINT>(UiMetrics::kIconSize * UiDpiScaleForWindow(owner_) + 0.5f);
     if (targetPx == 0) {
         targetPx = 1;
     }
@@ -255,6 +255,15 @@ bool IconCache::ConvertPendingIcon(ID2D1DeviceContext* context, const std::wstri
         // On scaler failure the unscaled source bitmap is used as-is.
     }
 
+    ComPtr<IWICFormatConverter> converter;
+    hr = wicFactory_->CreateFormatConverter(converter.GetAddressOf());
+    if (FAILED(hr) ||
+        FAILED(converter->Initialize(source.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+                                     nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        DestroyIcon(icon);
+        return false;
+    }
+
     D2D1_BITMAP_PROPERTIES1 bitmapProperties = {};
     bitmapProperties.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
     bitmapProperties.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
@@ -262,7 +271,7 @@ bool IconCache::ConvertPendingIcon(ID2D1DeviceContext* context, const std::wstri
     bitmapProperties.dpiY = 96.0f;
 
     ComPtr<ID2D1Bitmap1> bitmap;
-    hr = context->CreateBitmapFromWicBitmap(source.Get(), &bitmapProperties, bitmap.GetAddressOf());
+    hr = context->CreateBitmapFromWicBitmap(converter.Get(), &bitmapProperties, bitmap.GetAddressOf());
     if (FAILED(hr)) {
         DestroyIcon(icon);
         return false;

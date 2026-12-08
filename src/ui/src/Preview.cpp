@@ -43,6 +43,20 @@ PreviewState StateForFileError(DWORD error) {
     return PreviewState::Unavailable;
 }
 
+bool IsCloudPlaceholderFile(const FileDescriptor& descriptor) {
+    if (IsCloudPlaceholderAttributes(descriptor.attributes)) {
+        return true;
+    }
+    if (descriptor.attributes == 0 && !descriptor.path.empty()) {
+        // Metadata-only query: never opens the file or triggers cloud recall.
+        const DWORD attrs = GetFileAttributesW(descriptor.path.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && IsCloudPlaceholderAttributes(attrs)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 class ImagePreviewProvider final : public IPreviewProvider {
 public:
     MatchResult GetPriority(const FileDescriptor& descriptor) const override {
@@ -53,6 +67,11 @@ public:
     PreviewResult CreatePreview(const FileDescriptor& descriptor, const CancellationToken& cancellation) const override {
         if (cancellation.IsCancelled()) {
             return {};
+        }
+        if (IsCloudPlaceholderFile(descriptor)) {
+            PreviewResult cloud;
+            cloud.state = PreviewState::CloudPlaceholder;
+            return cloud;
         }
         Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
         if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
@@ -90,13 +109,34 @@ public:
         if (width == 0 || height == 0) {
             return {};
         }
+        // Bound decoded preview bitmap memory by scaling large images down to
+        // preview bounds via IWICBitmapScaler before CopyPixels (FF-P2-27).
+        constexpr UINT kMaxPreviewDimension = 1024;
+        Microsoft::WRL::ComPtr<IWICBitmapSource> source = frame;
+        UINT targetWidth = width;
+        UINT targetHeight = height;
+        if (width > kMaxPreviewDimension || height > kMaxPreviewDimension) {
+            const double scale = (std::min)(
+                static_cast<double>(kMaxPreviewDimension) / static_cast<double>(width),
+                static_cast<double>(kMaxPreviewDimension) / static_cast<double>(height));
+            targetWidth = (std::max)(1u, static_cast<UINT>(static_cast<double>(width) * scale + 0.5));
+            targetHeight = (std::max)(1u, static_cast<UINT>(static_cast<double>(height) * scale + 0.5));
+            Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+            if (SUCCEEDED(factory->CreateBitmapScaler(&scaler)) &&
+                SUCCEEDED(scaler->Initialize(frame.Get(), targetWidth, targetHeight, WICBitmapInterpolationModeFant))) {
+                source = scaler;
+            } else {
+                targetWidth = width;
+                targetHeight = height;
+            }
+        }
         Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
         if (FAILED(factory->CreateFormatConverter(&converter)) ||
-            FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+            FAILED(converter->Initialize(source.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
                                           nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
             return {};
         }
-        const uint64_t byteCount = static_cast<uint64_t>(width) * height * 4;
+        const uint64_t byteCount = static_cast<uint64_t>(targetWidth) * targetHeight * 4;
         if (cancellation.IsCancelled()) {
             return {};
         }
@@ -107,10 +147,11 @@ public:
         }
         PreviewResult result;
         result.kind = PreviewKind::Image;
-        result.width = width;
-        result.height = height;
+        result.state = PreviewState::Ready;
+        result.width = targetWidth;
+        result.height = targetHeight;
         result.pixels.resize(static_cast<size_t>(byteCount));
-        if (FAILED(converter->CopyPixels(nullptr, width * 4, static_cast<UINT>(byteCount), result.pixels.data())) ||
+        if (FAILED(converter->CopyPixels(nullptr, targetWidth * 4, static_cast<UINT>(byteCount), result.pixels.data())) ||
             cancellation.IsCancelled()) {
             return {};
         }
@@ -127,12 +168,21 @@ public:
     }
 
     PreviewResult CreatePreview(const FileDescriptor& descriptor, const CancellationToken& cancellation) const override {
-        // The shell forwards the user-configured Preview Limit in
-        // descriptor.maxBytes; 0 keeps the historical 256 KB default.
+        if (cancellation.IsCancelled()) {
+            return {};
+        }
+        if (IsCloudPlaceholderFile(descriptor)) {
+            PreviewResult cloud;
+            cloud.state = PreviewState::CloudPlaceholder;
+            return cloud;
+        }
+        // Bound inline text preview reads to 512 KiB max (FF-P2-27); 0 keeps
+        // the historical 256 KiB default.
         constexpr DWORD kDefaultByteCeiling = 256 * 1024;
-        constexpr uint64_t kMaxByteCeiling = 64ull * 1024 * 1024;
-        const DWORD kByteCeiling = descriptor.maxBytes > 0 && descriptor.maxBytes <= kMaxByteCeiling
-            ? static_cast<DWORD>(descriptor.maxBytes) : kDefaultByteCeiling;
+        constexpr uint64_t kMaxTextReadBytes = 512ull * 1024;
+        const DWORD kByteCeiling = descriptor.maxBytes > 0
+            ? static_cast<DWORD>((std::min)(descriptor.maxBytes, kMaxTextReadBytes))
+            : kDefaultByteCeiling;
         HANDLE file = CreateFileW(descriptor.path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (file == INVALID_HANDLE_VALUE) {
@@ -148,7 +198,7 @@ public:
             static_cast<DWORD>(gotSize ? size.QuadPart : kByteCeiling);
         std::vector<char> bytes(bytesToRead);
         DWORD read = 0;
-        const BOOL ok = ReadFile(file, bytes.data(), bytesToRead, &read, nullptr);
+        const BOOL ok = bytesToRead == 0 ? TRUE : ReadFile(file, bytes.data(), bytesToRead, &read, nullptr);
         CloseHandle(file);
         if (!ok || cancellation.IsCancelled()) {
             if (!ok) {
@@ -164,6 +214,7 @@ public:
         } else if (read >= 2 && static_cast<unsigned char>(bytes[0]) == 0xFF && static_cast<unsigned char>(bytes[1]) == 0xFE) {
             PreviewResult result;
             result.kind = PreviewKind::Text;
+            result.state = PreviewState::Ready;
             const size_t wcharCount = (read - 2) / sizeof(wchar_t);
             result.text.resize(wcharCount);
             if (wcharCount > 0) {
@@ -175,12 +226,21 @@ public:
         } else if (read >= 2 && static_cast<unsigned char>(bytes[0]) == 0xFE && static_cast<unsigned char>(bytes[1]) == 0xFF) {
             PreviewResult result;
             result.kind = PreviewKind::Text;
+            result.state = PreviewState::Ready;
             for (DWORD index = 2; index + 1 < read; index += 2) {
                 const wchar_t character = static_cast<wchar_t>((static_cast<unsigned char>(bytes[index]) << 8) |
                                                                 static_cast<unsigned char>(bytes[index + 1]));
                 result.text.push_back(character);
             }
             LimitLines(result, gotSize && size.QuadPart > kByteCeiling);
+            return result;
+        }
+        // Empty (0-byte or BOM-only) text files are valid Ready text previews,
+        // not Unsupported (MultiByteToWideChar returns 0 for 0 input bytes).
+        if (read <= offset) {
+            PreviewResult result;
+            result.kind = PreviewKind::Text;
+            result.state = PreviewState::Ready;
             return result;
         }
         // BOM-less text: prefer UTF-8 when the bytes form valid UTF-8
@@ -202,6 +262,7 @@ public:
         }
         PreviewResult result;
         result.kind = PreviewKind::Text;
+        result.state = PreviewState::Ready;
         result.text.resize(characterCount);
         MultiByteToWideChar(codePage, conversionFlags, bytes.data() + offset,
                             static_cast<int>(read - offset), result.text.data(), characterCount);
@@ -231,6 +292,11 @@ void PreviewProviderRegistry::Register(std::unique_ptr<IPreviewProvider> provide
 }
 
 PreviewResult PreviewProviderRegistry::CreatePreview(const FileDescriptor& descriptor, const CancellationToken& cancellation) const {
+    if (IsCloudPlaceholderFile(descriptor)) {
+        PreviewResult cloud;
+        cloud.state = PreviewState::CloudPlaceholder;
+        return cloud;
+    }
     for (MatchResult pass : {MatchResult::ExtensionMatch, MatchResult::ContentSniffMatch}) {
         for (const auto& provider : providers_) {
             if (provider->GetPriority(descriptor) != pass) {

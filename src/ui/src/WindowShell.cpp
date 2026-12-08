@@ -76,15 +76,6 @@ constexpr UINT_PTR kUiScrollAnimTimer = 0xF1F2;
 constexpr size_t kMaxFileTypeCacheEntries = 4096;
 constexpr size_t kMaxInFlightFileTypeLookups = 32;
 
-// Scale a DIP metric to physical pixels for Win32 control layout.
-int Scaled(int dipValue) {
-    return static_cast<int>(ffui::UiScale(static_cast<float>(dipValue)));
-}
-
-float CurrentDpiScale() {
-    return (std::max)(0.01f, ffui::UiScale(1.0f));
-}
-
 bool IsNativeTextInput(HWND hwnd) {
     if (hwnd == nullptr) return false;
     wchar_t className[32]{};
@@ -208,6 +199,7 @@ WindowShell::WindowShell() : previewController_([this](uint64_t requestId, Previ
             case PreviewState::TooLarge: columnView_.SetUiaDetailsStatus(L"Preview: Too large"); break;
             case PreviewState::PermissionDenied: columnView_.SetUiaDetailsStatus(L"Preview: Permission denied"); break;
             case PreviewState::Unavailable: columnView_.SetUiaDetailsStatus(L"Preview: Unavailable"); break;
+            case PreviewState::CloudPlaceholder: columnView_.SetUiaDetailsStatus(L"Preview: Cloud-only file"); break;
             case PreviewState::Disabled: columnView_.SetUiaDetailsStatus(L"Preview: Disabled"); break;
             case PreviewState::Loading: columnView_.SetUiaDetailsStatus(L"Preview: Loading"); break;
             case PreviewState::Unsupported: columnView_.SetUiaDetailsStatus(L"Preview: Unsupported"); break;
@@ -829,6 +821,14 @@ bool WindowShell::QueueTransfer(const std::vector<std::wstring>& paths, const st
     return true;
 }
 
+int WindowShell::Scaled(int dipValue) const {
+    return static_cast<int>(ffui::UiScaleForWindow(hwnd_, static_cast<float>(dipValue)) + 0.5f);
+}
+
+float WindowShell::CurrentDpiScale() const {
+    return (std::max)(0.01f, ffui::UiDpiScaleForWindow(hwnd_));
+}
+
 LRESULT CALLBACK WindowShell::InlineRenameProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
                                                 UINT_PTR, DWORD_PTR referenceData) {
     auto* shell = reinterpret_cast<WindowShell*>(referenceData);
@@ -842,6 +842,12 @@ LRESULT CALLBACK WindowShell::InlineRenameProc(HWND hwnd, UINT message, WPARAM w
             return 0;
         }
     }
+    if (message == WM_KILLFOCUS && shell != nullptr && shell->inlineRename_ == hwnd) {
+        // Do not steal focus back from the newly focused control/app and do
+        // not spawn a modal MessageBox synchronously inside WM_KILLFOCUS.
+        shell->FinishInlineRename(true, /*restoreFocus=*/false, /*allowModalError=*/false);
+        return 0;
+    }
     return DefSubclassProc(hwnd, message, wParam, lParam);
 }
 
@@ -849,25 +855,21 @@ void WindowShell::BeginInlineRename(const std::wstring& path) {
     FinishInlineRename(false);
     inlineRenamePath_ = path;
     const auto shellLayout = CurrentShellLayout();
-    // Position the edit from the same row-rect math the renderer uses
-    // (ColumnView::Render): pane x-offset + column x - horizontal scroll for
-    // the left edge, and the badge strip + row index * row height - the
-    // pane's vertical scroll offset for the top. Ignoring the vertical scroll
-    // used to place the edit over the wrong row once the column was scrolled.
     const int pane = columnView_.ActivePane();
     const float viewportWidth = NavigationViewportWidth();
     const float paneWidth = columnView_.IsDualPane() ? viewportWidth / 2.0f : viewportWidth;
     const float paneX = columnView_.IsDualPane() ? pane * paneWidth : 0.0f;
     const float paneScroll = pane == 0 ? scrollAnim_.Value() : columnView_.ScrollOffset2();
     const float verticalScroll = columnView_.VerticalScrollOffset(pane);
-    const int x = static_cast<int>(ffui::UiScale(shellLayout.contentRect.left + paneX +
-                                                 columnView_.FocusedColumnIndex() * ColumnView::kColumnWidth -
-                                                 paneScroll + 24.0f));
+    const float scale = CurrentDpiScale();
+    const int x = static_cast<int>((shellLayout.contentRect.left + paneX +
+                                    columnView_.FocusedColumnIndex() * ColumnView::kColumnWidth -
+                                    paneScroll + 24.0f) * scale + 0.5f);
     const int itemIndex = (std::max)(0, columnView_.FocusedItemIndex());
     const float rowHeight = BrowseRowHeight();
-    const int y = static_cast<int>(ffui::UiScale(shellLayout.contentRect.top +
-                                                 ColumnView::kBadgeHeight + static_cast<float>(itemIndex) * rowHeight -
-                                                 verticalScroll));
+    const int y = static_cast<int>((shellLayout.contentRect.top +
+                                    ColumnView::kBadgeHeight + static_cast<float>(itemIndex) * rowHeight -
+                                    verticalScroll) * scale + 0.5f);
     const int editHeight = Scaled(static_cast<int>(ffui::GetUiDensity(ffui::gUiDensityProfile).controlHeight));
     inlineRename_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::filesystem::path(path).filename().c_str(),
                                     WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, x, y, Scaled(205), editHeight, hwnd_,
@@ -876,13 +878,23 @@ void WindowShell::BeginInlineRename(const std::wstring& path) {
         inlineRenamePath_.clear();
         return;
     }
-    SendMessageW(inlineRename_, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+    if (inlineRenameFont_ != nullptr) {
+        DeleteObject(inlineRenameFont_);
+        inlineRenameFont_ = nullptr;
+    }
+    inlineRenameFont_ = CreateFontW(-Scaled(static_cast<int>(ffui::UiTypeSize(ffui::UiTypeRole::Body))), 0, 0, 0,
+                                    FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                    CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    SendMessageW(inlineRename_, WM_SETFONT,
+                 reinterpret_cast<WPARAM>(inlineRenameFont_ != nullptr ? inlineRenameFont_ : GetStockObject(DEFAULT_GUI_FONT)),
+                 TRUE);
+    ffui::ApplyNativeExplorerTheme(inlineRename_, darkTheme_, ffui::NativeExplorerTheme::Combo);
     SetWindowSubclass(inlineRename_, InlineRenameProc, 1, reinterpret_cast<DWORD_PTR>(this));
     SendMessageW(inlineRename_, EM_SETSEL, 0, static_cast<LPARAM>(-1));
     SetFocus(inlineRename_);
 }
 
-void WindowShell::FinishInlineRename(bool commit) {
+void WindowShell::FinishInlineRename(bool commit, bool restoreFocus, bool allowModalError) {
     if (inlineRename_ == nullptr) return;
     const HWND edit = inlineRename_;
     inlineRename_ = nullptr;
@@ -891,20 +903,30 @@ void WindowShell::FinishInlineRename(bool commit) {
     GetWindowTextW(edit, value.data(), static_cast<int>(value.size()));
     value.resize(wcslen(value.c_str()));
     DestroyWindow(edit);
+    if (inlineRenameFont_ != nullptr) {
+        DeleteObject(inlineRenameFont_);
+        inlineRenameFont_ = nullptr;
+    }
     const std::wstring path = std::exchange(inlineRenamePath_, {});
-    SetFocus(hwnd_);
+    if (restoreFocus) {
+        SetFocus(hwnd_);
+    }
     if (!commit || value == std::filesystem::path(path).filename().wstring()) return;
     std::wstring reason;
     const auto sibling = std::filesystem::path(path).parent_path() / value;
     if (!IsValidFileName(value, &reason)) {
-        MessageBoxW(hwnd_, reason.c_str(), L"Invalid name", MB_OK | MB_ICONWARNING);
-        BeginInlineRename(path);
+        if (allowModalError) {
+            MessageBoxW(hwnd_, reason.c_str(), L"Invalid name", MB_OK | MB_ICONWARNING);
+            BeginInlineRename(path);
+        }
         return;
     }
     const bool caseOnlyRename = _wcsicmp(value.c_str(), std::filesystem::path(path).filename().c_str()) == 0;
     if (!caseOnlyRename && GetFileAttributesW(ExtendedLengthPath(sibling.wstring()).c_str()) != INVALID_FILE_ATTRIBUTES) {
-        MessageBoxW(hwnd_, L"An item with that name already exists in this folder.", L"Rename", MB_OK | MB_ICONWARNING);
-        BeginInlineRename(path);
+        if (allowModalError) {
+            MessageBoxW(hwnd_, L"An item with that name already exists in this folder.", L"Rename", MB_OK | MB_ICONWARNING);
+            BeginInlineRename(path);
+        }
         return;
     }
     fileOperations_.Enqueue({FileOperationKind::Rename, {path}, {}, value, true});
@@ -1135,14 +1157,23 @@ bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
                 SaveActiveTabViewState();
                 navigationWorkspace_.OpenTab(target.path);
                 RestoreActiveTabViewState();
+                RefreshSelectionPresentation();
+                navigationChrome_.Refresh();
+                navigationSidebar_.Refresh();
+                RequestRepaint();
+            } else {
+                // Route filesystem targets through NavigateToLocation so Home
+                // mode exits cleanly and breadcrumbs/sidebar/history stay synced.
+                NavigateToLocation(NavigationLocation::FromPath(target.path));
             }
-            else navigationWorkspace_.Navigate(target.path);
-            if (!target.openInNewTab) columnView_.NavigateToPath(target.path);
-            RefreshSelectionPresentation();
-            navigationChrome_.Refresh();
-            navigationSidebar_.Refresh();
-            RequestRepaint();
         })) return false;
+    navigationSidebar_.SetLayoutChangedCallback([this] {
+        const auto shellLayout = CurrentShellLayout();
+        searchPanel_.Reposition(shellLayout.contentRect);
+        storageAnalysis_.Reposition(shellLayout.contentRect);
+        commandPalette_.Reposition();
+        RequestRepaint();
+    });
     // quick-access-home 5.5: sidebar bookmark edits (context-menu rename/remove/
     // reorder) change Home's Pinned section; refresh the Home surface.
     navigationSidebar_.SetBookmarksChangedCallback([this] { RefreshHomeData(); });
@@ -1256,9 +1287,17 @@ bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
     storageAnalysis_.SetCategories(settings_.storageCategories);
     if (!settingsDialog_.Initialize(hwnd_, &settings_, &commandRegistry_, &shortcuts_, &navigationWorkspace_,
         [this]() {
+            ffui::gUiDensityProfile = settings_.density == ffprotocol::DensityPreference::Comfortable
+                ? ffui::UiDensityProfile::Comfortable
+                : ffui::UiDensityProfile::Compact;
             SaveAndNotifySettings();
+            UpdatePreviewLimitMenuChecks();
+            searchPanel_.SetDefaultScope(settings_.defaultSearchScope);
+            searchPanel_.SetRetainHistory(settings_.retainSearchHistory);
             ApplyTheme();
+            RefreshSelectionPresentation();
             navigationChrome_.Refresh();
+            navigationSidebar_.Refresh();
             RequestRepaint();
         })) return false;
     settingsDialog_.SetEngineClient(&engineClient_);
@@ -1493,10 +1532,10 @@ void WindowShell::ApplyTheme() {
 }
 
 void WindowShell::MarkDeviceDirty() {
-    // Same dirty-marking as a theme change, using the current theme so no
-    // re-theme occurs. Each surface recreates its device-dependent resources
-    // lazily in its own paint path (the existing EnsureCreated pattern).
-    columnView_.SetDarkTheme(darkTheme_);
+    // Unconditionally invalidate ColumnView D2D resources even when darkTheme_
+    // has not changed so recovery from D2DERR_RECREATE_TARGET never leaves
+    // dead-device brushes intact (FF-P1-22).
+    columnView_.InvalidateDeviceResources();
     storageAnalysis_.SetDarkTheme(darkTheme_);
     searchPanel_.SetDarkTheme(darkTheme_);
     navigationSidebar_.SetDarkTheme(darkTheme_);
@@ -1646,6 +1685,9 @@ void WindowShell::Render() {
     }
 
     ID2D1DeviceContext* context = renderer_.BeginFrame();
+    if (context == nullptr) {
+        return;
+    }
 
     // Cross-fade capture: on the first frame after a theme change the swap-chain
     // back buffer still holds the previous frame (the D2D command list is only
@@ -1672,11 +1714,9 @@ void WindowShell::Render() {
     context->SetTransform(D2D1::Matrix3x2F::Translation(shellLayout.contentRect.left,
                                                         shellLayout.contentRect.top));
     if (galleryMode_) {
-        RECT gClient{};
-        GetClientRect(hwnd_, &gClient);
+        const float scale = CurrentDpiScale();
         const D2D1_RECT_F galleryRect = D2D1::RectF(0.0f, 0.0f,
-            static_cast<float>((std::max)(0L, gClient.right - gClient.left)),
-            static_cast<float>((std::max)(0L, gClient.bottom - gClient.top)));
+            clientWidth / scale, clientHeight / scale);
         if (!detailsTextBrush_) {
             context->CreateSolidColorBrush(ffui::GetUiTheme(ffui::gUiDarkTheme).text, &detailsTextBrush_);
         }
@@ -1739,8 +1779,9 @@ void WindowShell::Render() {
             crossFadeActive_ = false;
             crossFadeBitmap_.Reset();
         } else {
+            const float scale = CurrentDpiScale();
             context->DrawBitmap(crossFadeBitmap_.Get(),
-                D2D1::RectF(0.0f, 0.0f, clientWidth, clientHeight),
+                D2D1::RectF(0.0f, 0.0f, clientWidth / scale, clientHeight / scale),
                 1.0f - t, D2D1_INTERPOLATION_MODE_LINEAR);
         }
     }
@@ -1769,17 +1810,35 @@ void WindowShell::RefreshSelectionPresentation() {
     if (!selection || !selection->isDirectory) {
         aggregateRequest_.Invalidate();
     }
+    // Always schedule off-thread file type + attributes lookup for any
+    // selection (even when preview is skipped or disabled) so RenderDetails
+    // never blocks WM_PAINT with synchronous GetFileAttributesExW (FF-P1-26).
+    if (selection && !selection->path.empty()) {
+        RequestFileType(selection->path);
+    }
+    const bool isCloudPlaceholder = selection && !selection->isDirectory &&
+                                    ffui::IsCloudPlaceholderAttributes(selection->attributes);
+    const bool isTooLarge = selection && !selection->isDirectory && !isCloudPlaceholder &&
+                            selection->sizeBytes > settings_.maxAutoPreviewBytes;
     const bool canPreview = settings_.previewEnabled && selection && !selection->isDirectory &&
-                            selection->sizeBytes <= settings_.maxAutoPreviewBytes;
+                            !isCloudPlaceholder && !isTooLarge;
     {
         std::lock_guard<std::mutex> lock(previewMutex_);
-        preview_ = nullptr;
+        if (isCloudPlaceholder) {
+            auto cloud = std::make_shared<PreviewResult>();
+            cloud->kind = PreviewKind::None;
+            cloud->state = PreviewState::CloudPlaceholder;
+            preview_ = std::move(cloud);
+        } else if (isTooLarge) {
+            auto tooLarge = std::make_shared<PreviewResult>();
+            tooLarge->kind = PreviewKind::None;
+            tooLarge->state = PreviewState::TooLarge;
+            preview_ = std::move(tooLarge);
+        } else {
+            preview_ = nullptr;
+        }
         ++activePreviewRequest_;
     }
-    // Do not hold previewMutex_ while cancelling or queueing work. A tiny text
-    // file can complete immediately on a worker; keeping the lock across
-    // Request would make that otherwise-fast completion wait behind the UI
-    // thread and amplify selection churn into visible loading.
     if (!canPreview) {
         if (!settings_.previewEnabled) {
             columnView_.SetUiaDetailsStatus(L"Preview: Disabled");
@@ -1787,6 +1846,8 @@ void WindowShell::RefreshSelectionPresentation() {
             columnView_.SetUiaDetailsStatus(L"Preview: No selection");
         } else if (selection->isDirectory) {
             columnView_.SetUiaDetailsStatus(L"Preview: Select a file");
+        } else if (isCloudPlaceholder) {
+            columnView_.SetUiaDetailsStatus(L"Preview: Cloud-only file");
         } else {
             columnView_.SetUiaDetailsStatus(L"Preview: Too large");
         }
@@ -1794,7 +1855,6 @@ void WindowShell::RefreshSelectionPresentation() {
         return;
     }
     columnView_.SetUiaDetailsStatus(L"Preview: Loading");
-    RequestFileType(selection->path);
     // Forward the configured Preview Limit so text truncation follows the
     // advertised control, not just the auto-preview gate.
     FileDescriptor descriptor = *selection;
@@ -1806,24 +1866,35 @@ void WindowShell::RequestFileType(const std::wstring& path) {
     if (!AdmitAsyncWork(fileTypeWork_, kMaxInFlightFileTypeLookups)) return;
     {
         std::lock_guard<std::mutex> lock(fileTypeMutex_);
-        if (fileTypes_.contains(path)) return;
-        // Bound the cache: a long session browsing many unique paths must not
-        // grow it without limit. Entries are cheap to re-resolve, so a plain
-        // clear at the cap is sufficient (no LRU bookkeeping).
+        const auto attrIt = fileAttributes_.find(path);
+        if (fileTypes_.contains(path) && attrIt != fileAttributes_.end() && attrIt->second.attempted) return;
         if (fileTypes_.size() >= kMaxFileTypeCacheEntries) {
             fileTypes_.clear();
+            fileAttributes_.clear();
         }
         fileTypes_.emplace(path, L"");
+        auto& attrEntry = fileAttributes_[path];
+        attrEntry.attempted = true;
     }
     fileTypeWork_.push_back(std::async(std::launch::async, [this, path] {
+        // Use SHGFI_USEFILEATTRIBUTES so cloud-only placeholders are never
+        // opened/hydrated just to query their type description (FF-P1-27).
         SHFILEINFOW info{};
         std::wstring description;
-        if (SHGetFileInfoW(path.c_str(), 0, &info, sizeof(info), SHGFI_TYPENAME) != 0 && info.szTypeName[0] != L'\0') {
+        if (SHGetFileInfoW(path.c_str(), FILE_ATTRIBUTE_NORMAL, &info, sizeof(info),
+                           SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) != 0 &&
+            info.szTypeName[0] != L'\0') {
             description = info.szTypeName;
         }
+        WIN32_FILE_ATTRIBUTE_DATA attrData{};
+        const bool attrOk = GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attrData) != FALSE;
         {
             std::lock_guard<std::mutex> lock(fileTypeMutex_);
             fileTypes_[path] = std::move(description);
+            auto& entry = fileAttributes_[path];
+            entry.data = attrData;
+            entry.valid = attrOk;
+            entry.attempted = true;
         }
         const HWND target = hwnd_.load();
         if (target != nullptr) PostMessageW(target, WM_APP_REPAINT, 0, 0);
@@ -2007,7 +2078,7 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
                 context, D2D1::RectF(contentLeft, cardTop + pad, contentRight, stateBottom),
                 titleFormat, L"Nothing selected", detailsCaptionFormat_.Get(),
                 L"Select a file or folder to see its details and preview.", theme, highContrast,
-                &detailsStateBrushes_);
+                &detailsStateBrushes_, renderer_.DWriteFactory());
         } else if (!singleSelection) {
             // Multi-selection aggregate: count + total size. No preview promise
             // beyond an honest one-line explanation.
@@ -2078,15 +2149,20 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
                 y += rowHeight;
             };
 
-            // Attributes are fetched once per selection change, never per paint
-            // frame: a blocking GetFileAttributesExW on an unreachable network
-            // share would otherwise freeze the UI on every repaint.
-            if (!attributesCacheValid_ || attributesCachePath_ != selection->path) {
-                attributesCachePath_ = selection->path;
-                attributesCacheValid_ =
-                    GetFileAttributesExW(selection->path.c_str(), GetFileExInfoStandard, &attributesCache_) != FALSE;
+            // Attributes are resolved asynchronously by RequestFileType; never
+            // invoke blocking GetFileAttributesExW inside WM_PAINT (FF-P1-26).
+            bool haveAttributes = false;
+            WIN32_FILE_ATTRIBUTE_DATA attrData{};
+            {
+                std::lock_guard<std::mutex> lock(fileTypeMutex_);
+                const auto found = fileAttributes_.find(selection->path);
+                if (found != fileAttributes_.end() && found->second.valid) {
+                    attrData = found->second.data;
+                    haveAttributes = true;
+                }
             }
-            const bool haveAttributes = attributesCacheValid_;
+            attributesCache_ = attrData;
+            attributesCacheValid_ = haveAttributes;
 
             if (selection->isDirectory) {
                 const ffui::FolderAggregateKey aggregateKey{
@@ -2200,7 +2276,7 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
                                    D2D1::RectF(cardLeft + pad, previewTop, cardRight - pad, previewBottom),
                                    detailsTextFormat_.Get(), presentation.title,
                                    detailsCaptionFormat_.Get(), presentation.message, theme,
-                                   highContrast, &detailsStateBrushes_);
+                                   highContrast, &detailsStateBrushes_, renderer_.DWriteFactory());
         };
         if (!previewAllowed || previewTop >= previewBottom - 8.0f) {
             // Empty/multi selection has no preview surface; the aggregate block
@@ -2273,7 +2349,9 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
             // percentage yet (queued, scanning, first item) shows the canonical
             // indeterminate band instead of an invisible zero-width bar. The
             // phase advances as the worker's progress events repaint.
-            const float phase = static_cast<float>((GetTickCount64() % 1200) / 1200.0);
+            const float phase = ffui::SystemAnimationsEnabled()
+                ? static_cast<float>((GetTickCount64() % 1200) / 1200.0)
+                : 0.5f;
             ffui::DrawUiProgressSurface(
                 context,
                 D2D1::RectF(0, statusTop + kStatusHeight - kProgressHeight, sceneWidth, statusTop + kStatusHeight),
@@ -2379,6 +2457,7 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
         }
 #endif
         case WM_SIZE: {
+            if (inlineRename_ != nullptr) FinishInlineRename(false);
             const UINT width = LOWORD(lParam);
             const UINT height = HIWORD(lParam);
             renderer_.Resize(width, height);
@@ -2408,8 +2487,12 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
             GetClientRect(hwnd, &clientAfterDpi);
             renderer_.Resize(static_cast<UINT>((std::max)(0L, clientAfterDpi.right - clientAfterDpi.left)),
                              static_cast<UINT>((std::max)(0L, clientAfterDpi.bottom - clientAfterDpi.top)));
-            navigationChrome_.Reposition();
-            navigationSidebar_.Reposition();
+            navigationChrome_.OnDpiChanged();
+            navigationSidebar_.OnDpiChanged();
+            searchPanel_.OnDpiChanged();
+            storageAnalysis_.OnDpiChanged();
+            commandPalette_.OnDpiChanged();
+            settingsDialog_.OnDpiChanged();
             const auto shellLayout = CurrentShellLayout();
             searchPanel_.Reposition(shellLayout.contentRect);
             storageAnalysis_.Reposition(shellLayout.contentRect);
@@ -3087,6 +3170,7 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
         }
 
         case WM_MOUSEWHEEL: {
+            if (inlineRename_ != nullptr) FinishInlineRename(false);
             const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
             const auto shellLayout = CurrentShellLayout();
             const float viewportWidth = shellLayout.details.availableColumnWidthDip;
@@ -3148,11 +3232,12 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 const int column = columnView_.FocusedColumnIndex();
                 const int item = columnView_.FocusedItemIndex();
                 const float rowHeight = BrowseRowHeight();
-                point = {static_cast<LONG>(ffui::UiScale(shellLayout.contentRect.left +
-                                                        column * ColumnView::kColumnWidth - scrollOffset_ + 24.0f)),
-                         static_cast<LONG>(ffui::UiScale(shellLayout.contentRect.top +
-                                                        ColumnView::kBadgeHeight +
-                                                        static_cast<float>((std::max)(0, item)) * rowHeight + rowHeight))};
+                const float scale = CurrentDpiScale();
+                point = {static_cast<LONG>((shellLayout.contentRect.left +
+                                            column * ColumnView::kColumnWidth - scrollOffset_ + 24.0f) * scale + 0.5f),
+                         static_cast<LONG>((shellLayout.contentRect.top +
+                                            ColumnView::kBadgeHeight +
+                                            static_cast<float>((std::max)(0, item)) * rowHeight + rowHeight) * scale + 0.5f)};
                 ClientToScreen(hwnd_, &point);
             }
             ShowContextMenu(point);
@@ -3179,7 +3264,11 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 CancelFileOperations();
                 return 0;
             }
-            if (searchPanel_.Visible() || storageAnalysis_.Visible()) return 0;
+            if (storageAnalysis_.Visible()) {
+                storageAnalysis_.HandleTreemapKeyDown(static_cast<int>(wParam));
+                return 0;
+            }
+            if (searchPanel_.Visible()) return 0;
             columnView_.OnKeyDown(static_cast<int>(wParam));
             if (wParam == VK_UP || wParam == VK_DOWN) {
                 columnView_.EnsureFocusedItemVisible(CurrentShellLayout().details.viewportHeightDip);

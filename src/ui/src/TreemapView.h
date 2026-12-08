@@ -61,6 +61,7 @@ public:
     bool HandleAggregateCompletion(LPARAM lParam);
     bool HandleMouseMove(WPARAM wParam, LPARAM lParam);
     bool HandleLButtonDown(WPARAM wParam, LPARAM lParam);
+    bool HandleKeyDown(int virtualKey);
     void SetDarkTheme(bool dark);
     void SetCategoryFilter(const CategoryEngine* categoryEngine, const std::wstring& categoryId);
     void OnSnapshotUpdated();
@@ -129,6 +130,7 @@ private:
     float offsetY_ = 0.0f;
 
     TreemapNode* hoveredNode_ = nullptr;
+    int focusedIndex_ = -1;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> backgroundBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> tileBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> textBrush_;
@@ -139,6 +141,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> textFormat_;
     bool resourcesCreated_ = false;
     bool darkTheme_ = false;
+    bool highContrastResources_ = false;
 };
 
 } // namespace ffui

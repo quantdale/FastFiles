@@ -235,6 +235,8 @@ void EngineClient::UnmapSnapshotSection() {
     }
     snapshotSectionPrefix_.clear();
     mappedGeneration_ = 0;
+    cachedCoverageGeneration_ = 0;
+    cachedPersistentCoverage_ = false;
 }
 
 std::optional<std::map<std::wstring, ffprotocol::SnapshotDirectory>> EngineClient::ReadSnapshot() const {
@@ -269,7 +271,35 @@ std::optional<SnapshotReadResult> EngineClient::ReadSnapshotWithGeneration() con
     const size_t dataSize = static_cast<size_t>(payloadSize);
     auto parsed = ffprotocol::ParseSnapshot(mappedView_ + sizeof(*header), dataSize);
     if (!parsed) return std::nullopt;
+    bool hasPersistent = false;
+    for (const auto& [path, directory] : *parsed) {
+        (void)path;
+        if (directory.volumeRowId != 0) {
+            hasPersistent = true;
+            break;
+        }
+    }
+    cachedCoverageGeneration_ = generation;
+    cachedPersistentCoverage_ = hasPersistent;
     return SnapshotReadResult{generation, std::move(*parsed)};
+}
+
+bool EngineClient::HasPersistentCoverage() const {
+    {
+        std::lock_guard<std::mutex> lock(mappingMutex_);
+        if (mappedView_ == nullptr || mappedGeneration_ == 0) {
+            return false;
+        }
+        if (cachedCoverageGeneration_ == mappedGeneration_) {
+            return cachedPersistentCoverage_;
+        }
+    }
+    // Cache miss (called before ReadSnapshotWithGeneration on this generation):
+    // parse once to populate the per-generation cache.
+    const auto snapshot = ReadSnapshotWithGeneration();
+    if (!snapshot) return false;
+    std::lock_guard<std::mutex> lock(mappingMutex_);
+    return cachedPersistentCoverage_;
 }
 
 bool EngineClient::ConnectAndSubscribe() {

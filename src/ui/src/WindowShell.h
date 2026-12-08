@@ -77,7 +77,9 @@ private:
     bool DispatchShortcut(const MSG& message, ShortcutScope scope, bool nativeEditFocused);
     bool QueueTransfer(const std::vector<std::wstring>& paths, const std::wstring& destination, FileOperationKind kind);
     void BeginInlineRename(const std::wstring& path);
-    void FinishInlineRename(bool commit);
+    void FinishInlineRename(bool commit, bool restoreFocus = true, bool allowModalError = true);
+    int Scaled(int dipValue) const;
+    float CurrentDpiScale() const;
     void ShowContextMenu(POINT screenPoint);
     void NavigateWorkspace(const std::wstring& path, const std::wstring& selectName = {});
     void NavigateColumnViewTo(const std::wstring& path);
@@ -153,6 +155,7 @@ private:
     uint64_t nextUndoToken_ = 1;
     std::map<uint64_t, ReversibleOperation> pendingUndos_;
     HWND inlineRename_ = nullptr;
+    HFONT inlineRenameFont_ = nullptr;
     std::wstring inlineRenamePath_;
     float scrollOffset_ = 0.0f;
     // Animated scroll offsets: the FloatAnimation value IS the authoritative
@@ -169,11 +172,17 @@ private:
     PreviewController previewController_;
     mutable std::mutex fileTypeMutex_;
     std::map<std::wstring, std::wstring> fileTypes_;
+    struct CachedFileAttributes {
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        bool valid = false;
+        bool attempted = false;
+    };
+    std::map<std::wstring, CachedFileAttributes> fileAttributes_;
     // original-vision-journey-recovery 4.8: retain unfinished async states;
     // final destruction joins before fileTypes_ and fileTypeMutex_ die.
     std::vector<std::shared_future<void>> fileTypeWork_;
-    // Details-pane metadata is fetched once per selection change (not per
-    // paint frame); a failed fetch renders "—" rather than epoch-zero times.
+    // Details-pane metadata is fetched off the UI thread with attempt tracking;
+    // WM_PAINT never calls blocking GetFileAttributesExW (FF-P1-26).
     std::wstring attributesCachePath_;
     WIN32_FILE_ATTRIBUTE_DATA attributesCache_{};
     bool attributesCacheValid_ = false;

@@ -346,3 +346,12 @@ target_include_directories(ffcommand_palette_geometry_tests PRIVATE ../../src/ui
 target_link_libraries(ffcommand_palette_geometry_tests PRIVATE user32 gdi32 comctl32 shell32 d2d1)
 add_test(NAME ffcommand_palette_geometry_tests COMMAND ffcommand_palette_geometry_tests)
 set_tests_properties(ffcommand_palette_geometry_tests PROPERTIES TIMEOUT 30)
+
+# stabilize-native-ui-resources-dpi-and-accessibility: COM refcount stability
+# across 1,000 repaints, hover animation settle, and per-window DPI helper.
+add_executable(ffui_resource_stability_tests test_ui_resource_stability.cpp
+  ../../src/ui/src/IconCache.cpp ../../src/ui/src/UiAnimation.cpp)
+target_include_directories(ffui_resource_stability_tests PRIVATE ../../src/ui/src ../../src/ui/include ../../src/protocol/include)
+target_link_libraries(ffui_resource_stability_tests PRIVATE ffprotocol d3d11 d2d1 dxgi windowscodecs shell32 ole32 user32)
+add_test(NAME ffui_resource_stability_tests COMMAND ffui_resource_stability_tests)
+set_tests_properties(ffui_resource_stability_tests PROPERTIES TIMEOUT 60)

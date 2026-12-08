@@ -312,7 +312,7 @@ bool RegisterShellCommands(CommandRegistry& registry, const BaselineHandlers& ha
     ok = RegisterOne(registry, handlers, L"item.copy-relative-path", L"Copy Relative Path", L"Item", kAnyItem, ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a selection") && ok;
     ok = RegisterOne(registry, handlers, L"item.open-containing-folder", L"Open Containing Folder", L"Item", AppliesTo(SelectionKind::SingleFile), ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a single selected file") && ok;
     ok = RegisterOne(registry, handlers, L"item.open-terminal", L"Open Terminal Here", L"Item", SelectionKind::Empty | SelectionKind::SingleFolder, ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a folder or an empty location") && ok;
-    ok = RegisterOne(registry, handlers, L"app.settings", L"Settings", L"Application", kAnySelection, ShortcutScope::Global) && ok;
+    ok = RegisterOne(registry, handlers, L"app.settings", L"Settings", L"Application", kAnySelection, ShortcutScope::Global, KeyChord{VK_OEM_COMMA, ModifierControl}) && ok;
     ok = RegisterOne(registry, handlers, L"app.export-diagnostics", L"Export Diagnostics Bundle", L"Application", kAnySelection, ShortcutScope::Global) && ok;
     ok = RegisterOne(registry, handlers, L"app.forget-unavailable-drive", L"Forget Unavailable Drive", L"Application", kAnySelection, ShortcutScope::Global) && ok;
     ok = RegisterOne(registry, handlers, L"app.last-operation-errors", L"Last Operation Errors", L"Application", kAnySelection, ShortcutScope::Global) && ok;

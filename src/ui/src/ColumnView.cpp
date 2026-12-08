@@ -840,13 +840,15 @@ void ColumnView::OnMouseMove(D2D1_POINT_2F clientPoint, float scrollOffset, floa
     }
     const auto hit = ComputeColumnHitTest(clientPoint, effectiveScrollOffset, verticalScrollOffset,
                                           contentTopInset, viewportWidth, dualPane_, activePane_);
-    hoverColumn_ = hit.columnIndex;
-    hoverItem_ = hit.itemIndex;
-    hoverActive_ = true;
-    hoverEnterMs_ = static_cast<uint64_t>(GetTickCount64());
-    hoverOpacity_.AnimateTo(1.0f, kUiAnimationDefaultMs, hoverEnterMs_);
-    if (repaint_) {
-        repaint_();
+    if (hit.columnIndex != hoverColumn_ || hit.itemIndex != hoverItem_ || !hoverActive_) {
+        hoverColumn_ = hit.columnIndex;
+        hoverItem_ = hit.itemIndex;
+        hoverActive_ = true;
+        hoverEnterMs_ = static_cast<uint64_t>(GetTickCount64());
+        hoverOpacity_.AnimateTo(1.0f, kUiAnimationDefaultMs, hoverEnterMs_);
+        if (repaint_) {
+            repaint_();
+        }
     }
 }
 
@@ -860,8 +862,7 @@ void ColumnView::OnMouseLeave() {
 }
 
 bool ColumnView::HoverAnimating() const {
-    return hoverActive_ ||
-           (hoverLeaveMs_ != 0 && (GetTickCount64() - hoverLeaveMs_) < static_cast<uint64_t>(kUiAnimationDefaultMs));
+    return hoverOpacity_.IsAnimating();
 }
 
 std::vector<std::wstring> ColumnView::ActiveSelectionPaths() const {
@@ -1588,8 +1589,10 @@ void ColumnView::ShowUnavailableLocation(const std::wstring& displayName) {
         Column column;
         column.path = displayName.empty() ? L"Unavailable location" : displayName;
         column.freshness.Fail(SnapshotFailureReason::NoLongerAvailable);
-        columns_ = {std::move(column)};
-        focusedColumnIndex_ = 0;
+        ActiveColumns() = {std::move(column)};
+        ActiveFocusedColumnIndex() = 0;
+        homePane_[pane] = false;
+        homeFocus_[pane] = {};
         pendingSelectionName_.clear();
         pendingSelectionPath_.clear();
     }
@@ -1645,21 +1648,24 @@ void ColumnView::SetRetryEngineCallback(std::function<void()> retryEngine) {
     retryEngineCallback_ = std::move(retryEngine);
 }
 
+void ColumnView::InvalidateDeviceResources() {
+    resourcesCreated_ = false; // recreated together with the next paint
+    backgroundBrush_.Reset(); borderBrush_.Reset(); textBrush_.Reset(); textSecondaryBrush_.Reset();
+    selectionBrush_.Reset();
+    folderGlyphBrush_.Reset(); fileGlyphBrush_.Reset(); errorBrush_.Reset();
+    badgeActiveBrush_.Reset(); badgeActiveTextBrush_.Reset();
+    badgeDegradedBrush_.Reset(); badgeDegradedTextBrush_.Reset();
+    selectionSoftBrush_.Reset(); dividerBrush_.Reset(); hoverOverlayBrush_.Reset();
+    focusStrokeBrush_.Reset();
+    textTertiaryBrush_.Reset(); focusedColumnFillBrush_.Reset();
+    rowBrushes_.Reset(); stateBrushes_.Reset();
+    textFormat_.Reset(); badgeTextFormat_.Reset(); badgeLineLayout_.Reset(); glyphFormat_.Reset();
+}
+
 void ColumnView::SetDarkTheme(bool dark) {
     if (darkTheme_ != dark) {
         darkTheme_ = dark;
-        resourcesCreated_ = false; // recreated together with the next paint
-        backgroundBrush_.Reset(); borderBrush_.Reset(); textBrush_.Reset(); textSecondaryBrush_.Reset();
-        selectionBrush_.Reset();
-        folderGlyphBrush_.Reset(); fileGlyphBrush_.Reset(); errorBrush_.Reset();
-        badgeActiveBrush_.Reset(); badgeActiveTextBrush_.Reset();
-        badgeDegradedBrush_.Reset(); badgeDegradedTextBrush_.Reset();
-        selectionSoftBrush_.Reset(); dividerBrush_.Reset(); hoverOverlayBrush_.Reset();
-        focusStrokeBrush_.Reset(); // quick-access-home 4.3: reset the new brush so it is recreated for the theme
-        // ui-v3 column-view: shared-painter caches re-resolve on next paint.
-        textTertiaryBrush_.Reset(); focusedColumnFillBrush_.Reset();
-        rowBrushes_.Reset(); stateBrushes_.Reset();
-        textFormat_.Reset(); badgeTextFormat_.Reset(); badgeLineLayout_.Reset(); glyphFormat_.Reset();
+        InvalidateDeviceResources();
     }
 }
 
@@ -1951,7 +1957,7 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
                 ffui::DrawUiStatePanel(context, panelRect, badgeTextFormat_.Get(),
                                        UnavailableTitle(column.freshness.failure),
                                        textFormat_.Get(), unavailableMessage.c_str(),
-                                       theme, highContrast, &stateBrushes_);
+                                       theme, highContrast, &stateBrushes_, dwriteFactory);
                 continue;
             }
 
@@ -1988,7 +1994,7 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
                                                     x + kColumnWidth - ffui::UiMetrics::kSpaceXs,
                                                     viewportSize.height - ffui::UiMetrics::kSpaceXs);
                 ffui::DrawUiStatePanel(context, panelRect, badgeTextFormat_.Get(), stateTitle,
-                                       textFormat_.Get(), stateBody, theme, highContrast, &stateBrushes_);
+                                       textFormat_.Get(), stateBody, theme, highContrast, &stateBrushes_, dwriteFactory);
                 continue;
             }
 
@@ -2049,13 +2055,13 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
                 if (iconCache_ != nullptr) {
                     iconCache_->Prefetch(iconKey); // cheap: dedupes against cache/pending/queued
                 }
-                ID2D1Bitmap1* icon = nullptr;
+                Microsoft::WRL::ComPtr<ID2D1Bitmap1> icon;
                 const float iconX = x + ffui::UiMetrics::kSpaceS;
                 const float iconY = y + (rowHeight - iconSize) / 2.0f;
-                if (iconCache_ != nullptr && iconCache_->Get(context, iconKey, &icon) && icon != nullptr) {
+                if (iconCache_ != nullptr && iconCache_->Get(context, iconKey, icon.GetAddressOf()) && icon != nullptr) {
                     // ui-overhaul phase 3: a cut item's icon is dimmed so the
                     // pending move reads before hover/selection takes over.
-                    context->DrawBitmap(icon,
+                    context->DrawBitmap(icon.Get(),
                                         D2D1::RectF(iconX, iconY, iconX + iconSize, iconY + iconSize),
                                         cutRow ? 0.45f : 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
                 } else {
@@ -2174,7 +2180,7 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
             ffui::DrawUiStatePanel(context, panelRect, titleFormat, L"Nothing here yet",
                                    captionFormat,
                                    L"Pinned folders, recent locations, and recent searches will appear here as you work.",
-                                   theme, highContrast, &stateBrushes_);
+                                   theme, highContrast, &stateBrushes_, dwriteFactory);
             context->PopAxisAlignedClip();
             return;
         }
@@ -2381,10 +2387,10 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
                 if (iconCache_ != nullptr) {
                     iconCache_->Prefetch(ffui::FolderKey());
                 }
-                ID2D1Bitmap1* icon = nullptr;
-                if (iconCache_ != nullptr && iconCache_->Get(context, ffui::FolderKey(), &icon) && icon != nullptr) {
+                Microsoft::WRL::ComPtr<ID2D1Bitmap1> icon;
+                if (iconCache_ != nullptr && iconCache_->Get(context, ffui::FolderKey(), icon.GetAddressOf()) && icon != nullptr) {
                     const float iconY = y + (h - ffui::UiMetrics::kIconSize) / 2.0f;
-                    context->DrawBitmap(icon,
+                    context->DrawBitmap(icon.Get(),
                         D2D1::RectF(x + 8.0f, iconY, x + 8.0f + ffui::UiMetrics::kIconSize, iconY + ffui::UiMetrics::kIconSize),
                         1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
                 } else {
@@ -2464,8 +2470,12 @@ void ColumnView::SetDualPane(bool enabled) {
                 focusedColumnIndex_ = focusedColumnIndex2_;
                 scrollOffset_ = scrollOffset2_;
                 verticalScrollOffset_ = verticalScrollOffset2_;
+                homePane_[0] = homePane_[1];
+                homeFocus_[0] = homeFocus_[1];
             }
             columns2_.clear();
+            homePane_[1] = false;
+            homeFocus_[1] = {};
             activePane_ = 0;
         }
     }

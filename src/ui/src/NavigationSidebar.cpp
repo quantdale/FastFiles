@@ -1,5 +1,6 @@
 #include "NavigationSidebar.h"
 #include "UiComponents.h"
+#include "UiaHostQuery.h"
 #include "QuickActions.h"
 #include "ffui/DisplayPath.h"
 #include "ffui/SidebarDestinations.h"
@@ -172,11 +173,12 @@ struct RailLayout {
     RECT expand{};
 };
 
-RailLayout ComputeRailLayout(const RECT& client) {
-    const int side = Scaled(UiMetrics::kTargetMinSize);
-    const int gap = Scaled(UiMetrics::kSpaceXs);
+RailLayout ComputeRailLayout(const RECT& client, float dpiScale) {
+    const auto scalePx = [dpiScale](float dip) { return static_cast<int>(dip * dpiScale + 0.5f); };
+    const int side = scalePx(UiMetrics::kTargetMinSize);
+    const int gap = scalePx(UiMetrics::kSpaceXs);
     const int x = (std::max)(0, static_cast<int>(((client.right - client.left) - side) / 2));
-    int y = Scaled(UiMetrics::kSpaceS);
+    int y = scalePx(UiMetrics::kSpaceS);
     RailLayout rail;
     rail.home = RECT{x, y, x + side, y + side};
     y += side + gap;
@@ -187,7 +189,135 @@ RailLayout ComputeRailLayout(const RECT& client) {
     rail.expand = RECT{x, y, x + side, y + side};
     return rail;
 }
+class NavigationSidebarUiaProvider final : public UiaProviderBase {
+public:
+    NavigationSidebarUiaProvider(UiaOwnerStatePtr state, HWND hwnd)
+        : UiaProviderBase(std::move(state)), hwnd_(hwnd) {}
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override {
+        if (ppv == nullptr) return E_POINTER;
+        *ppv = nullptr;
+        if (riid == IID_IUnknown || riid == IID_IRawElementProviderSimple) {
+            *ppv = static_cast<IRawElementProviderSimple*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    FFUIA_REFCOUNT()
+
+    STDMETHODIMP get_ProviderOptions(ProviderOptions* retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = static_cast<ProviderOptions>(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading);
+        return S_OK;
+    }
+
+    STDMETHODIMP GetPatternProvider(PATTERNID, IUnknown** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        return S_OK;
+    }
+
+    STDMETHODIMP GetPropertyValue(PROPERTYID propertyId, VARIANT* retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        VariantInit(retVal);
+        if (!Alive() || hwnd_ == nullptr || !IsWindow(hwnd_)) return UIA_E_ELEMENTNOTAVAILABLE;
+        switch (propertyId) {
+            case UIA_ControlTypePropertyId:
+                retVal->vt = VT_I4;
+                retVal->lVal = UIA_ListControlTypeId;
+                return S_OK;
+            case UIA_NamePropertyId:
+                retVal->vt = VT_BSTR;
+                retVal->bstrVal = SysAllocString(L"Navigation");
+                return S_OK;
+            case UIA_AutomationIdPropertyId:
+                retVal->vt = VT_BSTR;
+                retVal->bstrVal = SysAllocString(L"NavigationSidebar");
+                return S_OK;
+            case UIA_IsKeyboardFocusablePropertyId:
+                retVal->vt = VT_BOOL;
+                retVal->boolVal = VARIANT_TRUE;
+                return S_OK;
+            case UIA_HasKeyboardFocusPropertyId:
+                retVal->vt = VT_BOOL;
+                retVal->boolVal = GetFocus() == hwnd_ ? VARIANT_TRUE : VARIANT_FALSE;
+                return S_OK;
+            case UIA_IsControlElementPropertyId:
+            case UIA_IsContentElementPropertyId:
+                retVal->vt = VT_BOOL;
+                retVal->boolVal = VARIANT_TRUE;
+                return S_OK;
+            default:
+                return S_OK;
+        }
+    }
+
+    STDMETHODIMP get_HostRawElementProvider(IRawElementProviderSimple** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        if (!Alive() || hwnd_ == nullptr || !IsWindow(hwnd_)) return S_OK;
+        UiaHostQueryGuard guard(hwnd_);
+        return UiaHostProviderFromHwnd(hwnd_, retVal);
+    }
+
+private:
+    HWND hwnd_ = nullptr;
+};
+
 } // namespace
+
+NavigationSidebar::~NavigationSidebar() {
+    if (uiaState_) uiaState_->alive.store(false, std::memory_order_release);
+    if (uiaProvider_ != nullptr) {
+        UiaDisconnectProvider(uiaProvider_);
+        uiaProvider_->Release();
+        uiaProvider_ = nullptr;
+    }
+    ReleaseFonts();
+}
+
+int NavigationSidebar::Scaled(int dipValue) const {
+    return static_cast<int>(UiScaleForWindow(owner_ ? owner_ : window_, static_cast<float>(dipValue)) + 0.5f);
+}
+
+int NavigationSidebar::Scaled(float dipValue) const {
+    return static_cast<int>(UiScaleForWindow(owner_ ? owner_ : window_, dipValue) + 0.5f);
+}
+
+void NavigationSidebar::OnDpiChanged() {
+    fontScale_ = 0.0f;
+    EnsureFonts();
+    Reposition();
+}
+
+void NavigationSidebar::ToggleCollapsed() {
+    if (!workspace_) return;
+    workspace_->State().sidebarCollapsed = !workspace_->State().sidebarCollapsed;
+    workspace_->MarkStateDirty();
+    scrollY_ = 0;
+    Refresh();
+    if (layoutChanged_) layoutChanged_();
+}
+
+void NavigationSidebar::ClampScroll(int clientHeight) {
+    const int maxScroll = (std::max)(0, contentHeight_ - clientHeight);
+    scrollY_ = std::clamp(scrollY_, 0, maxScroll);
+}
+
+void NavigationSidebar::EnsureRowVisible(int index) {
+    if (!window_ || index < 0 || index >= static_cast<int>(rows_.size())) return;
+    RECT client{};
+    GetClientRect(window_, &client);
+    const int headerH = Scaled(UiMetrics::kControlHeight);
+    const RECT& r = rows_[static_cast<size_t>(index)].bounds;
+    if (r.top < headerH) {
+        scrollY_ -= (headerH - r.top);
+    } else if (r.bottom > client.bottom) {
+        scrollY_ += (r.bottom - client.bottom);
+    }
+    ClampScroll(client.bottom);
+}
 
 bool NavigationSidebar::Initialize(HWND owner, NavigationWorkspace* workspace, NavigateHandler navigate) {
     owner_ = owner;
@@ -200,7 +330,7 @@ bool NavigationSidebar::Initialize(HWND owner, NavigationWorkspace* workspace, N
     windowClass.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
     windowClass.lpszClassName = kWindowClass;
     RegisterClassW(&windowClass);
-    window_ = CreateWindowExW(0, kWindowClass, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+    window_ = CreateWindowExW(0, kWindowClass, L"Navigation", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_TABSTOP,
                               0, Scaled(UiMetrics::kChromeHeight), Scaled(kExpandedWidth), 0, owner_, nullptr,
                               windowClass.hInstance, this);
     if (!window_) return false;
@@ -272,27 +402,56 @@ int NavigationSidebar::HitTestRow(const POINT& point) const {
     return -1;
 }
 
-bool NavigationSidebar::IsRowCurrent(const Row& row) const {
-    if (!workspace_) return false;
-    if (activeWorkspace_ == ActiveWorkspace::Search) return row.search;
-    if (activeWorkspace_ == ActiveWorkspace::Storage) return row.storage;
-    // quick-access-home 5.1: the Home row is current whenever the active
-    // context is Home (its path is empty, so the path match below would
-    // otherwise never select it).
-    if (row.home) return workspace_->ActiveContext().isHomeLocation;
-    if (row.search || row.storage) return false;
-    if (row.path.empty()) return false;
+int NavigationSidebar::CurrentRowIndex() const {
+    if (!workspace_) return -1;
+    if (activeWorkspace_ == ActiveWorkspace::Search) {
+        for (size_t i = 0; i < rows_.size(); ++i) if (rows_[i].kind == RowKind::Item && rows_[i].search) return static_cast<int>(i);
+        return -1;
+    }
+    if (activeWorkspace_ == ActiveWorkspace::Storage) {
+        for (size_t i = 0; i < rows_.size(); ++i) if (rows_[i].kind == RowKind::Item && rows_[i].storage) return static_cast<int>(i);
+        return -1;
+    }
+    if (workspace_->ActiveContext().isHomeLocation) {
+        for (size_t i = 0; i < rows_.size(); ++i) if (rows_[i].kind == RowKind::Item && rows_[i].home) return static_cast<int>(i);
+        return -1;
+    }
     const auto normalized = [](const std::wstring& value) -> std::wstring {
         std::wstring result = value;
         std::replace(result.begin(), result.end(), L'/', L'\\');
-        while (!result.empty() && result.back() == L'\\') result.pop_back();
+        while (result.size() > 1 && result.back() == L'\\') result.pop_back();
         return result;
     };
     const std::wstring current = normalized(workspace_->ActiveContext().currentPath);
-    const std::wstring item = normalized(row.path);
-    if (current == item) return true;
-    return current.size() > item.size() && current.compare(0, item.size(), item) == 0 &&
-           current[item.size()] == L'\\';
+    if (current.empty()) return -1;
+    // Choose the single most-specific (longest) matching destination so a
+    // Known Folder under C:\ does not highlight both C:\ and Desktop at once.
+    int bestIndex = -1;
+    size_t bestLen = 0;
+    for (size_t i = 0; i < rows_.size(); ++i) {
+        const Row& row = rows_[i];
+        if (row.kind != RowKind::Item || row.home || row.search || row.storage || row.path.empty()) continue;
+        const std::wstring item = normalized(row.path);
+        if (item.empty()) continue;
+        bool matches = false;
+        if (_wcsicmp(current.c_str(), item.c_str()) == 0) {
+            matches = true;
+        } else if (current.size() > item.size() &&
+                   _wcsnicmp(current.c_str(), item.c_str(), item.size()) == 0 &&
+                   current[item.size()] == L'\\') {
+            matches = true;
+        }
+        if (matches && item.size() > bestLen) {
+            bestLen = item.size();
+            bestIndex = static_cast<int>(i);
+        }
+    }
+    return bestIndex;
+}
+
+bool NavigationSidebar::IsRowCurrent(const Row& row) const {
+    const int best = CurrentRowIndex();
+    return best >= 0 && best < static_cast<int>(rows_.size()) && &rows_[static_cast<size_t>(best)] == &row;
 }
 
 void NavigationSidebar::ActivateRow(int index, bool openInNewTab) {
@@ -364,7 +523,7 @@ void NavigationSidebar::RebuildRows() {
 }
 
 void NavigationSidebar::EnsureFonts() {
-    const float scale = UiDpiScale();
+    const float scale = UiDpiScaleForWindow(owner_ ? owner_ : window_);
     if (bodyFont_ != nullptr && scale == fontScale_) return;
     ReleaseFonts();
     fontScale_ = scale;
@@ -483,7 +642,7 @@ void NavigationSidebar::RefreshTools(const RECT& client) {
     };
     const bool collapsed = workspace_ != nullptr && workspace_->State().sidebarCollapsed;
     if (collapsed) {
-        const RailLayout rail = ComputeRailLayout(client);
+        const RailLayout rail = ComputeRailLayout(client, UiDpiScaleForWindow(owner_ ? owner_ : window_));
         addTool(kToolRailHome, rail.home);
         addTool(kToolRailSearch, rail.search);
         addTool(kToolRailStorage, rail.storage);
@@ -507,7 +666,7 @@ void NavigationSidebar::ToggleSection(int section) {
 
 void NavigationSidebar::DrawRail(HDC dc, const RECT& client, const UiTheme& theme, bool highContrast,
                                  COLORREF background) {
-    const RailLayout rail = ComputeRailLayout(client);
+    const RailLayout rail = ComputeRailLayout(client, UiDpiScaleForWindow(owner_ ? owner_ : window_));
     const int radius = Scaled(UiMetrics::kRadiusSmall);
     const RECT* rects[4] = {&rail.home, &rail.search, &rail.storage, &rail.expand};
     const RailHit hits[4] = {RailHit::Home, RailHit::Search, RailHit::Storage, RailHit::Expand};
@@ -568,7 +727,15 @@ void NavigationSidebar::Draw(HDC dc, const RECT& client) {
     const int pillInsetY = Scaled(UiMetrics::kSpaceXxs);
     const int iconSlot = Scaled(UiMetrics::kIconSizeLg);
 
-    int y = 0;
+    const int headerH = Scaled(UiMetrics::kControlHeight);
+    const int btnSide = Scaled(UiMetrics::kTargetMinSize);
+    collapseButtonRect_ = {client.right - btnSide - Scaled(UiMetrics::kSpaceXs),
+                           (headerH - btnSide) / 2,
+                           client.right - Scaled(UiMetrics::kSpaceXs),
+                           (headerH - btnSide) / 2 + btnSide};
+
+    int y = headerH - scrollY_;
+    const int activeRowIndex = CurrentRowIndex();
     for (size_t index = 0; index < rows_.size(); ++index) {
         Row& row = rows_[index];
         const bool isSection = row.kind == RowKind::Section;
@@ -576,6 +743,10 @@ void NavigationSidebar::Draw(HDC dc, const RECT& client) {
         // painted bands -- one small gap above each header separates groups.
         if (isSection && index != 0) y += Scaled(UiMetrics::kSpaceS);
         row.bounds = {0, y, client.right, y + (isSection ? SectionHeightPx() : ItemHeightPx())};
+        if (row.bounds.bottom <= headerH || row.bounds.top >= client.bottom) {
+            y += isSection ? SectionHeightPx() : ItemHeightPx();
+            continue;
+        }
         RECT pill = row.bounds;
         pill.left += pillInsetX;
         pill.right -= pillInsetX;
@@ -604,7 +775,7 @@ void NavigationSidebar::Draw(HDC dc, const RECT& client) {
             const bool unavailable = row.path.empty() && !row.home && !row.search && !row.storage;
             const bool pressed = static_cast<int>(index) == pressedRow_;
             const bool hovered = static_cast<int>(index) == hoveredRow_;
-            const bool selected = IsRowCurrent(row);
+            const bool selected = static_cast<int>(index) == activeRowIndex;
             // Pressed beats hover beats selection for the fill, matching
             // DrawUiNavItem's fill-state precedence; hover therefore never
             // looks identical to the selected treatment.
@@ -669,10 +840,39 @@ void NavigationSidebar::Draw(HDC dc, const RECT& client) {
         }
         y += isSection ? SectionHeightPx() : ItemHeightPx();
     }
+    contentHeight_ = y + scrollY_ + Scaled(UiMetrics::kSpaceS);
+
+    // Header band with collapse toggle (painted last so scrolled rows clip cleanly beneath it).
+    {
+        const RECT headerRect{0, 0, client.right, headerH};
+        HBRUSH headerBrush = CreateSolidBrush(background);
+        if (headerBrush) {
+            FillRect(dc, &headerRect, headerBrush);
+            DeleteObject(headerBrush);
+        }
+        const UiVisualState btnState = collapsePressed_ ? UiVisualState::Pressed
+                                     : collapseHovered_ ? UiVisualState::Hover
+                                                        : UiVisualState::Rest;
+        const NavPaint btnPaint = ResolveNavPaint(theme, btnState, highContrast, background);
+        if (btnPaint.hasFill) UiGdiRoundedRect(dc, collapseButtonRect_, btnPaint.fill, pillRadius);
+        const POINT center{(collapseButtonRect_.left + collapseButtonRect_.right) / 2,
+                           (collapseButtonRect_.top + collapseButtonRect_.bottom) / 2};
+        // Left-pointing collapse chevron
+        HPEN pen = CreatePen(PS_SOLID, (std::max)(1, Scaled(1)), btnPaint.text);
+        if (pen) {
+            HPEN oldPen = static_cast<HPEN>(SelectObject(dc, pen));
+            const int r = Scaled(4);
+            MoveToEx(dc, center.x + r / 2, center.y - r, nullptr);
+            LineTo(dc, center.x - r / 2, center.y);
+            LineTo(dc, center.x + r / 2, center.y + r);
+            SelectObject(dc, oldPen);
+            DeleteObject(pen);
+        }
+    }
 }
 
 NavigationSidebar::RailHit NavigationSidebar::HitTestRail(const POINT& point, const RECT& client) const {
-    const RailLayout rail = ComputeRailLayout(client);
+    const RailLayout rail = ComputeRailLayout(client, UiDpiScaleForWindow(owner_ ? owner_ : window_));
     if (PtInRect(&rail.home, point)) return RailHit::Home;
     if (PtInRect(&rail.search, point)) return RailHit::Search;
     if (PtInRect(&rail.storage, point)) return RailHit::Storage;
@@ -724,9 +924,12 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
                     InvalidateRect(window_, nullptr, FALSE);
                 }
             } else {
-                const int row = HitTestRow(point);
-                if (row != hoveredRow_) {
+                const bool inHeader = point.y < Scaled(UiMetrics::kControlHeight);
+                const bool collapseHover = PtInRect(&collapseButtonRect_, point) != FALSE;
+                const int row = inHeader ? -1 : HitTestRow(point);
+                if (row != hoveredRow_ || collapseHover != collapseHovered_) {
                     hoveredRow_ = row;
+                    collapseHovered_ = collapseHover;
                     InvalidateRect(window_, nullptr, FALSE);
                 }
             }
@@ -735,9 +938,10 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
             return 0;
         }
         case WM_MOUSELEAVE: {
-            if (hoveredRow_ != -1 || hoveredRail_ != RailHit::None) {
+            if (hoveredRow_ != -1 || hoveredRail_ != RailHit::None || collapseHovered_) {
                 hoveredRow_ = -1;
                 hoveredRail_ = RailHit::None;
+                collapseHovered_ = false;
                 InvalidateRect(window_, nullptr, FALSE);
             }
             return 0;
@@ -770,15 +974,24 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
                     return 0;
                 }
                 if (message == WM_MBUTTONDOWN) {
-                    // Middle click keeps the old immediate expand semantic.
-                    workspace_->State().sidebarCollapsed = false;
-                    workspace_->MarkStateDirty();
-                    Refresh();
+                    // Middle click keeps the old immediate expand semantic and notifies shell layout.
+                    ToggleCollapsed();
                     return 0;
                 }
                 pressedRail_ = hit;
                 SetCapture(hwnd);
                 InvalidateRect(window_, nullptr, FALSE);
+                return 0;
+            }
+            if (message == WM_LBUTTONDOWN && PtInRect(&collapseButtonRect_, point)) {
+                collapsePressed_ = true;
+                SetCapture(hwnd);
+                InvalidateRect(window_, nullptr, FALSE);
+                return 0;
+            }
+            // Reject clicks in the top header band outside the collapse button
+            // so rows scrolled underneath the header cannot be activated.
+            if (point.y < Scaled(UiMetrics::kControlHeight)) {
                 return 0;
             }
             for (size_t index = 0; index < rows_.size(); ++index) {
@@ -797,31 +1010,82 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
             }
             return 0;
         }
+        case WM_MBUTTONUP: {
+            if (GetCapture() == hwnd) {
+                ReleaseCapture();
+            }
+            if (pressedRow_ != -1 || pressedRail_ != RailHit::None) {
+                pressedRow_ = -1;
+                pressedRail_ = RailHit::None;
+                InvalidateRect(window_, nullptr, FALSE);
+            }
+            return 0;
+        }
         case WM_LBUTTONUP: {
             const bool railPressed = pressedRail_ != RailHit::None;
+            const bool wasCollapsePressed = collapsePressed_;
+            collapsePressed_ = false;
+            if (GetCapture() == hwnd) {
+                ReleaseCapture();
+            }
+            if (wasCollapsePressed) {
+                const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                if (PtInRect(&collapseButtonRect_, point)) {
+                    ToggleCollapsed();
+                } else {
+                    InvalidateRect(window_, nullptr, FALSE);
+                }
+                return 0;
+            }
             if (pressedRow_ != -1 || railPressed) {
                 pressedRow_ = -1;
-                if (railPressed && GetCapture() == hwnd) ReleaseCapture();
                 pressedRail_ = RailHit::None;
-                // ui-v3 sidebar: the expand affordance activates on release so
-                // its pressed state is visible.
                 if (workspace_ != nullptr && workspace_->State().sidebarCollapsed) {
-                    workspace_->State().sidebarCollapsed = false;
-                    workspace_->MarkStateDirty();
-                    Refresh();
+                    ToggleCollapsed();
                     return 0;
                 }
                 InvalidateRect(window_, nullptr, FALSE);
-            } else if (GetCapture() == hwnd) {
-                ReleaseCapture();
             }
             return 0;
         }
         case WM_CAPTURECHANGED: {
             pressedRow_ = -1;
             pressedRail_ = RailHit::None;
+            collapsePressed_ = false;
             InvalidateRect(window_, nullptr, FALSE);
             return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            if (workspace_ && !workspace_->State().sidebarCollapsed) {
+                const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                RECT client{};
+                GetClientRect(hwnd, &client);
+                scrollY_ -= (delta / WHEEL_DELTA) * ItemHeightPx();
+                ClampScroll(client.bottom);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_SETFOCUS: {
+            if (focusedRow_ < 0 && !rows_.empty()) {
+                focusedRow_ = NextItemRow(-1, 1);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_KILLFOCUS: {
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_GETOBJECT: {
+            if (static_cast<LONG>(lParam) == UiaRootObjectId && !UiaHostQueryGuard::Active(hwnd)) {
+                if (!uiaState_) uiaState_ = std::make_shared<UiaOwnerState>();
+                if (uiaProvider_ == nullptr) {
+                    uiaProvider_ = new NavigationSidebarUiaProvider(uiaState_, hwnd);
+                }
+                return UiaReturnRawElementProvider(hwnd, wParam, lParam, uiaProvider_);
+            }
+            break;
         }
         case WM_GETDLGCODE:
             return DLGC_WANTARROWS;
@@ -835,6 +1099,7 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
                     const int next = NextItemRow(focusedRow_, wParam == VK_DOWN ? 1 : -1);
                     if (next != focusedRow_) {
                         focusedRow_ = next;
+                        EnsureRowVisible(focusedRow_);
                         InvalidateRect(window_, nullptr, FALSE);
                     }
                     return 0;
@@ -976,6 +1241,12 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
             break;
         }
         case WM_NCDESTROY: {
+            if (uiaState_) uiaState_->alive.store(false, std::memory_order_release);
+            if (uiaProvider_ != nullptr) {
+                UiaDisconnectProvider(uiaProvider_);
+                uiaProvider_->Release();
+                uiaProvider_ = nullptr;
+            }
             ReleaseFonts();
             tooltip_ = nullptr;  // owned popup dies with its owner window
             break;
