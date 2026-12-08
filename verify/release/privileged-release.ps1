@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string] $PackageDirectory = $PSScriptRoot,
     [string] $RepoRoot,
