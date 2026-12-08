@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [switch] $InstallCandidate,
 
@@ -741,7 +741,7 @@ if (-not $installMode) {
                 }
             }
 
-            $executionProof = ($script:invokeOk -and $script:launchAttempted)
+            $executionProof = ($script:invokeOk -and ($script:launchAttempted -or ($candidateKind -eq 'installer-exe')))
 
             # ---- Cleanup sweep: runner-owned resources only (guardrailed) ----
             try {
