@@ -66,17 +66,10 @@ constexpr std::chrono::milliseconds kHandshakeTimeout{30000};
 // loop re-arm a fresh kInboundIdleTimeout read and stall the listener's
 // JoinConnectionThreads() for up to 300 s. A null event degrades to the
 // deadline-bounded read alone.
-std::optional<ffipc::ReceivedFrame> ReadActiveFrame(HANDLE pipeHandle, HANDLE shutdownEvent,
-                                                    std::chrono::steady_clock::time_point idleDeadline) {
-    ffipc::ReceivedFrame frameOut;
-    const ffipc::FrameReadStatus status =
-        ffipc::ReadFrameOverlappedDetailed(pipeHandle, shutdownEvent, idleDeadline, &frameOut);
-    if (status != ffipc::FrameReadStatus::Success) {
-        // Includes Cancelled (listener shutdown), the idle-deadline timeout,
-        // clean disconnect, and I/O error -- every one ends this connection.
-        return std::nullopt;
-    }
-    return frameOut;
+ffipc::FrameReadStatus ReadActiveFrame(HANDLE pipeHandle, HANDLE shutdownEvent,
+                                       std::chrono::steady_clock::time_point wakeDeadline,
+                                       ffipc::ReceivedFrame& frameOut) {
+    return ffipc::ReadFrameOverlappedDetailed(pipeHandle, shutdownEvent, wakeDeadline, &frameOut);
 }
 
 // index-storage-and-scanning: a scan or journal stream runs on its own
@@ -139,19 +132,23 @@ bool SendScanAttemptStarted(HANDLE pipeHandle, std::mutex& writeMutex,
 // the caller) if the Handshake payload itself is malformed, or if version
 // negotiation/authentication fails after having already sent the
 // appropriate rejection reply.
-std::optional<ClientIdentity> PerformHandshake(HANDLE pipeHandle, const std::wstring& installDir,
+std::optional<ClientIdentity> PerformHandshake(HANDLE pipeHandle, HANDLE shutdownEvent,
+                                                const std::wstring& installDir,
                                                 bool& outShouldClose, ffprotocol::ProtocolVersion& outVersion) {
-    auto frame = ffipc::ReadFrameOverlapped(pipeHandle, std::chrono::steady_clock::now() + kHandshakeTimeout);
+    ffipc::ReceivedFrame frame{};
+    const ffipc::FrameReadStatus status = ffipc::ReadFrameOverlappedDetailed(
+        pipeHandle, shutdownEvent, std::chrono::steady_clock::now() + kHandshakeTimeout, &frame);
     outShouldClose = true;
-    if (!frame || frame->header.messageType != static_cast<uint16_t>(MessageType::Handshake)) {
+    if (status != ffipc::FrameReadStatus::Success ||
+        frame.header.messageType != static_cast<uint16_t>(MessageType::Handshake)) {
         return std::nullopt; // first message must be Handshake
     }
-    if (frame->payload.size() != sizeof(ffprotocol::HandshakeRequest)) {
+    if (frame.payload.size() != sizeof(ffprotocol::HandshakeRequest)) {
         return std::nullopt;
     }
 
     ffprotocol::HandshakeRequest request{};
-    std::memcpy(&request, frame->payload.data(), sizeof(request));
+    std::memcpy(&request, frame.payload.data(), sizeof(request));
 
     if (!ffprotocol::IsVersionCompatible(ffprotocol::kCurrentProtocolVersion, request.clientVersion)) {
         SendIncompatibleVersion(pipeHandle);
@@ -191,7 +188,7 @@ void RunCtrlConnection(HANDLE pipeHandle, HANDLE shutdownEvent, const std::wstri
 
     bool shouldClose = false;
     ffprotocol::ProtocolVersion negotiatedVersion{};
-    auto identity = PerformHandshake(pipeHandle, installDir, shouldClose, negotiatedVersion);
+    auto identity = PerformHandshake(pipeHandle, shutdownEvent, installDir, shouldClose, negotiatedVersion);
     if (!identity) {
         CloseHandle(pipeHandle);
         return;
@@ -231,13 +228,30 @@ void RunCtrlConnection(HANDLE pipeHandle, HANDLE shutdownEvent, const std::wstri
     // security fix stays reviewable as a boundary-only change.
     try {
     while (!disconnect && !transportFailed->load()) {
-        auto frame = ReadActiveFrame(pipeHandle, shutdownEvent, idleDeadline);
+        const auto nextRevalidateAt = lastRevalidated + kRevalidationInterval;
+        const auto wakeDeadline = (std::min)(idleDeadline, nextRevalidateAt);
+        ffipc::ReceivedFrame receivedFrame{};
+        const ffipc::FrameReadStatus readStatus =
+            ReadActiveFrame(pipeHandle, shutdownEvent, wakeDeadline, receivedFrame);
         if (transportFailed->load()) {
             break;
         }
-        if (!frame) {
-            break; // I/O error, clean disconnect, or inbound idle timeout
+        if (readStatus == ffipc::FrameReadStatus::Timeout) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= idleDeadline) {
+                break; // inbound idle timeout
+            }
+            if (!RevalidateClient(*identity, installDir)) {
+                disconnect = true;
+                break;
+            }
+            lastRevalidated = std::chrono::steady_clock::now();
+            continue;
         }
+        if (readStatus != ffipc::FrameReadStatus::Success) {
+            break; // I/O error, clean disconnect, or listener shutdown
+        }
+        std::optional<ffipc::ReceivedFrame> frame = std::move(receivedFrame);
         // Any inbound frame resets the idle window: the engine heartbeats
         // every ~20s, so only a peer silent for the full kInboundIdleTimeout
         // is reaped.
@@ -468,9 +482,11 @@ void RunCtrlConnection(HANDLE pipeHandle, HANDLE shutdownEvent, const std::wstri
                             // must not receive an unknown reply-only type.
                             ffprotocol::JournalResumeInvalidPayload payload{volumeId};
                             std::lock_guard<std::mutex> lock(writeMutex);
-                            WriteFrameWithDeadline(pipeHandle,
-                                                   static_cast<uint16_t>(MessageType::JournalResumeInvalid),
-                                                   &payload, sizeof(payload), transportFailed.get());
+                            if (!WriteFrameWithDeadline(pipeHandle,
+                                                        static_cast<uint16_t>(MessageType::JournalResumeInvalid),
+                                                        &payload, sizeof(payload), transportFailed.get())) {
+                                CancelIoEx(pipeHandle, nullptr);
+                            }
                         }
                     } catch (const std::exception&) {
                         try {

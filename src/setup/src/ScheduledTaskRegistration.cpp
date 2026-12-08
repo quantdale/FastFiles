@@ -74,41 +74,46 @@ std::wstring EngineTaskFolderName() {
 }
 
 SetupResult GetOrCreateFastFilesFolder(ComPtr<ITaskService>& service, ComPtr<ITaskFolder>& outFolder) noexcept {
-    ComPtr<ITaskFolder> rootFolder;
-    HRESULT hr = service->GetFolder(_bstr_t(L"\\"), &rootFolder);
-    if (FAILED(hr)) {
-        return FromHResult(hr);
-    }
-
-    // Trim the trailing backslash from kEngineTaskFolder ("\FastFiles\")
-    // for the folder name itself.
-    _bstr_t folderName(EngineTaskFolderName().c_str());
-    ComPtr<ITaskFolder> targetFolder;
-    hr = rootFolder->GetFolder(folderName, &targetFolder);
-    if (SUCCEEDED(hr)) {
-        outFolder = targetFolder;
-        return SetupResult::Ok();
-    }
-
-    ComPtr<ITaskFolder> createdFolder;
-    hr = rootFolder->CreateFolder(folderName, _variant_t(L""), &createdFolder);
-    if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
-        return FromHResult(hr);
-    }
-    if (SUCCEEDED(hr)) {
-        outFolder = createdFolder;
-    } else {
-        hr = rootFolder->GetFolder(folderName, &outFolder);
+    try {
+        ComPtr<ITaskFolder> rootFolder;
+        HRESULT hr = service->GetFolder(_bstr_t(L"\\"), &rootFolder);
         if (FAILED(hr)) {
             return FromHResult(hr);
         }
+
+        // Trim the trailing backslash from kEngineTaskFolder ("\FastFiles\")
+        // for the folder name itself.
+        _bstr_t folderName(EngineTaskFolderName().c_str());
+        ComPtr<ITaskFolder> targetFolder;
+        hr = rootFolder->GetFolder(folderName, &targetFolder);
+        if (SUCCEEDED(hr)) {
+            outFolder = targetFolder;
+            return SetupResult::Ok();
+        }
+
+        ComPtr<ITaskFolder> createdFolder;
+        hr = rootFolder->CreateFolder(folderName, _variant_t(L""), &createdFolder);
+        if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
+            return FromHResult(hr);
+        }
+        if (SUCCEEDED(hr)) {
+            outFolder = createdFolder;
+        } else {
+            hr = rootFolder->GetFolder(folderName, &outFolder);
+            if (FAILED(hr)) {
+                return FromHResult(hr);
+            }
+        }
+        return SetupResult::Ok();
+    } catch (...) {
+        return SetupResult::Failure(ERROR_NOT_ENOUGH_MEMORY);
     }
-    return SetupResult::Ok();
 }
 
 } // namespace
 
 SetupResult RegisterEngineScheduledTask(const std::wstring& enginePath) noexcept {
+    try {
     ComScope comScope;
     if (!comScope.Valid()) {
         return FromHResult(comScope.InitHResult());
@@ -138,13 +143,13 @@ SetupResult RegisterEngineScheduledTask(const std::wstring& enginePath) noexcept
     }
 
     // Principal: least-privilege RunLevel, triggered for any member of the
-    // built-in Users group at logon (task 4.1).
+    // built-in Users group (locale-independent SID S-1-5-32-545) at logon.
     ComPtr<IPrincipal> principal;
     hr = taskDefinition->get_Principal(&principal);
     if (FAILED(hr)) {
         return FromHResult(hr);
     }
-    principal->put_GroupId(_bstr_t(L"Users"));
+    principal->put_GroupId(_bstr_t(L"S-1-5-32-545"));
     principal->put_LogonType(TASK_LOGON_GROUP);
     principal->put_RunLevel(TASK_RUNLEVEL_LUA);
 
@@ -201,9 +206,13 @@ SetupResult RegisterEngineScheduledTask(const std::wstring& enginePath) noexcept
     }
 
     return SetupResult::Ok();
+    } catch (...) {
+        return SetupResult::Failure(ERROR_NOT_ENOUGH_MEMORY);
+    }
 }
 
 SetupResult UnregisterEngineScheduledTask() noexcept {
+    try {
     ComScope comScope;
     if (!comScope.Valid()) {
         return FromHResult(comScope.InitHResult());
@@ -239,6 +248,9 @@ SetupResult UnregisterEngineScheduledTask() noexcept {
 
     rootFolder->DeleteFolder(_bstr_t(EngineTaskFolderName().c_str()), 0);
     return SetupResult::Ok();
+    } catch (...) {
+        return SetupResult::Failure(ERROR_NOT_ENOUGH_MEMORY);
+    }
 }
 
 } // namespace ffsetup

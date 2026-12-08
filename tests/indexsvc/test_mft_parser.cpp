@@ -404,6 +404,27 @@ void TestMalformedAttributeExtentsAreRejected() {
           "the complete four-byte end marker does not require reading padding beyond bytes-in-use");
 }
 
+void TestAdversarialMftFuzz() {
+    uint64_t state = 0x9E3779B97F4A7C15ull;
+    auto nextByte = [&]() -> uint8_t {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        return static_cast<uint8_t>((state * 0x2545F4914F6CDD1Dull) >> 56);
+    };
+    for (int iter = 0; iter < 512; ++iter) {
+        const size_t sz = (iter % 4 == 0) ? 1024 : static_cast<size_t>(iter % 1500);
+        std::vector<uint8_t> buf(sz);
+        for (auto& b : buf) b = nextByte();
+        if (sz >= 4 && (iter & 1) == 0) {
+            std::memcpy(buf.data(), "FILE", 4);
+        }
+        (void)ApplyFixupAndValidate(buf.data(), buf.size(), 512);
+        (void)ParseMftAttributes(buf.data(), buf.size());
+    }
+    Check(true, "512 deterministic adversarial MFT fuzz inputs completed safely");
+}
+
 } // namespace
 
 int main() {
@@ -424,6 +445,7 @@ int main() {
     TestFixupUsesNtfsStrideRatherThanVolumeSectorSize();
     TestFixupArrayCannotOverlapHeaderOrProtectedTail();
     TestMalformedAttributeExtentsAreRejected();
+    TestAdversarialMftFuzz();
 
     if (fftest::FailureCount() > 0) {
         std::fprintf(stderr, "%d test(s) failed\n", fftest::FailureCount());

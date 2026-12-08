@@ -25,13 +25,15 @@ uint32_t IdForDriveLetter(wchar_t driveLetter) {
     return id;
 }
 
-bool IsNtfsOrRefs(const wchar_t* rootPath) {
+// Owner Decision #3: exclude unsupported ReFS from advertised volumes so ReFS
+// volumes truthfully fall back to degraded browsing instead of failing MFT/USN.
+bool IsNtfsVolume(const wchar_t* rootPath) {
     wchar_t fileSystemName[MAX_PATH + 1] = {};
     if (!GetVolumeInformationW(rootPath, nullptr, 0, nullptr, nullptr, nullptr, fileSystemName,
                                 static_cast<DWORD>(std::size(fileSystemName)))) {
         return false;
     }
-    return _wcsicmp(fileSystemName, L"NTFS") == 0 || _wcsicmp(fileSystemName, L"ReFS") == 0;
+    return _wcsicmp(fileSystemName, L"NTFS") == 0;
 }
 
 } // namespace
@@ -50,7 +52,7 @@ std::vector<ffprotocol::VolumeInfo> EnumerateFixedNtfsVolumes() {
         if (GetDriveTypeW(rootPath) != DRIVE_FIXED) {
             continue;
         }
-        if (!IsNtfsOrRefs(rootPath)) {
+        if (!IsNtfsVolume(rootPath)) {
             continue;
         }
 
@@ -64,13 +66,26 @@ std::vector<ffprotocol::VolumeInfo> EnumerateFixedNtfsVolumes() {
 }
 
 wchar_t ResolveVolumeIdToDriveLetter(ffprotocol::VolumeId id) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    for (const auto& [letter, mappedId] : g_driveLetterToId) {
-        if (mappedId == id.value) {
-            return letter;
+    wchar_t resolved = L'\0';
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (const auto& [letter, mappedId] : g_driveLetterToId) {
+            if (mappedId == id.value) {
+                resolved = letter;
+                break;
+            }
         }
     }
-    return L'\0';
+    if (resolved == L'\0') {
+        return L'\0';
+    }
+    // Re-verify that the drive letter still points to a fixed NTFS volume so
+    // a hot-swapped removable/ReFS drive cannot inherit a stale VolumeId.
+    const wchar_t rootPath[] = {resolved, L':', L'\\', L'\0'};
+    if (GetDriveTypeW(rootPath) != DRIVE_FIXED || !IsNtfsVolume(rootPath)) {
+        return L'\0';
+    }
+    return resolved;
 }
 
 } // namespace ffindexsvc

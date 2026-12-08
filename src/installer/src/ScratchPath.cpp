@@ -6,29 +6,13 @@
 #include <cstdio>
 #include <iterator>
 
+#include "ffsetup/HardenedDirectory.h"
+#include "ffsetup/SecurityDescriptors.h"
+
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
 
 namespace ffinstaller {
-
-namespace {
-
-bool IsNonReparseDirectory(const std::wstring& path) noexcept {
-    HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                OPEN_EXISTING,
-                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                                nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return false;
-    BY_HANDLE_FILE_INFORMATION information{};
-    const bool safe = GetFileInformationByHandle(handle, &information) != FALSE &&
-                      (information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
-                      (information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
-    CloseHandle(handle);
-    return safe;
-}
-
-} // namespace
 
 std::optional<std::wstring> CreateVerifiedScratchDirectory() {
     PWSTR programDataPath = nullptr;
@@ -39,14 +23,21 @@ std::optional<std::wstring> CreateVerifiedScratchDirectory() {
     CoTaskMemFree(programDataPath);
     const std::wstring fastFilesDir = baseDir + L"\\FastFiles";
     baseDir = fastFilesDir + L"\\InstallScratch";
-    if (!CreateDirectoryW(fastFilesDir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+
+    // Enforce admin-owned, non-reparse, protected-DACL directories at every
+    // level before creating the per-run scratch child so an unprivileged
+    // pre-creator cannot plant an inheritable ACE or junction.
+    if (!ffsetup::EnsureHardenedDirectory(fastFilesDir, /*enforceAdminOwner=*/true)) {
         return std::nullopt;
     }
-    if (!IsNonReparseDirectory(fastFilesDir)) return std::nullopt;
-    if (!CreateDirectoryW(baseDir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+    if (!ffsetup::EnsureHardenedDirectory(baseDir, /*enforceAdminOwner=*/true)) {
         return std::nullopt;
     }
-    if (!IsNonReparseDirectory(baseDir)) return std::nullopt;
+
+    auto descriptor = ffsetup::BuildAdminOrSystemSecurityDescriptor();
+    if (!descriptor) {
+        return std::nullopt;
+    }
 
     GUID guid{};
     if (FAILED(CoCreateGuid(&guid))) {
@@ -64,17 +55,12 @@ std::optional<std::wstring> CreateVerifiedScratchDirectory() {
     // A path that already exists here (predicted or pre-planted) is
     // rejected outright rather than reused -- CreateDirectory fails on an
     // existing name, which is exactly the check we want.
-    if (!CreateDirectoryW(scratchPath.c_str(), nullptr)) {
+    if (!CreateDirectoryW(scratchPath.c_str(), &descriptor->attributes)) {
         return std::nullopt;
     }
 
-    const DWORD attributes = GetFileAttributesW(scratchPath.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
-        !IsNonReparseDirectory(scratchPath)) {
-        // Something else materialized a reparse point at this exact
-        // random name between our CreateDirectory call and this check --
-        // treat as compromised and refuse to use it (do not delete
-        // through it: leave it for offline investigation).
+    if (!ffsetup::EnsureHardenedDirectory(scratchPath, /*enforceAdminOwner=*/true)) {
+        // Compromised or raced into a reparse point -- refuse to use it.
         return std::nullopt;
     }
 

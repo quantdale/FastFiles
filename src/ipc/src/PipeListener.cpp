@@ -48,7 +48,8 @@ HANDLE PipeListener::CreateInstance(bool isFirstInstance) noexcept {
 }
 
 bool PipeListener::Start(const std::wstring& pipeName, const SECURITY_ATTRIBUTES* securityAttributes,
-                         std::function<void(HANDLE)> onConnect) {
+                         std::function<void(HANDLE)> onConnect,
+                         size_t maxConcurrentConnections) {
     std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
     if (running_.load(std::memory_order_acquire) || acceptThread_.joinable()) {
         return false;
@@ -56,6 +57,7 @@ bool PipeListener::Start(const std::wstring& pipeName, const SECURITY_ATTRIBUTES
     pipeName_ = pipeName;
     securityAttributes_ = securityAttributes;
     onConnect_ = std::move(onConnect);
+    maxConcurrentConnections_ = maxConcurrentConnections;
     HANDLE firstInstance = CreateInstance(/*isFirstInstance=*/true);
     if (firstInstance == INVALID_HANDLE_VALUE) {
         // Spec "Pipe-name collision fails loudly": most commonly
@@ -161,6 +163,30 @@ bool PipeListener::Start(const std::wstring& pipeName, const SECURITY_ATTRIBUTES
             }
 
             const HANDLE acceptedConnection = currentInstance->Release();
+            // Reap threads whose connection callbacks already returned before
+            // enforcing the concurrent-connection admission cap.
+            ReapFinishedConnectionThreads();
+            bool atCapacity = false;
+            if (maxConcurrentConnections_ > 0) {
+                std::lock_guard<std::mutex> lock(connectionMutex_);
+                atCapacity = connectionHandles_.size() >= maxConcurrentConnections_;
+            }
+            if (atCapacity) {
+                DisconnectNamedPipe(acceptedConnection);
+                CloseHandle(acceptedConnection);
+                const HANDLE replacement = CreateInstance(/*isFirstInstance=*/false);
+                if (replacement == INVALID_HANDLE_VALUE) {
+                    break;
+                }
+                try {
+                    currentInstance = std::make_shared<OwnedHandle>(replacement);
+                } catch (...) {
+                    CloseHandle(replacement);
+                    break;
+                }
+                continue;
+            }
+
             HANDLE cancellationHandle = INVALID_HANDLE_VALUE;
             if (!DuplicateHandle(GetCurrentProcess(), acceptedConnection, GetCurrentProcess(),
                                  &cancellationHandle, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
@@ -172,43 +198,73 @@ bool PipeListener::Start(const std::wstring& pipeName, const SECURITY_ATTRIBUTES
                 if (replacement == INVALID_HANDLE_VALUE) {
                     break;
                 }
-                currentInstance = std::make_shared<OwnedHandle>(replacement);
+                try {
+                    currentInstance = std::make_shared<OwnedHandle>(replacement);
+                } catch (...) {
+                    CloseHandle(replacement);
+                    break;
+                }
                 continue;
             }
-            const OwnedHandlePtr cancellation = std::make_shared<OwnedHandle>(cancellationHandle);
-            // Reap threads whose connection callbacks already returned so the
-            // registry holds only live connections plus at most the new one
-            // (bounded by concurrent clients, not by total history).
-            ReapFinishedConnectionThreads();
-            {
+
+            bool threadStarted = false;
+            try {
+                const OwnedHandlePtr cancellation = std::make_shared<OwnedHandle>(cancellationHandle);
+                cancellationHandle = INVALID_HANDLE_VALUE;
+                auto finished = std::make_shared<std::atomic<bool>>(false);
                 std::lock_guard<std::mutex> lock(connectionMutex_);
                 connectionHandles_.push_back(cancellation);
-                auto finished = std::make_shared<std::atomic<bool>>(false);
-                connectionThreads_.push_back(ConnectionThread{
-                    std::thread([this, acceptedConnection, cancellation, finished] {
-                        onConnect_(acceptedConnection);
-                        {
-                            std::lock_guard<std::mutex> lock(connectionMutex_);
-                            for (auto it = connectionHandles_.begin(); it != connectionHandles_.end(); ++it) {
-                                if (*it == cancellation) {
-                                    connectionHandles_.erase(it);
-                                    break;
+                try {
+                    connectionThreads_.push_back(ConnectionThread{
+                        std::thread([this, acceptedConnection, cancellation, finished] {
+                            try {
+                                onConnect_(acceptedConnection);
+                            } catch (...) {
+                                // Isolate throwing callbacks so LocalSystem
+                                // never terminates on a connection-level fault.
+                            }
+                            {
+                                std::lock_guard<std::mutex> innerLock(connectionMutex_);
+                                for (auto it = connectionHandles_.begin(); it != connectionHandles_.end(); ++it) {
+                                    if (*it == cancellation) {
+                                        connectionHandles_.erase(it);
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        // Published after the handle deregistration: a reaper
-                        // that observes this flag is guaranteed to join a
-                        // thread whose shared state is quiescent.
-                        finished->store(true, std::memory_order_release);
-                    }),
-                    finished});
+                            // Published after the handle deregistration: a reaper
+                            // that observes this flag is guaranteed to join a
+                            // thread whose shared state is quiescent.
+                            finished->store(true, std::memory_order_release);
+                        }),
+                        finished});
+                    threadStarted = true;
+                } catch (...) {
+                    if (!connectionHandles_.empty() && connectionHandles_.back() == cancellation) {
+                        connectionHandles_.pop_back();
+                    }
+                    throw;
+                }
+            } catch (...) {
+                if (cancellationHandle != INVALID_HANDLE_VALUE) {
+                    CloseHandle(cancellationHandle);
+                }
+                if (!threadStarted) {
+                    DisconnectNamedPipe(acceptedConnection);
+                    CloseHandle(acceptedConnection);
+                }
             }
 
             const HANDLE replacement = CreateInstance(/*isFirstInstance=*/false);
             if (replacement == INVALID_HANDLE_VALUE) {
                 break;
             }
-            currentInstance = std::make_shared<OwnedHandle>(replacement);
+            try {
+                currentInstance = std::make_shared<OwnedHandle>(replacement);
+            } catch (...) {
+                CloseHandle(replacement);
+                break;
+            }
         }
     });
 

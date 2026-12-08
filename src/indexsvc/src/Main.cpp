@@ -62,6 +62,9 @@ std::wstring GetOwnDirectory() {
 // the service, applies each candidate configuration, restarts the binary with
 // these arguments, collects the evidence, and restores the original config.
 
+// Owner Decision #3: test-only --run-candidate-matrix functionality is
+// excluded from production Release builds (compiled only in Debug builds).
+#if !defined(NDEBUG)
 std::wstring EscapeJsonString(const std::wstring& value) {
     std::wstring result;
     result.reserve(value.size());
@@ -166,6 +169,7 @@ bool RunCandidateMatrix(int argc, wchar_t* argv[]) {
         row.volumeOpenError, row.journalQueryError, row.journalReadError);
     return true;
 }
+#endif // !defined(NDEBUG)
 
 void SetStatus(DWORD state, DWORD exitCode = NO_ERROR) {
     g_status.dwCurrentState = state;
@@ -204,6 +208,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
     // state before it stops. Reporting SERVICE_RUNNING after the matrix causes
     // Start-Service to see an instantaneous Running→Stopped transition and
     // throw "Cannot start service".
+#if !defined(NDEBUG)
     bool matrixMode = false;
     for (int i = 1; i < g_argc; ++i) {
         if (std::wcscmp(g_argv[i], L"--run-candidate-matrix") == 0) {
@@ -217,6 +222,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
         SetStatus(SERVICE_STOPPED, NO_ERROR);
         return;
     }
+#endif
 
     // Task 3.3: before any LoadLibrary call in this process.
     ffindexsvc::HardenDllSearchPath();
@@ -284,6 +290,10 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
 } // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
+    // DLL search-order hardening as the very first action in wmain() before
+    // any diagnostic, Authenticode, or SCM LoadLibrary call.
+    ffindexsvc::HardenDllSearchPath();
+
 #ifndef _DEBUG
     if (!ffsetup::ArePinnedSignaturesConfigured()) {
         ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::VolumeStateTransition,
@@ -311,11 +321,21 @@ int wmain(int argc, wchar_t* argv[]) {
         return 0;
     }
 
+#if !defined(NDEBUG)
     // Console mode (not started by the SCM): if in matrix mode, run directly
     // so the smoke test (--run-candidate-matrix from the command line) works.
     if (RunCandidateMatrix(argc, argv)) {
         return 0;
     }
+#else
+    for (int i = 1; i < argc; ++i) {
+        if (std::wcscmp(argv[i], L"--run-candidate-matrix") == 0) {
+            std::fwprintf(stderr,
+                          L"FastFilesIndexSvc: --run-candidate-matrix is excluded from Release builds.\n");
+            return 1;
+        }
+    }
+#endif
 
     return 1;
 }

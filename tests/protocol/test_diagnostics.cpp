@@ -140,6 +140,25 @@ int main() {
     Check(literal.find(L"secret file contents") == std::wstring::npos,
           "literal-path bundle still excludes file content");
 
+    // Verify space-containing paths are fully redacted (not split at the first space)
+    // and non-ASCII characters round-trip in UTF-8 without corruption.
+    const ffprotocol::DiagnosticEvent spacedEvent{
+        ffprotocol::DiagnosticCategory::InaccessibleDirectory,
+        ffprotocol::DiagnosticCode::FFDIAG_DIRECTORY_ACCESS_DENIED,
+        L"C:\\Program Files\\Secret Project Alpha\\café budget.xlsx",
+        L"C:", L"access-denied", ERROR_ACCESS_DENIED, 1};
+    Check(ffprotocol::AppendDiagnostic(spacedEvent), "space-containing path diagnostic appends");
+    const std::filesystem::path bundleSpaced = fallbackAppData / L"bundle-spaced-redacted.txt";
+    Check(ffprotocol::ExportDiagnosticBundle(bundleSpaced.wstring(), false),
+          "redacted bundle export succeeds with space-containing and non-ASCII path");
+    std::ifstream spacedBytesStream(bundleSpaced, std::ios::binary);
+    std::string spacedBytes((std::istreambuf_iterator<char>(spacedBytesStream)), {});
+    Check(spacedBytes.find("Secret") == std::string::npos &&
+          spacedBytes.find("Project") == std::string::npos &&
+          spacedBytes.find("Alpha") == std::string::npos &&
+          spacedBytes.find("budget.xlsx") == std::string::npos,
+          "redacted bundle omits every space-separated component of literal paths");
+
     std::filesystem::remove_all(localAppData, error);
     std::filesystem::remove_all(fallbackAppData, error);
     if (oldLength == 0) SetEnvironmentVariableW(L"LOCALAPPDATA", nullptr);

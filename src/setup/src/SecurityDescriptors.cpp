@@ -148,6 +148,23 @@ std::optional<OwnedSecurityDescriptor> BuildAdminOnlySecurityDescriptor() noexce
         : std::nullopt;
 }
 
+std::optional<OwnedSecurityDescriptor> BuildAdminOrSystemSecurityDescriptor() noexcept {
+    if (auto full = BuildAdminOnlySecurityDescriptor()) {
+        return full;
+    }
+    auto systemSid = GetLocalSystemSid();
+    auto adminSid = GetBuiltinAdministratorsSid();
+    if (!systemSid || !adminSid) {
+        return std::nullopt;
+    }
+    const DWORD inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+    EXPLICIT_ACCESS_W entries[2] = {
+        MakeGrant(systemSid->Get(), FILE_ALL_ACCESS, GRANT_ACCESS, inherit),
+        MakeGrant(adminSid->Get(), FILE_ALL_ACCESS, GRANT_ACCESS, inherit),
+    };
+    return BuildFromExplicitAccess(entries, 2);
+}
+
 std::optional<OwnedSecurityDescriptor> BuildCurrentUserPipeSecurityDescriptor() noexcept {
     auto systemSid = GetLocalSystemSid();
     if (!systemSid) {

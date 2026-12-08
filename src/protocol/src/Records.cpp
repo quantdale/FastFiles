@@ -118,7 +118,7 @@ std::optional<std::vector<UsnDeltaV2>> ParseUsnDeltaV2Batch(
     std::vector<UsnDeltaV2> result;
     result.reserve(parsed->size());
     for (auto& [fixed, fileName] : *parsed) {
-        if ((fixed.fieldMask & ~kUsnFieldMaskAll) != 0) return std::nullopt;
+        if ((fixed.fieldMask & ~kUsnFieldMaskV2) != 0) return std::nullopt;
         result.push_back(UsnDeltaV2{fixed, std::move(fileName)});
     }
     return result;
@@ -180,7 +180,7 @@ UsnDeltaV3 UpgradeUsnDeltaV2(const UsnDeltaV2& record) {
     result.fixed.lastAccessTime = record.fixed.lastAccessTime;
     result.fixed.sizeBytes = record.fixed.sizeBytes;
     result.fixed.fileAttributes = record.fixed.fileAttributes;
-    result.fixed.fieldMask = record.fixed.fieldMask; // allocated bit absent -- V2 cannot carry it
+    result.fixed.fieldMask = record.fixed.fieldMask & kUsnFieldMaskV2; // allocated bit absent -- V2 cannot carry it
     result.fixed.fileNameLengthChars = record.fixed.fileNameLengthChars;
     result.fileName = record.fileName;
     return result;
@@ -208,7 +208,7 @@ UsnDeltaV2 DowngradeUsnDeltaV3(const UsnDeltaV3& record) {
     result.fixed.lastAccessTime = record.fixed.lastAccessTime;
     result.fixed.sizeBytes = record.fixed.sizeBytes;
     result.fixed.fileAttributes = record.fixed.fileAttributes;
-    result.fixed.fieldMask = record.fixed.fieldMask; // callers gate on IsRepresentableInUsnV2 first
+    result.fixed.fieldMask = record.fixed.fieldMask & kUsnFieldMaskV2; // strip V3-only allocated-size bit
     result.fixed.fileNameLengthChars = record.fixed.fileNameLengthChars;
     result.fileName = record.fileName;
     return result;

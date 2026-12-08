@@ -333,6 +333,25 @@ void TestRollbackCandidateTrustMatrix(const std::wstring& root) {
           "an incomplete previous installation cannot be restored automatically");
 }
 
+void TestAdversarialManifestBytesFuzz(const std::wstring& root) {
+    uint64_t state = 0x517CC1B727220A95ull;
+    auto nextByte = [&]() -> uint8_t {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        return static_cast<uint8_t>((state * 0x2545F4914F6CDD1Dull) >> 56);
+    };
+    const std::wstring fuzzPath = Join(root, L"fuzz.manifest");
+    for (int iter = 0; iter < 64; ++iter) {
+        const size_t sz = static_cast<size_t>(iter * 13 % 512);
+        std::string bytes(sz, '\0');
+        for (char& b : bytes) b = static_cast<char>(nextByte());
+        WritePayload(fuzzPath, bytes);
+        (void)ffsetup::ReadPackageManifest(fuzzPath);
+    }
+    Check(true, "64 deterministic adversarial package-manifest fuzz inputs completed safely");
+}
+
 } // namespace
 
 int wmain() {
@@ -345,6 +364,7 @@ int wmain() {
     TestSignerAndHandleBoundCopy(root);
     TestReparseProtection(root);
     TestRollbackCandidateTrustMatrix(root);
+    TestAdversarialManifestBytesFuzz(root);
 
     std::filesystem::remove_all(std::filesystem::path(root));
     if (FailureCount() > 0) {

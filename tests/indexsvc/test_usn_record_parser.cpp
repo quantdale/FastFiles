@@ -115,6 +115,30 @@ void TestUnsupportedVersionRejects() {
           "an unsupported USN record version is rejected");
 }
 
+void TestAdversarialUsnFuzz() {
+    uint64_t state = 0xD1B54A32D192ED03ull;
+    auto nextByte = [&]() -> uint8_t {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        return static_cast<uint8_t>((state * 0x2545F4914F6CDD1Dull) >> 56);
+    };
+    for (int iter = 0; iter < 512; ++iter) {
+        const size_t sz = static_cast<size_t>(iter % 320);
+        std::vector<uint8_t> buf(sz);
+        for (auto& b : buf) b = nextByte();
+        if (sz >= sizeof(USN_RECORD_COMMON_HEADER)) {
+            USN_RECORD_COMMON_HEADER hdr{};
+            hdr.RecordLength = static_cast<DWORD>(sz);
+            hdr.MajorVersion = (iter & 1) ? 2 : 3;
+            hdr.MinorVersion = 0;
+            std::memcpy(buf.data(), &hdr, sizeof(hdr));
+        }
+        (void)ffindexsvc::DecodeUsnRecord(buf.data(), buf.size());
+    }
+    Check(true, "512 deterministic adversarial USN fuzz inputs completed safely");
+}
+
 } // namespace
 
 int main() {
@@ -122,5 +146,6 @@ int main() {
     TestV3RecordDecodesLowNtfsIds();
     TestV3HighIdAndMalformedRangesReject();
     TestUnsupportedVersionRejects();
+    TestAdversarialUsnFuzz();
     return FailureCount() == 0 ? 0 : 1;
 }

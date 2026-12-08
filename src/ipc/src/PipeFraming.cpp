@@ -102,22 +102,33 @@ DWORD WaitForOperation(HANDLE operationEvent, HANDLE shutdownEvent, DWORD timeou
     return WaitForMultipleObjects(2, handles, FALSE, timeoutMs);
 }
 
-bool CollectCancelledOperation(HANDLE pipeHandle, std::unique_ptr<OverlappedOperation> operation) noexcept {
+enum class CancelOutcome {
+    CleanCancel,
+    ConsumedBytes,
+    Quarantined,
+};
+
+CancelOutcome CollectCancelledOperation(HANDLE pipeHandle, std::unique_ptr<OverlappedOperation> operation) noexcept {
     CancelIoEx(pipeHandle, &operation->overlapped);
     const DWORD waitResult = WaitForSingleObject(
         operation->event, static_cast<DWORD>(kCancellationCollectionGrace.count()));
     if (waitResult == WAIT_OBJECT_0) {
+        DWORD bytesTransferred = 0;
+        const BOOL completedOk = GetOverlappedResult(pipeHandle, &operation->overlapped, &bytesTransferred, FALSE);
         CloseOperationEvent(*operation);
-        return false;
+        if (completedOk && bytesTransferred > 0) {
+            return CancelOutcome::ConsumedBytes;
+        }
+        return CancelOutcome::CleanCancel;
     }
     if (QuarantineOperation(operation)) {
-        return false;
+        return CancelOutcome::Quarantined;
     }
     // Do not free state that the kernel may still reference. The caller must
     // abandon this pipe after the cap is reached; process teardown reclaims
     // the intentionally leaked event/buffer if the provider never completes.
     operation.release();
-    return false;
+    return CancelOutcome::Quarantined;
 }
 
 // Named pipes in byte-stream mode can deliver a ReadFile completion short of
@@ -198,19 +209,17 @@ bool ReadExactOverlappedInternal(
                 SetLastError(ERROR_OPERATION_ABORTED);
                 return false;
             } else if (waitResult == WAIT_TIMEOUT) {
-                CollectCancelledOperation(pipeHandle, std::move(operation));
-                // Partial consumption before timeout is a framing desync
-                // hazard. Treat it as a connection-level failure rather
-                // than a retriable idle expiry so callers do not re-parse
-                // half a header as a new frame.
-                const bool hadPartialBytes = remaining != initialSize;
-                // Also true if we already consumed some bytes in a prior
-                // iteration of this ReadExact (remaining != initialSize) or
-                // the caller will track header vs payload separately.
+                const CancelOutcome cancelOutcome = CollectCancelledOperation(pipeHandle, std::move(operation));
+                // Partial consumption before timeout, bytes transferred in the
+                // timeout-vs-CancelIoEx race, or a quarantined IRP all mean
+                // the byte-stream boundary is no longer trustworthy. Treat as
+                // Disconnected rather than a retriable clean Timeout.
+                const bool streamCompromised =
+                    (remaining != initialSize) || (cancelOutcome != CancelOutcome::CleanCancel);
                 if (outStatus) {
-                    *outStatus = hadPartialBytes ? FrameReadStatus::Disconnected : FrameReadStatus::Timeout;
+                    *outStatus = streamCompromised ? FrameReadStatus::Disconnected : FrameReadStatus::Timeout;
                 }
-                SetLastError(hadPartialBytes ? ERROR_OPERATION_ABORTED : ERROR_TIMEOUT);
+                SetLastError(streamCompromised ? ERROR_OPERATION_ABORTED : ERROR_TIMEOUT);
                 return false;
             } else {
                 CollectCancelledOperation(pipeHandle, std::move(operation));

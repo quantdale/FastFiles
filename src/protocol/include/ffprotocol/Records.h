@@ -85,10 +85,12 @@ constexpr UsnDeltaFieldMask kUsnFieldAttributes = 1u << 6;
 // after successful MFT re-enrichment (which yields both cached $FILE_NAME
 // sizes); never derived or zero-fabricated.
 constexpr UsnDeltaFieldMask kUsnFieldAllocatedSizeBytes = 1u << 7;
-constexpr UsnDeltaFieldMask kUsnFieldMaskAll =
+constexpr UsnDeltaFieldMask kUsnFieldMaskV2 =
     kUsnFieldParentId | kUsnFieldName | kUsnFieldSizeBytes |
     kUsnFieldCreationTime | kUsnFieldLastModifiedTime |
-    kUsnFieldLastAccessTime | kUsnFieldAttributes | kUsnFieldAllocatedSizeBytes;
+    kUsnFieldLastAccessTime | kUsnFieldAttributes;
+constexpr UsnDeltaFieldMask kUsnFieldMaskV3 = kUsnFieldMaskV2 | kUsnFieldAllocatedSizeBytes;
+constexpr UsnDeltaFieldMask kUsnFieldMaskAll = kUsnFieldMaskV3;
 // The legacy V1 wire record has no presence mask. A V2 record may be
 // downgraded only when every field V1 can carry is authoritative; otherwise
 // the service must omit that non-delete update for a V1 peer rather than

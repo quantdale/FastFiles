@@ -27,14 +27,17 @@ std::optional<std::wstring> GetProcessImagePath(HANDLE processHandle) {
 HANDLE OpenImpersonatedClientProcess(HANDLE pipeHandle, ULONG clientPid) noexcept {
     // Impersonate the pipe client so the client process is queried under
     // that client's own token: its own process DACL always permits
-    // PROCESS_QUERY_LIMITED_INFORMATION. This keeps the query scoped to
-    // what the client itself may open regardless of the service identity,
-    // then immediately revert.
+    // PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE. This keeps the query
+    // scoped to what the client itself may open regardless of the service
+    // identity, then immediately revert (fail-fast if RevertToSelf fails so
+    // a service thread never continues under an impersonated client token).
     if (!ImpersonateNamedPipeClient(pipeHandle)) {
         return nullptr;
     }
-    HANDLE processHandle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, clientPid);
-    RevertToSelf();
+    HANDLE processHandle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, clientPid);
+    if (!RevertToSelf()) {
+        __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+    }
     return processHandle;
 }
 
@@ -65,7 +68,9 @@ std::optional<std::vector<uint8_t>> GetImpersonatedClientUserSid(HANDLE pipeHand
         CloseHandle(threadToken);
     }
 
-    RevertToSelf();
+    if (!RevertToSelf()) {
+        __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+    }
     return result;
 }
 
@@ -82,6 +87,7 @@ void CloseClientIdentity(ClientIdentity& identity) noexcept {
 std::optional<ClientIdentity> VerifyClientAtHandshake(
     HANDLE pipeHandle, const std::wstring& installDir,
     ffprotocol::HandshakeRejectReason& outRejectReasonIfFailed) noexcept {
+    try {
     ULONG clientPid = 0;
     if (!GetNamedPipeClientProcessId(pipeHandle, &clientPid)) {
         outRejectReasonIfFailed = ffprotocol::HandshakeRejectReason::UnverifiedImagePath;
@@ -119,15 +125,21 @@ std::optional<ClientIdentity> VerifyClientAtHandshake(
     identity.processHandle = processHandle;
     identity.userSidBuffer = std::move(*userSid);
     return identity;
+    } catch (...) {
+        outRejectReasonIfFailed = ffprotocol::HandshakeRejectReason::UnverifiedImagePath;
+        return std::nullopt;
+    }
 }
 
 bool RevalidateClient(const ClientIdentity& identity, const std::wstring& installDir) noexcept {
+    try {
     if (identity.processHandle == nullptr) {
         return false;
     }
 
-    DWORD exitCode = 0;
-    if (!GetExitCodeProcess(identity.processHandle, &exitCode) || exitCode != STILL_ACTIVE) {
+    // Use WaitForSingleObject(0) == WAIT_TIMEOUT instead of GetExitCodeProcess ==
+    // STILL_ACTIVE (259), which false-positives if a process exited with code 259.
+    if (WaitForSingleObject(identity.processHandle, 0) != WAIT_TIMEOUT) {
         return false; // process exited; its handle/PID could even be reused by an unrelated process
     }
 
@@ -142,6 +154,9 @@ bool RevalidateClient(const ClientIdentity& identity, const std::wstring& instal
         return false; // spec "Revoked membership closes an active connection"
     }
     return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 } // namespace ffindexsvc

@@ -39,6 +39,26 @@ void TestNoUserWritableUninstallRelay() {
     fftest::Check(mainSource.find("ScheduleSelfDeletion") != std::string::npos &&
                       mainSource.find("MOVEFILE_DELAY_UNTIL_REBOOT") != std::string::npos,
                   "self-removal uses a trusted installed image and system-managed deferred deletion");
+    fftest::Check(mainSource.find("SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)") != std::string::npos,
+                  "FastFilesSetup hardens DLL search directories at wmain entry");
+    fftest::Check(mainSource.find("SHGetKnownFolderPath(FOLDERID_ProgramFiles") != std::string::npos &&
+                      mainSource.find("GetEnvironmentVariableW(L\"ProgramFiles\"") == std::string::npos,
+                  "IsInstalledUninstaller uses SHGetKnownFolderPath rather than spoofable %ProgramFiles%");
+
+    const std::string svcMain = ReadText(root / "src" / "indexsvc" / "src" / "Main.cpp");
+    fftest::Check(svcMain.find("ffindexsvc::HardenDllSearchPath();") != std::string::npos,
+                  "FastFilesIndexSvc hardens DLL search directories at wmain entry");
+    fftest::Check(svcMain.find("#if !defined(NDEBUG)") != std::string::npos,
+                  "FastFilesIndexSvc excludes --run-candidate-matrix from Release builds");
+
+    const std::string volEnum = ReadText(root / "src" / "indexsvc" / "src" / "VolumeEnumeration.cpp");
+    fftest::Check(volEnum.find("L\"ReFS\"") == std::string::npos,
+                  "EnumerateFixedNtfsVolumes excludes unsupported ReFS");
+
+    const std::string lifecycleHdr =
+        ReadText(root / "src" / "installer" / "include" / "ffinstaller" / "InstallLifecycle.h");
+    fftest::Check(lifecycleHdr.find("L\"Global\\\\FastFiles.Install.Mutex\"") != std::string::npos,
+                  "install mutex uses machine-wide Global namespace");
 }
 
 } // namespace

@@ -82,6 +82,7 @@ std::optional<Thumbprint> VerifyAuthenticodeAndGetThumbprint(
 
 std::optional<Thumbprint> VerifyAuthenticodeAndGetThumbprintAtPath(
     const std::wstring& filePath) noexcept {
+    try {
     HANDLE file = CreateFileW(filePath.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES,
                               FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -120,6 +121,9 @@ std::optional<Thumbprint> VerifyAuthenticodeAndGetThumbprintAtPath(
         : std::optional<Thumbprint>{};
     CloseHandle(file);
     return result;
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 bool VerifyPinnedSignature(const std::wstring& filePath, const Thumbprint& expected) noexcept {

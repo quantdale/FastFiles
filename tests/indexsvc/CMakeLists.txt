@@ -28,7 +28,7 @@ add_test(NAME ffconnection_registry_tests COMMAND ffconnection_registry_tests)
 add_executable(ffvolumescanner_terminal_tests test_volume_scanner_terminal.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../../src/indexsvc/src/VolumeScanner.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../../src/ipc/src/PipeFraming.cpp)
-target_link_libraries(ffvolumescanner_terminal_tests PRIVATE ffmftparser ffindexsvcprobes ffprotocol)
+target_link_libraries(ffvolumescanner_terminal_tests PRIVATE ffmftparser ffusnparser ffindexsvcprobes ffprotocol)
 target_include_directories(ffvolumescanner_terminal_tests PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/../../src/indexsvc/src
   ${CMAKE_CURRENT_SOURCE_DIR}/../../src/ipc/include)

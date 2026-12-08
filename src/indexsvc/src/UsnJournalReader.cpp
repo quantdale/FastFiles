@@ -21,10 +21,29 @@ namespace {
 
 constexpr uint32_t kBatchSize = 512;
 constexpr size_t kReadBufferSize = 64 * 1024;
+constexpr uint32_t kMaxMftRecordSize = 64 * 1024;
+constexpr size_t kMftSequenceNumberOffset = 16;
 constexpr std::chrono::milliseconds kIdlePollInterval{1000};
 constexpr std::chrono::milliseconds kIdlePollSliceInterval{100};
 constexpr uint64_t kMftSegmentNumberMask = 0x0000FFFFFFFFFFFFull;
 constexpr uint32_t kUsnReasonFileDelete = 0x00000200;
+
+class ScopedVolumeHandle {
+public:
+    explicit ScopedVolumeHandle(HANDLE handle) noexcept : handle_(handle) {}
+    ~ScopedVolumeHandle() {
+        if (valid()) {
+            CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+        }
+    }
+    ScopedVolumeHandle(const ScopedVolumeHandle&) = delete;
+    ScopedVolumeHandle& operator=(const ScopedVolumeHandle&) = delete;
+    HANDLE get() const noexcept { return handle_; }
+    bool valid() const noexcept { return handle_ != INVALID_HANDLE_VALUE && handle_ != nullptr; }
+private:
+    HANDLE handle_;
+};
 
 bool IsRepresentableInLegacyV1(const ffprotocol::UsnDeltaV3& record) noexcept {
     if ((record.fixed.fieldMask & ~ffprotocol::kUsnFieldMaskAll) != 0) {
@@ -77,14 +96,14 @@ bool SendJournalBatch(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId 
     }
 
     if (!ffprotocol::ProtocolSupportsAllocatedSize(negotiatedVersion)) {
-        // allocated-size-storage-accuracy D3/2.5: a {2,0} peer knows the V2
-        // presence mask but not the V3 record or the allocated-size bit.
-        // Records carrying the bit are omitted (non-delete updates are
-        // recovered by reconciliation); never zero-filled.
+        // A {2,0} peer understands the V2 presence mask (bits 0..6) but not the
+        // V3 allocated-size field. Strip bit 7 cleanly via DowngradeUsnDeltaV3
+        // so live updates still reach {2,0} peers with allocated size absent
+        // (never zero-fabricated).
         std::vector<ffprotocol::UsnDeltaV2> v2Records;
         v2Records.reserve(records.size());
         for (const auto& record : records) {
-            if (ffprotocol::IsRepresentableInUsnV2(record)) {
+            if ((record.fixed.fieldMask & ~ffprotocol::kUsnFieldMaskV3) == 0) {
                 v2Records.push_back(ffprotocol::DowngradeUsnDeltaV3(record));
             }
         }
@@ -140,22 +159,31 @@ std::optional<ParsedMftRecord> TryReenrichFromMft(
                           static_cast<DWORD>(outputBuffer.size()), &bytesReturned, nullptr)) {
         return std::nullopt;
     }
+    constexpr size_t kOutputHeaderBytes = offsetof(NTFS_FILE_RECORD_OUTPUT_BUFFER, FileRecordBuffer);
+    if (bytesReturned < kOutputHeaderBytes) {
+        return std::nullopt;
+    }
     const auto* output = reinterpret_cast<const NTFS_FILE_RECORD_OUTPUT_BUFFER*>(outputBuffer.data());
-    // The FSCTL can return a different, nearby record when the exact FRN's
-    // sequence number is stale. Its output identifies the 48-bit MFT
-    // segment while the USN record carries a sequence number in the upper
-    // 16 bits, so compare the stable segment portion before trusting it.
     if ((static_cast<uint64_t>(output->FileReferenceNumber.QuadPart) & kMftSegmentNumberMask)
         != (fileReferenceNumber & kMftSegmentNumberMask)) {
         return std::nullopt;
     }
     const uint32_t returnedRecordLength = output->FileRecordLength;
-    if (returnedRecordLength == 0 || returnedRecordLength > recordSize) {
+    if (returnedRecordLength == 0 || returnedRecordLength > recordSize ||
+        returnedRecordLength > static_cast<uint32_t>(bytesReturned - kOutputHeaderBytes)) {
         return std::nullopt;
     }
     std::memcpy(scratch.data(), output->FileRecordBuffer, returnedRecordLength);
     if (ApplyFixupAndValidate(scratch.data(), returnedRecordLength, bytesPerSector) != FixupResult::Ok) {
         return std::nullopt;
+    }
+    const uint16_t expectedSequence = static_cast<uint16_t>(fileReferenceNumber >> 48);
+    if (expectedSequence != 0 && returnedRecordLength >= kMftSequenceNumberOffset + sizeof(uint16_t)) {
+        uint16_t actualSequence = 0;
+        std::memcpy(&actualSequence, scratch.data() + kMftSequenceNumberOffset, sizeof(actualSequence));
+        if (actualSequence != expectedSequence) {
+            return std::nullopt;
+        }
     }
     return ParseMftAttributes(scratch.data(), returnedRecordLength);
 }
@@ -200,36 +228,32 @@ JournalStreamOutcome RunUsnJournalStream(
         return JournalStreamOutcome::Ended;
     }
 
-    HANDLE volumeHandle = CreateFileW(
+    ScopedVolumeHandle volumeHandle(CreateFileW(
         volumePath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (volumeHandle == INVALID_HANDLE_VALUE) {
+        FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    if (!volumeHandle.valid()) {
         return JournalStreamOutcome::Ended;
     }
 
     USN_JOURNAL_DATA_V0 journalData{};
-    if (!QueryOrCreateUsnJournal(volumeHandle, journalData)) {
-        CloseHandle(volumeHandle);
+    if (!QueryOrCreateUsnJournal(volumeHandle.get(), journalData)) {
         return JournalStreamOutcome::Ended;
     }
 
     if (!SendJournalOpened(pipe, writeMutex, volumeId, static_cast<uint64_t>(journalData.UsnJournalID),
                             static_cast<uint64_t>(journalData.NextUsn), transportFailed)) {
-        CloseHandle(volumeHandle);
         return JournalStreamOutcome::Ended;
     }
 
     NTFS_VOLUME_DATA_BUFFER volumeData{};
     DWORD bytesReturned = 0;
-    if (!DeviceIoControl(volumeHandle, FSCTL_GET_NTFS_VOLUME_DATA, nullptr, 0, &volumeData, sizeof(volumeData),
+    if (!DeviceIoControl(volumeHandle.get(), FSCTL_GET_NTFS_VOLUME_DATA, nullptr, 0, &volumeData, sizeof(volumeData),
                           &bytesReturned, nullptr)) {
-        CloseHandle(volumeHandle);
         return JournalStreamOutcome::Ended;
     }
     const uint32_t recordSize = static_cast<uint32_t>(volumeData.BytesPerFileRecordSegment);
     const uint32_t bytesPerSector = static_cast<uint32_t>(volumeData.BytesPerSector);
-    if (recordSize == 0 || bytesPerSector == 0) {
-        CloseHandle(volumeHandle);
+    if (recordSize == 0 || recordSize > kMaxMftRecordSize || bytesPerSector == 0) {
         return JournalStreamOutcome::Ended;
     }
     std::vector<uint8_t> mftOutputBuffer(sizeof(NTFS_FILE_RECORD_OUTPUT_BUFFER) - 1 + recordSize);
@@ -252,7 +276,7 @@ JournalStreamOutcome RunUsnJournalStream(
         readRequest.UsnJournalID = journalData.UsnJournalID;
 
         DWORD readBytesReturned = 0;
-        if (!DeviceIoControl(volumeHandle, FSCTL_READ_USN_JOURNAL, &readRequest, sizeof(readRequest), readBuffer.data(),
+        if (!DeviceIoControl(volumeHandle.get(), FSCTL_READ_USN_JOURNAL, &readRequest, sizeof(readRequest), readBuffer.data(),
                               static_cast<DWORD>(readBuffer.size()), &readBytesReturned, nullptr)) {
             const DWORD error = GetLastError();
             if (error == ERROR_JOURNAL_ENTRY_DELETED || error == ERROR_INVALID_PARAMETER) {
@@ -277,8 +301,9 @@ JournalStreamOutcome RunUsnJournalStream(
         USN nextUsn = 0;
         std::memcpy(&nextUsn, readBuffer.data(), sizeof(USN));
 
+        bool writeFailed = false;
         size_t offset = sizeof(USN);
-        while (offset + sizeof(USN_RECORD_COMMON_HEADER) <= readBytesReturned) {
+        while (offset + sizeof(USN_RECORD_COMMON_HEADER) <= readBytesReturned && !shouldStop.load() && !writeFailed) {
             USN_RECORD_COMMON_HEADER common{};
             std::memcpy(&common, readBuffer.data() + offset, sizeof(common));
             if (common.RecordLength == 0 || offset + common.RecordLength > readBytesReturned) {
@@ -298,7 +323,7 @@ JournalStreamOutcome RunUsnJournalStream(
             delta.fixed.reason = decoded->reason;
             delta.fixed.timestamp = decoded->timestamp;
 
-            auto enriched = TryReenrichFromMft(volumeHandle, decoded->fileReferenceNumber, recordSize, bytesPerSector,
+            auto enriched = TryReenrichFromMft(volumeHandle.get(), decoded->fileReferenceNumber, recordSize, bytesPerSector,
                                                 mftOutputBuffer, mftScratch);
             if (enriched) {
                 delta.fixed.parentFileReferenceNumber = enriched->parentFileReferenceNumber;
@@ -306,11 +331,6 @@ JournalStreamOutcome RunUsnJournalStream(
                 delta.fixed.lastModifiedTime = enriched->lastModifiedTime;
                 delta.fixed.lastAccessTime = enriched->lastAccessTime;
                 delta.fixed.sizeBytes = enriched->sizeBytes;
-                // allocated-size-storage-accuracy D2/2.5: re-enrichment
-                // yields both cached $FILE_NAME sizes from the same
-                // allowlisted parse, so the allocated-size bit is set
-                // together with the logical-size bit -- never separately,
-                // never derived.
                 delta.fixed.allocatedSizeBytes = enriched->allocatedSizeBytes;
                 delta.fixed.fileAttributes = enriched->fileAttributes;
                 delta.fileName = enriched->fileName;
@@ -319,35 +339,36 @@ JournalStreamOutcome RunUsnJournalStream(
                                         ffprotocol::kUsnFieldLastModifiedTime | ffprotocol::kUsnFieldLastAccessTime |
                                         ffprotocol::kUsnFieldAttributes | ffprotocol::kUsnFieldAllocatedSizeBytes;
             } else {
-                // Most commonly a delete: fall back to the raw
-                // USN_RECORD's own (shorter, but still allowlisted) name
-                // field rather than dropping the record entirely --
-                // tasks.md 5.3/5.4 still require forwarding the change.
                 delta.fixed.sizeBytes = 0;
                 delta.fixed.fileAttributes = decoded->fileAttributes;
                 delta.fixed.lastModifiedTime = decoded->timestamp;
                 delta.fixed.fieldMask = ffprotocol::kUsnFieldParentId | ffprotocol::kUsnFieldName |
                                         ffprotocol::kUsnFieldLastModifiedTime | ffprotocol::kUsnFieldAttributes;
-                // FileNameOffset/FileNameLength are untrusted on-disk bytes.
-                // The outer loop only bounds RecordLength against the read
-                // buffer; the name range must also be verified to lie within
-                // RecordLength before it is copied, or an out-of-range pair
-                // would read past the record. Reject the whole record (skip
-                // forwarding; the offset below still advances) rather than
-                // forward a truncated/garbage name -- consistent with the
-                // reject-whole-record discipline.
-                const auto* nameStart =
-                    reinterpret_cast<const char16_t*>(readBuffer.data() + offset + decoded->fileNameOffset);
-                delta.fileName.assign(nameStart, decoded->fileNameLength / sizeof(char16_t));
+                const size_t charCount = decoded->fileNameLength / sizeof(char16_t);
+                delta.fileName.resize(charCount);
+                if (charCount > 0) {
+                    std::memcpy(delta.fileName.data(), readBuffer.data() + offset + decoded->fileNameOffset,
+                                charCount * sizeof(char16_t));
+                }
             }
             delta.fixed.fileNameLengthChars = static_cast<uint16_t>(delta.fileName.size());
 
             if (ffprotocol::IsFileNameLengthValid(delta.fixed.fileNameLengthChars)) {
                 batch.push_back(std::move(delta));
                 latestUsnInBatch = decoded->usn;
+                if (batch.size() >= kBatchSize) {
+                    if (!SendJournalBatch(pipe, writeMutex, volumeId, batch, latestUsnInBatch, negotiatedVersion, transportFailed)) {
+                        writeFailed = true;
+                        break;
+                    }
+                    batch.clear();
+                }
             }
 
             offset += common.RecordLength;
+        }
+        if (writeFailed) {
+            break;
         }
 
         startUsn = nextUsn;
@@ -371,7 +392,6 @@ JournalStreamOutcome RunUsnJournalStream(
         }
     }
 
-    CloseHandle(volumeHandle);
     return outcome;
 }
 

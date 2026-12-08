@@ -157,16 +157,20 @@ std::optional<IndexedSearchRequest> ParseIndexedSearchRequest(const uint8_t* pay
         return std::nullopt;
     }
 
-    const auto* queryData = reinterpret_cast<const wchar_t*>(payload + sizeof(header));
-    const auto* pathData = reinterpret_cast<const wchar_t*>(payload + sizeof(header) + queryBytes);
     IndexedSearchRequest result;
     result.requestId = header.requestId;
     result.scope = header.scope;
     result.sortField = header.sortField;
     result.descending = header.descending != 0;
     result.maxResults = header.maxResults;
-    result.query.assign(queryData, header.queryLengthChars);
-    result.scopePath.assign(pathData, header.scopePathLengthChars);
+    result.query.resize(header.queryLengthChars);
+    if (queryBytes > 0) {
+        std::memcpy(result.query.data(), payload + sizeof(header), queryBytes);
+    }
+    result.scopePath.resize(header.scopePathLengthChars);
+    if (pathBytes > 0) {
+        std::memcpy(result.scopePath.data(), payload + sizeof(header) + queryBytes, pathBytes);
+    }
     return result;
 }
 
@@ -182,6 +186,14 @@ std::optional<IndexedSearchResponse> ParseIndexedSearchResponse(const uint8_t* p
     if (header.requestId == 0 || !IsIndexedSearchStatusValid(header.status) ||
         header.truncated > 1 || header.reserved != 0 ||
         header.count > kMaxIndexedSearchResultCount) {
+        return std::nullopt;
+    }
+    if (header.status != IndexedSearchStatus::Completed && header.count > 0) {
+        return std::nullopt;
+    }
+    const size_t bodyBytes = payloadSize - sizeof(header);
+    const size_t minCandidateBytes = sizeof(IndexedSearchCandidateHeader) + sizeof(wchar_t);
+    if (static_cast<uint64_t>(header.count) * minCandidateBytes > bodyBytes) {
         return std::nullopt;
     }
 
@@ -219,11 +231,15 @@ std::optional<IndexedSearchResponse> ParseIndexedSearchResponse(const uint8_t* p
             return std::nullopt;
         }
 
-        const auto* nameData = reinterpret_cast<const wchar_t*>(payload + fixedEnd);
-        const auto* folderData = reinterpret_cast<const wchar_t*>(payload + fixedEnd + nameBytes);
         IndexedSearchCandidate candidate;
-        candidate.name.assign(nameData, candidateHeader.nameLengthChars);
-        candidate.folder.assign(folderData, candidateHeader.folderLengthChars);
+        candidate.name.resize(candidateHeader.nameLengthChars);
+        if (nameBytes > 0) {
+            std::memcpy(candidate.name.data(), payload + fixedEnd, nameBytes);
+        }
+        candidate.folder.resize(candidateHeader.folderLengthChars);
+        if (folderBytes > 0) {
+            std::memcpy(candidate.folder.data(), payload + fixedEnd + nameBytes, folderBytes);
+        }
         candidate.isDirectory = (candidateHeader.flags & 0x01) != 0;
         candidate.persistentIndexed = (candidateHeader.flags & 0x02) != 0;
         candidate.volumeId = candidateHeader.volumeId;
@@ -352,6 +368,14 @@ std::optional<IndexedSearchResponse> ParseIndexedSearchResponseV2(const uint8_t*
         header.count > kMaxIndexedSearchResultCount) {
         return std::nullopt;
     }
+    if (header.status != IndexedSearchStatus::Completed && header.count > 0) {
+        return std::nullopt;
+    }
+    const size_t bodyBytes = payloadSize - sizeof(header);
+    const size_t minCandidateBytes = sizeof(IndexedSearchCandidateHeaderV2) + sizeof(wchar_t);
+    if (static_cast<uint64_t>(header.count) * minCandidateBytes > bodyBytes) {
+        return std::nullopt;
+    }
 
     IndexedSearchResponse result;
     result.requestId = header.requestId;
@@ -393,11 +417,15 @@ std::optional<IndexedSearchResponse> ParseIndexedSearchResponseV2(const uint8_t*
             return std::nullopt;
         }
 
-        const auto* nameData = reinterpret_cast<const wchar_t*>(payload + fixedEnd);
-        const auto* folderData = reinterpret_cast<const wchar_t*>(payload + fixedEnd + nameBytes);
         IndexedSearchCandidate candidate;
-        candidate.name.assign(nameData, candidateHeader.nameLengthChars);
-        candidate.folder.assign(folderData, candidateHeader.folderLengthChars);
+        candidate.name.resize(candidateHeader.nameLengthChars);
+        if (nameBytes > 0) {
+            std::memcpy(candidate.name.data(), payload + fixedEnd, nameBytes);
+        }
+        candidate.folder.resize(candidateHeader.folderLengthChars);
+        if (folderBytes > 0) {
+            std::memcpy(candidate.folder.data(), payload + fixedEnd + nameBytes, folderBytes);
+        }
         candidate.isDirectory = (candidateHeader.flags & 0x01) != 0;
         candidate.persistentIndexed = (candidateHeader.flags & 0x02) != 0;
         candidate.volumeId = candidateHeader.volumeId;

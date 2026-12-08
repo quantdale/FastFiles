@@ -199,7 +199,10 @@ public:
             return false;
         }
         const size_t byteLength = static_cast<size_t>(lengthChars) * sizeof(wchar_t);
-        out.assign(reinterpret_cast<const wchar_t*>(data_ + offset_), lengthChars);
+        out.resize(lengthChars);
+        if (byteLength > 0) {
+            std::memcpy(out.data(), data_ + offset_, byteLength);
+        }
         offset_ += byteLength;
         return true;
     }
@@ -329,6 +332,12 @@ std::optional<std::map<std::wstring, SnapshotDirectory>> ParseSnapshot(const uin
                 || !reader.ReadWString(name)) {
                 return std::nullopt;
             }
+            if (isDirectoryByte > 1 || allocatedSizeKnownByte > 1) {
+                return std::nullopt;
+            }
+            if (allocatedSizeKnownByte == 0 && allocatedSizeBytes != 0) {
+                return std::nullopt;
+            }
             SnapshotDirectoryEntry entry;
             entry.isDirectory = isDirectoryByte != 0;
             entry.sizeBytes = sizeBytes;
@@ -346,7 +355,9 @@ std::optional<std::map<std::wstring, SnapshotDirectory>> ParseSnapshot(const uin
             directory.entries.push_back(std::move(entry));
         }
 
-        result.emplace(std::move(path), std::move(directory));
+        if (!result.emplace(std::move(path), std::move(directory)).second) {
+            return std::nullopt; // reject duplicate directory keys
+        }
     }
 
     if (!reader.ExactlyConsumed()) {
