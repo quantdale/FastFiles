@@ -199,6 +199,14 @@ public:
     // Test-only: production builds do not expose or compile this mutable fault
     // surface. The callback is invoked while the pipeline mutation lock is held.
     void SetSecondaryPruningFaultInjector(SecondaryPruningFaultInjector injector);
+
+    enum class ProjectionAllocBoundary : uint8_t {
+        MftBatch,
+        UsnBatch,
+    };
+    using ProjectionAllocFaultInjector = std::function<bool(
+        ProjectionAllocBoundary, ffindexstore::VolumeRowId)>;
+    void SetProjectionAllocFaultInjector(ProjectionAllocFaultInjector injector);
 #endif
     ReadPlaneDiagnostics GetReadPlaneDiagnostics() const noexcept;
     ffindexstore::Store::CheckpointDiagnostics GetCheckpointDiagnostics() const;
@@ -284,6 +292,8 @@ private:
     bool ShouldInjectSecondaryPruningFailureLocked(
         SecondaryPruningBoundary boundary, ffindexstore::VolumeRowId volumeId,
         const std::vector<ffindexstore::EntryChange>& changes);
+    bool ShouldInjectProjectionAllocFailureLocked(
+        ProjectionAllocBoundary boundary, ffindexstore::VolumeRowId volumeId);
 #endif
 
     ffprotocol::IndexedSearchResponse SearchIndexedReadPlane(
@@ -435,6 +445,7 @@ private:
     std::unordered_map<ffindexstore::VolumeRowId, std::wstring> cachedVolumePrefixes_;
 #ifdef FF_INDEX_PIPELINE_TESTING
     SecondaryPruningFaultInjector secondaryPruningFaultInjector_;
+    ProjectionAllocFaultInjector projectionAllocFaultInjector_;
 #endif
     std::atomic<uint64_t> queryVisibleEpoch_{1};
     std::atomic<uint64_t> dependencySetEpoch_{1};
@@ -483,8 +494,11 @@ private:
     uint64_t recordsSinceAnalyze_ = 0;
     bool projectionMemoryWarningIssued_ = false;
 
-    std::unordered_map<ffindexstore::VolumeRowId, std::unordered_set<ffindexstore::FileId, FileIdHash>>
-        reconciliationSeen_;
+    struct ReconciliationPassState {
+        std::unordered_set<ffindexstore::FileId, FileIdHash> seen;
+        bool incomplete = false;
+    };
+    std::unordered_map<ffindexstore::VolumeRowId, ReconciliationPassState> reconciliationSeen_;
 };
 
 } // namespace ffengine

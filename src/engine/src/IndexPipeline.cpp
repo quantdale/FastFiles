@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cwctype>
 #include <limits>
+#include <new>
 #include <utility>
 #ifdef FF_INGESTION_PROFILE
 #include <cstdio>
@@ -509,6 +510,17 @@ bool IndexPipeline::ShouldInjectSecondaryPruningFailureLocked(
     return secondaryPruningFaultInjector_ &&
         secondaryPruningFaultInjector_(boundary, volumeId, changes);
 }
+
+void IndexPipeline::SetProjectionAllocFaultInjector(ProjectionAllocFaultInjector injector) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    projectionAllocFaultInjector_ = std::move(injector);
+}
+
+bool IndexPipeline::ShouldInjectProjectionAllocFailureLocked(
+    const ProjectionAllocBoundary boundary, const ffindexstore::VolumeRowId volumeId) {
+    return projectionAllocFaultInjector_ &&
+        projectionAllocFaultInjector_(boundary, volumeId);
+}
 #endif
 
 IndexPipeline::ReadPlaneDiagnostics IndexPipeline::GetReadPlaneDiagnostics() const noexcept {
@@ -782,7 +794,13 @@ bool IndexPipeline::ApplyMftBatchChanges(ffindexstore::VolumeRowId volumeId,
     const auto profileStoreEnd = std::chrono::steady_clock::now();
 #endif
     NoteBulkInsertForPlannerStatsLocked(changes.size());
+    const bool hasRulesForVolume = volumeRules_.find(volumeId) != volumeRules_.end();
     try {
+#ifdef FF_INDEX_PIPELINE_TESTING
+        if (ShouldInjectProjectionAllocFailureLocked(ProjectionAllocBoundary::MftBatch, volumeId)) {
+            throw std::bad_alloc{};
+        }
+#endif
         for (const auto& change : changes) {
             projection_.Upsert(volumeId, change.record);
         }
@@ -795,23 +813,22 @@ bool IndexPipeline::ApplyMftBatchChanges(ffindexstore::VolumeRowId volumeId,
         // inclusion result per record so each entry's ReconstructPath walk
         // runs at most once. When no rules are configured for this volume the
         // gating is a no-op (preserves pre-change behavior without any walks).
-        const bool hasRulesForVolume = volumeRules_.find(volumeId) != volumeRules_.end();
         auto reconciling = reconciliationSeen_.find(volumeId);
         std::vector<ffindexstore::EntryChange> ruleExcluded;
         if (hasRulesForVolume) {
             ruleExcluded.reserve(changes.size() / 8 + 1);
             for (const auto& change : changes) {
                 const bool included = IsEntryIncludedLocked(volumeId, change.record.id);
-                if (reconciling != reconciliationSeen_.end() && included) {
-                    reconciling->second.insert(change.record.id);
+                if (reconciling != reconciliationSeen_.end() && !reconciling->second.incomplete && included) {
+                    reconciling->second.seen.insert(change.record.id);
                 }
                 if (!included) {
                     ruleExcluded.push_back({ffindexstore::EntryChangeKind::Remove, change.record});
                 }
             }
-        } else if (reconciling != reconciliationSeen_.end()) {
+        } else if (reconciling != reconciliationSeen_.end() && !reconciling->second.incomplete) {
             for (const auto& change : changes) {
-                reconciling->second.insert(change.record.id);
+                reconciling->second.seen.insert(change.record.id);
             }
         }
         if (!ruleExcluded.empty()) {
@@ -868,14 +885,25 @@ bool IndexPipeline::ApplyMftBatchChanges(ffindexstore::VolumeRowId volumeId,
 #endif
     } catch (const std::bad_alloc&) {
         // Durable SQLite already committed this batch. Degrade this volume
-        // cleanly to cold residency and advance structural epochs so active
-        // searches restart onto durable StoreReadSession.
+        // cleanly to cold residency, immediately mark any active reconciliation
+        // pass incomplete and release its seen-set before any further work that
+        // could allocate, then advance structural epochs so active searches
+        // restart onto durable StoreReadSession.
         projection_.MarkVolumeCold(volumeId);
+        auto it = reconciliationSeen_.find(volumeId);
+        const bool reconciliationActive = (it != reconciliationSeen_.end());
+        if (reconciliationActive) {
+            it->second.incomplete = true;
+            it->second.seen.clear();
+        }
         AdvanceResidencyEpochsForStructuralChangeLocked();
         if (!changes.empty()) {
             AdvanceQueryVisibleEpochLocked(volumeId, QueryMutationReason::EntryMutation);
         }
         MaybeReportProjectionMemoryPressureLocked();
+        if (reconciliationActive || hasRulesForVolume) {
+            return false;
+        }
     }
     return true;
 }
@@ -967,6 +995,11 @@ bool IndexPipeline::ApplyUsnBatchChanges(ffindexstore::VolumeRowId volumeId,
         NoteBulkInsertForPlannerStatsLocked(upsertCount);
 
         try {
+#ifdef FF_INDEX_PIPELINE_TESTING
+            if (ShouldInjectProjectionAllocFailureLocked(ProjectionAllocBoundary::UsnBatch, volumeId)) {
+                throw std::bad_alloc{};
+            }
+#endif
             for (const auto& change : changes) {
                 if (change.kind == ffindexstore::EntryChangeKind::Upsert) {
                     projection_.UpsertPartial(volumeId, change.record, change.fields);
@@ -987,8 +1020,8 @@ bool IndexPipeline::ApplyUsnBatchChanges(ffindexstore::VolumeRowId volumeId,
                 for (const auto& change : changes) {
                     if (change.kind == ffindexstore::EntryChangeKind::Upsert) {
                         if (IsEntryIncludedLocked(volumeId, change.record.id)) {
-                            if (reconcilingUsn != reconciliationSeen_.end()) {
-                                reconcilingUsn->second.insert(change.record.id);
+                            if (reconcilingUsn != reconciliationSeen_.end() && !reconcilingUsn->second.incomplete) {
+                                reconcilingUsn->second.seen.insert(change.record.id);
                             }
                             if (previouslyUnindexedMovedDirs.contains(change.record.id)) {
                                 needsReconciliation = true;
@@ -1026,10 +1059,10 @@ bool IndexPipeline::ApplyUsnBatchChanges(ffindexstore::VolumeRowId volumeId,
                         }
                     }
                 }
-            } else if (reconcilingUsn != reconciliationSeen_.end()) {
+            } else if (reconcilingUsn != reconciliationSeen_.end() && !reconcilingUsn->second.incomplete) {
                 for (const auto& change : changes) {
                     if (change.kind == ffindexstore::EntryChangeKind::Upsert) {
-                        reconcilingUsn->second.insert(change.record.id);
+                        reconcilingUsn->second.seen.insert(change.record.id);
                     }
                 }
             }
@@ -1071,11 +1104,20 @@ bool IndexPipeline::ApplyUsnBatchChanges(ffindexstore::VolumeRowId volumeId,
             }
         } catch (const std::bad_alloc&) {
             projection_.MarkVolumeCold(volumeId);
+            auto it = reconciliationSeen_.find(volumeId);
+            const bool reconciliationActive = (it != reconciliationSeen_.end());
+            if (reconciliationActive) {
+                it->second.incomplete = true;
+                it->second.seen.clear();
+            }
             AdvanceResidencyEpochsForStructuralChangeLocked();
             if (!changes.empty()) {
                 AdvanceQueryVisibleEpochLocked(volumeId, QueryMutationReason::EntryMutation);
             }
             MaybeReportProjectionMemoryPressureLocked();
+            if (reconciliationActive || hasRulesForUsnVolume) {
+                return false;
+            }
         }
         if (needsReconciliation) {
             reconciliationCallback = onVolumeReconciliationNeeded_;
@@ -1147,7 +1189,7 @@ bool IndexPipeline::ForgetVolume(ffindexstore::VolumeRowId id) {
 
 void IndexPipeline::BeginReconciliationPass(ffindexstore::VolumeRowId id) {
     std::lock_guard<std::mutex> lock(mutex_);
-    reconciliationSeen_[id].clear();
+    reconciliationSeen_[id] = ReconciliationPassState{};
     RecordMetadataOnlyUpdateLocked();
 }
 
@@ -1169,7 +1211,15 @@ void IndexPipeline::FinishReconciliationPass(ffindexstore::VolumeRowId id) {
     if (it == reconciliationSeen_.end()) {
         return;
     }
-    const auto& seen = it->second;
+    if (it->second.incomplete) {
+        // An in-pass allocation failure degraded the volume to cold residency
+        // before the seen-set could record every observed row. Refuse to
+        // finalize deletions against an incomplete seen-set and keep the pass
+        // active so VolumeSessionManager routes through retryFinalization().
+        RecordMetadataOnlyUpdateLocked();
+        return;
+    }
+    const auto& seen = it->second.seen;
 
     const bool hasRulesForReconcile = volumeRules_.find(id) != volumeRules_.end();
     std::vector<ffindexstore::EntryChange> removals;
