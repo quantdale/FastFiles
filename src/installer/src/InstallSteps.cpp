@@ -20,6 +20,7 @@
 #include "ffprotocol/Diagnostics.h"
 #include "ffsetup/FastFilesVersion.h"
 #include "ffsetup/GroupSetup.h"
+#include "ffsetup/HardenedDirectory.h"
 #include "ffsetup/Identifiers.h"
 #include "ffsetup/InstallDirAcl.h"
 #include "ffsetup/PackageTrust.h"
@@ -260,11 +261,27 @@ bool StageAndInstallBinary(const std::wstring& scratchDir, const std::wstring& s
         DeleteFileW(scratchFilePath.c_str());
         return false;
     }
-    // Best-effort cleanup of the renamed-aside old image; while it is still
-    // executing the delete fails harmlessly and the next self-upgrade's
-    // rename overwrites it.
+    // Remove the renamed-aside old image using POSIX unlink semantics (which
+    // unlinks an executing image immediately on Win10/11) with a reboot-time
+    // fallback so a leftover .old file never blocks a subsequent upgrade.
     if (!asidePath.empty()) {
-        DeleteFileW(asidePath.c_str());
+        HANDLE asideHandle = CreateFileW(
+            asidePath.c_str(), DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        bool unlinked = false;
+        if (asideHandle != INVALID_HANDLE_VALUE) {
+            FILE_DISPOSITION_INFO_EX disp{};
+            disp.Flags = FILE_DISPOSITION_FLAG_DELETE
+                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+                | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
+            unlinked = SetFileInformationByHandle(asideHandle, FileDispositionInfoEx, &disp, sizeof(disp)) != FALSE;
+            CloseHandle(asideHandle);
+        }
+        if (!unlinked && !DeleteFileW(asidePath.c_str())) {
+            MoveFileExW(asidePath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
     }
     return true;
 }
@@ -349,37 +366,66 @@ bool StopIndexService() {
 // WM_CLOSE for the windowed UI, a bounded wait, then termination of
 // whatever remains. Returns true when no client process is left running.
 
-bool ProcessIsAlive(DWORD pid) {
-    HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (process == nullptr) {
+struct PinnedClientProcess {
+    DWORD pid = 0;
+    HANDLE handle = nullptr;
+};
+
+bool ImagePathMatchesInstalledClient(const std::wstring& imagePath, const std::wstring& installDir) {
+    if (installDir.empty()) {
         return false;
     }
-    const bool alive = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
-    CloseHandle(process);
-    return alive;
+    for (const auto& name : ClientProcessImageNames()) {
+        const std::wstring expected = installDir + L"\\" + name;
+        if (_wcsicmp(imagePath.c_str(), expected.c_str()) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
-std::vector<DWORD> FindRunningClientProcessIds() {
-    std::vector<DWORD> pids;
+std::vector<PinnedClientProcess> OpenInstalledClientProcesses(const std::wstring& installDir) {
+    std::vector<PinnedClientProcess> pinned;
     const auto imageNames = ClientProcessImageNames();
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) {
-        return pids;
+        return pinned;
     }
     PROCESSENTRY32W entry{};
     entry.dwSize = sizeof(entry);
     if (Process32FirstW(snapshot, &entry)) {
         do {
+            if (entry.th32ProcessID == GetCurrentProcessId()) {
+                continue;
+            }
+            bool nameMatches = false;
             for (const auto& name : imageNames) {
-                if (_wcsicmp(entry.szExeFile, name.c_str()) == 0 && entry.th32ProcessID != GetCurrentProcessId()) {
-                    pids.push_back(entry.th32ProcessID);
+                if (_wcsicmp(entry.szExeFile, name.c_str()) == 0) {
+                    nameMatches = true;
                     break;
                 }
+            }
+            if (!nameMatches) {
+                continue;
+            }
+            HANDLE proc = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                FALSE, entry.th32ProcessID);
+            if (proc == nullptr) {
+                continue;
+            }
+            wchar_t pathBuf[MAX_PATH * 4];
+            DWORD pathLen = static_cast<DWORD>(std::size(pathBuf));
+            if (QueryFullProcessImageNameW(proc, 0, pathBuf, &pathLen) &&
+                ImagePathMatchesInstalledClient(std::wstring(pathBuf, pathLen), installDir)) {
+                pinned.push_back(PinnedClientProcess{entry.th32ProcessID, proc});
+            } else {
+                CloseHandle(proc);
             }
         } while (Process32NextW(snapshot, &entry));
     }
     CloseHandle(snapshot);
-    return pids;
+    return pinned;
 }
 
 BOOL CALLBACK CloseUiWindowForProcess(HWND window, LPARAM lParam) {
@@ -391,12 +437,12 @@ BOOL CALLBACK CloseUiWindowForProcess(HWND window, LPARAM lParam) {
     return TRUE;
 }
 
-bool WaitForProcessesToExit(const std::vector<DWORD>& pids, DWORD timeoutMs) {
+bool WaitForPinnedProcessesToExit(const std::vector<PinnedClientProcess>& processes, DWORD timeoutMs) {
     const ULONGLONG deadline = GetTickCount64() + timeoutMs;
     for (;;) {
         bool anyAlive = false;
-        for (const DWORD pid : pids) {
-            if (ProcessIsAlive(pid)) {
+        for (const auto& proc : processes) {
+            if (WaitForSingleObject(proc.handle, 0) == WAIT_TIMEOUT) {
                 anyAlive = true;
                 break;
             }
@@ -411,31 +457,40 @@ bool WaitForProcessesToExit(const std::vector<DWORD>& pids, DWORD timeoutMs) {
     }
 }
 
-bool StopRunningClientProcesses() {
-    std::vector<DWORD> pids = FindRunningClientProcessIds();
-    if (pids.empty()) {
+bool StopRunningClientProcesses(const std::wstring& installDir) {
+    std::vector<PinnedClientProcess> processes = OpenInstalledClientProcesses(installDir);
+    if (processes.empty()) {
         return true;
     }
+
+    auto closeHandles = [&]() {
+        for (auto& proc : processes) {
+            if (proc.handle != nullptr) {
+                CloseHandle(proc.handle);
+                proc.handle = nullptr;
+            }
+        }
+    };
 
     // Graceful phase: ask the windowed UI to close itself.
-    for (const DWORD pid : pids) {
-        EnumWindows(CloseUiWindowForProcess, static_cast<LPARAM>(pid));
+    for (const auto& proc : processes) {
+        EnumWindows(CloseUiWindowForProcess, static_cast<LPARAM>(proc.pid));
     }
-    if (WaitForProcessesToExit(pids, kClientCloseWindowTimeoutMs)) {
+    if (WaitForPinnedProcessesToExit(processes, kClientCloseWindowTimeoutMs)) {
+        closeHandles();
         return true;
     }
 
-    // Bounded terminate phase for whatever ignored the close request (and
-    // for the windowless engine).
-    for (const DWORD pid : pids) {
-        HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
-        if (process != nullptr) {
-            TerminateProcess(process, 1);
-            WaitForSingleObject(process, kClientTerminateTimeoutMs);
-            CloseHandle(process);
+    // Bounded terminate phase using the already-pinned, image-verified handles
+    // (eliminates PID-reuse race).
+    for (const auto& proc : processes) {
+        if (WaitForSingleObject(proc.handle, 0) == WAIT_TIMEOUT) {
+            TerminateProcess(proc.handle, 1);
+            WaitForSingleObject(proc.handle, kClientTerminateTimeoutMs);
         }
     }
-    const bool allExited = WaitForProcessesToExit(pids, kClientTerminateTimeoutMs);
+    const bool allExited = WaitForPinnedProcessesToExit(processes, kClientTerminateTimeoutMs);
+    closeHandles();
     if (!allExited) {
         std::fwprintf(stderr,
                       L"FastFilesSetup: FastFiles UI/engine processes are still running -- close FastFiles and retry\n");
@@ -474,32 +529,7 @@ void UnregisterUninstallMetadata() {
 }
 
 void DeleteKnownTree(const std::wstring& path) {
-    const DWORD rootAttributes = GetFileAttributesW(path.c_str());
-    if (rootAttributes == INVALID_FILE_ATTRIBUTES || (rootAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        return;
-    }
-    const std::wstring searchPattern = path + L"\\*";
-    WIN32_FIND_DATAW findData{};
-    HANDLE findHandle = FindFirstFileW(searchPattern.c_str(), &findData);
-    if (findHandle != INVALID_HANDLE_VALUE) {
-        do {
-            if (wcscmp(findData.cFileName, L".") == 0 || wcscmp(findData.cFileName, L"..") == 0) {
-                continue;
-            }
-            const std::wstring child = path + L"\\" + findData.cFileName;
-            if ((findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                if ((findData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-                    RemoveDirectoryW(child.c_str());
-                } else {
-                    DeleteKnownTree(child);
-                }
-            } else {
-                DeleteFileW(child.c_str());
-            }
-        } while (FindNextFileW(findHandle, &findData));
-        FindClose(findHandle);
-    }
-    RemoveDirectoryW(path.c_str());
+    ffsetup::DeleteDirectoryTreeSafe(path, /*requireAdminOwner=*/true);
 }
 
 void RemoveDiagnosticState() {
@@ -519,18 +549,13 @@ void RemoveDiagnosticState() {
 // task 3.2 / spec "Failed upgrade restores the prior service") ------------
 //
 // Before any binary is replaced, the current binaries and the service's
-// current account configuration are snapshotted into <installDir>\Backup.
+// current account configuration are snapshotted into <installDir>\Backup
+// (with package files isolated under Backup\payload\ and install-state.txt
+// alongside it in Backup\).
 // If the post-install startup verification fails, RestoreServiceState puts
 // the old binaries and account configuration back and restarts the service,
 // so an upgrade never leaves the machine with a broken half-installed
 // service.
-
-constexpr wchar_t kBackupDirName[] = L"Backup";
-constexpr wchar_t kBackupStateFileName[] = L"install-state.txt";
-
-std::wstring BackupDirectory(const std::wstring& installDir) {
-    return installDir + L"\\" + kBackupDirName;
-}
 
 // Snapshot the installed binaries + SCM account configuration before an
 // upgrade touches anything. Fails closed: an unreadable prior state aborts
@@ -542,22 +567,27 @@ bool BackupServiceState(const std::wstring& installDir,
         std::fwprintf(stderr, L"FastFilesSetup: prior installation failed package trust validation; rollback unavailable\n");
         return false;
     }
-    const std::wstring backupDir = BackupDirectory(installDir);
+    const std::wstring backupDir = BackupRootDirectory(installDir);
+    const std::wstring payloadDir = BackupPayloadDirectory(installDir);
     if (!CreateDirectoryW(backupDir.c_str(), nullptr)) {
         // A pre-existing backup is ambiguous after an interrupted upgrade;
         // never allow it to become an implicit trusted rollback source.
         return false;
     }
+    if (!CreateDirectoryW(payloadDir.c_str(), nullptr)) {
+        DeleteKnownTree(backupDir);
+        return false;
+    }
 
-    const std::wstring backupManifestPath = backupDir + L"\\" + ffsetup::kPackageManifestFileName;
-    const std::wstring backupSignaturePath = backupDir + L"\\" + ffsetup::kPackageManifestSignatureFileName;
+    const std::wstring backupManifestPath = payloadDir + L"\\" + ffsetup::kPackageManifestFileName;
+    const std::wstring backupSignaturePath = payloadDir + L"\\" + ffsetup::kPackageManifestSignatureFileName;
     if (!WriteCanonicalManifest(backupManifestPath, priorManifest) ||
         !WriteCreateNewBytes(backupSignaturePath, priorManifest.detachedSignature)) {
         DeleteKnownTree(backupDir);
         return false;
     }
     const auto copiedManifest = ffsetup::ReadAuthenticatedPackageManifest(
-        backupDir, ffsetup::ApprovedPackageSigners());
+        payloadDir, ffsetup::ApprovedPackageSigners());
     if (!copiedManifest || !ManifestsEqual(priorManifest, *copiedManifest)) {
         DeleteKnownTree(backupDir);
         return false;
@@ -571,21 +601,24 @@ bool BackupServiceState(const std::wstring& installDir,
         }
         const auto signers = ApprovedSignersForPayload(name.c_str());
         auto trusted = ffsetup::OpenTrustedPackageFile(installDir, name, *expected, signers);
-        if (!trusted || !ffsetup::CopyTrustedPackageFile(*trusted, backupDir + L"\\" + name) ||
-            !ffsetup::VerifyPackageFileAtPath(backupDir + L"\\" + name, *expected, signers)) {
+        if (!trusted || !ffsetup::CopyTrustedPackageFile(*trusted, payloadDir + L"\\" + name) ||
+            !ffsetup::VerifyPackageFileAtPath(payloadDir + L"\\" + name, *expected, signers)) {
             DeleteKnownTree(backupDir);
             return false;
         }
     }
 
-    std::wofstream stateFile(backupDir + L"\\" + kBackupStateFileName, std::ios::trunc);
+    std::wofstream stateFile(BackupStateFilePath(installDir), std::ios::trunc);
     if (!stateFile) {
+        DeleteKnownTree(backupDir);
         return false;
     }
     stateFile << L"schema=2\n";
     stateFile << L"type=" << static_cast<int>(priorAccount.type) << L"\n";
     stateFile << L"name=" << priorAccount.userName << L"\n";
-    if (!stateFile) {
+    const bool writeOk = static_cast<bool>(stateFile);
+    stateFile.close();
+    if (!writeOk) {
         DeleteKnownTree(backupDir);
         return false;
     }
@@ -593,7 +626,7 @@ bool BackupServiceState(const std::wstring& installDir,
 }
 
 std::optional<ffsetup::ServiceAccountOptions> ReadBackupServiceAccount(const std::wstring& installDir) {
-    std::wifstream stateFile(BackupDirectory(installDir) + L"\\" + kBackupStateFileName);
+    std::wifstream stateFile(BackupStateFilePath(installDir));
     if (!stateFile) {
         return std::nullopt;
     }
@@ -638,9 +671,10 @@ bool RestoreServiceState(const std::wstring& installDir, const std::wstring& scr
         return false;
     }
 
+    const std::wstring payloadDir = BackupPayloadDirectory(installDir);
     const auto priorManifest = ffsetup::ReadAuthenticatedPackageManifest(
-        BackupDirectory(installDir), ffsetup::ApprovedPackageSigners());
-    if (!priorManifest || !ValidatePayloadSet(BackupDirectory(installDir), *priorManifest)) {
+        payloadDir, ffsetup::ApprovedPackageSigners());
+    if (!priorManifest || !ValidatePayloadSet(payloadDir, *priorManifest)) {
         std::fwprintf(stderr, L"FastFilesSetup: rollback aborted -- prior payload is untrusted or incomplete\n");
         return false;
     }
@@ -654,7 +688,7 @@ bool RestoreServiceState(const std::wstring& installDir, const std::wstring& scr
         const auto* expected = ffsetup::FindPackageManifestEntry(*priorManifest, name);
         if (expected == nullptr) return false;
         const auto signers = ApprovedSignersForPayload(name.c_str());
-        auto trusted = ffsetup::OpenTrustedPackageFile(BackupDirectory(installDir), name, *expected, signers);
+        auto trusted = ffsetup::OpenTrustedPackageFile(payloadDir, name, *expected, signers);
         const std::wstring stagedPath = scratchDir + L"\\rollback-" + name;
         if (!trusted || !ffsetup::CopyTrustedPackageFile(*trusted, stagedPath) ||
             !ffsetup::PromoteVerifiedPackageFile(stagedPath, installDir + L"\\" + name,
@@ -686,6 +720,7 @@ bool RestoreServiceState(const std::wstring& installDir, const std::wstring& scr
     if (!ffsetup::RegisterEngineScheduledTask(installDir + L"\\" + ffsetup::kEngineExeName).success) {
         std::fwprintf(stderr, L"FastFilesSetup: rollback could not re-register the engine scheduled task\n");
     }
+    DeleteKnownTree(BackupRootDirectory(installDir));
     return true;
 }
 
@@ -728,12 +763,23 @@ bool WaitForServiceRunning(DWORD timeoutMs) {
 // with no startup-token line for this start FAILS: silently degrading to
 // "it stayed up" would let a privilege-broken install pass verification and
 // delete its rollback backup.
+std::wstring MachineServiceLogPath() {
+    PWSTR programDataPath = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &programDataPath)) ||
+        programDataPath == nullptr) {
+        return L"";
+    }
+    std::wstring result(programDataPath);
+    CoTaskMemFree(programDataPath);
+    return result + L"\\FastFiles\\Logs\\service.log";
+}
+
 bool VerifyServiceStartedFresh() {
-    const std::wstring diagPath = ffprotocol::DiagnosticLogPath();
+    const std::wstring serviceLogPath = MachineServiceLogPath();
     std::error_code fileError;
     ULONGLONG logBytesBefore = 0;
-    if (!diagPath.empty()) {
-        const auto size = std::filesystem::file_size(std::filesystem::path(diagPath), fileError);
+    if (!serviceLogPath.empty()) {
+        const auto size = std::filesystem::file_size(std::filesystem::path(serviceLogPath), fileError);
         if (!fileError) {
             logBytesBefore = static_cast<ULONGLONG>(size);
         }
@@ -750,36 +796,32 @@ bool VerifyServiceStartedFresh() {
         return false;
     }
 
-    if (!diagPath.empty()) {
-        std::wifstream log(diagPath, std::ios::binary);
-        if (!log) {
-            std::fwprintf(stderr, L"FastFilesSetup: startup-token diagnostic log unavailable -- proceeding\n");
-            return true;
-        }
-        log.seekg(static_cast<std::streamoff>(logBytesBefore));
-        std::vector<std::wstring> lines;
-        std::wstring line;
-        while (std::getline(log, line)) {
-            lines.push_back(line);
-        }
-        switch (EvaluateStartupTokenLines(lines)) {
-            case StartupTokenVerdict::Passed:
-                std::fwprintf(stderr, L"FastFilesSetup: verification passed -- fresh token has the raw-volume privilege\n");
-                return true;
-            case StartupTokenVerdict::PrivilegeMissing:
-                std::fwprintf(stderr, L"FastFilesSetup: verification failed -- fresh token lacks SeBackupPrivilege\n");
-                return false;
-            case StartupTokenVerdict::DiagnosticAbsent:
-                std::fwprintf(stderr,
-                              L"FastFilesSetup: verification failed -- diagnostic log has no startup-token line for this start\n");
-                return false;
-        }
+    if (serviceLogPath.empty()) {
+        std::fwprintf(stderr, L"FastFilesSetup: verification failed -- machine service log path unavailable\n");
+        return false;
     }
-    return true;
+    const auto lines = ReadUtf8LinesFromOffset(serviceLogPath, logBytesBefore);
+    if (!lines) {
+        std::fwprintf(stderr, L"FastFilesSetup: verification failed -- machine service log absent or unreadable\n");
+        return false;
+    }
+    switch (EvaluateStartupTokenLines(*lines)) {
+        case StartupTokenVerdict::Passed:
+            std::fwprintf(stderr, L"FastFilesSetup: verification passed -- fresh token has the raw-volume privilege\n");
+            return true;
+        case StartupTokenVerdict::PrivilegeMissing:
+            std::fwprintf(stderr, L"FastFilesSetup: verification failed -- fresh token lacks SeBackupPrivilege\n");
+            return false;
+        case StartupTokenVerdict::DiagnosticAbsent:
+            std::fwprintf(stderr,
+                          L"FastFilesSetup: verification failed -- service log has no startup-token line for this start\n");
+            return false;
+    }
+    return false;
 }
 
 void RemoveBackupState(const std::wstring& installDir) {
-    DeleteKnownTree(BackupDirectory(installDir));
+    DeleteKnownTree(BackupRootDirectory(installDir));
 }
 
 // Fresh-install rollback (workstream E): a later install step may have
@@ -811,7 +853,12 @@ void DeleteInstalledBinaries(const std::wstring& installDir) {
 } // namespace
 
 int RunInstall() {
-    InstallMutexGuard installMutex(kInstallMutexName);
+    auto mutexSd = ffsetup::BuildAdminOrSystemSecurityDescriptor();
+    if (!mutexSd) {
+        std::fwprintf(stderr, L"FastFilesSetup: failed to construct admin mutex security descriptor -- aborting\n");
+        return 1;
+    }
+    InstallMutexGuard installMutex(kInstallMutexName, &mutexSd->attributes);
     if (installMutex.AlreadyRunning()) {
         std::fwprintf(stderr, L"FastFilesSetup: another FastFiles install/uninstall is already in progress -- aborting\n");
         return 1;
@@ -859,6 +906,26 @@ int RunInstall() {
     // with SeBackupPrivilege and the existing narrow closed command surface.
     const ffsetup::ServiceAccountOptions brokerOptions{ffsetup::ServiceAccountType::LocalSystem};
 
+    const std::wstring userName = GetCurrentUserSamName();
+    artifacts.groupCreatedThisRun = !ffsetup::LookupAccountSid(ffsetup::kAuthorizedClientGroupName).has_value();
+    if (userName.empty() || !ffsetup::CreateAuthorizedClientGroupAndAddUser(userName).success) {
+        std::fwprintf(stderr, L"FastFilesSetup: failed to create/populate the authorized client group\n");
+        return 1;
+    }
+
+    auto clientGroupSid = ffsetup::LookupAccountSid(ffsetup::kAuthorizedClientGroupName);
+    if (!clientGroupSid) {
+        std::fwprintf(stderr, L"FastFilesSetup: authorized client group did not resolve after creation\n");
+        return 1;
+    }
+
+    // The UI/engine images cannot be replaced while running; close them
+    // BEFORE stopping the service or creating Backup/ so a pre-stage abort
+    // never stops the service or leaves an orphaned Backup directory behind.
+    if (!StopRunningClientProcesses(installDir)) {
+        return 1;
+    }
+
     // Task 2.3: an identity/right change must force a fresh service start
     // before verification -- stop now so the re-registration below starts the
     // service on a freshly granted token. Task 3.2: snapshot the prior
@@ -887,33 +954,15 @@ int RunInstall() {
         }
         priorAccount = ffsetup::QueryIndexServiceAccount();
         if (!priorAccount) {
+            StartIndexService();
             std::fwprintf(stderr, L"FastFilesSetup: could not read the prior service account configuration -- aborting\n");
             return 1;
         }
         if (!BackupServiceState(installDir, *priorAccount, *priorManifest)) {
+            StartIndexService();
             std::fwprintf(stderr, L"FastFilesSetup: failed to back up the prior service state -- aborting upgrade\n");
             return 1;
         }
-    }
-
-    const std::wstring userName = GetCurrentUserSamName();
-    artifacts.groupCreatedThisRun = !ffsetup::LookupAccountSid(ffsetup::kAuthorizedClientGroupName).has_value();
-    if (userName.empty() || !ffsetup::CreateAuthorizedClientGroupAndAddUser(userName).success) {
-        std::fwprintf(stderr, L"FastFilesSetup: failed to create/populate the authorized client group\n");
-        return 1;
-    }
-
-    auto clientGroupSid = ffsetup::LookupAccountSid(ffsetup::kAuthorizedClientGroupName);
-    if (!clientGroupSid) {
-        std::fwprintf(stderr, L"FastFilesSetup: authorized client group did not resolve after creation\n");
-        return 1;
-    }
-
-    // The UI/engine images cannot be replaced while running; close them
-    // before staging. This is the last point that can fail without any
-    // registration artifact having been touched.
-    if (!StopRunningClientProcesses()) {
-        return 1;
     }
 
     auto rollback = [&]() {
@@ -993,7 +1042,12 @@ int RunInstall() {
 }
 
 int RunUninstall(const std::wstring& runningInstallerPath) {
-    InstallMutexGuard installMutex(kInstallMutexName);
+    auto mutexSd = ffsetup::BuildAdminOrSystemSecurityDescriptor();
+    if (!mutexSd) {
+        std::fwprintf(stderr, L"FastFilesSetup: failed to construct admin mutex security descriptor -- aborting\n");
+        return 1;
+    }
+    InstallMutexGuard installMutex(kInstallMutexName, &mutexSd->attributes);
     if (installMutex.AlreadyRunning()) {
         std::fwprintf(stderr, L"FastFilesSetup: another FastFiles install/uninstall is already in progress -- aborting\n");
         return 1;
@@ -1007,11 +1061,11 @@ int RunUninstall(const std::wstring& runningInstallerPath) {
     // The task and service are gone; the engine/UI would otherwise keep
     // running with their images locked, leaving binaries behind and a
     // non-clean exit. Close them before the file sweep.
-    bool clean = StopRunningClientProcesses();
-    const std::wstring expectedSelfPath = GetInstallDirectory() + L"\\" + kInstallerExeName;
+    const std::wstring installDir = GetInstallDirectory();
+    bool clean = StopRunningClientProcesses(installDir);
+    const std::wstring expectedSelfPath = installDir + L"\\" + kInstallerExeName;
     const bool selfIsInstalledImage = !runningInstallerPath.empty() &&
                                       _wcsicmp(runningInstallerPath.c_str(), expectedSelfPath.c_str()) == 0;
-    const std::wstring installDir = GetInstallDirectory();
     if (!installDir.empty()) {
         const DWORD rootAttributes = GetFileAttributesW(installDir.c_str());
         if (rootAttributes == INVALID_FILE_ATTRIBUTES) {

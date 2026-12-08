@@ -118,7 +118,7 @@ std::optional<std::vector<UsnDeltaV2>> ParseUsnDeltaV2Batch(
     std::vector<UsnDeltaV2> result;
     result.reserve(parsed->size());
     for (auto& [fixed, fileName] : *parsed) {
-        if ((fixed.fieldMask & ~kUsnFieldMaskAll) != 0) return std::nullopt;
+        if ((fixed.fieldMask & ~kUsnFieldMaskV2) != 0) return std::nullopt;
         result.push_back(UsnDeltaV2{fixed, std::move(fileName)});
     }
     return result;
@@ -180,7 +180,7 @@ UsnDeltaV3 UpgradeUsnDeltaV2(const UsnDeltaV2& record) {
     result.fixed.lastAccessTime = record.fixed.lastAccessTime;
     result.fixed.sizeBytes = record.fixed.sizeBytes;
     result.fixed.fileAttributes = record.fixed.fileAttributes;
-    result.fixed.fieldMask = record.fixed.fieldMask; // allocated bit absent -- V2 cannot carry it
+    result.fixed.fieldMask = record.fixed.fieldMask & kUsnFieldMaskV2; // allocated bit absent -- V2 cannot carry it
     result.fixed.fileNameLengthChars = record.fixed.fileNameLengthChars;
     result.fileName = record.fileName;
     return result;
@@ -208,7 +208,7 @@ UsnDeltaV2 DowngradeUsnDeltaV3(const UsnDeltaV3& record) {
     result.fixed.lastAccessTime = record.fixed.lastAccessTime;
     result.fixed.sizeBytes = record.fixed.sizeBytes;
     result.fixed.fileAttributes = record.fixed.fileAttributes;
-    result.fixed.fieldMask = record.fixed.fieldMask; // callers gate on IsRepresentableInUsnV2 first
+    result.fixed.fieldMask = record.fixed.fieldMask & kUsnFieldMaskV2; // strip V3-only allocated-size bit
     result.fixed.fileNameLengthChars = record.fixed.fileNameLengthChars;
     result.fileName = record.fileName;
     return result;
@@ -231,15 +231,17 @@ UsnDeltaV1 DowngradeUsnDeltaV3ToV1(const UsnDeltaV3& record) {
 namespace {
 
 template <typename RecordT>
-std::vector<uint8_t> SerializeBatch(const std::vector<RecordT>& records) {
+std::vector<uint8_t> SerializeBatch(const std::vector<RecordT>& records, uint32_t* outSerializedCount) {
     std::vector<uint8_t> out;
     size_t total = 0;
+    uint32_t serializedCount = 0;
     for (const auto& record : records) {
         if (!IsFileNameLengthValid(record.fixed.fileNameLengthChars)
             || record.fixed.fileNameLengthChars != record.fileName.size()) {
             continue;
         }
         total += sizeof(record.fixed) + record.fileName.size() * sizeof(char16_t);
+        ++serializedCount;
     }
     out.reserve(total);
 
@@ -253,29 +255,32 @@ std::vector<uint8_t> SerializeBatch(const std::vector<RecordT>& records) {
         const auto* nameBytes = reinterpret_cast<const uint8_t*>(record.fileName.data());
         out.insert(out.end(), nameBytes, nameBytes + record.fileName.size() * sizeof(char16_t));
     }
+    if (outSerializedCount != nullptr) {
+        *outSerializedCount = serializedCount;
+    }
     return out;
 }
 
 } // namespace
 
-std::vector<uint8_t> SerializeMftBatch(const std::vector<MftRecordV1>& records) {
-    return SerializeBatch(records);
+std::vector<uint8_t> SerializeMftBatch(const std::vector<MftRecordV1>& records, uint32_t* outSerializedCount) {
+    return SerializeBatch(records, outSerializedCount);
 }
 
-std::vector<uint8_t> SerializeMftBatchV2(const std::vector<MftRecordV2>& records) {
-    return SerializeBatch(records);
+std::vector<uint8_t> SerializeMftBatchV2(const std::vector<MftRecordV2>& records, uint32_t* outSerializedCount) {
+    return SerializeBatch(records, outSerializedCount);
 }
 
-std::vector<uint8_t> SerializeUsnDeltaBatch(const std::vector<UsnDeltaV1>& records) {
-    return SerializeBatch(records);
+std::vector<uint8_t> SerializeUsnDeltaBatch(const std::vector<UsnDeltaV1>& records, uint32_t* outSerializedCount) {
+    return SerializeBatch(records, outSerializedCount);
 }
 
-std::vector<uint8_t> SerializeUsnDeltaV2Batch(const std::vector<UsnDeltaV2>& records) {
-    return SerializeBatch(records);
+std::vector<uint8_t> SerializeUsnDeltaV2Batch(const std::vector<UsnDeltaV2>& records, uint32_t* outSerializedCount) {
+    return SerializeBatch(records, outSerializedCount);
 }
 
-std::vector<uint8_t> SerializeUsnDeltaV3Batch(const std::vector<UsnDeltaV3>& records) {
-    return SerializeBatch(records);
+std::vector<uint8_t> SerializeUsnDeltaV3Batch(const std::vector<UsnDeltaV3>& records, uint32_t* outSerializedCount) {
+    return SerializeBatch(records, outSerializedCount);
 }
 
 } // namespace ffprotocol

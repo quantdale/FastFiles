@@ -38,8 +38,8 @@ ffprotocol::SnapshotDirectoryEntry MakeOwningEntry(const std::wstring& name, siz
     entry.name = name;
     entry.isDirectory = (seed % 3) == 0;
     entry.sizeBytes = 1000 + seed;
-    entry.allocatedSizeBytes = 4096 + seed;
     entry.allocatedSizeKnown = (seed % 2) == 0;
+    entry.allocatedSizeBytes = entry.allocatedSizeKnown ? (4096 + seed) : 0;
     entry.attributes = static_cast<uint32_t>(0x20 + (seed % 7));
     entry.creationTime = 5000 + seed;
     entry.lastModifiedTime = 6000 + seed;

@@ -287,8 +287,15 @@ bool AppendDiagnostic(const DiagnosticEvent& event, DiagnosticFormat format) {
     // intra-process ordering.
     const HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION fileInfo{};
+    if (!GetFileInformationByHandle(file, &fileInfo) ||
+        (fileInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (fileInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        CloseHandle(file);
+        return false;
+    }
     DWORD written = 0;
     const BOOL wrote = WriteFile(file, record.data(), static_cast<DWORD>(record.size()), &written, nullptr);
     CloseHandle(file);
@@ -429,18 +436,36 @@ bool ParseLogLine(const std::wstring& line, LogLine& out) {
         ExtractJsonNumber(line, L"errorCode", out.errorCode);
         return true;
     }
-    // Format: "<ts> category=<name> path=<p> volume=<v> state=<s> outcome=<o> ..."
+    // Format: "<ts> category=<name> ... path=<p> volume=<v> state=<s> outcome=<o> ..."
+    // Paths may contain spaces (e.g. "C:\Program Files\My App\file.txt"), so
+    // extract `path=` up to the next field delimiter (" volume="), falling back
+    // to " state=" or end-of-line rather than stopping at the first space.
     const auto field = [&line](const wchar_t* name) {
         const std::wstring marker = std::wstring(name) + L"=";
         const size_t start = line.find(marker);
         if (start == std::wstring::npos) return std::wstring{};
         const size_t valueStart = start + marker.size();
-        const size_t valueEnd = line.find(L' ', valueStart);
         if (valueStart >= line.size()) return std::wstring{};
+        const size_t valueEnd = line.find(L' ', valueStart);
+        return line.substr(valueStart, valueEnd == std::wstring::npos ? std::wstring::npos : valueEnd - valueStart);
+    };
+    const auto pathField = [&line]() -> std::wstring {
+        const size_t start = line.find(L" path=");
+        const size_t markerStart = (start != std::wstring::npos) ? (start + 1) : line.find(L"path=");
+        if (markerStart == std::wstring::npos) return {};
+        const size_t valueStart = markerStart + 5;
+        if (valueStart >= line.size()) return {};
+        size_t valueEnd = line.rfind(L" volume=");
+        if (valueEnd == std::wstring::npos || valueEnd < valueStart) {
+            valueEnd = line.rfind(L" state=");
+            if (valueEnd != std::wstring::npos && valueEnd < valueStart) {
+                valueEnd = std::wstring::npos;
+            }
+        }
         return line.substr(valueStart, valueEnd == std::wstring::npos ? std::wstring::npos : valueEnd - valueStart);
     };
     out.category = field(L"category");
-    out.path = field(L"path");
+    out.path = pathField();
     out.volume = field(L"volume");
     const std::wstring errorText = field(L"error");
     if (!errorText.empty() && errorText.size() > 2 && errorText[0] == L'0' &&
@@ -467,11 +492,28 @@ bool ExportDiagnosticBundle(const std::wstring& destinationPath, bool includeLit
     if (size <= 0) {
         return false;
     }
-    std::string bytes(static_cast<size_t>(size), '\0');
-    input.seekg(0, std::ios::beg);
+    // Bound export read size (keep the most recent 32 MiB if a log grew huge)
+    // so exporting a support bundle never causes unbounded heap allocation.
+    constexpr uint64_t kMaxExportLogBytes = 32ull * 1024 * 1024;
+    const uint64_t totalBytes = static_cast<uint64_t>(size);
+    const uint64_t readOffset = totalBytes > kMaxExportLogBytes ? (totalBytes - kMaxExportLogBytes) : 0;
+    const size_t readSize = static_cast<size_t>(totalBytes - readOffset);
+    std::string bytes(readSize, '\0');
+    input.seekg(static_cast<std::streamoff>(readOffset), std::ios::beg);
     input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     if (!input) {
         return false;
+    }
+    if (readOffset > 0) {
+        // Seeking into the tail can land mid-UTF-8-sequence or mid-line inside
+        // a path=... field. Discard the partial leading line so unredacted
+        // trailing path fragments are never copied into the exported bundle.
+        const size_t firstNewline = bytes.find('\n');
+        if (firstNewline == std::string::npos) {
+            bytes.clear();
+        } else {
+            bytes.erase(0, firstNewline + 1);
+        }
     }
 
     // AppendDiagnostic writes UTF-8. Decode with the matching code page so a
@@ -530,10 +572,17 @@ bool ExportDiagnosticBundle(const std::wstring& destinationPath, bool includeLit
                     line.replace(valueStart, valueEnd - valueStart, JsonEscape(redacted));
                 }
             } else {
-                const size_t marker = line.find(L"path=");
+                const size_t spaced = line.find(L" path=");
+                const size_t marker = (spaced != std::wstring::npos) ? (spaced + 1) : line.find(L"path=");
                 if (marker != std::wstring::npos) {
                     const size_t valueStart = marker + 5;
-                    const size_t valueEnd = line.find(L' ', valueStart);
+                    size_t valueEnd = line.rfind(L" volume=");
+                    if (valueEnd == std::wstring::npos || valueEnd < valueStart) {
+                        valueEnd = line.rfind(L" state=");
+                        if (valueEnd != std::wstring::npos && valueEnd < valueStart) {
+                            valueEnd = std::wstring::npos;
+                        }
+                    }
                     const size_t end = valueEnd == std::wstring::npos ? line.size() : valueEnd;
                     line.replace(valueStart, end - valueStart, redacted);
                 }
@@ -543,33 +592,40 @@ bool ExportDiagnosticBundle(const std::wstring& destinationPath, bool includeLit
         redactedBody += L"\n";
     }
 
-    std::wofstream output(destinationPath, std::ios::trunc);
-    if (!output) {
-        return false;
-    }
-    output << L"FastFiles diagnostic bundle\n";
-    output << L"export mode: " << (includeLiteralPaths ? L"literal paths (opt-in)" : L"redacted (default)")
+    std::wostringstream bundle;
+    bundle << L"FastFiles diagnostic bundle\n";
+    bundle << L"export mode: " << (includeLiteralPaths ? L"literal paths (opt-in)" : L"redacted (default)")
            << L"\n\n";
-    output << L"== Per-category event counts ==\n";
+    bundle << L"== Per-category event counts ==\n";
     for (const auto& [category, count] : categoryCounts) {
-        output << category << L": " << count << L"\n";
+        bundle << category << L": " << count << L"\n";
     }
-    output << L"\n== Per-volume event counts ==\n";
+    bundle << L"\n== Per-volume event counts ==\n";
     for (const auto& [volume, count] : volumeCounts) {
-        output << volume << L": " << count << L"\n";
+        bundle << volume << L": " << count << L"\n";
     }
-    output << L"\n== Error-code histogram ==\n";
+    bundle << L"\n== Error-code histogram ==\n";
     for (const auto& [code, count] : errorCounts) {
         wchar_t buffer[16]{};
         swprintf_s(buffer, L"0x%08x", code);
-        output << buffer << L": " << count << L"\n";
+        bundle << buffer << L": " << count << L"\n";
     }
-    output << L"\n== Directory-structure depth summary (errors per depth) ==\n";
+    bundle << L"\n== Directory-structure depth summary (errors per depth) ==\n";
     for (const auto& [depth, count] : depthCounts) {
-        output << L"depth " << depth << L": " << count << L"\n";
+        bundle << L"depth " << depth << L": " << count << L"\n";
     }
-    output << L"\n== Redacted log body ==\n";
-    output << redactedBody;
+    bundle << L"\n== Redacted log body ==\n";
+    bundle << redactedBody;
+
+    const std::string utf8Bundle = NarrowUtf8(bundle.str());
+    if (utf8Bundle.empty()) {
+        return false;
+    }
+    std::ofstream output(destinationPath, std::ios::binary | std::ios::trunc);
+    if (!output) {
+        return false;
+    }
+    output.write(utf8Bundle.data(), static_cast<std::streamsize>(utf8Bundle.size()));
     output.flush();
     return static_cast<bool>(output);
 }

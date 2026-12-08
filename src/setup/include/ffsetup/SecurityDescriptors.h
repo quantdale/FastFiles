@@ -80,6 +80,11 @@ std::optional<OwnedSecurityDescriptor> BuildAdminOnlySecurityDescriptor() noexce
 // has not installed the service yet.
 std::optional<OwnedSecurityDescriptor> BuildAdminOnlySecurityDescriptorForSid(PSID serviceSid) noexcept;
 
+// Admin-only descriptor that includes the service virtual account when present
+// and falls back to SYSTEM + BUILTIN\Administrators when the service account
+// has not been created yet (e.g. fresh install scratch/log creation).
+std::optional<OwnedSecurityDescriptor> BuildAdminOrSystemSecurityDescriptor() noexcept;
+
 // Security descriptor for FastFilesEngine's same-privilege, UI-facing pipe
 // (design.md D3): read+write for SYSTEM and the current process's own
 // user only. This user also owns the engine server, so unlike the broker's

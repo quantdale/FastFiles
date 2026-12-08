@@ -176,13 +176,13 @@ void TestUsnV2PresenceMaskRoundTripAndMalformedMask() {
     record.fixed.lastAccessTime = 444;
     record.fixed.sizeBytes = 555;
     record.fixed.fileAttributes = 0x20;
-    record.fixed.fieldMask = kUsnFieldMaskAll;
+    record.fixed.fieldMask = kUsnFieldMaskV2;
     record.fileName = u"new-file.txt";
     record.fixed.fileNameLengthChars = static_cast<uint16_t>(record.fileName.size());
     const auto payload = SerializeUsnDeltaV2Batch({record});
     const auto parsed = ParseUsnDeltaV2Batch(payload.data(), payload.size(), 1);
     Check(parsed.has_value() && parsed->size() == 1 && (*parsed)[0].fixed.creationTime == 222 &&
-              (*parsed)[0].fixed.lastAccessTime == 444 && (*parsed)[0].fixed.fieldMask == kUsnFieldMaskAll,
+              (*parsed)[0].fixed.lastAccessTime == 444 && (*parsed)[0].fixed.fieldMask == kUsnFieldMaskV2,
           "USN V2 round-trips authoritative timestamps and explicit field presence");
 
     auto malformed = payload;
@@ -261,6 +261,22 @@ void TestMftV2RoundTripAndLegacyLayoutsUnchanged() {
           "MFT V2 trailing bytes reject the whole batch");
     Check(!ParseMftBatchV2(nullptr, sizeof(MftRecordFixedV2), 1).has_value(),
           "a null MFT V2 buffer is rejected before dereference");
+
+    // SerializeBatch reports exact serialized count when invalid records are skipped.
+    MftRecordV2 validRec{};
+    validRec.fixed.fileReferenceNumber = 42;
+    validRec.fileName = u"ok.txt";
+    validRec.fixed.fileNameLengthChars = static_cast<uint16_t>(validRec.fileName.size());
+    MftRecordV2 invalidRec{};
+    invalidRec.fixed.fileReferenceNumber = 43;
+    invalidRec.fileName = u"bad.txt";
+    invalidRec.fixed.fileNameLengthChars = 99; // mismatched length
+    uint32_t serializedCount = 0;
+    const auto mixedPayload = SerializeMftBatchV2({validRec, invalidRec}, &serializedCount);
+    const auto parsedMixed = ParseMftBatchV2(mixedPayload.data(), mixedPayload.size(), serializedCount);
+    Check(serializedCount == 1 && parsedMixed.has_value() && parsedMixed->size() == 1 &&
+              (*parsedMixed)[0].fixed.fileReferenceNumber == 42,
+          "SerializeMftBatchV2 reports exact serialized count excluding skipped invalid records");
 }
 
 void TestUsnV3PresenceMaskRoundTripAndDowngradePolicy() {
@@ -1025,6 +1041,54 @@ void TestIndexedSearchV2Malformed() {
     Check(truncated && boundParsed.has_value() && boundParsed->truncated &&
               boundParsed->candidates.size() < static_cast<size_t>(large.candidates.size()),
           "V2 serialization enforces the frame budget and reports truncation honestly");
+
+    // Change 1 (FF-P2-01, FF-P3-01): ParseUsnDeltaV2Batch rejects V3 bit 7;
+    // DowngradeUsnDeltaV3 strips bit 7; ParseIndexedSearchResponse{,V2}
+    // rejects non-Completed with candidates and implausible reserve counts.
+    UsnDeltaV2 v2WithV3Bit{};
+    v2WithV3Bit.fixed.usn = 99;
+    v2WithV3Bit.fixed.fileReferenceNumber = 7;
+    v2WithV3Bit.fixed.fieldMask = kUsnFieldParentId | kUsnFieldName | kUsnFieldAllocatedSizeBytes;
+    v2WithV3Bit.fileName = u"badv2.txt";
+    v2WithV3Bit.fixed.fileNameLengthChars = static_cast<uint16_t>(v2WithV3Bit.fileName.size());
+    const auto badV2Wire = SerializeUsnDeltaV2Batch({v2WithV3Bit});
+    Check(!ParseUsnDeltaV2Batch(badV2Wire.data(), badV2Wire.size(), 1).has_value(),
+          "ParseUsnDeltaV2Batch rejects V3-only allocated-size bit 7");
+    const auto upgradedClean = UpgradeUsnDeltaV2(v2WithV3Bit);
+    Check((upgradedClean.fixed.fieldMask & kUsnFieldAllocatedSizeBytes) == 0,
+          "UpgradeUsnDeltaV2 strips V3-only bit 7");
+
+    UsnDeltaV3 v3WithAlloc{};
+    v3WithAlloc.fixed.usn = 100;
+    v3WithAlloc.fixed.fieldMask = kUsnFieldMaskV3;
+    v3WithAlloc.fixed.allocatedSizeBytes = 4096;
+    v3WithAlloc.fileName = u"live.txt";
+    v3WithAlloc.fixed.fileNameLengthChars = static_cast<uint16_t>(v3WithAlloc.fileName.size());
+    const auto downgradedV2 = DowngradeUsnDeltaV3(v3WithAlloc);
+    Check((downgradedV2.fixed.fieldMask & kUsnFieldAllocatedSizeBytes) == 0,
+          "DowngradeUsnDeltaV3 strips bit 7 cleanly for {2,0} peers");
+
+    IndexedSearchResultHeader nonCompletedWithCandidates{};
+    nonCompletedWithCandidates.requestId = 5;
+    nonCompletedWithCandidates.status = IndexedSearchStatus::Unavailable;
+    nonCompletedWithCandidates.count = 1;
+    std::vector<uint8_t> badStatusBuf(sizeof(nonCompletedWithCandidates) + 128, 0);
+    std::memcpy(badStatusBuf.data(), &nonCompletedWithCandidates, sizeof(nonCompletedWithCandidates));
+    Check(!ParseIndexedSearchResponse(badStatusBuf.data(), badStatusBuf.size()).has_value(),
+          "ParseIndexedSearchResponse rejects candidates on non-Completed status");
+    Check(!ParseIndexedSearchResponseV2(badStatusBuf.data(), badStatusBuf.size()).has_value(),
+          "ParseIndexedSearchResponseV2 rejects candidates on non-Completed status");
+
+    IndexedSearchResultHeader hugeCountHeader{};
+    hugeCountHeader.requestId = 6;
+    hugeCountHeader.status = IndexedSearchStatus::Completed;
+    hugeCountHeader.count = kMaxIndexedSearchResultCount;
+    std::vector<uint8_t> tinyPayload(sizeof(hugeCountHeader), 0);
+    std::memcpy(tinyPayload.data(), &hugeCountHeader, sizeof(hugeCountHeader));
+    Check(!ParseIndexedSearchResponse(tinyPayload.data(), tinyPayload.size()).has_value(),
+          "ParseIndexedSearchResponse rejects oversized count before reserve");
+    Check(!ParseIndexedSearchResponseV2(tinyPayload.data(), tinyPayload.size()).has_value(),
+          "ParseIndexedSearchResponseV2 rejects oversized count before reserve");
 }
 
 } // namespace

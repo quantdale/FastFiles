@@ -11,6 +11,7 @@
 
 #include "MftParser.h"
 #include "PrivilegeVerification.h"
+#include "UsnRecordParser.h"
 #include "WriteDeadline.h"
 
 namespace ffindexsvc {
@@ -19,7 +20,9 @@ namespace {
 
 constexpr uint32_t kBatchSize = 64;
 constexpr size_t kEnumBufferSize = 64 * 1024;
+constexpr uint32_t kMaxMftRecordSize = 64 * 1024;
 constexpr uint64_t kMftSegmentNumberMask = 0x0000FFFFFFFFFFFFull;
+constexpr size_t kMftSequenceNumberOffset = 16;
 
 uint64_t DecodeCursor(const std::vector<uint8_t>& cursor) {
     if (cursor.size() != sizeof(uint64_t)) {
@@ -59,11 +62,15 @@ bool SendScanBatch(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId vol
                     const std::vector<ffprotocol::MftRecordV1>& records, uint64_t nextFileReference,
                     std::atomic<bool>* transportFailed) {
     const std::vector<uint8_t> cursor = EncodeCursor(nextFileReference);
-    const std::vector<uint8_t> serializedRecords = ffprotocol::SerializeMftBatch(records);
+    uint32_t serializedCount = 0;
+    const std::vector<uint8_t> serializedRecords = ffprotocol::SerializeMftBatch(records, &serializedCount);
+    if (serializedCount == 0 && !records.empty()) {
+        return true;
+    }
 
     ffprotocol::ScanRecordBatchHeader header{};
     header.volumeId = volumeId;
-    header.recordCount = static_cast<uint32_t>(records.size());
+    header.recordCount = serializedCount;
     header.resumeCursorLengthBytes = static_cast<uint16_t>(cursor.size());
 
     std::vector<uint8_t> payload;
@@ -87,11 +94,15 @@ bool SendScanBatchV2(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId v
                      const std::vector<ffprotocol::MftRecordV2>& records, uint64_t nextFileReference,
                      std::atomic<bool>* transportFailed) {
     const std::vector<uint8_t> cursor = EncodeCursor(nextFileReference);
-    const std::vector<uint8_t> serializedRecords = ffprotocol::SerializeMftBatchV2(records);
+    uint32_t serializedCount = 0;
+    const std::vector<uint8_t> serializedRecords = ffprotocol::SerializeMftBatchV2(records, &serializedCount);
+    if (serializedCount == 0 && !records.empty()) {
+        return true;
+    }
 
     ffprotocol::ScanRecordBatchV2Header header{};
     header.volumeId = volumeId;
-    header.recordCount = static_cast<uint32_t>(records.size());
+    header.recordCount = serializedCount;
     header.resumeCursorLengthBytes = static_cast<uint16_t>(cursor.size());
     header.recordFormatVersion = 2;
 
@@ -388,7 +399,7 @@ ScanRunResult RunVolumeScan(
 
     const uint32_t recordSize = static_cast<uint32_t>(volumeData.BytesPerFileRecordSegment);
     const uint32_t bytesPerSector = static_cast<uint32_t>(volumeData.BytesPerSector);
-    if (recordSize == 0 || bytesPerSector == 0) {
+    if (recordSize == 0 || recordSize > kMaxMftRecordSize || bytesPerSector == 0) {
         volumeHandle.reset();
         return DeliverFailedScanTerminal(pipe, writeMutex, volumeId, negotiatedVersion, shouldStop,
                                          transportFailed);
@@ -450,19 +461,24 @@ ScanRunResult RunVolumeScan(
 
         bool bufferHadRecords = false;
         size_t offset = sizeof(uint64_t);
-        while (offset + sizeof(USN_RECORD_V2) <= enumBytesReturned && !shouldStop.load() && !writeFailed) {
-            const auto* entry = reinterpret_cast<const USN_RECORD_V2*>(enumBuffer.data() + offset);
-            if (entry->RecordLength == 0 || offset + entry->RecordLength > enumBytesReturned) {
+        while (offset + sizeof(USN_RECORD_COMMON_HEADER) <= enumBytesReturned && !shouldStop.load() && !writeFailed) {
+            USN_RECORD_COMMON_HEADER common{};
+            std::memcpy(&common, enumBuffer.data() + offset, sizeof(common));
+            if (common.RecordLength == 0 || offset + common.RecordLength > enumBytesReturned) {
                 break; // malformed trailing record -- stop consuming this buffer
             }
+            const auto decodedUsn = DecodeUsnRecord(enumBuffer.data() + offset, common.RecordLength);
             bufferHadRecords = true;
-            offset += entry->RecordLength;
+            offset += common.RecordLength;
+            if (!decodedUsn) {
+                continue;
+            }
             if (lowPriority && ++recordsSinceYield >= 128) {
                 Sleep(1); // pace every enumerated record, including entries that vanish or fail validation
                 recordsSinceYield = 0;
             }
 
-            const uint64_t frn = entry->FileReferenceNumber;
+            const uint64_t frn = decodedUsn->fileReferenceNumber;
             NTFS_FILE_RECORD_INPUT_BUFFER input{};
             input.FileReferenceNumber.QuadPart = static_cast<LONGLONG>(frn);
 
@@ -476,22 +492,19 @@ ScanRunResult RunVolumeScan(
                 // skipped, not treated as fatal to the whole scan.
                 continue;
             }
+            constexpr size_t kOutputHeaderBytes = offsetof(NTFS_FILE_RECORD_OUTPUT_BUFFER, FileRecordBuffer);
+            if (recordBytesReturned < kOutputHeaderBytes) {
+                continue;
+            }
 
             const auto* output = reinterpret_cast<const NTFS_FILE_RECORD_OUTPUT_BUFFER*>(outputBuffer.data());
-            // The FSCTL can return a different, nearby record when the
-            // exact FRN's sequence number is stale -- verify the returned
-            // record is the one that was requested before trusting it.
-            // A USN file reference carries the MFT sequence number in its
-            // upper 16 bits. FSCTL_GET_NTFS_FILE_RECORD identifies the
-            // returned segment by the lower 48-bit MFT record number, so
-            // compare that stable segment portion rather than rejecting
-            // every valid record whose sequence is nonzero.
             if ((static_cast<uint64_t>(output->FileReferenceNumber.QuadPart) & kMftSegmentNumberMask)
                 != (frn & kMftSegmentNumberMask)) {
                 continue;
             }
             const uint32_t returnedRecordLength = output->FileRecordLength;
-            if (returnedRecordLength == 0 || returnedRecordLength > recordSize) {
+            if (returnedRecordLength == 0 || returnedRecordLength > recordSize ||
+                returnedRecordLength > static_cast<uint32_t>(recordBytesReturned - kOutputHeaderBytes)) {
                 continue;
             }
 
@@ -501,6 +514,16 @@ ScanRunResult RunVolumeScan(
             const FixupResult fixupResult = ApplyFixupAndValidate(recordScratch.data(), returnedRecordLength, bytesPerSector);
             if (fixupResult != FixupResult::Ok) {
                 continue;
+            }
+            // Verify 16-bit MFT SequenceNumber when the FRN carries one so a
+            // reused MFT slot cannot alias a vanished file's FRN.
+            const uint16_t expectedSequence = static_cast<uint16_t>(frn >> 48);
+            if (expectedSequence != 0 && returnedRecordLength >= kMftSequenceNumberOffset + sizeof(uint16_t)) {
+                uint16_t actualSequence = 0;
+                std::memcpy(&actualSequence, recordScratch.data() + kMftSequenceNumberOffset, sizeof(actualSequence));
+                if (actualSequence != expectedSequence) {
+                    continue;
+                }
             }
             auto parsed = ParseMftAttributes(recordScratch.data(), returnedRecordLength);
             if (!parsed) {

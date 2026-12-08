@@ -85,10 +85,12 @@ constexpr UsnDeltaFieldMask kUsnFieldAttributes = 1u << 6;
 // after successful MFT re-enrichment (which yields both cached $FILE_NAME
 // sizes); never derived or zero-fabricated.
 constexpr UsnDeltaFieldMask kUsnFieldAllocatedSizeBytes = 1u << 7;
-constexpr UsnDeltaFieldMask kUsnFieldMaskAll =
+constexpr UsnDeltaFieldMask kUsnFieldMaskV2 =
     kUsnFieldParentId | kUsnFieldName | kUsnFieldSizeBytes |
     kUsnFieldCreationTime | kUsnFieldLastModifiedTime |
-    kUsnFieldLastAccessTime | kUsnFieldAttributes | kUsnFieldAllocatedSizeBytes;
+    kUsnFieldLastAccessTime | kUsnFieldAttributes;
+constexpr UsnDeltaFieldMask kUsnFieldMaskV3 = kUsnFieldMaskV2 | kUsnFieldAllocatedSizeBytes;
+constexpr UsnDeltaFieldMask kUsnFieldMaskAll = kUsnFieldMaskV3;
 // The legacy V1 wire record has no presence mask. A V2 record may be
 // downgraded only when every field V1 can carry is authoritative; otherwise
 // the service must omit that non-delete update for a V1 peer rather than
@@ -237,10 +239,15 @@ UsnDeltaV1 DowngradeUsnDeltaV3ToV1(const UsnDeltaV3& record);
 // the wire-format layer, not the semantic-validity layer), but this
 // keeps the two directions symmetric under fuzzing/round-trip tests
 // rather than emitting a frame the receiver's own parser would reject.
-std::vector<uint8_t> SerializeMftBatch(const std::vector<MftRecordV1>& records);
-std::vector<uint8_t> SerializeMftBatchV2(const std::vector<MftRecordV2>& records);
-std::vector<uint8_t> SerializeUsnDeltaBatch(const std::vector<UsnDeltaV1>& records);
-std::vector<uint8_t> SerializeUsnDeltaV2Batch(const std::vector<UsnDeltaV2>& records);
-std::vector<uint8_t> SerializeUsnDeltaV3Batch(const std::vector<UsnDeltaV3>& records);
+std::vector<uint8_t> SerializeMftBatch(const std::vector<MftRecordV1>& records,
+                                       uint32_t* outSerializedCount = nullptr);
+std::vector<uint8_t> SerializeMftBatchV2(const std::vector<MftRecordV2>& records,
+                                         uint32_t* outSerializedCount = nullptr);
+std::vector<uint8_t> SerializeUsnDeltaBatch(const std::vector<UsnDeltaV1>& records,
+                                            uint32_t* outSerializedCount = nullptr);
+std::vector<uint8_t> SerializeUsnDeltaV2Batch(const std::vector<UsnDeltaV2>& records,
+                                              uint32_t* outSerializedCount = nullptr);
+std::vector<uint8_t> SerializeUsnDeltaV3Batch(const std::vector<UsnDeltaV3>& records,
+                                              uint32_t* outSerializedCount = nullptr);
 
 } // namespace ffprotocol

@@ -1,5 +1,9 @@
 #include "PrivilegeVerification.h"
 
+#include <shlobj.h>
+
+#include "ffsetup/HardenedDirectory.h"
+
 #include <windows.h>
 #include <winioctl.h>
 #include <sddl.h>
@@ -409,6 +413,36 @@ void LogStartupTokenDiagnostic() {
     event.privilegeEnabled = tokenState.backupPrivilegeEnabled;
     event.groupContext = FormatGroupContext(tokenState.groups);
     ffprotocol::AppendDiagnostic(event);
+
+    // Task 2.3: also write the startup-token line to the hardened machine-scope
+    // UTF-8 service log so FastFilesSetup::VerifyServiceStartedFresh() reads
+    // LocalSystem's actual evidence regardless of the admin's %LOCALAPPDATA%.
+    PWSTR programDataPath = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &programDataPath)) &&
+        programDataPath != nullptr) {
+        const std::wstring baseDir = std::wstring(programDataPath) + L"\\FastFiles";
+        CoTaskMemFree(programDataPath);
+        if (ffsetup::EnsureHardenedDirectory(baseDir, /*enforceAdminOwner=*/true)) {
+            const std::wstring logDir = baseDir + L"\\Logs";
+            HANDLE file = ffsetup::OpenConfinedLogFile(logDir, L"service.log", /*enforceAdminOwner=*/true);
+            if (file != INVALID_HANDLE_VALUE) {
+                const std::wstring wideLine = ffprotocol::SerializeDiagnosticEvent(event) + L"\r\n";
+                const int needed = WideCharToMultiByte(
+                    CP_UTF8, 0, wideLine.data(), static_cast<int>(wideLine.size()),
+                    nullptr, 0, nullptr, nullptr);
+                if (needed > 0) {
+                    std::string utf8(static_cast<size_t>(needed), '\0');
+                    if (WideCharToMultiByte(CP_UTF8, 0, wideLine.data(), static_cast<int>(wideLine.size()),
+                                            utf8.data(), needed, nullptr, nullptr) == needed) {
+                        DWORD written = 0;
+                        WriteFile(file, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+                    }
+                }
+                CloseHandle(file);
+            }
+        }
+    }
+
     std::fwprintf(stderr, L"FastFilesIndexSvc: [startup-token] account=%ls sid=%ls backup=%ls groups=[%ls]\n",
                   tokenState.accountName.c_str(), tokenState.accountSid.c_str(),
                   tokenState.backupPrivilegeEnabled ? L"held-enabled" : L"not-enabled",

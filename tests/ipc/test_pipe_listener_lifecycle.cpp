@@ -214,6 +214,67 @@ void TestStopReleasesReaderParkedBetweenFrames() {
     if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
 }
 
+void TestConnectionCapAndThrowingCallbackIsolation() {
+    const std::wstring pipeName =
+        L"\\\\.\\pipe\\FastFiles.TestCap." + std::to_wstring(GetCurrentProcessId());
+    ffipc::PipeListener listener;
+    std::atomic<int> activeCount{0};
+    std::atomic<int> maxObserved{0};
+    std::atomic<bool> release{false};
+    std::atomic<int> callIndex{0};
+
+    const bool started = listener.Start(
+        pipeName, nullptr,
+        [&](HANDLE pipe) {
+            const int idx = callIndex.fetch_add(1, std::memory_order_relaxed);
+            if (idx == 0) {
+                CloseHandle(pipe);
+                throw std::runtime_error("simulated callback fault");
+            }
+            const int cur = activeCount.fetch_add(1, std::memory_order_acq_rel) + 1;
+            int prev = maxObserved.load(std::memory_order_relaxed);
+            while (cur > prev && !maxObserved.compare_exchange_weak(prev, cur)) {}
+            while (!release.load(std::memory_order_acquire)) {
+                Sleep(5);
+            }
+            activeCount.fetch_sub(1, std::memory_order_acq_rel);
+            CloseHandle(pipe);
+        },
+        /*maxConcurrentConnections=*/2);
+    Check(started, "capped listener starts cleanly");
+    if (!started) return;
+
+    auto connectOnce = [&]() -> HANDLE {
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            HANDLE h = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (h != INVALID_HANDLE_VALUE) return h;
+            Sleep(2);
+        }
+        return INVALID_HANDLE_VALUE;
+    };
+
+    // First client triggers a throwing callback -- listener must survive and keep accepting.
+    HANDLE c0 = connectOnce();
+    Check(c0 != INVALID_HANDLE_VALUE, "client 0 connects before throwing callback");
+    if (c0 != INVALID_HANDLE_VALUE) CloseHandle(c0);
+    Sleep(30);
+
+    // Connect 4 concurrent clients against a cap of 2.
+    HANDLE clients[4] = {INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
+    for (int i = 0; i < 4; ++i) {
+        clients[i] = connectOnce();
+    }
+    Sleep(80);
+    Check(maxObserved.load(std::memory_order_acquire) <= 2,
+          "PipeListener enforces maxConcurrentConnections cap");
+
+    release.store(true, std::memory_order_release);
+    for (HANDLE h : clients) {
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+    listener.Stop();
+}
+
 } // namespace
 
 int main() {
@@ -221,5 +282,6 @@ int main() {
     TestConcurrentListenerLifecycle();
     TestFinishedConnectionThreadsAreReaped();
     TestStopReleasesReaderParkedBetweenFrames();
+    TestConnectionCapAndThrowingCallbackIsolation();
     return FailureCount() == 0 ? 0 : 1;
 }

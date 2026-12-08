@@ -7,11 +7,13 @@ add_library(ffsetup STATIC
   src/ScheduledTaskRegistration.cpp
   src/AuthenticodeVerification.cpp
   src/PackageTrust.cpp
+  src/HardenedDirectory.cpp
 )
 
 set(FF_SETUP_PUBLIC_HEADERS
   include/ffsetup/AuthenticodeVerification.h
   include/ffsetup/GroupSetup.h
+  include/ffsetup/HardenedDirectory.h
   include/ffsetup/Identifiers.h
   include/ffsetup/InstallDirAcl.h
   include/ffsetup/PackageTrust.h
@@ -28,7 +30,8 @@ source_group("Public API" FILES ${FF_SETUP_PUBLIC_HEADERS})
 source_group("Implementation" FILES
   src/SecurityDescriptors.cpp src/ServiceRegistration.cpp src/GroupSetup.cpp
   src/InstallDirAcl.cpp src/PeerImageMatch.cpp src/ScheduledTaskRegistration.cpp
-  src/AuthenticodeVerification.cpp src/PackageTrust.cpp)
+  src/AuthenticodeVerification.cpp src/PackageTrust.cpp
+  src/HardenedDirectory.cpp)
 
 target_include_directories(ffsetup PUBLIC
   "${FASTFILES_GENERATED_INCLUDE_DIR}"

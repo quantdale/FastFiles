@@ -33,8 +33,11 @@ public:
     // of this name already exists (squatted). The caller must treat this
     // as fatal and refuse to proceed, not silently continue without the
     // expected pipe.
+    static constexpr size_t kDefaultMaxConcurrentConnections = 32;
+
     bool Start(const std::wstring& pipeName, const SECURITY_ATTRIBUTES* securityAttributes,
-               std::function<void(HANDLE)> onConnect);
+               std::function<void(HANDLE)> onConnect,
+               size_t maxConcurrentConnections = kDefaultMaxConcurrentConnections);
 
     void Stop();
 
@@ -77,6 +80,7 @@ private:
     std::wstring pipeName_;
     const SECURITY_ATTRIBUTES* securityAttributes_ = nullptr;
     std::function<void(HANDLE)> onConnect_;
+    size_t maxConcurrentConnections_ = kDefaultMaxConcurrentConnections;
     std::thread acceptThread_;
     std::atomic<bool> running_{false};
     // Created by Start(), signaled by Stop(). Owned here for the listener's

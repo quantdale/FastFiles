@@ -1,14 +1,14 @@
 #include "DiagnosticsHardening.h"
 
 #include <windows.h>
-#include <aclapi.h>
 #include <shlobj.h>
 #include <werapi.h>
 
 #include <iterator>
+#include <string>
 
+#include "ffsetup/HardenedDirectory.h"
 #include "ffsetup/Identifiers.h"
-#include "ffsetup/SecurityDescriptors.h"
 
 #pragma comment(lib, "wer.lib")
 #pragma comment(lib, "shell32.lib")
@@ -28,39 +28,35 @@ std::wstring GetProgramDataFastFilesDir() {
     return result;
 }
 
-void ApplyAdminOnlyAcl(const std::wstring& path) {
-    auto descriptor = ffsetup::BuildAdminOnlySecurityDescriptor();
-    if (!descriptor) {
-        return;
+std::string EncodeUtf8(const std::wstring& value) {
+    if (value.empty()) {
+        return {};
     }
-    PACL dacl = nullptr;
-    BOOL daclPresent = FALSE;
-    BOOL daclDefaulted = FALSE;
-    if (GetSecurityDescriptorDacl(descriptor->attributes.lpSecurityDescriptor, &daclPresent, &dacl, &daclDefaulted)
-        && daclPresent) {
-        SetNamedSecurityInfoW(
-            const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            nullptr, nullptr, dacl, nullptr);
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return {};
     }
-}
-
-std::wstring EnsureDirectory(const std::wstring& path) {
-    CreateDirectoryW(path.c_str(), nullptr);
-    ApplyAdminOnlyAcl(path);
-    return path;
+    std::string utf8(static_cast<size_t>(needed), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
+                            utf8.data(), needed, nullptr, nullptr) != needed) {
+        return {};
+    }
+    return utf8;
 }
 
 } // namespace
 
 std::wstring EnsureAdminOnlyLogDirectory() {
     const std::wstring baseDir = GetProgramDataFastFilesDir();
-    if (baseDir.empty()) {
+    if (baseDir.empty() || !ffsetup::EnsureHardenedDirectory(baseDir, /*enforceAdminOwner=*/true)) {
         return L"";
     }
-    CreateDirectoryW(baseDir.c_str(), nullptr);
-    ApplyAdminOnlyAcl(baseDir);
-    return EnsureDirectory(baseDir + L"\\Logs");
+    const std::wstring logDir = baseDir + L"\\Logs";
+    if (!ffsetup::EnsureHardenedDirectory(logDir, /*enforceAdminOwner=*/true)) {
+        return L"";
+    }
+    return logDir;
 }
 
 void WriteServiceLifecycleLog(const wchar_t* message) {
@@ -71,28 +67,23 @@ void WriteServiceLifecycleLog(const wchar_t* message) {
     if (logDir.empty()) {
         return;
     }
-    const std::wstring logPath = logDir + L"\\service.log";
-    HANDLE file = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ,
-                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE file = ffsetup::OpenConfinedLogFile(logDir, L"service.log", /*enforceAdminOwner=*/true);
     if (file == INVALID_HANDLE_VALUE) {
         return;
     }
-    LARGE_INTEGER fileSize{};
-    if (GetFileSizeEx(file, &fileSize) && fileSize.QuadPart == 0) {
-        constexpr wchar_t kByteOrderMark = 0xFEFF;
-        DWORD bomWritten = 0;
-        WriteFile(file, &kByteOrderMark, sizeof(kByteOrderMark), &bomWritten, nullptr);
-    }
     SYSTEMTIME now{};
     GetSystemTime(&now);
-    wchar_t line[512];
+    wchar_t line[1024];
     const int length = swprintf_s(
         line, std::size(line), L"%04u-%02u-%02uT%02u:%02u:%02u.%03uZ %ls\r\n",
         now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
         now.wSecond, now.wMilliseconds, message);
     if (length > 0) {
-        DWORD written = 0;
-        WriteFile(file, line, static_cast<DWORD>(length * sizeof(wchar_t)), &written, nullptr);
+        const std::string utf8 = EncodeUtf8(std::wstring(line, static_cast<size_t>(length)));
+        if (!utf8.empty()) {
+            DWORD written = 0;
+            WriteFile(file, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+        }
     }
     CloseHandle(file);
 }
@@ -105,12 +96,16 @@ void HardenCrashDumpHandling() {
 
     // Defense in depth: if WER exclusion is later reverted (e.g. by an
     // admin troubleshooting a crash), redirect any LocalDumps collection
-    // for this binary to an admin-only directory instead of the default.
+    // for this binary to a verified admin-only directory. Fail closed if
+    // the base or CrashDumps directory cannot be secured.
     const std::wstring baseDir = GetProgramDataFastFilesDir();
-    if (baseDir.empty()) {
+    if (baseDir.empty() || !ffsetup::EnsureHardenedDirectory(baseDir, /*enforceAdminOwner=*/true)) {
         return;
     }
-    const std::wstring dumpDir = EnsureDirectory(baseDir + L"\\CrashDumps");
+    const std::wstring dumpDir = baseDir + L"\\CrashDumps";
+    if (!ffsetup::EnsureHardenedDirectory(dumpDir, /*enforceAdminOwner=*/true)) {
+        return;
+    }
 
     const std::wstring keyPath =
         L"SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps\\" +

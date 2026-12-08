@@ -69,7 +69,7 @@ target_include_directories(ffengine_legacy_scan_failure_binding_tests PRIVATE
   ${CMAKE_SOURCE_DIR}/src/indexsvc/src
   ${CMAKE_SOURCE_DIR}/src/ipc/include)
 target_link_libraries(ffengine_legacy_scan_failure_binding_tests PRIVATE
-  ffindexstore ffprotocol ffsearch ffipc ffsetup ffmftparser ffindexsvcprobes Rpcrt4 Shell32 Ole32)
+  ffindexstore ffprotocol ffsearch ffipc ffsetup ffmftparser ffusnparser ffindexsvcprobes Rpcrt4 Shell32 Ole32)
 target_compile_definitions(ffengine_legacy_scan_failure_binding_tests PRIVATE
   FF_INDEXSVC_TESTING=1 FF_PRIVILEGED_CONNECTION_TESTING=1)
 add_test(NAME ffengine_legacy_scan_failure_binding_tests

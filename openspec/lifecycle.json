@@ -2027,7 +2027,7 @@
     },
     {
       "name": "harden-privilege-and-installer-lifecycle",
-      "state": "active",
+      "state": "completed",
       "evidence": [
         {
           "kind": "repository-path",

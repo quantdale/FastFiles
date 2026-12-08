@@ -199,7 +199,8 @@ std::optional<ParsedMftRecord> ParseMftAttributes(const uint8_t* record, size_t 
                         realSize = ReadU64(value + 48);
                         allocatedSize = ReadU64(value + 40);
                         bestNamespace = nsType;
-                        bestName.assign(reinterpret_cast<const char16_t*>(value + 66), nameLengthChars);
+                        bestName.resize(nameLengthChars);
+                        std::memcpy(bestName.data(), value + 66, nameBytes);
                         haveName = true;
                     }
                 }

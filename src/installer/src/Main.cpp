@@ -7,6 +7,7 @@
 // openspec/changes/establish-architecture-foundation.
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 
 #include <algorithm>
 #include <iterator>
@@ -71,12 +72,13 @@ std::wstring GetOwnPath() {
 }
 
 bool IsInstalledUninstaller(const std::wstring& ownPath) {
-    wchar_t programFiles[MAX_PATH * 4];
-    const DWORD length = GetEnvironmentVariableW(L"ProgramFiles", programFiles, static_cast<DWORD>(std::size(programFiles)));
-    if (length == 0 || length >= std::size(programFiles)) {
+    PWSTR programFilesPath = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &programFilesPath)) ||
+        programFilesPath == nullptr) {
         return false;
     }
-    const std::wstring expected = std::wstring(programFiles, length) + L"\\FastFiles\\FastFilesSetup.exe";
+    const std::wstring expected = std::wstring(programFilesPath) + L"\\FastFiles\\FastFilesSetup.exe";
+    CoTaskMemFree(programFilesPath);
     return _wcsicmp(ownPath.c_str(), expected.c_str()) == 0;
 }
 
@@ -140,6 +142,10 @@ bool VerifyInstallerBeforeElevation(const std::wstring& ownPath, bool requirePac
 } // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
+    // DLL search-order hardening before any LoadLibrary or shell call:
+    // elevated installers frequently launch from user-writable Downloads.
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+
     const bool uninstall = argc > 1 && wcscmp(argv[1], L"/uninstall") == 0;
     const bool uninstallFinal = argc > 1 && wcscmp(argv[1], L"/uninstall-final") == 0;
 

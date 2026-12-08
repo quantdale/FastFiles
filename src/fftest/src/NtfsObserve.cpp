@@ -123,6 +123,10 @@ std::optional<ffindexsvc::ParsedMftRecord> FetchParsedRecord(HANDLE volumeHandle
                          &recordBytesReturned, nullptr)) {
         return std::nullopt;
     }
+    constexpr size_t kOutputHeaderBytes = offsetof(NTFS_FILE_RECORD_OUTPUT_BUFFER, FileRecordBuffer);
+    if (recordBytesReturned < kOutputHeaderBytes) {
+        return std::nullopt;
+    }
     const auto* output =
         reinterpret_cast<const NTFS_FILE_RECORD_OUTPUT_BUFFER*>(outputBuffer.data());
     if ((static_cast<uint64_t>(output->FileReferenceNumber.QuadPart) & kMftSegmentNumberMask) !=
@@ -130,7 +134,8 @@ std::optional<ffindexsvc::ParsedMftRecord> FetchParsedRecord(HANDLE volumeHandle
         return std::nullopt;
     }
     const uint32_t returnedLength = output->FileRecordLength;
-    if (returnedLength == 0 || returnedLength > recordSize) {
+    if (returnedLength == 0 || returnedLength > recordSize ||
+        returnedLength > static_cast<uint32_t>(recordBytesReturned - kOutputHeaderBytes)) {
         return std::nullopt;
     }
     std::vector<uint8_t> scratch(recordSize);
@@ -138,6 +143,15 @@ std::optional<ffindexsvc::ParsedMftRecord> FetchParsedRecord(HANDLE volumeHandle
     if (ffindexsvc::ApplyFixupAndValidate(scratch.data(), returnedLength, bytesPerSector) !=
         ffindexsvc::FixupResult::Ok) {
         return std::nullopt;
+    }
+    constexpr size_t kMftSequenceNumberOffset = 16;
+    const uint16_t expectedSequence = static_cast<uint16_t>(fileReferenceNumber >> 48);
+    if (expectedSequence != 0 && returnedLength >= kMftSequenceNumberOffset + sizeof(uint16_t)) {
+        uint16_t actualSequence = 0;
+        std::memcpy(&actualSequence, scratch.data() + kMftSequenceNumberOffset, sizeof(actualSequence));
+        if (actualSequence != expectedSequence) {
+            return std::nullopt;
+        }
     }
     auto parsed = ffindexsvc::ParseMftAttributes(scratch.data(), returnedLength);
     if (!parsed) {
