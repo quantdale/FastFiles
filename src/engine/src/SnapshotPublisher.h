@@ -94,7 +94,7 @@ private:
     uint8_t* view_ = nullptr;
     std::wstring sectionPrefix_;
     std::atomic<uint64_t> generation_{0};
-    std::mutex publishMutex_;
+    mutable std::mutex publishMutex_;
 };
 
 } // namespace ffengine

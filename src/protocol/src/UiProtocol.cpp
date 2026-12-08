@@ -58,6 +58,7 @@ bool IsFolderAggregateStatusValid(FolderAggregateStatus status) noexcept {
         case FolderAggregateStatus::Resolved:
         case FolderAggregateStatus::Pending:
         case FolderAggregateStatus::NotFound:
+        case FolderAggregateStatus::Incomplete:
             return true;
         default:
             return false;

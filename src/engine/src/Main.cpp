@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ffsetup/PinnedSignatures.h"
@@ -125,6 +126,9 @@ const wchar_t* UnavailableReasonName(ffengine::UnavailableReason reason) {
 } // namespace
 
 int wmain() {
+    // FF-P1-04: harden DLL search order before any Win32/COM/Shell library load.
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+
 #ifndef _DEBUG
     if (!ffsetup::ArePinnedSignaturesConfigured()) {
         ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::VolumeStateTransition,
@@ -142,7 +146,64 @@ int wmain() {
     DWORD sessionId = 0;
     ProcessIdToSessionId(GetCurrentProcessId(), &sessionId);
 
+    // FF-P0-05 / FF-P3-03: construct and wire all UiServer callbacks BEFORE
+    // calling uiServer.Start(sessionId) so accepted UI client threads never race
+    // with std::function writes. Declare idleManager AFTER volumeSessions so
+    // reverse-order teardown stops idleManager before privilegedConnection and
+    // indexPipeline.
+    ffengine::IndexPipeline indexPipeline;
+    ffengine::PrivilegedConnection privilegedConnection;
+    ffengine::VolumeSessionManager volumeSessions(indexPipeline, privilegedConnection);
+    ffengine::IdleManager idleManager;
     ffengine::UiServer uiServer;
+
+    // The engine owns applying indexing decisions. Reload is notify-then-pull:
+    // settings.json is atomically written by the UI before this message.
+    uiServer.onReloadIndexingConfig = [&volumeSessions] {
+        volumeSessions.ReloadConfiguration(ffprotocol::LoadSettings(false).indexing);
+    };
+    uiServer.onRequestUnavailableVolumes = [&indexPipeline] {
+        std::vector<ffprotocol::UnavailableVolumeRecord> records;
+        for (const auto& metadata : indexPipeline.GetAllVolumes()) {
+            if (metadata.available) {
+                continue;
+            }
+            ffprotocol::UnavailableVolumeRecord record{};
+            record.volumeRowId = metadata.rowId;
+            std::memcpy(record.volumeGuid, metadata.key.volumeGuid.data(), metadata.key.volumeGuid.size());
+            record.serialNumber = metadata.key.serialNumber;
+            record.entryCount = metadata.entryCount;
+            records.push_back(record);
+        }
+        return records;
+    };
+    uiServer.onForgetUnavailableVolume = [&indexPipeline](int64_t volumeRowId) {
+        const auto metadata = indexPipeline.GetVolumeMetadata(volumeRowId);
+        if (!metadata) {
+            return ffprotocol::ForgetUnavailableVolumeStatus::NotFound;
+        }
+        if (metadata->available) {
+            return ffprotocol::ForgetUnavailableVolumeStatus::VolumeAvailable;
+        }
+        return indexPipeline.ForgetVolume(volumeRowId)
+            ? ffprotocol::ForgetUnavailableVolumeStatus::Removed
+            : ffprotocol::ForgetUnavailableVolumeStatus::Failed;
+    };
+    uiServer.onRequestFolderAggregate = [&indexPipeline](ffindexstore::VolumeRowId volumeId, ffindexstore::FileId parentFrn) -> std::optional<ffindexstore::Projection::FolderAggregate> {
+        return indexPipeline.GetFolderAggregate(volumeId, parentFrn);
+    };
+    uiServer.onRequestIndexedSearch = [&indexPipeline](const ffprotocol::IndexedSearchRequest& request,
+                                                       const ffengine::UiServer::SearchCancellation& cancelled) {
+        return indexPipeline.SearchIndexed(request, nullptr, cancelled);
+    };
+    uiServer.onRequestVolumeStatus = [&volumeSessions] {
+        return volumeSessions.CollectVolumeStatus();
+    };
+    uiServer.onSetIndexingPaused = [&volumeSessions](uint8_t scope, bool paused) {
+        volumeSessions.SetIndexingPaused(scope, paused);
+    };
+    uiServer.onActivity = [&idleManager] { idleManager.NotifyActivity(); };
+
     if (!uiServer.Start(sessionId)) {
         ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::VolumeStateTransition,
                                       ffprotocol::DiagnosticCode::FFDIAG_ENGINE_UI_SERVER_START_FAILED,
@@ -151,16 +212,12 @@ int wmain() {
     }
 
     // Task 4.1: idempotently (re-)ensure the per-user Scheduled Task
-    // registration is current -- best-effort; the installer is the
-    // primary place this happens (task 6.1), but self-healing here means
-    // a manually-copied or repaired install still ends up registered.
-    // Keep this after UiServer::Start: Task Scheduler COM registration can
-    // take several seconds on a cold desktop, and the UI control pipe must
-    // become reachable immediately so the application does not spend its
-    // bounded connection window retrying a helper that is already running.
-    ffsetup::RegisterEngineScheduledTask(ownPath);
+    // registration is current on a background thread so Task Scheduler COM
+    // registration never delays database open or UI responsiveness.
+    std::thread([ownPath] {
+        ffsetup::RegisterEngineScheduledTask(ownPath);
+    }).detach();
 
-    ffengine::IndexPipeline indexPipeline;
     const std::string dbPathUtf8 = GetIndexDatabasePathUtf8();
     if (!dbPathUtf8.empty()) {
         // index-durability-false-success-closure D6 (PA-006): the
@@ -218,59 +275,8 @@ int wmain() {
         }
     }
 
-    ffengine::IdleManager idleManager;
-    ffengine::PrivilegedConnection privilegedConnection;
-    ffengine::VolumeSessionManager volumeSessions(indexPipeline, privilegedConnection);
-
-    // The engine owns applying indexing decisions. Reload is notify-then-pull:
-    // settings.json is atomically written by the UI before this message.
-    uiServer.onReloadIndexingConfig = [&volumeSessions] {
-        volumeSessions.ReloadConfiguration(ffprotocol::LoadSettings(false).indexing);
-    };
-    uiServer.onRequestUnavailableVolumes = [&indexPipeline] {
-        std::vector<ffprotocol::UnavailableVolumeRecord> records;
-        for (const auto& metadata : indexPipeline.GetAllVolumes()) {
-            if (metadata.available) {
-                continue;
-            }
-            ffprotocol::UnavailableVolumeRecord record{};
-            record.volumeRowId = metadata.rowId;
-            std::memcpy(record.volumeGuid, metadata.key.volumeGuid.data(), metadata.key.volumeGuid.size());
-            record.serialNumber = metadata.key.serialNumber;
-            record.entryCount = metadata.entryCount;
-            records.push_back(record);
-        }
-        return records;
-    };
-    uiServer.onForgetUnavailableVolume = [&indexPipeline](int64_t volumeRowId) {
-        const auto metadata = indexPipeline.GetVolumeMetadata(volumeRowId);
-        if (!metadata) {
-            return ffprotocol::ForgetUnavailableVolumeStatus::NotFound;
-        }
-        if (metadata->available) {
-            return ffprotocol::ForgetUnavailableVolumeStatus::VolumeAvailable;
-        }
-        return indexPipeline.ForgetVolume(volumeRowId)
-            ? ffprotocol::ForgetUnavailableVolumeStatus::Removed
-            : ffprotocol::ForgetUnavailableVolumeStatus::Failed;
-    };
-    uiServer.onRequestFolderAggregate = [&indexPipeline](ffindexstore::VolumeRowId volumeId, ffindexstore::FileId parentFrn) -> std::optional<ffindexstore::Projection::FolderAggregate> {
-        return indexPipeline.GetFolderAggregate(volumeId, parentFrn);
-    };
-    uiServer.onRequestIndexedSearch = [&indexPipeline](const ffprotocol::IndexedSearchRequest& request,
-                                                       const ffengine::UiServer::SearchCancellation& cancelled) {
-        return indexPipeline.SearchIndexed(request, nullptr, cancelled);
-    };
-    uiServer.onRequestVolumeStatus = [&volumeSessions] {
-        return volumeSessions.CollectVolumeStatus();
-    };
-    uiServer.onSetIndexingPaused = [&volumeSessions](uint8_t scope, bool paused) {
-        volumeSessions.SetIndexingPaused(scope, paused);
-    };
     const auto initialSettings = ffprotocol::LoadSettings(false);
     volumeSessions.ReloadConfiguration(initialSettings.indexing);
-
-    uiServer.onActivity = [&idleManager] { idleManager.NotifyActivity(); };
 
     volumeSessions.SetSnapshotReadyCallback([&uiServer](ffindexstore::VolumeRowId,
                                                           ffprotocol::PooledSnapshotMap directories) {
@@ -350,6 +356,7 @@ int wmain() {
         ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::VolumeStateTransition,
                                       ffprotocol::DiagnosticCode::FFDIAG_ENGINE_PARK_EVENT_FAILED,
                                       ownPath, {}, L"engine-park-event-failed", GetLastError(), 0});
+        privilegedConnection.Stop();
         return 1;
     }
     WaitForSingleObject(parkEvent, INFINITE);

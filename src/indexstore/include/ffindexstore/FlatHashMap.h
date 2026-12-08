@@ -2,8 +2,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -50,6 +52,7 @@ public:
         values_.clear();
         states_.clear();
         count_ = 0;
+        tombstoneCount_ = 0;
     }
 
     const Value* find(const Key& key) const {
@@ -76,6 +79,7 @@ public:
             values_.push_back(Value{});
             states_.push_back(1);
         } else {
+            if (states_[idx] == 2 && tombstoneCount_ > 0) --tombstoneCount_;
             keys_[idx] = key;
             values_[idx] = Value{};
             states_[idx] = 1;
@@ -97,6 +101,7 @@ public:
             values_.push_back(value);
             states_.push_back(1);
         } else {
+            if (states_[idx] == 2 && tombstoneCount_ > 0) --tombstoneCount_;
             keys_[idx] = key;
             values_[idx] = value;
             states_[idx] = 1;
@@ -109,6 +114,7 @@ public:
         if (probe.exhausted || probe.index == keys_.size() || states_[probe.index] != 1) return;
         states_[probe.index] = 2; // tombstone
         --count_;
+        ++tombstoneCount_;
     }
 
     template <typename Fn>
@@ -163,6 +169,7 @@ private:
     std::vector<Value> values_;
     std::vector<uint8_t> states_;
     size_t count_ = 0;
+    size_t tombstoneCount_ = 0;
     Hash hasher_;
 
     static size_t pow2_ceil(size_t n) {
@@ -177,30 +184,42 @@ private:
         return n + 1;
     }
 
+    // FF-P1-15: strong exception safety — build into local vectors and commit
+    // via noexcept swap so std::bad_alloc never leaves mismatched parallel arrays.
     void grow(size_t new_buckets) {
-        std::vector<Key> old_keys = std::move(keys_);
-        std::vector<Value> old_values = std::move(values_);
-        std::vector<uint8_t> old_states = std::move(states_);
-
-        // A bounded probe is a safety property, but a valid real-world key
-        // distribution can still form a run longer than the bound at the
-        // current power-of-two size. Rebuild at progressively larger sizes
-        // until every existing entry has a bounded placement. This keeps
-        // the limit finite without turning an ordinary NTFS FRN pattern into
-        // an uncaught exception on the ingestion thread.
         for (;;) {
-            keys_.assign(new_buckets, Key{});
-            values_.assign(new_buckets, Value{});
-            states_.assign(new_buckets, 0);
-            count_ = 0;
+            std::vector<Key> next_keys(new_buckets, Key{});
+            std::vector<Value> next_values(new_buckets, Value{});
+            std::vector<uint8_t> next_states(new_buckets, 0);
+            size_t next_count = 0;
+            const size_t mask = new_buckets - 1;
             bool placed = true;
-            for (size_t i = 0; i < old_keys.size(); ++i) {
-                if (old_states[i] == 1 && !PlaceWithoutGrowth(old_keys[i], old_values[i])) {
+            for (size_t i = 0; i < keys_.size(); ++i) {
+                if (states_[i] != 1) continue;
+                size_t idx = hasher_(keys_[i]) & mask;
+                bool found = false;
+                for (size_t distance = 0; distance < kMaxProbeDistance; ++distance) {
+                    if (next_states[idx] == 0) {
+                        next_keys[idx] = keys_[i];
+                        next_values[idx] = values_[i];
+                        next_states[idx] = 1;
+                        ++next_count;
+                        found = true;
+                        break;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+                if (!found) {
                     placed = false;
                     break;
                 }
             }
             if (placed) {
+                keys_.swap(next_keys);
+                values_.swap(next_values);
+                states_.swap(next_states);
+                count_ = next_count;
+                tombstoneCount_ = 0;
                 return;
             }
 
@@ -212,12 +231,13 @@ private:
     }
 
     void EnsureInsertCapacity() {
-        // address-engineering-audit-findings 3.1: grow before probing when
-        // the next insertion would start at or above 75% occupancy.
+        // address-engineering-audit-findings 3.1 + FF-P2-17: grow or rehash
+        // before probing when live+tombstone occupancy reaches 75%.
         if (keys_.empty()) {
             grow(8);
-        } else if (count_ >= keys_.size() * 3 / 4) {
-            grow(keys_.size() * 2);
+        } else if (count_ + tombstoneCount_ >= keys_.size() * 3 / 4) {
+            const size_t target = (count_ < keys_.size() / 2) ? keys_.size() : (keys_.size() * 2);
+            grow(target);
         }
     }
 
@@ -225,7 +245,7 @@ private:
         size_t rehashes = 0;
         for (;;) {
             EnsureInsertCapacity();
-            const ProbeResult probe = find_slot(key);
+            const ProbeResult probe = find_slot_for_insert(key);
             if (!probe.exhausted) {
                 return probe;
             }
@@ -239,20 +259,24 @@ private:
         }
     }
 
-    bool PlaceWithoutGrowth(const Key& key, const Value& value) {
-        const ProbeResult probe = find_slot(key);
-        if (probe.exhausted) {
-            return false;
+    ProbeResult find_slot_for_insert(const Key& key) const {
+        if (keys_.empty()) return ProbeResult{0, false};
+        const size_t mask = keys_.size() - 1;
+        size_t idx = hasher_(key) & mask;
+        size_t firstTombstone = keys_.size();
+        for (size_t distance = 0; distance < kMaxProbeDistance; ++distance) {
+            if (states_[idx] == 0) {
+                return ProbeResult{firstTombstone != keys_.size() ? firstTombstone : idx, false};
+            }
+            if (states_[idx] == 1 && keys_[idx] == key) {
+                return ProbeResult{idx, false};
+            }
+            if (states_[idx] == 2 && firstTombstone == keys_.size()) {
+                firstTombstone = idx;
+            }
+            idx = (idx + 1) & mask;
         }
-        if (probe.index < keys_.size() && states_[probe.index] == 1) {
-            values_[probe.index] = value;
-            return true;
-        }
-        keys_[probe.index] = key;
-        values_[probe.index] = value;
-        states_[probe.index] = 1;
-        ++count_;
-        return true;
+        return ProbeResult{keys_.size(), true};
     }
 
     ProbeResult find_slot(const Key& key) const {
@@ -347,10 +371,13 @@ public:
         size_t idx = 0;
         size_t rehashes = 0;
         for (;;) {
-            if (count_ + 1 > keys_.size() * 7 / 10) {
-                grow(keys_.empty() ? 8 : keys_.size() * 2);
+            if (keys_.empty()) {
+                grow(8);
+            } else if (count_ + tombstoneCount_ + 1 > keys_.size() * 7 / 10) {
+                const size_t target = (count_ < keys_.size() / 2) ? keys_.size() : (keys_.size() * 2);
+                grow(target);
             }
-            const ProbeResult probe = find_slot(key);
+            const ProbeResult probe = find_slot_for_insert(key);
             if (!probe.exhausted) {
                 idx = probe.index;
                 break;
@@ -364,40 +391,45 @@ public:
             grow(keys_.size() * 2);
         }
         if (idx < keys_.size() && states_[idx] == 1) {
-            // zero-touch-autonomous-engineering: a multi-child directory's
-            // slice must stay contiguous so find() returns exactly its
-            // children. Appending via push_back to the tail is only valid
-            // when the slice already ends at the tail; otherwise the new
-            // child would be non-contiguous and find() would read adjacent
-            // slices' elements (a latent corruption exposed by rule-honoring
-            // ingestion of multi-child volumes). Relocate the slice to the
-            // tail first when it is not already there.
             const size_t off = offsets_[idx];
             const size_t cnt = counts_[idx];
             if (off + cnt != values_.size()) {
-                values_.insert(values_.end(), values_.begin() + off, values_.begin() + off + cnt);
-                offsets_[idx] = values_.size() - cnt;
+                // FF-P0-07: never pass self-range iterators to values_.insert()
+                // (C++ [sequence.reqmts] UB on reallocation). Resize first and
+                // copy by index, updating offsets_/counts_ only after allocation.
+                const size_t newOff = values_.size();
+                values_.resize(newOff + cnt + 1);
+                if (cnt > 0) {
+                    std::memcpy(&values_[newOff], &values_[off], cnt * sizeof(uint32_t));
+                }
+                values_[newOff + cnt] = childIndex;
+                offsets_[idx] = newOff;
+                ++counts_[idx];
+                ++liveChildLinks_;
+            } else {
+                values_.push_back(childIndex);
+                ++counts_[idx];
+                ++liveChildLinks_;
             }
-            values_.push_back(childIndex);
-            ++counts_[idx];
+            // FF-P0-07: bound dead-slot overhead to O(liveChildLinks_).
+            // Compaction is a post-commit space optimization; swallow bad_alloc
+            // so a committed insert never throws and breaks caller rollback.
+            if (values_.size() > liveChildLinks_ * 2 + 1024) {
+                try {
+                    CompactValues();
+                } catch (const std::bad_alloc&) {
+                }
+            }
             return;
         }
-        if (idx == keys_.size()) {
-            idx = keys_.size();
-            keys_.push_back(key);
-            states_.push_back(1);
-            offsets_.push_back(values_.size());
-            counts_.push_back(1);
-            values_.push_back(childIndex);
-            ++count_;
-        } else {
-            keys_[idx] = key;
-            states_[idx] = 1;
-            offsets_[idx] = values_.size();
-            counts_[idx] = 1;
-            values_.push_back(childIndex);
-            ++count_;
-        }
+        values_.push_back(childIndex);
+        if (states_[idx] == 2 && tombstoneCount_ > 0) --tombstoneCount_;
+        keys_[idx] = key;
+        states_[idx] = 1;
+        offsets_[idx] = values_.size() - 1;
+        counts_[idx] = 1;
+        ++count_;
+        ++liveChildLinks_;
     }
 
     // Remove `childIndex` from the slice stored at `key`.
@@ -414,9 +446,11 @@ public:
             if (values_[off + i] == childIndex) {
                 values_[off + i] = values_[off + cnt - 1];
                 --counts_[idx];
+                if (liveChildLinks_ > 0) --liveChildLinks_;
                 if (counts_[idx] == 0) {
                     states_[idx] = 2; // tombstone
                     --count_;
+                    ++tombstoneCount_;
                 }
                 return;
             }
@@ -430,6 +464,8 @@ public:
         offsets_.clear();
         counts_.clear();
         count_ = 0;
+        tombstoneCount_ = 0;
+        liveChildLinks_ = 0;
     }
 
 private:
@@ -444,6 +480,8 @@ private:
     std::vector<size_t> offsets_; // per-key offset into values_
     std::vector<size_t> counts_;  // per-key count of values
     size_t count_ = 0;
+    size_t tombstoneCount_ = 0;
+    size_t liveChildLinks_ = 0;
 
     static size_t pow2_ceil(size_t n) {
         if (n <= 1) return 1;
@@ -457,40 +495,72 @@ private:
         return n + 1;
     }
 
+    void CompactValues() {
+        std::vector<uint32_t> next_values;
+        next_values.reserve(liveChildLinks_);
+        std::vector<size_t> next_offsets = offsets_;
+        for (size_t i = 0; i < states_.size(); ++i) {
+            if (states_[i] != 1) continue;
+            const size_t cnt = counts_[i];
+            const size_t off = offsets_[i];
+            next_offsets[i] = next_values.size();
+            if (cnt > 0) {
+                next_values.insert(next_values.end(), values_.begin() + off, values_.begin() + off + cnt);
+            }
+        }
+        values_.swap(next_values);
+        offsets_.swap(next_offsets);
+    }
+
+    // FF-P1-15: strong exception safety — build into local vectors and commit
+    // via noexcept swap so std::bad_alloc never leaves torn parallel arrays.
     void grow(size_t new_buckets) {
-        std::vector<EntryKey> old_keys = std::move(keys_);
-        std::vector<uint32_t> old_values = std::move(values_);
-        std::vector<uint8_t> old_states = std::move(states_);
-        std::vector<size_t> old_offsets = std::move(offsets_);
-        std::vector<size_t> old_counts = std::move(counts_);
         for (;;) {
-            keys_.assign(new_buckets, EntryKey{});
-            values_.clear();
-            states_.assign(new_buckets, 0);
-            offsets_.assign(new_buckets, 0);
-            counts_.assign(new_buckets, 0);
-            count_ = 0;
+            std::vector<EntryKey> next_keys(new_buckets, EntryKey{});
+            std::vector<uint32_t> next_values;
+            next_values.reserve(liveChildLinks_);
+            std::vector<uint8_t> next_states(new_buckets, 0);
+            std::vector<size_t> next_offsets(new_buckets, 0);
+            std::vector<size_t> next_counts(new_buckets, 0);
+            size_t next_count = 0;
+            const size_t mask = new_buckets - 1;
             bool placed = true;
-            for (size_t i = 0; i < old_keys.size(); ++i) {
-                if (old_states[i] != 1) {
+            for (size_t i = 0; i < keys_.size(); ++i) {
+                if (states_[i] != 1) {
                     continue;
                 }
-                const size_t cnt = old_counts[i];
-                const size_t off = old_offsets[i];
-                const ProbeResult probe = find_slot(old_keys[i]);
-                if (probe.exhausted) {
+                const size_t cnt = counts_[i];
+                const size_t off = offsets_[i];
+                size_t idx = EntryKeyHash{}(keys_[i]) & mask;
+                bool found = false;
+                for (size_t distance = 0; distance < kMaxProbeDistance; ++distance) {
+                    if (next_states[idx] == 0) {
+                        next_keys[idx] = keys_[i];
+                        next_states[idx] = 1;
+                        next_offsets[idx] = next_values.size();
+                        next_counts[idx] = cnt;
+                        if (cnt > 0) {
+                            next_values.insert(next_values.end(), values_.begin() + off, values_.begin() + off + cnt);
+                        }
+                        ++next_count;
+                        found = true;
+                        break;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+                if (!found) {
                     placed = false;
                     break;
                 }
-                const size_t index = probe.index;
-                keys_[index] = old_keys[i];
-                states_[index] = 1;
-                offsets_[index] = values_.size();
-                counts_[index] = cnt;
-                values_.insert(values_.end(), old_values.begin() + off, old_values.begin() + off + cnt);
-                ++count_;
             }
             if (placed) {
+                keys_.swap(next_keys);
+                values_.swap(next_values);
+                states_.swap(next_states);
+                offsets_.swap(next_offsets);
+                counts_.swap(next_counts);
+                count_ = next_count;
+                tombstoneCount_ = 0;
                 return;
             }
             if (new_buckets > std::numeric_limits<size_t>::max() / 2) {
@@ -498,6 +568,26 @@ private:
             }
             new_buckets *= 2;
         }
+    }
+
+    ProbeResult find_slot_for_insert(const EntryKey& key) const {
+        if (keys_.empty()) return ProbeResult{0, false};
+        const size_t mask = keys_.size() - 1;
+        size_t idx = EntryKeyHash{}(key) & mask;
+        size_t firstTombstone = keys_.size();
+        for (size_t distance = 0; distance < kMaxProbeDistance; ++distance) {
+            if (states_[idx] == 0) {
+                return ProbeResult{firstTombstone != keys_.size() ? firstTombstone : idx, false};
+            }
+            if (states_[idx] == 1 && keys_[idx] == key) {
+                return ProbeResult{idx, false};
+            }
+            if (states_[idx] == 2 && firstTombstone == keys_.size()) {
+                firstTombstone = idx;
+            }
+            idx = (idx + 1) & mask;
+        }
+        return ProbeResult{keys_.size(), true};
     }
 
     ProbeResult find_slot(const EntryKey& key) const {

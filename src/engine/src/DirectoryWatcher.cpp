@@ -19,16 +19,21 @@ constexpr DWORD kNotifyFilter =
 constexpr int kMaxConsecutiveWatchOverflows = 8;
 
 std::wstring ExtendedApiPath(const std::wstring& path) {
-    if (path.starts_with(L"\\\\?\\") || path.starts_with(L"\\\\.\\")) {
-        return path;
+    std::wstring normalized = path;
+    std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
+    if (normalized.starts_with(L"\\\\?\\") || normalized.starts_with(L"\\\\.\\")) {
+        return normalized;
     }
-    if (path.starts_with(L"\\\\")) {
-        return L"\\\\?\\UNC\\" + path.substr(2);
+    if (normalized.starts_with(L"\\\\")) {
+        return L"\\\\?\\UNC\\" + normalized.substr(2);
     }
-    if (path.size() >= 2 && path[1] == L':') {
-        return L"\\\\?\\" + path;
+    if (normalized.size() >= 2 && normalized[1] == L':') {
+        if (normalized.size() == 2) {
+            normalized.push_back(L'\\');
+        }
+        return L"\\\\?\\" + normalized;
     }
-    return path;
+    return normalized;
 }
 }
 
@@ -357,7 +362,12 @@ void DirectoryWatcher::WatchLoop(HANDLE directoryHandle, HANDLE stopEvent, const
             const HANDLE waitHandles[] = {stopEvent, ioEvent};
             const DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
             if (waitResult == WAIT_OBJECT_0 || stopRequested->load()) {
-                CancelIoEx(directoryHandle, &overlapped);
+                // FF-P0-04: wait for the cancelled overlapped IRP to complete
+                // before breaking and destroying stack `overlapped` / heap `buffer`.
+                if (CancelIoEx(directoryHandle, &overlapped) || GetLastError() != ERROR_NOT_FOUND) {
+                    DWORD unused = 0;
+                    GetOverlappedResult(directoryHandle, &overlapped, &unused, TRUE);
+                }
                 break;
             }
             if (waitResult != WAIT_OBJECT_0 + 1) {

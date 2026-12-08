@@ -1472,6 +1472,45 @@ int main(int argc, char** argv) {
     TestCandidateMaintenanceHardExitRecoversOnReopen();
     TestCandidateIndexRebuildsAfterTamper();
 
+    // FF-P1-16 & FF-P2-11: Store::GetFolderAggregate terminates on 2-node parent cycles
+    // and saturates uint64_t sums past INT64_MAX without REAL precision loss.
+    {
+        Store store;
+        const std::string dbPath = FreshDbPath("store_aggregate_cycle_overflow.db");
+        Check(store.Open(dbPath), "aggregate cycle/overflow store opens");
+        const VolumeRowId vol = *store.GetOrCreateVolume(TestVolumeKey(8881));
+
+        EntryRecord a = MakeEntry(10, 20, u"A", 0x10);
+        EntryRecord b = MakeEntry(20, 10, u"B", 0x10);
+        Check(store.ApplyBatch(vol, {
+            {EntryChangeKind::Upsert, a},
+            {EntryChangeKind::Upsert, b},
+        }), "2-node parent cycle commits");
+        const auto cycleAgg = store.GetFolderAggregate(vol, FileId{10, 0});
+        Check(!cycleAgg.complete && cycleAgg.truncatedOrOverflowed,
+              "Store::GetFolderAggregate terminates on 2-node parent cycle and marks incomplete");
+
+        EntryRecord root = MakeEntry(100, 100, u".", 0x10);
+        EntryRecord huge1 = MakeEntry(101, 100, u"huge1.bin", 0x20);
+        huge1.sizeBytes = (std::numeric_limits<uint64_t>::max)() - 10;
+        huge1.allocatedSizeBytes = huge1.sizeBytes;
+        huge1.allocatedSizeKnown = true;
+        EntryRecord huge2 = MakeEntry(102, 100, u"huge2.bin", 0x20);
+        huge2.sizeBytes = 100;
+        huge2.allocatedSizeBytes = 100;
+        huge2.allocatedSizeKnown = true;
+        Check(store.ApplyBatch(vol, {
+            {EntryChangeKind::Upsert, root},
+            {EntryChangeKind::Upsert, huge1},
+            {EntryChangeKind::Upsert, huge2},
+        }), "overflowing sizes commit");
+        const auto ovfAgg = store.GetFolderAggregate(vol, FileId{100, 0});
+        Check(ovfAgg.itemCount == 2 &&
+                  ovfAgg.totalSizeBytes == (std::numeric_limits<uint64_t>::max)() &&
+                  !ovfAgg.complete && ovfAgg.truncatedOrOverflowed,
+              "Store::GetFolderAggregate saturates uint64_t overflow and marks incomplete");
+    }
+
     if (fftest::FailureCount() > 0) {
         std::fprintf(stderr, "%d test(s) failed\n", fftest::FailureCount());
         return 1;

@@ -2008,7 +2008,9 @@ void StorageAnalysis::HandleAggregateResult(uint64_t requestId,
         itemIt->allocatedTotalCount = allocatedBytesTotalCount;
         itemIt->calculating = false;
         itemIt->aggregateFailed = false;
-    } else if (status == ffprotocol::FolderAggregateStatus::NotFound) {
+    } else {
+        // NotFound, Incomplete (cycle/depth truncation or uint64_t saturation),
+        // or any non-Resolved status clears the Calculating state cleanly.
         itemIt->totalSizeBytes = 0;
         itemIt->totalAllocatedSizeBytes = 0;
         itemIt->allocatedKnownCount = 0;

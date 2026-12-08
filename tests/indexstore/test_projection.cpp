@@ -1565,6 +1565,54 @@ int main() {
     TestOversizedVolumeReloadFailsFastAndStaysCold();
     TestFittingVolumeReloadIsNotRejectedByEmptyProjectionPrior();
 
+    // FF-P1-16: 2-node parent cycle in Projection::GetFolderAggregate terminates
+    // promptly and marks complete=false, truncatedOrOverflowed=true.
+    {
+        Projection proj;
+        proj.Upsert(1, MakeEntry(10, 20, u"A", 0x10));
+        proj.Upsert(1, MakeEntry(20, 10, u"B", 0x10));
+        const auto agg = proj.GetFolderAggregate(1, FileId{10, 0});
+        Check(agg.has_value() && !agg->complete && agg->truncatedOrOverflowed,
+              "Projection::GetFolderAggregate terminates on 2-node parent cycle and marks incomplete");
+    }
+
+    // FF-P1-15: deterministic std::bad_alloc during RebuildVolumeFromStore restores
+    // enforcingMemoryLimit_ and leaves the volume cleanly cold.
+    {
+        Store store;
+        const std::string dbPath = FreshDbPath("proj_oom_rebuild.db");
+        Check(store.Open(dbPath), "OOM rebuild test store opens");
+        const VolumeRowId vol = *store.GetOrCreateVolume({{}, 7771});
+        Check(store.ApplyBatch(vol, {
+            {EntryChangeKind::Upsert, MakeEntry(5, 5, u".", 0x10)},
+            {EntryChangeKind::Upsert, MakeEntry(10, 5, u"a.txt", 0)},
+            {EntryChangeKind::Upsert, MakeEntry(11, 5, u"b.txt", 0)},
+        }), "OOM rebuild fixture commits");
+
+        Projection proj;
+        Projection::SetTestingFailAllocAfter(2); // fail mid-stream in Upsert
+        const bool rebuilt = proj.RebuildVolumeFromStore(store, vol, 3);
+        Projection::SetTestingFailAllocAfter(0);
+        Check(!rebuilt, "RebuildVolumeFromStore returns false on injected std::bad_alloc");
+        Check(proj.NeedsReload(vol), "volume is cleanly marked cold after rebuild OOM");
+        Check(proj.EntryCount() == 0, "no partial hot rows remain after rebuild OOM");
+        Check(proj.RebuildVolumeFromStore(store, vol, 3) && !proj.NeedsReload(vol) && proj.EntryCount() == 3,
+              "subsequent rebuild recovers cleanly with enforcingMemoryLimit_ intact");
+    }
+
+    // Task 2.3: ProjectionEntryCursor::Stale() detects slot tombstoning via Remove().
+    {
+        Projection proj;
+        proj.Reserve(16);
+        proj.Upsert(1, MakeEntry(5, 5, u".", 0x10));
+        proj.Upsert(1, MakeEntry(10, 5, u"keep.txt", 0));
+        proj.Upsert(1, MakeEntry(11, 5, u"drop.txt", 0));
+        auto cursor = proj.BeginEntryCursor();
+        Check(!cursor.Stale(), "fresh cursor is not stale");
+        proj.Remove(1, FileId{11, 0});
+        Check(cursor.Stale(), "ProjectionEntryCursor::Stale() detects slot tombstoning on Remove");
+    }
+
     if (fftest::FailureCount() > 0) {
         return 1;
     }

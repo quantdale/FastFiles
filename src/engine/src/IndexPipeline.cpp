@@ -455,6 +455,7 @@ bool IndexPipeline::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed
     }
     volumeDataEpochs_.clear();
     volumeConfigurationEpochs_.clear();
+    cachedVolumePrefixes_.clear();
     AdvanceQueryVisibleEpochLocked(0, QueryMutationReason::Lifecycle, true);
     return true;
 }
@@ -463,6 +464,10 @@ void IndexPipeline::Close() {
     lifecycleEpoch_.fetch_add(1, std::memory_order_acq_rel);
     std::lock_guard<std::mutex> lock(mutex_);
     store_.Close();
+    projection_ = ffindexstore::Projection{};
+    reconciliationSeen_.clear();
+    volumeRules_.clear();
+    cachedVolumePrefixes_.clear();
     volumeDataEpochs_.clear();
     volumeConfigurationEpochs_.clear();
     AdvanceQueryVisibleEpochLocked(0, QueryMutationReason::Lifecycle, true);
@@ -478,6 +483,11 @@ void IndexPipeline::SetSearchTestHooks(SearchTestHooks hooks) {
 void IndexPipeline::SetReadSessionFaultInjector(ffindexstore::ReadSessionFaultInjector injector) {
     std::lock_guard<std::mutex> lock(mutex_);
     readSessionFaultInjector_ = std::move(injector);
+}
+
+void IndexPipeline::SetVolumeReconciliationCallback(VolumeReconciliationCallback callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    onVolumeReconciliationNeeded_ = std::move(callback);
 }
 
 #ifdef FF_INDEX_PIPELINE_TESTING
@@ -765,97 +775,101 @@ bool IndexPipeline::ApplyMftBatchChanges(ffindexstore::VolumeRowId volumeId,
     const auto profileStoreEnd = std::chrono::steady_clock::now();
 #endif
     NoteBulkInsertForPlannerStatsLocked(changes.size());
-    for (const auto& change : changes) {
-        projection_.Upsert(volumeId, change.record);
-    }
-#ifdef FF_INGESTION_PROFILE
-    const auto profileProjectionEnd = std::chrono::steady_clock::now();
-#endif
-    MaybeReportProjectionMemoryPressureLocked();
-
-    // Optimization: fuse the two rule-evaluation passes and cache the
-    // inclusion result per record so each entry's ReconstructPath walk
-    // runs at most once. When no rules are configured for this volume the
-    // gating is a no-op (preserves pre-change behavior without any walks).
-    const bool hasRulesForVolume = volumeRules_.find(volumeId) != volumeRules_.end();
-    auto reconciling = reconciliationSeen_.find(volumeId);
-    std::vector<ffindexstore::EntryChange> ruleExcluded;
-    if (hasRulesForVolume) {
-        ruleExcluded.reserve(changes.size() / 8 + 1);
+    try {
         for (const auto& change : changes) {
-            const bool included = IsEntryIncludedLocked(volumeId, change.record.id);
-            if (reconciling != reconciliationSeen_.end() && included) {
+            projection_.Upsert(volumeId, change.record);
+        }
+#ifdef FF_INGESTION_PROFILE
+        const auto profileProjectionEnd = std::chrono::steady_clock::now();
+#endif
+        MaybeReportProjectionMemoryPressureLocked();
+
+        // Optimization: fuse the two rule-evaluation passes and cache the
+        // inclusion result per record so each entry's ReconstructPath walk
+        // runs at most once. When no rules are configured for this volume the
+        // gating is a no-op (preserves pre-change behavior without any walks).
+        const bool hasRulesForVolume = volumeRules_.find(volumeId) != volumeRules_.end();
+        auto reconciling = reconciliationSeen_.find(volumeId);
+        std::vector<ffindexstore::EntryChange> ruleExcluded;
+        if (hasRulesForVolume) {
+            ruleExcluded.reserve(changes.size() / 8 + 1);
+            for (const auto& change : changes) {
+                const bool included = IsEntryIncludedLocked(volumeId, change.record.id);
+                if (reconciling != reconciliationSeen_.end() && included) {
+                    reconciling->second.insert(change.record.id);
+                }
+                if (!included) {
+                    ruleExcluded.push_back({ffindexstore::EntryChangeKind::Remove, change.record});
+                }
+            }
+        } else if (reconciling != reconciliationSeen_.end()) {
+            for (const auto& change : changes) {
                 reconciling->second.insert(change.record.id);
             }
-            if (!included) {
-                ruleExcluded.push_back({ffindexstore::EntryChangeKind::Remove, change.record});
-            }
         }
-    } else if (reconciling != reconciliationSeen_.end()) {
-        for (const auto& change : changes) {
-            reconciling->second.insert(change.record.id);
-        }
-    }
-    if (!ruleExcluded.empty()) {
+        if (!ruleExcluded.empty()) {
 #ifdef FF_INDEX_PIPELINE_TESTING
-        const bool injectedFailure = ShouldInjectSecondaryPruningFailureLocked(
-            SecondaryPruningBoundary::MftRulePrune, volumeId, ruleExcluded);
+            const bool injectedFailure = ShouldInjectSecondaryPruningFailureLocked(
+                SecondaryPruningBoundary::MftRulePrune, volumeId, ruleExcluded);
 #else
-        const bool injectedFailure = false;
+            const bool injectedFailure = false;
 #endif
-        bool secondaryApplied = false;
-        if (!injectedFailure) {
-            secondaryApplied = store_.ApplyBatch(volumeId, ruleExcluded);
+            bool secondaryApplied = false;
+            if (!injectedFailure) {
+                secondaryApplied = store_.ApplyBatch(volumeId, ruleExcluded);
+            }
+            if (secondaryApplied) {
+                std::vector<ffindexstore::FileId> excludedIds;
+                excludedIds.reserve(ruleExcluded.size());
+                for (const auto& removal : ruleExcluded) {
+                    excludedIds.push_back(removal.record.id);
+                }
+                // large-index-lifecycle-and-search-scalability 4.4: one bulk
+                // accelerator update instead of per-entry sorted-vector posting
+                // erases on mass rule removal.
+                projection_.RemoveBatch(volumeId, excludedIds);
+            } else {
+                if (!changes.empty()) {
+                    AdvanceQueryVisibleEpochLocked(volumeId, QueryMutationReason::EntryMutation);
+                }
+                if (projection_.EnforceMemoryLimitNow()) {
+                    AdvanceResidencyEpochsForStructuralChangeLocked();
+                }
+                MaybeReportProjectionMemoryPressureLocked();
+                return false;
+            }
         }
-        if (secondaryApplied) {
-            std::vector<ffindexstore::FileId> excludedIds;
-            excludedIds.reserve(ruleExcluded.size());
-            for (const auto& removal : ruleExcluded) {
-                excludedIds.push_back(removal.record.id);
-            }
-            // large-index-lifecycle-and-search-scalability 4.4: one bulk
-            // accelerator update instead of per-entry sorted-vector posting
-            // erases on mass rule removal.
-            projection_.RemoveBatch(volumeId, excludedIds);
-        } else {
-            // Secondary pruning failed: durable and projection remain consistent (both retain the excluded rows),
-            // but do not report success. Caller can retry the batch; the next attempt will re-evaluate pruning.
-            // rule-pruning-durability-and-reconciliation-failure-closure 8.2:
-            // the primary batch DID commit. Invalidate in-flight read captures
-            // even though the overall call failed; this epoch is not a success
-            // acknowledgement or snapshot publication.
-            if (!changes.empty()) {
-                AdvanceQueryVisibleEpochLocked(volumeId, QueryMutationReason::EntryMutation);
-            }
-            if (projection_.EnforceMemoryLimitNow()) {
-                AdvanceResidencyEpochsForStructuralChangeLocked();
-            }
-            MaybeReportProjectionMemoryPressureLocked();
-            return false;
-        }
-    }
-    // invoking it from Projection::Upsert turns a large volume scan into an
-    // O(N) compaction storm once the bounded memory policy is reached.
 #ifdef FF_INGESTION_PROFILE
-    const auto profileEnforcementStart = std::chrono::steady_clock::now();
+        const auto profileEnforcementStart = std::chrono::steady_clock::now();
 #endif
-    if (projection_.EnforceMemoryLimitNow()) {
+        if (projection_.EnforceMemoryLimitNow()) {
+            AdvanceResidencyEpochsForStructuralChangeLocked();
+        }
+        MaybeReportProjectionMemoryPressureLocked();
+        if (!changes.empty()) {
+            AdvanceQueryVisibleEpochLocked(volumeId, QueryMutationReason::EntryMutation);
+        }
+#ifdef FF_INGESTION_PROFILE
+        const auto profileEnd = std::chrono::steady_clock::now();
+        const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        const auto memory = projection_.GetMemoryDiagnostics();
+        std::fprintf(stderr, "PROFILE rows=%zu store_ms=%.3f projection_ms=%.3f rules_ms=%.3f enforcement_ms=%.3f estimated=%zu evictions=%zu\n",
+            changes.size(), ms(profileStart, profileStoreEnd), ms(profileStoreEnd, profileProjectionEnd),
+            ms(profileProjectionEnd, profileEnforcementStart), ms(profileEnforcementStart, profileEnd),
+            memory.estimatedBytes, static_cast<size_t>(memory.subtreeEvictionCount));
+        std::fflush(stderr);
+#endif
+    } catch (const std::bad_alloc&) {
+        // Durable SQLite already committed this batch. Degrade this volume
+        // cleanly to cold residency and advance structural epochs so active
+        // searches restart onto durable StoreReadSession.
+        projection_.MarkVolumeCold(volumeId);
         AdvanceResidencyEpochsForStructuralChangeLocked();
+        if (!changes.empty()) {
+            AdvanceQueryVisibleEpochLocked(volumeId, QueryMutationReason::EntryMutation);
+        }
+        MaybeReportProjectionMemoryPressureLocked();
     }
-    MaybeReportProjectionMemoryPressureLocked();
-    if (!changes.empty()) {
-        AdvanceQueryVisibleEpochLocked(volumeId, QueryMutationReason::EntryMutation);
-    }
-#ifdef FF_INGESTION_PROFILE
-    const auto profileEnd = std::chrono::steady_clock::now();
-    const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    const auto memory = projection_.GetMemoryDiagnostics();
-    std::fprintf(stderr, "PROFILE rows=%zu store_ms=%.3f projection_ms=%.3f rules_ms=%.3f enforcement_ms=%.3f estimated=%zu evictions=%zu\n",
-        changes.size(), ms(profileStart, profileStoreEnd), ms(profileStoreEnd, profileProjectionEnd),
-        ms(profileProjectionEnd, profileEnforcementStart), ms(profileEnforcementStart, profileEnd),
-        memory.estimatedBytes, static_cast<size_t>(memory.subtreeEvictionCount));
-    std::fflush(stderr);
-#endif
     return true;
 }
 
@@ -867,8 +881,10 @@ bool IndexPipeline::ApplyUsnBatch(ffindexstore::VolumeRowId volumeId, const std:
 }
 
 bool IndexPipeline::ApplyUsnBatch(ffindexstore::VolumeRowId volumeId, const std::vector<ffprotocol::UsnDeltaV2>& records) {
+    constexpr uint32_t kUsnReasonRenameNewName = 0x00002000u;
     std::vector<ffindexstore::EntryChange> changes;
     changes.reserve(records.size());
+    std::unordered_set<ffindexstore::FileId, FileIdHash> renamedDirectoryIds;
     for (const auto& record : records) {
         ffindexstore::EntryChange change;
         change.kind = (record.fixed.reason & kUsnReasonFileDelete) != 0 ? ffindexstore::EntryChangeKind::Remove
@@ -878,18 +894,24 @@ bool IndexPipeline::ApplyUsnBatch(ffindexstore::VolumeRowId volumeId, const std:
             const auto fields = ToEntryFieldMask(record.fixed.fieldMask);
             if (!fields) return false;
             change.fields = *fields;
+            if ((record.fixed.reason & kUsnReasonRenameNewName) != 0 &&
+                (change.record.attributes & kFileAttributeDirectory) != 0) {
+                renamedDirectoryIds.insert(change.record.id);
+            }
         }
         changes.push_back(std::move(change));
     }
-    return ApplyUsnBatchChanges(volumeId, std::move(changes));
+    return ApplyUsnBatchChanges(volumeId, std::move(changes), renamedDirectoryIds);
 }
 
 bool IndexPipeline::ApplyUsnBatch(ffindexstore::VolumeRowId volumeId, const std::vector<ffprotocol::UsnDeltaV3>& records) {
+    constexpr uint32_t kUsnReasonRenameNewName = 0x00002000u;
     // allocated-size-storage-accuracy 5.3: identical to the V2 path; only
     // the record conversion differs (allocated-size presence bit maps to
     // kEntryFieldAllocatedSizeBytes, so absence preserves stored values).
     std::vector<ffindexstore::EntryChange> changes;
     changes.reserve(records.size());
+    std::unordered_set<ffindexstore::FileId, FileIdHash> renamedDirectoryIds;
     for (const auto& record : records) {
         ffindexstore::EntryChange change;
         change.kind = (record.fixed.reason & kUsnReasonFileDelete) != 0 ? ffindexstore::EntryChangeKind::Remove
@@ -899,106 +921,161 @@ bool IndexPipeline::ApplyUsnBatch(ffindexstore::VolumeRowId volumeId, const std:
             const auto fields = ToEntryFieldMask(record.fixed.fieldMask);
             if (!fields) return false;
             change.fields = *fields;
+            if ((record.fixed.reason & kUsnReasonRenameNewName) != 0 &&
+                (change.record.attributes & kFileAttributeDirectory) != 0) {
+                renamedDirectoryIds.insert(change.record.id);
+            }
         }
         changes.push_back(std::move(change));
     }
-    return ApplyUsnBatchChanges(volumeId, std::move(changes));
+    return ApplyUsnBatchChanges(volumeId, std::move(changes), renamedDirectoryIds);
 }
 
 bool IndexPipeline::ApplyUsnBatchChanges(ffindexstore::VolumeRowId volumeId,
-                                         std::vector<ffindexstore::EntryChange>&& changes) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!store_.ApplyBatch(volumeId, changes)) {
-        return false;
-    }
-    size_t upsertCount = 0;
-    for (const auto& change : changes) {
-        if (change.kind == ffindexstore::EntryChangeKind::Upsert) {
-            ++upsertCount;
-        }
-    }
-    NoteBulkInsertForPlannerStatsLocked(upsertCount);
-    for (const auto& change : changes) {
-        if (change.kind == ffindexstore::EntryChangeKind::Upsert) {
-            projection_.UpsertPartial(volumeId, change.record, change.fields);
-        } else {
-            projection_.Remove(volumeId, change.record.id);
-        }
-    }
-
-    // Optimization: same fused single-walk evaluation as the MFT
-    // path, but only Upsert USN records are gated (deletes are no-ops).
-    // Skips all ReconstructPath walks when no rules exist for the volume.
-    const bool hasRulesForUsnVolume = volumeRules_.find(volumeId) != volumeRules_.end();
-    // index-durability-false-success-closure D3: while a reconciliation
-    // pass is running, journal-batch upserts are "observed" exactly like
-    // scan records -- otherwise a file created between the pass's scan
-    // start and Finish is unseen, removed as stale, and never re-observed
-    // (its USN event was already consumed). Rule-excluded upserts stay out
-    // of the seen-set, matching the MFT path so Finish still prunes them.
-    auto reconcilingUsn = reconciliationSeen_.find(volumeId);
-    std::vector<ffindexstore::EntryChange> ruleExcluded;
-    if (hasRulesForUsnVolume) {
-        ruleExcluded.reserve(changes.size() / 8 + 1);
-        for (const auto& change : changes) {
-            if (change.kind == ffindexstore::EntryChangeKind::Upsert) {
-                if (IsEntryIncludedLocked(volumeId, change.record.id)) {
-                    if (reconcilingUsn != reconciliationSeen_.end()) {
-                        reconcilingUsn->second.insert(change.record.id);
-                    }
-                } else {
-                    ruleExcluded.push_back({ffindexstore::EntryChangeKind::Remove, change.record});
+                                         std::vector<ffindexstore::EntryChange>&& changes,
+                                         const std::unordered_set<ffindexstore::FileId, FileIdHash>& renamedDirectoryIds) {
+    bool needsReconciliation = false;
+    VolumeReconciliationCallback reconciliationCallback;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const bool hasRulesForUsnVolume = volumeRules_.find(volumeId) != volumeRules_.end();
+        std::unordered_set<ffindexstore::FileId, FileIdHash> previouslyUnindexedMovedDirs;
+        if (hasRulesForUsnVolume && !renamedDirectoryIds.empty()) {
+            for (const auto& dirId : renamedDirectoryIds) {
+                if (projection_.Find(volumeId, dirId) == nullptr) {
+                    previouslyUnindexedMovedDirs.insert(dirId);
                 }
             }
         }
-    } else if (reconcilingUsn != reconciliationSeen_.end()) {
+
+        if (!store_.ApplyBatch(volumeId, changes)) {
+            return false;
+        }
+        size_t upsertCount = 0;
         for (const auto& change : changes) {
             if (change.kind == ffindexstore::EntryChangeKind::Upsert) {
-                reconcilingUsn->second.insert(change.record.id);
+                ++upsertCount;
             }
         }
-    }
-    if (!ruleExcluded.empty()) {
+        NoteBulkInsertForPlannerStatsLocked(upsertCount);
+
+        try {
+            for (const auto& change : changes) {
+                if (change.kind == ffindexstore::EntryChangeKind::Upsert) {
+                    projection_.UpsertPartial(volumeId, change.record, change.fields);
+                } else {
+                    projection_.Remove(volumeId, change.record.id);
+                }
+            }
+
+            // Optimization: same fused single-walk evaluation as the MFT
+            // path, but only Upsert USN records are gated (deletes are no-ops).
+            // Skips all ReconstructPath walks when no rules exist for the volume.
+            auto reconcilingUsn = reconciliationSeen_.find(volumeId);
+            std::vector<ffindexstore::EntryChange> ruleExcluded;
+            if (hasRulesForUsnVolume) {
+                ruleExcluded.reserve(changes.size() / 8 + 1);
+                std::unordered_set<ffindexstore::FileId, FileIdHash> excludedFrns;
+                constexpr size_t kMaxSubtreePruneDepth = 4096;
+                for (const auto& change : changes) {
+                    if (change.kind == ffindexstore::EntryChangeKind::Upsert) {
+                        if (IsEntryIncludedLocked(volumeId, change.record.id)) {
+                            if (reconcilingUsn != reconciliationSeen_.end()) {
+                                reconcilingUsn->second.insert(change.record.id);
+                            }
+                            if (previouslyUnindexedMovedDirs.contains(change.record.id)) {
+                                needsReconciliation = true;
+                            }
+                        } else {
+                            // Prune the excluded entry AND, if it is a directory with
+                            // descendants, walk its subtree (cycle-safe) so no orphaned
+                            // descendants remain in Store or Projection. If the volume is
+                            // currently cold in the projection, schedule reconciliation so
+                            // any descendants only present in Store are also cleaned up.
+                            if (projection_.NeedsReload(volumeId) &&
+                                ((change.record.attributes & kFileAttributeDirectory) != 0 ||
+                                 renamedDirectoryIds.contains(change.record.id))) {
+                                needsReconciliation = true;
+                            }
+                            std::vector<std::pair<ffindexstore::FileId, size_t>> stack;
+                            if (excludedFrns.insert(change.record.id).second) {
+                                ruleExcluded.push_back({ffindexstore::EntryChangeKind::Remove, change.record});
+                                stack.emplace_back(change.record.id, 0);
+                            }
+                            while (!stack.empty()) {
+                                const auto [currentFrn, depth] = stack.back();
+                                stack.pop_back();
+                                if (depth >= kMaxSubtreePruneDepth) continue;
+                                for (const uint32_t childIdx : projection_.ChildIndices(volumeId, currentFrn)) {
+                                    const auto& child = projection_.EntryAt(childIdx);
+                                    if (child.frn == currentFrn) continue;
+                                    if (!excludedFrns.insert(child.frn).second) continue;
+                                    ffindexstore::EntryRecord childRec;
+                                    childRec.id = child.frn;
+                                    ruleExcluded.push_back({ffindexstore::EntryChangeKind::Remove, childRec});
+                                    stack.emplace_back(child.frn, depth + 1);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (reconcilingUsn != reconciliationSeen_.end()) {
+                for (const auto& change : changes) {
+                    if (change.kind == ffindexstore::EntryChangeKind::Upsert) {
+                        reconcilingUsn->second.insert(change.record.id);
+                    }
+                }
+            }
+            if (!ruleExcluded.empty()) {
 #ifdef FF_INDEX_PIPELINE_TESTING
-        const bool injectedFailure = ShouldInjectSecondaryPruningFailureLocked(
-            SecondaryPruningBoundary::UsnRulePrune, volumeId, ruleExcluded);
+                const bool injectedFailure = ShouldInjectSecondaryPruningFailureLocked(
+                    SecondaryPruningBoundary::UsnRulePrune, volumeId, ruleExcluded);
 #else
-        const bool injectedFailure = false;
+                const bool injectedFailure = false;
 #endif
-        bool secondaryApplied = false;
-        if (!injectedFailure) {
-            secondaryApplied = store_.ApplyBatch(volumeId, ruleExcluded);
-        }
-        if (secondaryApplied) {
-            std::vector<ffindexstore::FileId> excludedIds;
-            excludedIds.reserve(ruleExcluded.size());
-            for (const auto& removal : ruleExcluded) {
-                excludedIds.push_back(removal.record.id);
-            }
-            // large-index-lifecycle-and-search-scalability 4.4: one bulk
-            // accelerator update instead of per-entry sorted-vector posting
-            // erases on mass rule removal.
-            projection_.RemoveBatch(volumeId, excludedIds);
-        } else {
-            // rule-pruning-durability-and-reconciliation-failure-closure 8.2:
-            // primary USN changes remain committed on secondary failure, so
-            // previously captured search rows/paths must be invalidated.
-            if (!changes.empty()) {
-                AdvanceQueryVisibleEpochLocked(volumeId, QueryMutationReason::EntryMutation);
+                bool secondaryApplied = false;
+                if (!injectedFailure) {
+                    secondaryApplied = store_.ApplyBatch(volumeId, ruleExcluded);
+                }
+                if (secondaryApplied) {
+                    std::vector<ffindexstore::FileId> excludedIds;
+                    excludedIds.reserve(ruleExcluded.size());
+                    for (const auto& removal : ruleExcluded) {
+                        excludedIds.push_back(removal.record.id);
+                    }
+                    projection_.RemoveBatch(volumeId, excludedIds);
+                } else {
+                    if (!changes.empty()) {
+                        AdvanceQueryVisibleEpochLocked(volumeId, QueryMutationReason::EntryMutation);
+                    }
+                    if (projection_.EnforceMemoryLimitNow()) {
+                        AdvanceResidencyEpochsForStructuralChangeLocked();
+                    }
+                    MaybeReportProjectionMemoryPressureLocked();
+                    return false;
+                }
             }
             if (projection_.EnforceMemoryLimitNow()) {
                 AdvanceResidencyEpochsForStructuralChangeLocked();
             }
             MaybeReportProjectionMemoryPressureLocked();
-            return false;
+            if (!changes.empty()) {
+                AdvanceQueryVisibleEpochLocked(volumeId, QueryMutationReason::EntryMutation);
+            }
+        } catch (const std::bad_alloc&) {
+            projection_.MarkVolumeCold(volumeId);
+            AdvanceResidencyEpochsForStructuralChangeLocked();
+            if (!changes.empty()) {
+                AdvanceQueryVisibleEpochLocked(volumeId, QueryMutationReason::EntryMutation);
+            }
+            MaybeReportProjectionMemoryPressureLocked();
+        }
+        if (needsReconciliation) {
+            reconciliationCallback = onVolumeReconciliationNeeded_;
         }
     }
-    if (projection_.EnforceMemoryLimitNow()) {
-        AdvanceResidencyEpochsForStructuralChangeLocked();
-    }
-    MaybeReportProjectionMemoryPressureLocked();
-    if (!changes.empty()) {
-        AdvanceQueryVisibleEpochLocked(volumeId, QueryMutationReason::EntryMutation);
+    if (needsReconciliation && reconciliationCallback) {
+        reconciliationCallback(volumeId);
     }
     return true;
 }
@@ -1009,6 +1086,7 @@ bool IndexPipeline::SetVolumeAvailable(ffindexstore::VolumeRowId id, bool availa
     const bool result = store_.SetVolumeAvailable(id, available, nowTimestamp, &visibilityChanged);
     if (result) {
         if (visibilityChanged) {
+            cachedVolumePrefixes_.erase(id);
             AdvanceQueryVisibleEpochLocked(id, QueryMutationReason::VolumeVisibility, true);
         } else {
             RecordMetadataOnlyUpdateLocked();
@@ -1342,7 +1420,8 @@ std::optional<ffindexstore::Projection::FolderAggregate> IndexPipeline::GetFolde
     result.totalAllocatedSizeBytes = durable.totalAllocatedSizeBytes;
     result.allocatedBytesKnownCount = durable.allocatedBytesKnownCount;
     result.allocatedBytesTotalCount = durable.allocatedBytesTotalCount;
-    result.complete = durable.allocatedBytesKnownCount == durable.allocatedBytesTotalCount;
+    result.complete = durable.complete;
+    result.truncatedOrOverflowed = durable.truncatedOrOverflowed;
     return result;
 }
 
@@ -1352,17 +1431,20 @@ void IndexPipeline::SetProjectionMemoryBudget(const size_t maximumBytes) {
     for (const auto& metadata : store_.GetAllVolumesWithoutEntryCounts()) {
         before.emplace(metadata.rowId, projection_.NeedsReload(metadata.rowId));
     }
-    projection_.SetMaximumMemoryBytes(maximumBytes);
-    bool residencyChanged = false;
+    const bool evictedOrCompacted = projection_.SetMaximumMemoryBytes(maximumBytes);
+    bool residencyChanged = evictedOrCompacted;
     for (const auto& metadata : store_.GetAllVolumesWithoutEntryCounts()) {
         const bool after = projection_.NeedsReload(metadata.rowId);
         const auto beforeIt = before.find(metadata.rowId);
         if (beforeIt == before.end() || beforeIt->second != after) {
             residencyChanged = true;
-            AdvanceQueryVisibleEpochLocked(metadata.rowId, QueryMutationReason::ProjectionResidency);
         }
     }
-    if (!residencyChanged) RecordMetadataOnlyUpdateLocked();
+    if (residencyChanged) {
+        AdvanceResidencyEpochsForStructuralChangeLocked();
+    } else {
+        RecordMetadataOnlyUpdateLocked();
+    }
 }
 
 ffindexstore::Projection::MemoryDiagnostics IndexPipeline::GetProjectionMemoryDiagnostics() const {
@@ -1388,7 +1470,7 @@ void IndexPipeline::UnloadVolumeFromProjection(const ffindexstore::VolumeRowId v
     const bool wasEvicted = projection_.NeedsReload(volumeId);
     projection_.EvictVolume(volumeId);
     if (!wasEvicted && projection_.NeedsReload(volumeId)) {
-        AdvanceQueryVisibleEpochLocked(volumeId, QueryMutationReason::ProjectionResidency);
+        AdvanceResidencyEpochsForStructuralChangeLocked();
     } else {
         RecordMetadataOnlyUpdateLocked();
     }
@@ -1507,6 +1589,58 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
     // searchable volumes relevant to this request, together with their
     // epochs, rules, residency, and one independent WAL snapshot.
     const auto captureContext = [&](SearchContext& context, const bool prepareProjection) {
+        // Pre-pass: resolve any uncached volume drive letters OUTSIDE mutex_
+        // before capturing the atomic snapshot of epochs, rules, and reader.
+        {
+            std::vector<std::pair<ffindexstore::VolumeRowId, ffindexstore::VolumeKey>> unresolvedVolumes;
+            {
+                const auto preWaitStart = Clock::now();
+                std::lock_guard<std::mutex> preLock(mutex_);
+                lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - preWaitStart).count();
+                const auto preHoldStart = Clock::now();
+                if (store_.IsOpen()) {
+                    const auto preMetadata = store_.GetAllVolumesWithoutEntryCounts();
+                    for (const auto& entry : preMetadata) {
+                        const auto ruleIt = volumeRules_.find(entry.rowId);
+                        if (ruleIt != volumeRules_.end()) {
+                            if (!ruleIt->second.enabled) continue;
+                            if (!NormalizeVolumePrefix(ruleIt->second.key).empty()) continue;
+                        }
+                        if (cachedVolumePrefixes_.contains(entry.rowId)) continue;
+                        unresolvedVolumes.emplace_back(entry.rowId, entry.key);
+                    }
+                }
+                const double preHoldMs = std::chrono::duration<double, std::milli>(Clock::now() - preHoldStart).count();
+                maxLockHoldMs = (std::max)(maxLockHoldMs, preHoldMs);
+            }
+            if (!unresolvedVolumes.empty()) {
+                std::vector<std::pair<ffindexstore::VolumeRowId, std::wstring>> resolved;
+                resolved.reserve(unresolvedVolumes.size());
+                for (const auto& [rowId, key] : unresolvedVolumes) {
+                    const wchar_t driveLetter = ResolveDriveLetterForVolumeKey(key);
+                    if (driveLetter != L'\0') {
+                        std::wstring resolvedPrefix;
+                        resolvedPrefix.push_back(static_cast<wchar_t>(towupper(driveLetter)));
+                        resolvedPrefix.push_back(L':');
+                        resolved.emplace_back(rowId, std::move(resolvedPrefix));
+                    }
+                }
+                if (!resolved.empty()) {
+                    const auto cacheWaitStart = Clock::now();
+                    std::lock_guard<std::mutex> cacheLock(mutex_);
+                    lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - cacheWaitStart).count();
+                    const auto cacheHoldStart = Clock::now();
+                    if (store_.IsOpen()) {
+                        for (auto& [rowId, resolvedPrefix] : resolved) {
+                            cachedVolumePrefixes_.try_emplace(rowId, std::move(resolvedPrefix));
+                        }
+                    }
+                    const double cacheHoldMs = std::chrono::duration<double, std::milli>(Clock::now() - cacheHoldStart).count();
+                    maxLockHoldMs = (std::max)(maxLockHoldMs, cacheHoldMs);
+                }
+            }
+        }
+
         const auto waitStart = Clock::now();
         std::unique_lock<std::mutex> lock(mutex_);
         lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
@@ -1541,6 +1675,7 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                 timings->sqliteMetadataMs +=
                     std::chrono::duration<double, std::milli>(Clock::now() - metadataStart).count();
             }
+
             context.prefixes.reserve(metadata.size());
             context.rules.reserve(metadata.size());
             context.searchableVolumes.reserve(metadata.size());
@@ -1555,10 +1690,9 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                 if (configuredPrefix != configuredPrefixes.end()) {
                     prefix = configuredPrefix->second;
                 } else {
-                    const wchar_t driveLetter = ResolveDriveLetterForVolumeKey(metadataEntry.key);
-                    if (driveLetter != L'\0') {
-                        prefix.push_back(static_cast<wchar_t>(towupper(driveLetter)));
-                        prefix.push_back(L':');
+                    const auto cachedIt = cachedVolumePrefixes_.find(metadataEntry.rowId);
+                    if (cachedIt != cachedVolumePrefixes_.end()) {
+                        prefix = cachedIt->second;
                     }
                 }
                 if (prefix.empty() || (!context.allVolumes &&
@@ -1838,10 +1972,24 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                     double chunkPureViewMs = 0.0;
                     for (const auto& row : rows) {
                         if (stale || isCancelled() || accumulator.Cancelled()) break;
-                        const std::u16string_view name =
-                            (row.parentFrn == row.frn)
-                                ? std::u16string_view()
-                                : std::u16string_view(nameBuffer).substr(row.nameOffset, row.nameLength);
+                        const bool isVolumeRoot = (row.parentFrn == row.frn);
+                        std::u16string rootNameStorage;
+                        std::u16string_view name;
+                        bool viewNameIsAscii = row.nameIsAscii;
+                        if (isVolumeRoot) {
+                            const auto& prefix = context.prefixes.at(row.volumeRowId);
+                            rootNameStorage.reserve(prefix.size() + 1);
+                            viewNameIsAscii = true;
+                            for (const wchar_t ch : prefix) {
+                                const char16_t u16 = static_cast<char16_t>(ch);
+                                if (u16 > 0x7f) viewNameIsAscii = false;
+                                rootNameStorage.push_back(u16);
+                            }
+                            rootNameStorage.push_back(u'\\');
+                            name = rootNameStorage;
+                        } else {
+                            name = std::u16string_view(nameBuffer).substr(row.nameOffset, row.nameLength);
+                        }
                         ffsearch::CandidateView view;
                         view.name = name;
                         view.sizeBytes = row.sizeBytes;
@@ -1855,7 +2003,7 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                         view.nameAsciiLower = false;
                         view.allocatedSizeBytes = row.allocatedSizeBytes;
                         view.allocatedSizeKnown = row.allocatedSizeKnown;
-                        view.nameIsAscii = row.nameIsAscii;
+                        view.nameIsAscii = viewNameIsAscii;
                         const auto viewPredStart = Clock::now();
                         const bool viewAccepted = folderNeededForView
                             ? searchRequest.query.MatchesViewWithoutFolder(view, nullptr)
@@ -1866,22 +2014,7 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                             ++hotRowsRejectedBeforeMaterialization;
                             continue;
                         }
-                        // performance-closure-and-multisurface-acceleration 7.3:
-                        // when the view evaluated the FULL predicate set (no
-                        // folder-dependent evaluation), a strictly worse
-                        // primary key can be admitted out before any
-                        // materialization, and Add need not re-evaluate the
-                        // query predicates on the owned candidate.
-                        //
-                        // completion-review R1: a volume-root row's view name is
-                        // EMPTY while its materialized candidate uses the display
-                        // name `prefix + "\\"` (e.g. "Z:\\"). The admission
-                        // compares view names, so it must never judge a root row --
-                        // a descending filename search otherwise discards the root
-                        // that correctly wins. Root rows also take the full Add
-                        // path so no view-based skip applies to them at all.
                         const bool fullViewEvaluation = !folderNeededForView;
-                        const bool isVolumeRoot = (row.parentFrn == row.frn);
                         if (fullViewEvaluation && !isVolumeRoot && !accumulator.AdmitView(view)) {
                             ++hotRowsRejectedBeforeMaterialization;
                             continue;

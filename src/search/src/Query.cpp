@@ -268,18 +268,18 @@ bool GlobMatches16(std::u16string_view text, std::wstring_view pattern) {
     return patternIndex == pattern.size();
 }
 
-bool LowerEquals16(std::u16string_view value, std::wstring_view lowerValue) {
-    if (value.size() != lowerValue.size()) return false;
-    for (size_t index = 0; index < value.size(); ++index) {
-        if (gActiveDiagnostics != nullptr) ++gActiveDiagnostics->caseFoldOperations;
-        if (static_cast<wchar_t>(towlower(static_cast<wchar_t>(value[index]))) != lowerValue[index]) return false;
-    }
-    return true;
+bool HasOrdinalExtension16(std::u16string_view name, std::wstring_view extension) {
+    const size_t dot = name.find_last_of(u'.');
+    return dot != std::u16string_view::npos && CompareOrdinal16(name.substr(dot + 1), extension) == 0;
 }
 
-bool HasLowerExtension16(std::u16string_view name, std::wstring_view extension) {
-    const size_t dot = name.find_last_of(u'.');
-    return dot != std::u16string_view::npos && LowerEquals16(name.substr(dot + 1), extension);
+bool HasOrdinalExtensionWide(std::wstring_view name, std::wstring_view extension) {
+    const size_t dot = name.find_last_of(L'.');
+    if (dot == std::wstring_view::npos) return false;
+    const std::wstring_view ext = name.substr(dot + 1);
+    return ext.size() == extension.size() &&
+        CompareStringOrdinal(ext.data(), static_cast<int>(ext.size()),
+                             extension.data(), static_cast<int>(extension.size()), TRUE) == CSTR_EQUAL;
 }
 
 std::vector<std::wstring> Tokenize(std::wstring_view text) {
@@ -355,7 +355,58 @@ Predicate MakeAllocatedSizePredicate(const FilterValue& value) {
 }
 
 uint64_t CurrentFileTime() { FILETIME ft{}; GetSystemTimeAsFileTime(&ft); ULARGE_INTEGER value{}; value.LowPart = ft.dwLowDateTime; value.HighPart = ft.dwHighDateTime; return value.QuadPart; }
-std::optional<uint64_t> ParseDay(std::wstring_view value) {
+
+constexpr uint64_t kFileTimeTicksPerDay = 24ULL * 60 * 60 * 10'000'000;
+
+std::optional<uint64_t> LocalSystemTimeToUtcFileTime(const SYSTEMTIME& localTime) {
+    SYSTEMTIME utcTime{};
+    if (!TzSpecificLocalTimeToSystemTime(nullptr, &localTime, &utcTime)) {
+        return std::nullopt;
+    }
+    FILETIME ft{};
+    if (!SystemTimeToFileTime(&utcTime, &ft)) {
+        return std::nullopt;
+    }
+    ULARGE_INTEGER value{};
+    value.LowPart = ft.dwLowDateTime;
+    value.HighPart = ft.dwHighDateTime;
+    return value.QuadPart;
+}
+
+std::optional<SYSTEMTIME> ShiftLocalCalendarDays(const SYSTEMTIME& localMidnight, int64_t deltaDays) {
+    FILETIME ft{};
+    if (!SystemTimeToFileTime(&localMidnight, &ft)) {
+        return std::nullopt;
+    }
+    ULARGE_INTEGER value{};
+    value.LowPart = ft.dwLowDateTime;
+    value.HighPart = ft.dwHighDateTime;
+    if (deltaDays >= 0) {
+        const uint64_t uDays = static_cast<uint64_t>(deltaDays);
+        if (uDays > ((std::numeric_limits<uint64_t>::max)() - value.QuadPart) / kFileTimeTicksPerDay) {
+            return std::nullopt;
+        }
+        value.QuadPart += uDays * kFileTimeTicksPerDay;
+    } else {
+        const uint64_t uDays = static_cast<uint64_t>(-(deltaDays + 1)) + 1ULL;
+        if (uDays > value.QuadPart / kFileTimeTicksPerDay) {
+            return std::nullopt;
+        }
+        value.QuadPart -= uDays * kFileTimeTicksPerDay;
+    }
+    FILETIME shiftedFt{value.LowPart, value.HighPart};
+    SYSTEMTIME shifted{};
+    if (!FileTimeToSystemTime(&shiftedFt, &shifted)) {
+        return std::nullopt;
+    }
+    shifted.wHour = 0;
+    shifted.wMinute = 0;
+    shifted.wSecond = 0;
+    shifted.wMilliseconds = 0;
+    return shifted;
+}
+
+std::optional<SYSTEMTIME> ParseDayLocalMidnight(std::wstring_view value) {
     if (value.size() != 10 || value[4] != L'-' || value[7] != L'-') return std::nullopt;
     for (size_t index = 0; index < value.size(); ++index) {
         if (index != 4 && index != 7 && !iswdigit(value[index])) return std::nullopt;
@@ -364,71 +415,86 @@ std::optional<uint64_t> ParseDay(std::wstring_view value) {
     time.wYear = static_cast<WORD>(_wtoi(std::wstring(value.substr(0, 4)).c_str()));
     time.wMonth = static_cast<WORD>(_wtoi(std::wstring(value.substr(5, 2)).c_str()));
     time.wDay = static_cast<WORD>(_wtoi(std::wstring(value.substr(8, 2)).c_str()));
-    FILETIME fileTime{};
-    if (!SystemTimeToFileTime(&time, &fileTime)) return std::nullopt;
-    ULARGE_INTEGER result{};
-    result.LowPart = fileTime.dwLowDateTime;
-    result.HighPart = fileTime.dwHighDateTime;
-    return result.QuadPart;
+    FILETIME validate{};
+    if (!SystemTimeToFileTime(&time, &validate)) return std::nullopt;
+    return time;
 }
 
-// All date-filter day boundaries use LOCAL time, matching what Explorer and
-// the user's clock display. SYSTEMTIME <-> FILETIME conversions here interpret
-// SYSTEMTIME as local time (SystemTimeToFileTime), so "today" and relative
-// offsets are anchored to local midnight rather than a UTC day.
-uint64_t LocalDayStart(uint64_t now) {
-    const FILETIME nowFileTime{static_cast<DWORD>(now & 0xFFFFFFFFu), static_cast<DWORD>(now >> 32)};
-    FILETIME localFileTime{};
-    SYSTEMTIME local{};
-    if (!FileTimeToLocalFileTime(&nowFileTime, &localFileTime) || !FileTimeToSystemTime(&localFileTime, &local)) {
-        return now - now % (24ULL * 60 * 60 * 10'000'000); // UTC fallback if conversion fails
+// Converts a UTC FILETIME to the local calendar date's midnight SYSTEMTIME.
+std::optional<SYSTEMTIME> CurrentLocalMidnight(uint64_t nowUtc) {
+    const FILETIME nowFileTime{static_cast<DWORD>(nowUtc & 0xFFFFFFFFu), static_cast<DWORD>(nowUtc >> 32)};
+    SYSTEMTIME utcNow{};
+    SYSTEMTIME localNow{};
+    if (!FileTimeToSystemTime(&nowFileTime, &utcNow) ||
+        !SystemTimeToTzSpecificLocalTime(nullptr, &utcNow, &localNow)) {
+        return std::nullopt;
     }
-    local.wHour = 0;
-    local.wMinute = 0;
-    local.wSecond = 0;
-    local.wMilliseconds = 0;
-    FILETIME dayStart{};
-    if (!SystemTimeToFileTime(&local, &dayStart)) {
-        return now - now % (24ULL * 60 * 60 * 10'000'000);
-    }
-    ULARGE_INTEGER value{};
-    value.LowPart = dayStart.dwLowDateTime;
-    value.HighPart = dayStart.dwHighDateTime;
-    return value.QuadPart;
+    localNow.wHour = 0;
+    localNow.wMinute = 0;
+    localNow.wSecond = 0;
+    localNow.wMilliseconds = 0;
+    return localNow;
+}
+
+std::optional<uint64_t> LocalDayEndInclusiveUtc(const SYSTEMTIME& localMidnight) {
+    const auto nextLocal = ShiftLocalCalendarDays(localMidnight, 1);
+    if (!nextLocal) return std::nullopt;
+    const auto nextUtc = LocalSystemTimeToUtcFileTime(*nextLocal);
+    if (!nextUtc || *nextUtc == 0) return std::nullopt;
+    return *nextUtc - 1;
 }
 
 std::optional<FilterValue> ParseDateFilter(std::wstring_view value) {
-    constexpr uint64_t kDay = 24ULL * 60 * 60 * 10'000'000;
     if (Lower(value) == L"today") {
-        // Local-day convention: [local midnight, next local midnight).
-        const auto day = LocalDayStart(CurrentFileTime());
-        return DateFilter{DateFilter::Op::Range, day, day + kDay - 1};
+        // Local-day convention: [local midnight, next local midnight) in UTC FILETIME.
+        const auto localToday = CurrentLocalMidnight(CurrentFileTime());
+        if (!localToday) {
+            const uint64_t now = CurrentFileTime();
+            const uint64_t day = now - now % kFileTimeTicksPerDay;
+            return DateFilter{DateFilter::Op::Range, day, day + kFileTimeTicksPerDay - 1};
+        }
+        const auto startUtc = LocalSystemTimeToUtcFileTime(*localToday);
+        const auto endUtc = LocalDayEndInclusiveUtc(*localToday);
+        if (!startUtc || !endUtc || *startUtc > *endUtc) return std::nullopt;
+        return DateFilter{DateFilter::Op::Range, *startUtc, *endUtc};
     }
     const size_t range = value.find(L"..");
     if (range != std::wstring_view::npos) {
-        const auto first = ParseDay(value.substr(0, range));
-        const auto second = ParseDay(value.substr(range + 2));
-        if (!first || !second || *first > *second) return std::nullopt;
-        return DateFilter{DateFilter::Op::Range, *first, *second + kDay - 1};
+        const auto firstLocal = ParseDayLocalMidnight(value.substr(0, range));
+        const auto secondLocal = ParseDayLocalMidnight(value.substr(range + 2));
+        if (!firstLocal || !secondLocal) return std::nullopt;
+        const auto firstUtc = LocalSystemTimeToUtcFileTime(*firstLocal);
+        const auto secondEndUtc = LocalDayEndInclusiveUtc(*secondLocal);
+        if (!firstUtc || !secondEndUtc || *firstUtc > *secondEndUtc) return std::nullopt;
+        return DateFilter{DateFilter::Op::Range, *firstUtc, *secondEndUtc};
     }
-    if (value.starts_with(L">") && value.ends_with(L"d")) {
+    if (value.starts_with(L">") && value.size() >= 2 && (value.back() == L'd' || value.back() == L'D')) {
         const auto digits = value.substr(1, value.size() - 2);
         if (digits.empty() || !std::all_of(digits.begin(), digits.end(), [](wchar_t ch) { return iswdigit(ch) != 0; })) {
             return std::nullopt;
         }
-        const unsigned long days = std::wcstoul(std::wstring(digits).c_str(), nullptr, 10);
-        // Local-day convention: the window covers the last N local days,
-        // anchored at today's local midnight (not a rolling UTC window).
-        const auto dayStart = LocalDayStart(CurrentFileTime());
-        const uint64_t back = days == 0 ? 0 : static_cast<uint64_t>(days - 1);
-        if (back > dayStart / kDay + 1) return std::nullopt;
-        // Strictly-greater comparison, offset by one tick so the window
-        // includes the entire earliest local calendar day.
-        return DateFilter{DateFilter::Op::GreaterThan, dayStart - back * kDay - 1};
+        uint64_t days = 0;
+        for (wchar_t ch : digits) {
+            const uint64_t digit = static_cast<uint64_t>(ch - L'0');
+            if (days > ((std::numeric_limits<uint64_t>::max)() - digit) / 10) return std::nullopt;
+            days = days * 10 + digit;
+        }
+        const uint64_t back = days == 0 ? 0 : days - 1;
+        if (back > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())) return std::nullopt;
+        const auto localToday = CurrentLocalMidnight(CurrentFileTime());
+        if (!localToday) return std::nullopt;
+        const auto earliestLocal = ShiftLocalCalendarDays(*localToday, -static_cast<int64_t>(back));
+        if (!earliestLocal) return std::nullopt;
+        const auto earliestUtc = LocalSystemTimeToUtcFileTime(*earliestLocal);
+        if (!earliestUtc || *earliestUtc == 0) return std::nullopt;
+        return DateFilter{DateFilter::Op::GreaterThan, *earliestUtc - 1};
     }
-    const auto day = ParseDay(value);
-    if (!day) return std::nullopt;
-    return DateFilter{DateFilter::Op::EqualDay, *day, *day + kDay - 1};
+    const auto dayLocal = ParseDayLocalMidnight(value);
+    if (!dayLocal) return std::nullopt;
+    const auto startUtc = LocalSystemTimeToUtcFileTime(*dayLocal);
+    const auto endUtc = LocalDayEndInclusiveUtc(*dayLocal);
+    if (!startUtc || !endUtc || *startUtc > *endUtc) return std::nullopt;
+    return DateFilter{DateFilter::Op::EqualDay, *startUtc, *endUtc};
 }
 Predicate MakeDatePredicate(const FilterValue& value) { const auto filter = std::get<DateFilter>(value); return [filter](const Candidate& c) { return filter.op == DateFilter::Op::GreaterThan ? c.modifiedTime > filter.first : c.modifiedTime >= filter.first && c.modifiedTime <= filter.second; }; }
 
@@ -440,7 +506,17 @@ const FilterDefinition* FilterRegistry::Find(std::wstring_view key) const { cons
 const FilterRegistry& FilterRegistry::WithDefaults() {
     static const FilterRegistry kCachedDefaults = []() {
         FilterRegistry defaults;
-    defaults.Register(L"ext", {[](std::wstring_view v) -> std::optional<FilterValue> { std::wstring x(v); if (!x.empty() && x.front() == L'.') x.erase(0, 1); return x.empty() ? std::nullopt : std::optional<FilterValue>(Lower(x)); }, [](const FilterValue& v) { const auto extension = std::get<std::wstring>(v); return [extension](const Candidate& c) { const size_t dot = c.name.find_last_of(L'.'); return dot != std::wstring::npos && Lower(std::wstring_view(c.name).substr(dot + 1)) == extension; }; }, [](const FilterValue& v) { const auto extension = std::get<std::wstring>(v); return [extension](const CandidateView& c) { return HasLowerExtension16(c.name, extension); }; }});
+    defaults.Register(L"ext", {[](std::wstring_view v) -> std::optional<FilterValue> {
+        std::wstring x(v);
+        if (!x.empty() && x.front() == L'.') x.erase(0, 1);
+        return x.empty() ? std::nullopt : std::optional<FilterValue>(std::move(x));
+    }, [](const FilterValue& v) {
+        const auto extension = std::get<std::wstring>(v);
+        return [extension](const Candidate& c) { return HasOrdinalExtensionWide(c.name, extension); };
+    }, [](const FilterValue& v) {
+        const auto extension = std::get<std::wstring>(v);
+        return [extension](const CandidateView& c) { return HasOrdinalExtension16(c.name, extension); };
+    }});
     defaults.Register(L"name", {[](std::wstring_view value) -> std::optional<FilterValue> {
         return value.empty() ? std::nullopt : std::optional<FilterValue>(std::wstring(value));
     }, [](const FilterValue& value) {
@@ -494,9 +570,32 @@ const FilterRegistry& FilterRegistry::WithDefaults() {
         const auto filter = std::get<DateFilter>(value);
         return [filter](const CandidateView& c) { return filter.op == DateFilter::Op::GreaterThan ? c.modifiedTime > filter.first : c.modifiedTime >= filter.first && c.modifiedTime <= filter.second; };
     }});
-    defaults.Register(L"kind", {[](std::wstring_view v) -> std::optional<FilterValue> { const auto x = Lower(v); return (x == L"document" || x == L"image" || x == L"video" || x == L"audio" || x == L"archive" || x == L"executable" || x == L"folder" || x == L"file") ? std::optional<FilterValue>(x) : std::nullopt; }, [](const FilterValue& v) { const auto k = std::get<std::wstring>(v); return [k](const Candidate& c) { if (k == L"folder") return c.isDirectory; if (k == L"file") return !c.isDirectory; const size_t dot = c.name.find_last_of(L'.'); const std::wstring ext = dot == std::wstring::npos ? L"" : Lower(std::wstring_view(c.name).substr(dot + 1)); if (k == L"image") return ext == L"png" || ext == L"jpg" || ext == L"jpeg" || ext == L"gif"; if (k == L"document") return ext == L"pdf" || ext == L"doc" || ext == L"docx" || ext == L"txt"; if (k == L"video") return ext == L"mp4" || ext == L"mkv"; if (k == L"audio") return ext == L"mp3" || ext == L"wav"; if (k == L"archive") return ext == L"zip" || ext == L"7z"; return ext == L"exe" || ext == L"bat" || ext == L"cmd"; }; }, [](const FilterValue& v) {
+    defaults.Register(L"kind", {[](std::wstring_view v) -> std::optional<FilterValue> { const auto x = Lower(v); return (x == L"document" || x == L"image" || x == L"video" || x == L"audio" || x == L"archive" || x == L"executable" || x == L"folder" || x == L"file") ? std::optional<FilterValue>(x) : std::nullopt; }, [](const FilterValue& v) {
         const auto k = std::get<std::wstring>(v);
-        return [k](const CandidateView& c) { if (k == L"folder") return c.isDirectory; if (k == L"file") return !c.isDirectory; if (k == L"image") return HasLowerExtension16(c.name, L"png") || HasLowerExtension16(c.name, L"jpg") || HasLowerExtension16(c.name, L"jpeg") || HasLowerExtension16(c.name, L"gif"); if (k == L"document") return HasLowerExtension16(c.name, L"pdf") || HasLowerExtension16(c.name, L"doc") || HasLowerExtension16(c.name, L"docx") || HasLowerExtension16(c.name, L"txt"); if (k == L"video") return HasLowerExtension16(c.name, L"mp4") || HasLowerExtension16(c.name, L"mkv"); if (k == L"audio") return HasLowerExtension16(c.name, L"mp3") || HasLowerExtension16(c.name, L"wav"); if (k == L"archive") return HasLowerExtension16(c.name, L"zip") || HasLowerExtension16(c.name, L"7z"); return HasLowerExtension16(c.name, L"exe") || HasLowerExtension16(c.name, L"bat") || HasLowerExtension16(c.name, L"cmd"); };
+        return [k](const Candidate& c) {
+            if (k == L"folder") return c.isDirectory;
+            if (k == L"file") return !c.isDirectory;
+            if (c.isDirectory) return false;
+            if (k == L"image") return HasOrdinalExtensionWide(c.name, L"png") || HasOrdinalExtensionWide(c.name, L"jpg") || HasOrdinalExtensionWide(c.name, L"jpeg") || HasOrdinalExtensionWide(c.name, L"gif");
+            if (k == L"document") return HasOrdinalExtensionWide(c.name, L"pdf") || HasOrdinalExtensionWide(c.name, L"doc") || HasOrdinalExtensionWide(c.name, L"docx") || HasOrdinalExtensionWide(c.name, L"txt");
+            if (k == L"video") return HasOrdinalExtensionWide(c.name, L"mp4") || HasOrdinalExtensionWide(c.name, L"mkv");
+            if (k == L"audio") return HasOrdinalExtensionWide(c.name, L"mp3") || HasOrdinalExtensionWide(c.name, L"wav");
+            if (k == L"archive") return HasOrdinalExtensionWide(c.name, L"zip") || HasOrdinalExtensionWide(c.name, L"7z");
+            return HasOrdinalExtensionWide(c.name, L"exe") || HasOrdinalExtensionWide(c.name, L"bat") || HasOrdinalExtensionWide(c.name, L"cmd");
+        };
+    }, [](const FilterValue& v) {
+        const auto k = std::get<std::wstring>(v);
+        return [k](const CandidateView& c) {
+            if (k == L"folder") return c.isDirectory;
+            if (k == L"file") return !c.isDirectory;
+            if (c.isDirectory) return false;
+            if (k == L"image") return HasOrdinalExtension16(c.name, L"png") || HasOrdinalExtension16(c.name, L"jpg") || HasOrdinalExtension16(c.name, L"jpeg") || HasOrdinalExtension16(c.name, L"gif");
+            if (k == L"document") return HasOrdinalExtension16(c.name, L"pdf") || HasOrdinalExtension16(c.name, L"doc") || HasOrdinalExtension16(c.name, L"docx") || HasOrdinalExtension16(c.name, L"txt");
+            if (k == L"video") return HasOrdinalExtension16(c.name, L"mp4") || HasOrdinalExtension16(c.name, L"mkv");
+            if (k == L"audio") return HasOrdinalExtension16(c.name, L"mp3") || HasOrdinalExtension16(c.name, L"wav");
+            if (k == L"archive") return HasOrdinalExtension16(c.name, L"zip") || HasOrdinalExtension16(c.name, L"7z");
+            return HasOrdinalExtension16(c.name, L"exe") || HasOrdinalExtension16(c.name, L"bat") || HasOrdinalExtension16(c.name, L"cmd");
+        };
     }});
         return defaults;
     }();
@@ -715,7 +814,10 @@ Query ParseQuery(std::wstring_view text, const FilterRegistry& registry) {
                         : normalizedKey == L"modified" ? PredicateKind::Modified
                         : normalizedKey == L"kind" ? PredicateKind::Kind
                         : PredicateKind::Unknown;
-                    if (kind == PredicateKind::LiteralName) simpleLiteralTerm = std::get<std::wstring>(*parsed);
+                    if (kind == PredicateKind::LiteralName) {
+                        simpleLiteralTerm = std::get<std::wstring>(*parsed);
+                        if (query.primaryTerm.empty()) query.primaryTerm = simpleLiteralTerm;
+                    }
                     const ViewPredicate viewPredicate = definition->makeViewPredicate
                         ? definition->makeViewPredicate(*parsed) : ViewPredicate{};
                     addPredicate(definition->makePredicate(*parsed), viewPredicate, requiresFolder, kind);

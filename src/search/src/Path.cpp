@@ -10,13 +10,16 @@ namespace ffsearch {
 namespace {
 
 bool IsDrivePath(std::wstring_view path, size_t* rootLength, wchar_t* driveLetter) {
-    if (path.size() >= 3 && std::iswalpha(path[0]) && path[1] == L':' && path[2] == L'\\') {
-        if (rootLength != nullptr) *rootLength = 3;
+    if (path.size() >= 2 && std::iswalpha(path[0]) && path[1] == L':' &&
+        (path.size() == 2 || path[2] == L'\\' || path[2] == L'/')) {
+        if (rootLength != nullptr) *rootLength = path.size() >= 3 ? 3 : 2;
         if (driveLetter != nullptr) *driveLetter = static_cast<wchar_t>(std::towupper(path[0]));
         return true;
     }
-    if (path.size() >= 6 && path.starts_with(L"\\\\?\\") && std::iswalpha(path[4]) &&
-        path[5] == L':' && (path.size() == 6 || path[6] == L'\\')) {
+    if (path.size() >= 6 &&
+        (path.starts_with(L"\\\\?\\") || path.starts_with(L"//?/")) &&
+        std::iswalpha(path[4]) && path[5] == L':' &&
+        (path.size() == 6 || path[6] == L'\\' || path[6] == L'/')) {
         if (rootLength != nullptr) *rootLength = path.size() >= 7 ? 7 : 6;
         if (driveLetter != nullptr) *driveLetter = static_cast<wchar_t>(std::towupper(path[4]));
         return true;
@@ -26,18 +29,22 @@ bool IsDrivePath(std::wstring_view path, size_t* rootLength, wchar_t* driveLette
 
 size_t ShareBoundary(std::wstring_view path, size_t prefixLength) {
     if (path.size() <= prefixLength) return std::wstring::npos;
-    const size_t serverEnd = path.find(L'\\', prefixLength);
+    const size_t serverEnd = path.find_first_of(L"\\/", prefixLength);
     if (serverEnd == std::wstring::npos || serverEnd + 1 >= path.size()) return std::wstring::npos;
-    const size_t shareEnd = path.find(L'\\', serverEnd + 1);
+    const size_t shareEnd = path.find_first_of(L"\\/", serverEnd + 1);
     return shareEnd == std::wstring::npos ? path.size() : shareEnd;
 }
 
 bool IsExtendedUnc(std::wstring_view path) {
-    return path.starts_with(L"\\\\?\\UNC\\");
+    if (path.size() < 8) return false;
+    return CompareStringOrdinal(path.data(), 8, L"\\\\?\\UNC\\", 8, TRUE) == CSTR_EQUAL ||
+           CompareStringOrdinal(path.data(), 8, L"//?/UNC/", 8, TRUE) == CSTR_EQUAL;
 }
 
 bool IsUnc(std::wstring_view path) {
-    return path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\' && !IsExtendedUnc(path);
+    return path.size() >= 2 &&
+           ((path[0] == L'\\' && path[1] == L'\\') || (path[0] == L'/' && path[1] == L'/')) &&
+           !IsExtendedUnc(path);
 }
 
 std::wstring TrimTrailingSeparators(std::wstring_view path) {
@@ -67,12 +74,16 @@ std::wstring CanonicalVolumeRoot(std::wstring_view path) {
     if (IsExtendedUnc(value)) {
         const size_t boundary = ShareBoundary(value, 8);
         if (boundary == std::wstring::npos) return {};
-        return L"\\\\" + value.substr(8, boundary - 8);
+        std::wstring root = L"\\\\" + value.substr(8, boundary - 8);
+        std::replace(root.begin(), root.end(), L'/', L'\\');
+        return root;
     }
     if (IsUnc(value)) {
         const size_t boundary = ShareBoundary(value, 2);
         if (boundary == std::wstring::npos) return {};
-        return value.substr(0, boundary);
+        std::wstring root = value.substr(0, boundary);
+        std::replace(root.begin(), root.end(), L'/', L'\\');
+        return root;
     }
     const size_t separator = value.find_first_of(L"\\/");
     return separator == std::wstring::npos ? value : value.substr(0, separator);

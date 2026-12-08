@@ -181,6 +181,8 @@ public:
     // forced reader failure must surface as Unavailable rather than a partial
     // completed response.
     void SetReadSessionFaultInjector(ffindexstore::ReadSessionFaultInjector injector);
+    using VolumeReconciliationCallback = std::function<void(ffindexstore::VolumeRowId)>;
+    void SetVolumeReconciliationCallback(VolumeReconciliationCallback callback);
 #ifdef FF_INDEX_PIPELINE_TESTING
     // rule-pruning-durability-and-reconciliation-failure-closure D3: the
     // deterministic fault seam names the secondary transaction boundary so a
@@ -261,6 +263,12 @@ public:
     bool ApplyUsnBatch(ffindexstore::VolumeRowId volumeId, const std::vector<ffprotocol::UsnDeltaV3>& records);
 
 private:
+    struct FileIdHash {
+        size_t operator()(const ffindexstore::FileId& id) const noexcept {
+            return std::hash<uint64_t>{}(id.low) ^ (std::hash<uint64_t>{}(id.high) << 1);
+        }
+    };
+
     // Shared commit-then-apply tail for scan batches (allocated-size-
     // storage-accuracy refactor: the V1/V2 overloads differ only in record
     // conversion, so the durable-commit/projection/reconciliation logic
@@ -269,7 +277,8 @@ private:
                               std::vector<ffindexstore::EntryChange>&& changes);
     // Shared commit-then-apply tail for USN batches.
     bool ApplyUsnBatchChanges(ffindexstore::VolumeRowId volumeId,
-                              std::vector<ffindexstore::EntryChange>&& changes);
+                              std::vector<ffindexstore::EntryChange>&& changes,
+                              const std::unordered_set<ffindexstore::FileId, FileIdHash>& renamedDirectoryIds = {});
 
 #ifdef FF_INDEX_PIPELINE_TESTING
     bool ShouldInjectSecondaryPruningFailureLocked(
@@ -422,6 +431,8 @@ private:
     ffindexstore::Projection projection_;
     SearchTestHooks searchTestHooks_;
     ffindexstore::ReadSessionFaultInjector readSessionFaultInjector_;
+    VolumeReconciliationCallback onVolumeReconciliationNeeded_;
+    std::unordered_map<ffindexstore::VolumeRowId, std::wstring> cachedVolumePrefixes_;
 #ifdef FF_INDEX_PIPELINE_TESTING
     SecondaryPruningFaultInjector secondaryPruningFaultInjector_;
 #endif
@@ -472,11 +483,6 @@ private:
     uint64_t recordsSinceAnalyze_ = 0;
     bool projectionMemoryWarningIssued_ = false;
 
-    struct FileIdHash {
-        size_t operator()(const ffindexstore::FileId& id) const noexcept {
-            return std::hash<uint64_t>{}(id.low) ^ (std::hash<uint64_t>{}(id.high) << 1);
-        }
-    };
     std::unordered_map<ffindexstore::VolumeRowId, std::unordered_set<ffindexstore::FileId, FileIdHash>>
         reconciliationSeen_;
 };

@@ -74,8 +74,30 @@ int main() {
         releaseMaintenance = true;
         std::this_thread::sleep_for(50ms);
         Check(dropCount.load() == 0, "activity during the idle callback did not cancel the drop");
-        Check(reconnectCount.load() >= 1, "activity during the idle callback did not request reconnect");
+        Check(reconnectCount.load() == 0,
+              "activity during maintenance without a drop does not spuriously request reconnect");
         manager.Stop();
+    }
+
+    // Stop() during unlocked maintenance prevents onIdleDrop from firing.
+    {
+        IdleManager manager;
+        std::atomic<bool> maintenanceEntered{false};
+        std::atomic<bool> releaseMaintenance{false};
+        std::atomic<int> dropCount{0};
+        manager.Start(100ms,
+            [&] {
+                maintenanceEntered = true;
+                while (!releaseMaintenance.load()) std::this_thread::sleep_for(1ms);
+            },
+            [&] { ++dropCount; },
+            [] {});
+        Check(SpinUntil(maintenanceEntered, 5s), "shutdown-during-maintenance test enters maintenance");
+        std::thread stopper([&] { manager.Stop(); });
+        std::this_thread::sleep_for(30ms);
+        releaseMaintenance = true;
+        stopper.join();
+        Check(dropCount.load() == 0, "Stop() during maintenance suppresses the subsequent idle drop");
     }
 
     // Activity while the drop callback itself is in flight defers the

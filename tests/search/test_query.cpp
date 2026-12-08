@@ -102,47 +102,71 @@ int main() {
 
 // Split from main so neither frame trips /analyze C6262 (16 KiB stack budget).
 static int TestDateBoundariesAndDiagnostics(const ffsearch::FilterRegistry& registry) {
-    // Date filters use LOCAL day boundaries (matching Explorer timestamps),
-    // never UTC-day arithmetic.
+    // Date filters use LOCAL calendar day boundaries converted to UTC FILETIME
+    // via TzSpecificLocalTimeToSystemTime so non-UTC timezones compare accurately
+    // against UTC NTFS modifiedTime values.
     FILETIME nowFt{};
     GetSystemTimeAsFileTime(&nowFt);
-    FILETIME localFt{};
+    ULARGE_INTEGER nowTicks{};
+    nowTicks.LowPart = nowFt.dwLowDateTime;
+    nowTicks.HighPart = nowFt.dwHighDateTime;
+    SYSTEMTIME utcNow{};
     SYSTEMTIME localNow{};
-    if (!FileTimeToLocalFileTime(&nowFt, &localFt) || !FileTimeToSystemTime(&localFt, &localNow)) {
+    if (!FileTimeToSystemTime(&nowFt, &utcNow) || !SystemTimeToTzSpecificLocalTime(nullptr, &utcNow, &localNow)) {
         Check(false, "local-time conversion is available for date-boundary tests");
         return fftest::FailureCount() == 0 ? 0 : 1;
     }
-    SYSTEMTIME midnight = localNow;
-    midnight.wHour = 0;
-    midnight.wMinute = 0;
-    midnight.wSecond = 0;
-    midnight.wMilliseconds = 0;
+    SYSTEMTIME localMidnight = localNow;
+    localMidnight.wHour = 0;
+    localMidnight.wMinute = 0;
+    localMidnight.wSecond = 0;
+    localMidnight.wMilliseconds = 0;
+    SYSTEMTIME utcMidnight{};
     FILETIME midnightFt{};
-    if (!SystemTimeToFileTime(&midnight, &midnightFt)) {
-        Check(false, "local midnight conversion is available for date-boundary tests");
+    if (!TzSpecificLocalTimeToSystemTime(nullptr, &localMidnight, &utcMidnight) ||
+        !SystemTimeToFileTime(&utcMidnight, &midnightFt)) {
+        Check(false, "local midnight to UTC conversion is available for date-boundary tests");
         return fftest::FailureCount() == 0 ? 0 : 1;
     }
     ULARGE_INTEGER midnightTicks{};
     midnightTicks.LowPart = midnightFt.dwLowDateTime;
     midnightTicks.HighPart = midnightFt.dwHighDateTime;
     constexpr uint64_t kDay = 24ULL * 60 * 60 * 10'000'000;
-    static const ffsearch::Candidate noonToday{L"today.txt", L"C:\\dates", 1,
+    const ffsearch::Candidate savedNow{L"saved-now.txt", L"C:\\dates", 1,
+                                       nowTicks.QuadPart > 10'000'000 ? nowTicks.QuadPart - 10'000'000 : nowTicks.QuadPart, false};
+    const ffsearch::Candidate noonToday{L"today.txt", L"C:\\dates", 1,
                                         midnightTicks.QuadPart + kDay / 2, false};
-    static const ffsearch::Candidate lastTickYesterday{L"yesterday.txt", L"C:\\dates", 1,
+    const ffsearch::Candidate lastTickYesterday{L"yesterday.txt", L"C:\\dates", 1,
                                                 midnightTicks.QuadPart - 1, false};
-    static const ffsearch::Candidate sixDaysAgo{L"six.txt", L"C:\\dates", 1,
+    const ffsearch::Candidate sixDaysAgo{L"six.txt", L"C:\\dates", 1,
                                          midnightTicks.QuadPart - 6 * kDay, false};
-    static const ffsearch::Candidate eightDaysAgo{L"eight.txt", L"C:\\dates", 1,
+    const ffsearch::Candidate eightDaysAgo{L"eight.txt", L"C:\\dates", 1,
                                            midnightTicks.QuadPart - 8 * kDay, false};
     const auto today = ffsearch::ParseQuery(L"modified:today", registry);
+    Check(today.Matches(savedNow), "modified:today matches a file saved one second ago in any timezone");
     Check(today.Matches(noonToday), "modified:today matches a file stamped this local afternoon");
     Check(!today.Matches(lastTickYesterday), "modified:today excludes the last tick of yesterday local time");
     const auto lastTwoDays = ffsearch::ParseQuery(L"modified:>2d", registry);
     Check(lastTwoDays.Matches(noonToday) && lastTwoDays.Matches(lastTickYesterday),
           "modified:>2d covers the current and previous local day");
+    const auto upperDay = ffsearch::ParseQuery(L"modified:>1D", registry);
+    Check(upperDay.invalidFilters.empty() && upperDay.Matches(savedNow),
+          "modified:>1D accepts uppercase D and matches a file saved now");
+    Check(!ffsearch::ParseQuery(L"modified:>999999999999999999d", registry).invalidFilters.empty(),
+          "overflowing relative day offset is rejected without underflow");
     const auto lastWeek = ffsearch::ParseQuery(L"modified:>7d", registry);
     Check(lastWeek.Matches(sixDaysAgo), "modified:>7d includes six local days ago");
     Check(!lastWeek.Matches(eightDaysAgo), "modified:>7d excludes eight local days ago");
+
+    // kind:<file-category> must exclude directories even if the directory name
+    // ends with a matching extension, and name: must populate primaryTerm.
+    const ffsearch::Candidate fakeImageDir{L"photos.jpg", L"C:\\dates", 0, 0, true};
+    const ffsearch::CandidateView fakeImageDirView{u"photos.jpg", fakeImageDir.folder, 0, 0, true};
+    const auto imageQuery = ffsearch::ParseQuery(L"kind:image", registry);
+    Check(!imageQuery.Matches(fakeImageDir) && !imageQuery.MatchesView(fakeImageDirView),
+          "kind:image excludes directories named photos.jpg");
+    const auto nameQuery = ffsearch::ParseQuery(L"name:report", registry);
+    Check(nameQuery.primaryTerm == L"report", "name: filter populates primaryTerm for relevance ranking");
 
     // Invalid filter tokens are reported (not silently dropped) while the
     // valid remainder of the query still executes.
