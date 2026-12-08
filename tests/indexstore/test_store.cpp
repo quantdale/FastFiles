@@ -1512,6 +1512,38 @@ void TestOsBuildCachedFoldSignatureAndQuickCheck() {
         Check(!timings.hostFoldSignatureCached, "os-build-cache: fold mismatch recomputes");
         Check(timings.candidateIndexRebuilt, "os-build-cache: fold mismatch rebuilds candidate index");
     }
+
+    // 4) Pre-os_build DB with user_version < 3 and existing entry_name_index_meta
+    //    WITHOUT os_build column -> migration adds os_build BEFORE timedRebuild().
+    {
+        sqlite3* raw = nullptr;
+        Check(sqlite3_open(dbPath.c_str(), &raw) == SQLITE_OK, "os-build-cache: raw sqlite opens for pre-os_build v2");
+        Check(sqlite3_exec(raw,
+                           "DROP TABLE entry_name_index_meta;"
+                           "CREATE TABLE entry_name_index_meta ("
+                           "  volume_id INTEGER PRIMARY KEY,"
+                           "  state INTEGER NOT NULL DEFAULT 0,"
+                           "  fold_signature INTEGER NOT NULL DEFAULT 0"
+                           ");"
+                           "INSERT INTO entry_name_index_meta(volume_id, state, fold_signature) VALUES(1, 0, 0);"
+                           "PRAGMA user_version=2;",
+                           nullptr, nullptr, nullptr) == SQLITE_OK,
+              "os-build-cache: simulated pre-os_build meta table with user_version=2");
+        sqlite3_close(raw);
+    }
+    {
+        Store store;
+        Store::OpenPhaseTimings timings;
+        Check(store.Open(dbPath, nullptr, &timings),
+              "os-build-cache: open migrates pre-os_build meta table before v2->v3 rebuild");
+        Check(timings.candidateIndexRebuilt, "os-build-cache: v2->v3 rebuild ran cleanly");
+    }
+    {
+        Store store;
+        Store::OpenPhaseTimings timings;
+        Check(store.Open(dbPath, nullptr, &timings), "os-build-cache: reopen after v2->v3 migration succeeds");
+        Check(timings.hostFoldSignatureCached, "os-build-cache: post-migration reopen takes cached fast path");
+    }
 }
 
 int main(int argc, char** argv) {

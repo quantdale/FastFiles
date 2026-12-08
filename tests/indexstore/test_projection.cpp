@@ -1613,6 +1613,49 @@ int main() {
         Check(cursor.Stale(), "ProjectionEntryCursor::Stale() detects slot tombstoning on Remove");
     }
 
+    // Change 5 adversarial review: cleanupToCold / fitViolation in
+    // RebuildVolumeFromStore must NOT rebuild trigram postings while
+    // enforcingMemoryLimit_ is temporarily disabled; normal EvictVolume
+    // preserves trigram acceleration for surviving resident volumes.
+    {
+        Store store;
+        const std::string dbPath = FreshDbPath("proj_fit_violation_trigram.db");
+        Check(store.Open(dbPath), "fit-violation trigram test store opens");
+        const VolumeRowId vol1 = *store.GetOrCreateVolume({{}, 8801});
+        const VolumeRowId vol2 = *store.GetOrCreateVolume({{}, 8802});
+        Check(store.ApplyBatch(vol1, {
+            {EntryChangeKind::Upsert, MakeEntry(5, 5, u".", 0x10)},
+            {EntryChangeKind::Upsert, MakeEntry(10, 5, u"resident_alpha.txt", 0)},
+        }), "fit-violation vol1 commits");
+        std::vector<EntryChange> largeBatch;
+        largeBatch.push_back({EntryChangeKind::Upsert, MakeEntry(5, 5, u".", 0x10)});
+        for (uint64_t i = 0; i < 600; ++i) {
+            std::u16string name = u"overflow_entry_name_padding_";
+            for (const char ch : std::to_string(i)) name.push_back(static_cast<char16_t>(ch));
+            name += u".txt";
+            largeBatch.push_back({EntryChangeKind::Upsert, MakeEntry(100 + i, 5, std::move(name), 0)});
+        }
+        Check(store.ApplyBatch(vol2, largeBatch), "fit-violation vol2 commits");
+
+        // 1) Normal EvictVolume preserves trigram acceleration for surviving vol1.
+        Projection normalProj;
+        Check(normalProj.RebuildVolumeFromStore(store, vol1, 2), "normal rebuild vol1");
+        Check(normalProj.RebuildVolumeFromStore(store, vol2, largeBatch.size()), "normal rebuild vol2");
+        normalProj.EvictVolume(vol2);
+        Check(normalProj.GetMemoryBreakdown().filenameIndexValid,
+              "normal EvictVolume preserves trigram index for surviving resident volume");
+
+        // 2) Tight budget fitViolation -> cleanupToCold does NOT allocate trigram postings.
+        Projection tightProj;
+        tightProj.SetMaximumMemoryBytes(32 * 1024);
+        Check(!tightProj.RebuildVolumeFromStore(store, vol2, largeBatch.size()),
+              "tight budget RebuildVolumeFromStore rejects oversized volume via fitViolation");
+        Check(tightProj.NeedsReload(vol2), "oversized volume marked cold after fitViolation");
+        Check(tightProj.EntryCount() == 0, "oversized volume cleaned out of projection");
+        Check(tightProj.GetMemoryBreakdown().filenameIndexPostingSlots == 0,
+              "cleanupToCold does not allocate trigram postings on fitViolation");
+    }
+
     if (fftest::FailureCount() > 0) {
         return 1;
     }

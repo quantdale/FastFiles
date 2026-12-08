@@ -1302,7 +1302,14 @@ ffprotocol::PooledSnapshotMap IndexPipeline::ExportDirectorySnapshotBoundedPoole
     // map.
     std::vector<std::u16string_view> segmentsReversed;
     segmentsReversed.reserve(32);
-    std::unordered_set<uint64_t> visitedFrns;
+    struct FileIdHash {
+        size_t operator()(const ffindexstore::FileId& f) const noexcept {
+            return std::hash<uint64_t>{}(f.low) ^ (std::hash<uint64_t>{}(f.high) * 0x9e3779b97f4a7c15ULL);
+        }
+    };
+    constexpr size_t kStackVisitedCap = 32;
+    std::array<ffindexstore::FileId, kStackVisitedCap> stackVisited{};
+    std::unordered_set<ffindexstore::FileId, FileIdHash> visitedFrns;
     const size_t maxWalkDepth = (std::min)(projection_.EntryCount() + 1, size_t{4096});
     projection_.ForEachEntry([&](const ffindexstore::EntryKey& key, const ffindexstore::ProjectionEntry& entry) {
         if (key.volumeRowId != id || (entry.attributes & kFileAttributeDirectory) == 0) {
@@ -1315,7 +1322,8 @@ ffprotocol::PooledSnapshotMap IndexPipeline::ExportDirectorySnapshotBoundedPoole
             segmentsReversed.clear();
             const ffindexstore::ProjectionEntry* cur = &entry;
             size_t totalChars = rootPathPrefix.size();
-            bool cycleOrBroken = false;
+            size_t stackCount = 0;
+            bool usingHeapVisited = false;
             visitedFrns.clear();
             for (size_t depth = 0; depth < maxWalkDepth; ++depth) {
                 if (cur->parentFrn == cur->frn) {
@@ -1323,23 +1331,38 @@ ffprotocol::PooledSnapshotMap IndexPipeline::ExportDirectorySnapshotBoundedPoole
                     // ReconstructPath + StripVolumeRootName in one walk).
                     break;
                 }
+                // Check full 128-bit FileId cycle BEFORE pushing segment.
+                if (!usingHeapVisited) {
+                    bool seen = false;
+                    for (size_t i = 0; i < stackCount; ++i) {
+                        if (stackVisited[i] == cur->frn) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (seen) break;
+                    if (stackCount < kStackVisitedCap) {
+                        stackVisited[stackCount++] = cur->frn;
+                    } else {
+                        usingHeapVisited = true;
+                        visitedFrns.reserve(kStackVisitedCap * 2);
+                        for (size_t i = 0; i < stackCount; ++i) {
+                            visitedFrns.insert(stackVisited[i]);
+                        }
+                        if (!visitedFrns.insert(cur->frn).second) break;
+                    }
+                } else {
+                    if (!visitedFrns.insert(cur->frn).second) break;
+                }
                 const std::u16string_view seg = projection_.Names().Get(cur->nameId);
                 segmentsReversed.push_back(seg);
                 totalChars += 1 + seg.size();
-                if (depth >= 32) {
-                    if (!visitedFrns.insert(cur->frn.low).second) {
-                        cycleOrBroken = true;
-                        break;
-                    }
-                }
                 const ffindexstore::ProjectionEntry* parent = projection_.Find(id, cur->parentFrn);
                 if (parent == nullptr) {
-                    cycleOrBroken = true;
                     break;
                 }
                 cur = parent;
             }
-            (void)cycleOrBroken;
             fullPath.reserve(totalChars);
             fullPath.assign(rootPathPrefix);
             for (auto it = segmentsReversed.rbegin(); it != segmentsReversed.rend(); ++it) {

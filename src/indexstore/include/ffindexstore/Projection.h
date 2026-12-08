@@ -484,6 +484,8 @@ private:
     std::optional<EntryKey> LeastRecentlyUsedEntry() const;
     void EvictSubtree(const EntryKey& rootKey);
     void CompactStorage();
+    void EvictVolumeWithoutIndexRebuild(VolumeRowId volumeRowId);
+    void TryRebuildFilenameIndexAfterEviction();
     void TouchIndex(uint32_t index) const noexcept;
     void CompactEntriesForIterationOrder();
     void RemoveFromChildrenList(const EntryKey& parentKey, uint32_t index);

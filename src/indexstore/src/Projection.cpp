@@ -455,7 +455,7 @@ void Projection::EvictSubtree(const EntryKey& rootKey) {
     ++subtreeEvictionCount_;
 }
 
-void Projection::EvictVolume(const VolumeRowId volumeRowId) {
+void Projection::EvictVolumeWithoutIndexRebuild(const VolumeRowId volumeRowId) {
     // durable-cold-search-index-and-hybrid-residency final review: every
     // row of this volume is doomed. Erase its identities without searching
     // sibling slices (linear search per unlink was quadratic for flat
@@ -475,6 +475,27 @@ void Projection::EvictVolume(const VolumeRowId volumeRowId) {
     evictedVolumes_.insert(volumeRowId);
     ++subtreeEvictionCount_;
     CompactStorage();
+}
+
+void Projection::EvictVolume(const VolumeRowId volumeRowId) {
+    EvictVolumeWithoutIndexRebuild(volumeRowId);
+    TryRebuildFilenameIndexAfterEviction();
+}
+
+void Projection::TryRebuildFilenameIndexAfterEviction() {
+    if (bulkScanActive_) return;
+    if (entries_.empty()) {
+        filenameIndexValid_ = true;
+        return;
+    }
+    const size_t lowWatermark = maximumMemoryBytes_ - maximumMemoryBytes_ / 5;
+    if (enforcingMemoryLimit_ && EstimatedMemoryBytes() > lowWatermark) {
+        return;
+    }
+    RebuildFilenameIndex();
+    if (enforcingMemoryLimit_ && EstimatedMemoryBytes() > maximumMemoryBytes_) {
+        InvalidateFilenameIndex();
+    }
 }
 
 void Projection::MarkVolumeCold(const VolumeRowId volumeRowId) noexcept {
@@ -534,18 +555,6 @@ void Projection::CompactStorage() {
     namePool_ = std::move(compactedNames);
     denseIterationOrderValid_ = true;
     ++structuralMutationCounter_;
-    // accelerate-startup-and-indexed-search-workloads D3: restore trigram
-    // acceleration for surviving resident volumes after compaction (e.g. when
-    // another volume was evicted), provided the rebuilt accelerator fits
-    // within the configured memory budget.
-    if (entries_.empty()) {
-        filenameIndexValid_ = true;
-    } else if (!enforcingMemoryLimit_ || EstimatedMemoryBytes() < maximumMemoryBytes_) {
-        RebuildFilenameIndex();
-        if (enforcingMemoryLimit_ && EstimatedMemoryBytes() > maximumMemoryBytes_) {
-            InvalidateFilenameIndex();
-        }
-    }
 }
 
 bool Projection::EnforceMemoryLimit() {
@@ -582,11 +591,14 @@ bool Projection::EnforceMemoryLimit() {
         const auto victim = LeastRecentlyUsedEntry();
         if (!victim.has_value()) break;
         const size_t before = EstimatedMemoryBytes();
-        EvictVolume(victim->volumeRowId);
+        EvictVolumeWithoutIndexRebuild(victim->volumeRowId);
         evictedAny = true;
         lastEvictionBytesBefore_ = before;
         lastEvictionBytesAfter_ = EstimatedMemoryBytes();
         if (lastEvictionBytesAfter_ >= before) break;
+    }
+    if (evictedAny) {
+        TryRebuildFilenameIndexAfterEviction();
     }
     return evictedAny;
 }
@@ -606,11 +618,14 @@ bool Projection::EnforceMemoryLimitTo(const size_t targetBytes) {
         const auto victim = LeastRecentlyUsedEntry();
         if (!victim.has_value()) break;
         const size_t before = EstimatedMemoryBytes();
-        EvictVolume(victim->volumeRowId);
+        EvictVolumeWithoutIndexRebuild(victim->volumeRowId);
         evictedAny = true;
         lastEvictionBytesBefore_ = before;
         lastEvictionBytesAfter_ = EstimatedMemoryBytes();
         if (lastEvictionBytesAfter_ >= before) break;
+    }
+    if (evictedAny) {
+        TryRebuildFilenameIndexAfterEviction();
     }
     return evictedAny;
 }
@@ -1331,7 +1346,7 @@ bool Projection::RebuildVolumeFromStore(Store& store, VolumeRowId volumeRowId, u
             CompactStorage();
         }
         denseIterationOrderValid_ = false;
-        filenameIndexValid_ = false;
+        InvalidateFilenameIndex();
 
         const size_t lowWatermark = maximumMemoryBytes_ - maximumMemoryBytes_ / 5;
         const size_t reserveCapRows = (lowWatermark / 2) / sizeof(ProjectionEntry);

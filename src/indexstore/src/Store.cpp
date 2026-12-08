@@ -495,9 +495,11 @@ std::string CurrentWindowsOsBuild() {
     if (getVersion(&version) != 0) return {};
     DWORD ubr = 0;
     DWORD ubrSize = sizeof(ubr);
-    (void)RegGetValueW(HKEY_LOCAL_MACHINE,
-                       L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
-                       L"UBR", RRF_RT_REG_DWORD, nullptr, &ubr, &ubrSize);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE,
+                     L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                     L"UBR", RRF_RT_REG_DWORD, nullptr, &ubr, &ubrSize) != ERROR_SUCCESS) {
+        return {};
+    }
     char buffer[64];
     std::snprintf(buffer, sizeof(buffer), "%lu.%lu.%lu.%lu",
                   static_cast<unsigned long>(version.dwMajorVersion),
@@ -953,6 +955,28 @@ bool Store::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed,
         return false;
     }
 
+    // Ensure any pre-existing entry_name_index_meta table (whether user_version
+    // is 3 or < 3 from an interrupted migration) has the os_build column BEFORE
+    // any branch below can invoke timedRebuild() / RebuildCandidateIndex().
+    {
+        bool osBuildColumnExists = false;
+        Statement colStmt(db_, "PRAGMA table_info(entry_name_index_meta);");
+        if (colStmt.Valid()) {
+            while (sqlite3_step(colStmt) == SQLITE_ROW) {
+                const char* colName = reinterpret_cast<const char*>(sqlite3_column_text(colStmt, 1));
+                if (colName != nullptr && std::strcmp(colName, "os_build") == 0) {
+                    osBuildColumnExists = true;
+                    break;
+                }
+            }
+        }
+        if (!osBuildColumnExists &&
+            !ExecSql(db_, "ALTER TABLE entry_name_index_meta ADD COLUMN os_build TEXT NOT NULL DEFAULT '';")) {
+            Close();
+            return false;
+        }
+    }
+
     const auto versionStart = std::chrono::steady_clock::now();
     Statement versionStmt(db_, "PRAGMA user_version;");
     // An unsuccessful version read is not evidence of a fresh database.
@@ -1059,26 +1083,6 @@ bool Store::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed,
     }
 
     if (!candidateIndexReady) {
-        // Ensure existing v3 databases created prior to os_build caching
-        // acquire the os_build column idempotently.
-        {
-            bool osBuildColumnExists = false;
-            Statement colStmt(db_, "PRAGMA table_info(entry_name_index_meta);");
-            if (colStmt.Valid()) {
-                while (sqlite3_step(colStmt) == SQLITE_ROW) {
-                    const char* colName = reinterpret_cast<const char*>(sqlite3_column_text(colStmt, 1));
-                    if (colName != nullptr && std::strcmp(colName, "os_build") == 0) {
-                        osBuildColumnExists = true;
-                        break;
-                    }
-                }
-            }
-            if (!osBuildColumnExists &&
-                !ExecSql(db_, "ALTER TABLE entry_name_index_meta ADD COLUMN os_build TEXT NOT NULL DEFAULT '';")) {
-                Close();
-                return false;
-            }
-        }
         // Version-3 open: the index is maintained transactionally with
         // entries, so state is only suspect after an interrupted rebuild.
         // The meta marker plus the mapped-rows cross-check detect it.
