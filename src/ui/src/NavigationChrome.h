@@ -72,6 +72,7 @@ public:
     // Tab traversal explicitly when focus is in the shell or this chrome.
     bool HandleTabNavigation(bool reverse);
     void SetDarkTheme(bool dark);
+    void OnDpiChanged();
     void SetSearchActive(bool active);
     bool Visible() const { return window_ != nullptr; }
 
@@ -116,6 +117,10 @@ private:
     void ShowTabList();
     void CloseTab(size_t index);
     void UpdateChromeBrush();
+    void RebuildFonts();
+    int Scaled(float dipValue) const;
+    int Scaled(int dipValue) const;
+    float DpiScale() const;
     // ui-v3 shell: shared icon-button presentation for Back/Forward/New Tab —
     // one family, hover/pressed/disabled/focus resolved identically.
     void DrawIconButton(const DRAWITEMSTRUCT* item, const wchar_t* glyph, bool mirrorGlyph);

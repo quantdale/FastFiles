@@ -103,11 +103,11 @@ bool NavigationChrome::Initialize(HWND owner, NavigationWorkspace* workspace, Na
     // ui-v3 shell: Back/Forward/New Tab render through the shared owner-drawn
     // icon-button family (see DrawIconButton); Reposition sizes them from the
     // shared chrome layout policy.
-    back_ = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+    back_ = CreateWindowExW(0, L"BUTTON", L"Back", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                             0, 0, Scaled(28), Scaled(28), window_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kBackId)), nullptr, nullptr);
-    forward_ = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+    forward_ = CreateWindowExW(0, L"BUTTON", L"Forward", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                0, 0, Scaled(28), Scaled(28), window_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kForwardId)), nullptr, nullptr);
-    up_ = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+    up_ = CreateWindowExW(0, L"BUTTON", L"Up", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                           0, 0, Scaled(28), Scaled(28), window_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kUpId)), nullptr, nullptr);
     drives_ = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST |
                                  CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP,
@@ -115,10 +115,10 @@ bool NavigationChrome::Initialize(HWND owner, NavigationWorkspace* workspace, Na
     search_ = CreateWindowExW(0, L"BUTTON", L"Fast Search", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                               0, 0, Scaled(200), Scaled(28), window_,
                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSearchId)), nullptr, nullptr);
-    settings_ = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+    settings_ = CreateWindowExW(0, L"BUTTON", L"Settings", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                 0, 0, Scaled(28), Scaled(28), window_,
                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSettingsId)), nullptr, nullptr);
-    newTab_ = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+    newTab_ = CreateWindowExW(0, L"BUTTON", L"New Tab", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                               0, 0, Scaled(28), Scaled(28), window_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kNewTabId)), nullptr, nullptr);
     // ui-overhaul phase 1: hidden until the tab strip overflows its visible
     // window; opens the tab list so no tab becomes unreachable.
@@ -133,17 +133,7 @@ bool NavigationChrome::Initialize(HWND owner, NavigationWorkspace* workspace, Na
     if (!back_ || !forward_ || !up_ || !drives_ || !search_ || !settings_ || !newTab_ || !addressEdit_ || !overflow_) return false;
     darkTheme_ = gUiDarkTheme;
     UpdateChromeBrush();
-    // ui-v3 shell: the MDL2 glyph face tracks the body ramp size (as
-    // NavigationSidebar's glyph font does) rather than carrying a bare
-    // literal that can drift from the type scale.
-    mdl2Font_ = CreateFontW(-static_cast<int>(UiScale(UiMetrics::kFontSizeBody)), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                            CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe MDL2 Assets");
-    // ui-v3 shell: breadcrumbs and the address field use the product type ramp
-    // instead of the DC default system font.
-    bodyFont_ = CreateFontW(-static_cast<int>(UiScale(UiMetrics::kFontSizeBody)), 0, 0, 0, FW_NORMAL,
-                            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    RebuildFonts();
     // ui-v3 shell: nav buttons join one owner-drawn icon-button family with
     // shared hover/pressed/focus resolution (no per-button system chrome).
     SetWindowSubclass(back_, HoverButtonProc, 1, reinterpret_cast<DWORD_PTR>(this));
@@ -159,10 +149,53 @@ bool NavigationChrome::Initialize(HWND owner, NavigationWorkspace* workspace, Na
     return true;
 }
 
+float NavigationChrome::DpiScale() const {
+    return (std::max)(0.01f, ffui::UiDpiScaleForWindow(owner_ ? owner_ : window_));
+}
+
+int NavigationChrome::Scaled(float dipValue) const {
+    return static_cast<int>(dipValue * DpiScale() + 0.5f);
+}
+
+int NavigationChrome::Scaled(int dipValue) const {
+    return static_cast<int>(static_cast<float>(dipValue) * DpiScale() + 0.5f);
+}
+
+void NavigationChrome::RebuildFonts() {
+    if (mdl2Font_) {
+        DeleteObject(mdl2Font_);
+        mdl2Font_ = nullptr;
+    }
+    if (bodyFont_) {
+        DeleteObject(bodyFont_);
+        bodyFont_ = nullptr;
+    }
+    const int bodyPx = -Scaled(UiMetrics::kFontSizeBody);
+    mdl2Font_ = CreateFontW(bodyPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                            CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe MDL2 Assets");
+    bodyFont_ = CreateFontW(bodyPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                            CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    if (addressEdit_ != nullptr && bodyFont_ != nullptr) {
+        SendMessageW(addressEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(bodyFont_), TRUE);
+    }
+}
+
+void NavigationChrome::OnDpiChanged() {
+    RebuildFonts();
+    if (drives_ != nullptr) {
+        SendMessageW(drives_, CB_SETITEMHEIGHT, 0, Scaled(28));
+        SendMessageW(drives_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), Scaled(24));
+    }
+    Reposition();
+    if (window_ != nullptr) InvalidateRect(window_, nullptr, TRUE);
+}
+
 ffui::ChromeLayout NavigationChrome::CurrentChromeLayout() const {
     RECT client{};
     GetClientRect(owner_, &client);
-    const float scale = (std::max)(0.01f, ffui::UiDpiScale());
+    const float scale = DpiScale();
     const float widthDip = static_cast<float>((std::max)(0L, client.right - client.left)) / scale;
     const int tabCount = workspace_ != nullptr ? static_cast<int>(workspace_->TabCount()) : 0;
     const int activeIndex = workspace_ != nullptr ? static_cast<int>(workspace_->ActiveTabIndex()) : 0;
@@ -197,7 +230,7 @@ void NavigationChrome::Reposition() {
         // opaque edit control does not cover, so the message stays readable.
         const int errorWidth = editing_ ? MeasureAddressErrorWidth(nullptr) : 0;
         const ffui::ChromeLocationRow row =
-            ffui::ComputeChromeLocationRow(layout, static_cast<float>(errorWidth) / ffui::UiDpiScale());
+            ffui::ComputeChromeLocationRow(layout, static_cast<float>(errorWidth) / DpiScale());
         SetWindowPos(addressEdit_, HWND_TOP, Scaled(row.field.left), Scaled(row.field.top),
                      (std::max)(1, Scaled(row.field.Width())), Scaled(row.field.Height()), SWP_NOACTIVATE);
     }
@@ -363,28 +396,44 @@ void NavigationChrome::RebuildDrives() {
 
 void NavigationChrome::RebuildTabs() {
     if (!window_ || !workspace_) return;
-    for (HWND tab : tabButtons_) DestroyWindow(tab);
-    for (HWND close : tabCloseButtons_) DestroyWindow(close);
-    tabButtons_.clear();
-    tabCloseButtons_.clear();
-    hoverCloseTab_ = -1;
-    // ui-v3 shell: destroyed tab buttons can no longer be hovered/pressed.
-    if (hoverItemId_ >= kTabBaseId) hoverItemId_ = -1;
-    if (pressedItemId_ >= kTabBaseId) pressedItemId_ = -1;
-    for (size_t index = 0; index < workspace_->TabCount(); ++index) {
-        // quick-access-home 5.2: read the typed tab location so a Home tab
-        // labels as "Home" instead of being collapsed into the "This PC"
-        // (empty-path) case. The label seam also strips extended-length
-        // prefixes — the model keeps them for long-path navigation, but no
-        // user-visible label prints "\\?\".
+    const size_t targetCount = workspace_->TabCount();
+    // Reuse existing tab/close HWNDs in-place so Refresh() preserves keyboard
+    // focus and avoids unnecessary window churn (FF-P2-24).
+    while (tabButtons_.size() > targetCount) {
+        DestroyWindow(tabButtons_.back());
+        tabButtons_.pop_back();
+    }
+    while (tabCloseButtons_.size() > targetCount) {
+        DestroyWindow(tabCloseButtons_.back());
+        tabCloseButtons_.pop_back();
+    }
+    if (hoverCloseTab_ >= static_cast<int>(targetCount)) hoverCloseTab_ = -1;
+    if (hoverItemId_ >= kTabBaseId + static_cast<int>(targetCount)) hoverItemId_ = -1;
+    if (pressedItemId_ >= kTabBaseId + static_cast<int>(targetCount)) pressedItemId_ = -1;
+
+    for (size_t index = 0; index < targetCount; ++index) {
         const NavigationLocation location = workspace_->TabLocation(index);
         const std::wstring label = TabLabelForLocation(index + 1, location);
+        if (index < tabButtons_.size() && index < tabCloseButtons_.size()) {
+            const int curLen = GetWindowTextLengthW(tabButtons_[index]);
+            std::wstring curText(static_cast<size_t>(curLen) + 1, L'\0');
+            if (curLen > 0) {
+                GetWindowTextW(tabButtons_[index], curText.data(), curLen + 1);
+            }
+            curText.resize(static_cast<size_t>(curLen));
+            if (curText != label) {
+                SetWindowTextW(tabButtons_[index], label.c_str());
+            }
+            InvalidateRect(tabButtons_[index], nullptr, FALSE);
+            InvalidateRect(tabCloseButtons_[index], nullptr, FALSE);
+            continue;
+        }
         HWND tab = CreateWindowExW(0, L"BUTTON", label.c_str(),
                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                    0, 0, Scaled(120), Scaled(27), window_,
                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(kTabBaseId + index)),
                                    GetModuleHandleW(nullptr), nullptr);
-        HWND close = CreateWindowExW(0, L"BUTTON", L"\uE8BB",
+        HWND close = CreateWindowExW(0, L"BUTTON", L"Close tab",
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                      0, 0, Scaled(24), Scaled(27), window_,
                                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kTabCloseBaseId + index)),
@@ -392,13 +441,8 @@ void NavigationChrome::RebuildTabs() {
         if (tab != nullptr && close != nullptr) {
             tabButtons_.push_back(tab);
             tabCloseButtons_.push_back(close);
-            // ui-v3 shell: tab pills track hover so the close affordance can be
-            // revealed from the tab itself and inactive tabs show a hover state.
             SetWindowSubclass(tab, HoverButtonProc, 1, reinterpret_cast<DWORD_PTR>(this));
             SetWindowSubclass(close, CloseButtonProc, 1, reinterpret_cast<DWORD_PTR>(this));
-            // Inactive tabs must remain clickable; the active tab is visually
-            // distinguished by DrawTabButton via IsTabDrawItemActive (the real
-            // active-tab identity), not by disabling the others.
             EnableWindow(tab, TRUE);
         } else {
             if (tab != nullptr) DestroyWindow(tab);
@@ -548,7 +592,7 @@ void NavigationChrome::DrawBreadcrumbs(HDC dc, const RECT& client) {
     // ui-overhaul: an address error owns a readable slot at the end of the
     // location row; the breadcrumb run stops at the slot so they never overlap.
     const ffui::ChromeLocationRow locationRow = ffui::ComputeChromeLocationRow(
-        chromeLayout, static_cast<float>(MeasureAddressErrorWidth(dc)) / ffui::UiDpiScale());
+        chromeLayout, static_cast<float>(MeasureAddressErrorWidth(dc)) / DpiScale());
     int rightLimit = (std::max)(x + Scaled(40), Scaled(chromeLayout.addressRight));
     if (locationRow.hasError) {
         rightLimit = (std::max)(x + Scaled(40), Scaled(locationRow.field.right()));
@@ -1277,7 +1321,7 @@ LRESULT NavigationChrome::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, 
                     return TRUE;
                 }
                 if (id == kForwardId) {
-                    DrawIconButton(item, L"\uE72B", true);
+                    DrawIconButton(item, L"\uE72A", false);
                     return TRUE;
                 }
                 if (id == kUpId) {

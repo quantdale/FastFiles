@@ -58,21 +58,37 @@ bool CommandPalette::Initialize(HWND owner, const CommandRegistry* registry, con
                             WS_CHILD | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
                             0, 0, 0, 0, owner_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPaletteListId)), nullptr, nullptr);
     if (edit_ == nullptr || list_ == nullptr) return false;
-    // Task 5.3 theming: Segoe UI 14 DIP body font for both controls plus a
-    // density-aware owner-draw row height (Compact matches kRowHeight).
-    const UINT dpi = static_cast<UINT>(ffui::UiDpiScale() * 96.0f + 0.5f);
-    const int fontSize = static_cast<int>(ffui::UiMetrics::kFontSizeBody);
-    paletteFont_ = CreateFontW(-MulDiv(fontSize, static_cast<int>(dpi), 72), 0, 0, 0, FW_NORMAL,
-                               FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                               CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    const HFONT font = paletteFont_ != nullptr ? paletteFont_
-                                               : reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-    SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    SendMessageW(list_, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    RebuildFonts();
     ApplyDensityMetrics();
     ApplyNativeExplorerTheme(edit_, ffui::gUiDarkTheme, NativeExplorerTheme::Combo);
     ApplyNativeExplorerTheme(list_, ffui::gUiDarkTheme);
     return true;
+}
+
+int CommandPalette::Scaled(int dipValue) const {
+    return static_cast<int>(ffui::UiScaleForWindow(owner_, static_cast<float>(dipValue)) + 0.5f);
+}
+
+void CommandPalette::RebuildFonts() {
+    if (paletteFont_ != nullptr) {
+        DeleteObject(paletteFont_);
+        paletteFont_ = nullptr;
+    }
+    // Use DIP-scaled pixel height (-Scaled(kFontSizeBody)), not MulDiv(..., 72)
+    // which treated DIPs as points and rendered 33% oversized (FF-P2-28).
+    paletteFont_ = CreateFontW(-Scaled(static_cast<int>(ffui::UiMetrics::kFontSizeBody)), 0, 0, 0, FW_NORMAL,
+                               FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                               CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    const HFONT font = paletteFont_ != nullptr ? paletteFont_
+                                               : reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    if (edit_ != nullptr) SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    if (list_ != nullptr) SendMessageW(list_, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+}
+
+void CommandPalette::OnDpiChanged() {
+    RebuildFonts();
+    ApplyDensityMetrics();
+    Reposition();
 }
 
 void CommandPalette::ApplyDensityMetrics() {
@@ -337,19 +353,24 @@ bool CommandPalette::HandleDrawItem(LPARAM lParam) {
                              : ffui::ToColorRef(ffui::GetUiTheme(ffui::gUiDarkTheme).textTertiary));
         DrawTextW(dc, L"(unavailable)", -1, &unavailableRect,
                   DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-    } else if (!ffui::UiSystemHighContrast()) {
+    } else {
+        const bool highContrast = ffui::UiSystemHighContrast();
         const ffui::UiTheme theme = ffui::GetUiTheme(ffui::gUiDarkTheme);
         if (category != nullptr && category[0] != L'\0') {
             RECT categoryRect{item->rcItem.left + Scaled(12) + nameWidth + Scaled(10),
                               item->rcItem.top, rightEdge, item->rcItem.bottom};
-            SetTextColor(dc, ffui::ToColorRef(selected ? theme.textOnAccent : theme.textSecondary));
+            SetTextColor(dc, highContrast
+                                 ? GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_GRAYTEXT)
+                                 : ffui::ToColorRef(selected ? theme.textOnAccent : theme.textSecondary));
             DrawTextW(dc, category, -1, &categoryRect,
                       DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
         }
         if (shortcut != nullptr && !shortcut->empty()) {
             RECT shortcutRect{rightEdge - Scaled(180), item->rcItem.top, rightEdge,
                               item->rcItem.bottom};
-            SetTextColor(dc, ffui::ToColorRef(selected ? theme.textOnAccent : theme.textTertiary));
+            SetTextColor(dc, highContrast
+                                 ? GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT)
+                                 : ffui::ToColorRef(selected ? theme.textOnAccent : theme.textTertiary));
             DrawTextW(dc, shortcut->c_str(), -1, &shortcutRect,
                       DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
         }

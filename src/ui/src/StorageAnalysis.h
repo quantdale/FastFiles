@@ -75,6 +75,8 @@ public:
     bool HandleLButtonDown(WPARAM wParam, LPARAM lParam);
     void SetEngineActive(bool active);
     void SetDarkTheme(bool dark);
+    void OnDpiChanged();
+    bool HandleTreemapKeyDown(int virtualKey);
     void OnSnapshotUpdated();
     void SetTreemapGeometry(const UiaViewGeometry& geometry);
     UiaViewGeometry TreemapGeometry() const override;

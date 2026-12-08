@@ -324,6 +324,10 @@ public:
     // status chip in the Unavailable state.
     void SetRetryEngineCallback(std::function<void()> retryEngine);
     void SetDarkTheme(bool dark);
+    // Unconditionally drops all device-dependent D2D resources (brushes,
+    // formats, caches) so recovery from D2DERR_RECREATE_TARGET recreates them
+    // even when darkTheme_ has not changed.
+    void InvalidateDeviceResources();
     void SetScrollOffset2(float offset) { std::lock_guard<std::mutex> lock(columnsMutex_); scrollOffset2_ = offset; }
     float ScrollOffset2() const { std::lock_guard<std::mutex> lock(columnsMutex_); return scrollOffset2_; }
     void ScrollVertical(float delta, float viewportHeight);

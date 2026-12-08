@@ -353,6 +353,68 @@ void TestPreviewLimitControlsTextTruncation() {
     Check(!error, "preview-limit fixture cleanup failed");
 }
 
+void TestCloudPlaceholderZeroByteAndBoundedText() {
+    using namespace ffui;
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    CancellationToken token(cancelled);
+
+    // Cloud-placeholder guard: must return CloudPlaceholder with zero provider
+    // invocations (zero file opens / zero hydration).
+    for (uint32_t attr : {static_cast<uint32_t>(FILE_ATTRIBUTE_OFFLINE),
+                          static_cast<uint32_t>(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS),
+                          static_cast<uint32_t>(FILE_ATTRIBUTE_RECALL_ON_OPEN)}) {
+        int calls = 0;
+        PreviewProviderRegistry registry;
+        registry.Register(std::make_unique<StubProvider>(MatchResult::ExtensionMatch, L"hydrated", &calls));
+        FileDescriptor cloud{};
+        cloud.path = L"C:\\OneDrive\\remote.txt";
+        cloud.attributes = attr;
+        const auto result = registry.CreatePreview(cloud, token);
+        Check(result.kind == PreviewKind::None && result.state == PreviewState::CloudPlaceholder && calls == 0,
+              "cloud placeholder attributes must skip providers and return CloudPlaceholder");
+    }
+    const auto cloudUi = ResolvePreviewStatePresentation(PreviewState::CloudPlaceholder);
+    Check(cloudUi.title != nullptr && cloudUi.message != nullptr,
+          "CloudPlaceholder state must provide non-null title and message");
+    const auto tooLargeUi = ResolvePreviewStatePresentation(PreviewState::TooLarge);
+    Check(tooLargeUi.title != nullptr && tooLargeUi.message != nullptr,
+          "TooLarge state must provide non-null title and message");
+
+    wchar_t temp[MAX_PATH]{};
+    Check(GetTempPathW(MAX_PATH, temp) != 0, "temporary path unavailable");
+    const auto root = std::filesystem::path(temp) / (L"FastFiles-preview-c4-" + std::to_wstring(GetCurrentProcessId()));
+    std::filesystem::create_directories(root);
+
+    // 0-byte .txt must resolve as Ready (empty text), never Unsupported.
+    const auto emptyTxt = root / L"empty.txt";
+    { std::ofstream output(emptyTxt, std::ios::binary); }
+    PreviewProviderRegistry registry;
+    registry.Register(CreateTextPreviewProvider());
+    const auto emptyResult = registry.CreatePreview({emptyTxt.wstring(), 0, 0, false}, token);
+    Check(emptyResult.kind == PreviewKind::Text && emptyResult.state == PreviewState::Ready && emptyResult.text.empty(),
+          "0-byte .txt file must resolve as Ready empty text preview");
+
+    // 600 KiB text file with 1 MiB descriptor limit must cap at 512 KiB.
+    const auto hugeTxt = root / L"huge.txt";
+    {
+        std::ofstream output(hugeTxt, std::ios::binary);
+        std::string chunk(1024, 'a');
+        for (int i = 0; i < 600; ++i) output.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+    }
+    FileDescriptor hugeDesc{};
+    hugeDesc.path = hugeTxt.wstring();
+    hugeDesc.sizeBytes = 600ull * 1024ull;
+    hugeDesc.maxBytes = 1024ull * 1024ull;
+    const auto hugeResult = registry.CreatePreview(hugeDesc, token);
+    Check(hugeResult.kind == PreviewKind::Text && hugeResult.state == PreviewState::Ready &&
+              hugeResult.truncated && hugeResult.text.size() <= 512ull * 1024ull,
+          "text preview read must cap at 512 KiB even when maxBytes is larger");
+
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    Check(!error, "c4 preview fixture cleanup failed");
+}
+
 } // namespace
 
 int main() {
@@ -365,6 +427,7 @@ int main() {
     TestLetterboxMath();
     TestPreviewSelectionIdentity();
     TestPreviewLimitControlsTextTruncation();
+    TestCloudPlaceholderZeroByteAndBoundedText();
     CoUninitialize();
     return fftest::FailureCount();
 }

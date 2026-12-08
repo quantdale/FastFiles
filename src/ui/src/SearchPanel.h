@@ -15,6 +15,7 @@
 #include <vector>
 #include <windows.h>
 #include <commctrl.h> // ui-v3 search: HIMAGELIST drives the two-line result row height
+#include <commoncontrols.h>
 #include <wrl/client.h>
 
 #include "EngineClient.h"
@@ -48,6 +49,8 @@ public:
                       const ShellLayoutRect& surfaceRect);
     void Hide();
     void SetDarkTheme(bool dark);
+    void OnDpiChanged();
+    void SetRetainHistory(bool retain) { retainHistory_ = retain; }
     bool Visible() const { return visible_; }
     std::vector<SelectionItem> ActiveSelectionItems() const;
     bool ActiveSelectionRect(RECT& screenRect) const;
@@ -84,6 +87,8 @@ public:
     // Task 5: custom-painted query edit. The subclassed edit control
     // (SearchEditProc, a free function in the anonymous namespace of
     // SearchPanel.cpp) calls back into the panel through this method.
+    int Scaled(int dipValue) const;
+    int Scaled(float dipValue) const;
     void PaintSearchEdit(HWND hwnd);
     // ui-v3 search: custom-painted filter/disclosure bar (disclosure pill,
     // active-filter chips, live status line, searching progress band), the
@@ -251,6 +256,8 @@ private:
     // so a one-entry image list at the two-line height sets the row metrics.
     HIMAGELIST resultListImages_ = nullptr;
     int resultListRowHeightPx_ = 0;
+    Microsoft::WRL::ComPtr<IImageList> systemSmallIcons_;
+    LPARAM lastSearchEditMargins_ = 0;
 
     // ui-v3 search: the live status line text (the old STATIC is gone);
     // rendered by PaintFilterBar together with the chips.

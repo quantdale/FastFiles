@@ -7,6 +7,7 @@
 #include "ffprotocol/Diagnostics.h"
 #include "IconCache.h"
 #include "UITheme.h"
+#include "UiAnimation.h"
 #include "UiComponents.h" // ui-v3 search: shared chip/pill/focus GDI grammar
 #include "Util.h"
 #include "ffui/SearchResultMetadata.h" // indexed-search-allocated-size D7: shared Size-on-Disk wording
@@ -843,8 +844,8 @@ void SearchPanel::Reposition(const ShellLayoutRect& surfaceRect) {
     };
     // Moves a control into DIP-space rect; visibility is applied after the
     // move so a shown control never flashes at its stale position.
-    const auto place = [scaledDip](HWND control, const ShellLayoutRect& rect, float heightDip,
-                                   bool show) {
+    const auto place = [this, scaledDip](HWND control, const ShellLayoutRect& rect, float heightDip,
+                                         bool show) {
         const int pxLeft = scaledDip(rect.left);
         const int pxTop = scaledDip(rect.top);
         const int pxRight = scaledDip(rect.right);
@@ -1360,17 +1361,22 @@ void SearchPanel::DrawSearchResultRow(const DRAWITEMSTRUCT* item) {
     const RECT line2{row.left, row.bottom - Scaled(17.0f), row.right, row.bottom - Scaled(2.0f)};
 
     // Icon (system SHIL_SMALL image list), vertically centered on the name line.
-    IImageList* imageList = nullptr;
-    if (SUCCEEDED(SHGetImageList(SHIL_SMALL, IID_PPV_ARGS(&imageList)))) {
+    // Cached per SearchPanel to avoid leaking an AddRef'd IImageList* on every
+    // painted row (FF-P1-23).
+    if (!systemSmallIcons_) {
+        SHGetImageList(SHIL_SMALL, IID_PPV_ARGS(&systemSmallIcons_));
+    }
+    if (systemSmallIcons_) {
         int iconWidth = 0;
         int iconHeight = 0;
-        if (ImageList_GetIconSize(IImageListToHIMAGELIST(imageList), &iconWidth, &iconHeight) && iconWidth > 0 && iconHeight > 0) {
+        if (ImageList_GetIconSize(IImageListToHIMAGELIST(systemSmallIcons_.Get()), &iconWidth, &iconHeight) &&
+            iconWidth > 0 && iconHeight > 0) {
             const int iconLeft = row.left + Scaled(UiMetrics::kSpaceS);
             const int iconTop = line1.top + ((line1.bottom - line1.top) - iconHeight) / 2;
             const int iconIndex = SystemIconIndex(candidate.isDirectory ? ffui::FolderKey()
                                                                         : ffui::IconKeyForExtension(FileExtension(candidate.name)));
             if (iconIndex >= 0) {
-                ImageList_Draw(IImageListToHIMAGELIST(imageList), iconIndex, dc, iconLeft, iconTop, ILD_TRANSPARENT);
+                ImageList_Draw(IImageListToHIMAGELIST(systemSmallIcons_.Get()), iconIndex, dc, iconLeft, iconTop, ILD_TRANSPARENT);
             }
         }
     }
@@ -1665,31 +1671,51 @@ void SearchPanel::DrawFiltersButton(const DRAWITEMSTRUCT* item) {
     }
 }
 
+int SearchPanel::Scaled(int dipValue) const {
+    return static_cast<int>(ffui::UiScaleForWindow(owner_, static_cast<float>(dipValue)) + 0.5f);
+}
+
+int SearchPanel::Scaled(float dipValue) const {
+    return static_cast<int>(ffui::UiScaleForWindow(owner_, dipValue) + 0.5f);
+}
+
+void SearchPanel::OnDpiChanged() {
+    resultFontScale_ = -1.0f;
+    searchResourcesReady_ = false;
+    searchTarget_.Reset();
+    lastSearchEditMargins_ = 0;
+    EnsureResultFonts();
+    EnsureRowMetrics();
+    if (queryEdit_ != nullptr) InvalidateRect(queryEdit_, nullptr, TRUE);
+    if (filterBar_ != nullptr) InvalidateRect(filterBar_, nullptr, TRUE);
+    if (list_ != nullptr) InvalidateRect(list_, nullptr, TRUE);
+}
+
 void SearchPanel::PaintSearchEdit(HWND hwnd) {
     PAINTSTRUCT paint{};
     HDC dc = BeginPaint(hwnd, &paint);
     if (!dc) return;
 
-    const float dpi = ffui::UiDpiScale();
+    const float dpi = ffui::UiDpiScaleForWindow(hwnd);
     if (!searchResourcesReady_ || dpi != lastSearchDpi_) {
         searchFactory_.Reset();
         searchTarget_.Reset();
         searchWriteFactory_.Reset();
         searchFormat_.Reset();
+        searchGlyphFormat_.Reset();
         lastSearchDpi_ = dpi;
         searchResourcesReady_ = false;
         if (SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(&searchFactory_)))) {
             D2D1_RENDER_TARGET_PROPERTIES properties = D2D1::RenderTargetProperties(
                 D2D1_RENDER_TARGET_TYPE_DEFAULT,
                 D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
-                0.0f, 0.0f, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_FEATURE_LEVEL_DEFAULT);
+                96.0f * dpi, 96.0f * dpi, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_FEATURE_LEVEL_DEFAULT);
             if (SUCCEEDED(searchFactory_->CreateDCRenderTarget(&properties, &searchTarget_)) &&
                 SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                               reinterpret_cast<IUnknown**>(searchWriteFactory_.GetAddressOf()))) &&
                 SUCCEEDED(UiCreateTextFormat(searchWriteFactory_.Get(), UiTypeSize(UiTypeRole::Body),
                                              DWRITE_FONT_WEIGHT_NORMAL, L"Segoe UI", &searchFormat_))) {
-                // ui-v3 search: optional leading search glyph; if the glyph font
-                // is unavailable the field simply renders without it.
+                searchTarget_->SetDpi(96.0f * dpi, 96.0f * dpi);
                 Microsoft::WRL::ComPtr<IDWriteTextFormat> glyphFormat;
                 if (SUCCEEDED(UiCreateTextFormat(searchWriteFactory_.Get(), UiTypeSize(UiTypeRole::Body),
                                                  DWRITE_FONT_WEIGHT_NORMAL, L"Segoe MDL2 Assets",
@@ -1710,23 +1736,31 @@ void SearchPanel::PaintSearchEdit(HWND hwnd) {
     GetClientRect(hwnd, &client);
     if (FAILED(searchTarget_->BindDC(dc, &client))) {
         searchResourcesReady_ = false;
+        searchTarget_.Reset();
         EndPaint(hwnd, &paint);
         return;
     }
 
+    const float safeDpi = dpi > 0.0f ? dpi : 1.0f;
+    const float widthDip = static_cast<float>(client.right) / safeDpi;
+    const float heightDip = static_cast<float>(client.bottom) / safeDpi;
+
+    const bool highContrast = ffui::UiSystemHighContrast();
     const ffui::UiTheme theme = ffui::GetUiTheme(ffui::gUiDarkTheme);
+    const D2D1_COLOR_F bgColor = highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_WINDOW)) : theme.background;
+    const D2D1_COLOR_F borderColor = highContrast
+        ? ffui::ToD2DColor(GetSysColor(searchEditFocused_ ? COLOR_HIGHLIGHT : COLOR_WINDOWTEXT))
+        : (searchEditFocused_ ? theme.focusStroke : theme.searchBorder);
+    const D2D1_COLOR_F normalTextColor = highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.searchText;
+    const D2D1_COLOR_F placeholderColor = highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_GRAYTEXT)) : theme.searchPlaceholder;
+
     searchTarget_->BeginDraw();
-    searchTarget_->Clear(theme.background);
-    // ui-v3 search: obvious focus treatment — the border flips to the shared
-    // focusStroke token and thickens slightly while the field has focus.
-    const D2D1_COLOR_F borderColor = searchEditFocused_ ? theme.focusStroke : theme.searchBorder;
+    searchTarget_->Clear(bgColor);
     ComPtr<ID2D1SolidColorBrush> border;
     ComPtr<ID2D1SolidColorBrush> textBrush;
     searchTarget_->CreateSolidColorBrush(borderColor, &border);
-    searchTarget_->CreateSolidColorBrush(theme.searchText, &textBrush);
-    const auto bounds = D2D1::RectF(0.5f, 0.5f,
-                                    static_cast<float>(client.right) - 0.5f,
-                                    static_cast<float>(client.bottom) - 0.5f);
+    searchTarget_->CreateSolidColorBrush(normalTextColor, &textBrush);
+    const auto bounds = D2D1::RectF(0.5f, 0.5f, (std::max)(1.0f, widthDip - 0.5f), (std::max)(1.0f, heightDip - 0.5f));
     if (border) {
         searchTarget_->DrawRoundedRectangle(D2D1::RoundedRect(bounds, UiMetrics::kRadiusField, UiMetrics::kRadiusField),
                                             border.Get(), searchEditFocused_ ? 1.5f : 1.0f);
@@ -1735,9 +1769,9 @@ void SearchPanel::PaintSearchEdit(HWND hwnd) {
     // Fluent focus accent: a restrained accent baseline along the bottom edge
     // so the focused field reads as contained and active.
     if (searchEditFocused_ && border) {
-        const auto accentLine = D2D1::RectF(0.5f, static_cast<float>(client.bottom) - 2.0f,
-                                            static_cast<float>(client.right) - 0.5f,
-                                            static_cast<float>(client.bottom) - 0.5f);
+        const auto accentLine = D2D1::RectF(0.5f, (std::max)(0.5f, heightDip - 2.0f),
+                                            (std::max)(1.0f, widthDip - 0.5f),
+                                            (std::max)(1.0f, heightDip - 0.5f));
         searchTarget_->FillRectangle(accentLine, border.Get());
     }
 
@@ -1745,37 +1779,80 @@ void SearchPanel::PaintSearchEdit(HWND hwnd) {
     std::wstring text(static_cast<size_t>(length) + 1, L'\0');
     GetWindowTextW(hwnd, text.data(), length + 1);
     text.resize(static_cast<size_t>(length));
-    if (text.empty()) {
-        // The placeholder must reflect actual capability: degraded mode has no
-        // privileged index, only the browsed-folder snapshot.
+    const bool isPlaceholder = text.empty();
+    if (isPlaceholder) {
         text = persistentCoverage_ ? L"Search indexed locations…" : L"Search browsed folders…";
         textBrush.Reset();
-        searchTarget_->CreateSolidColorBrush(theme.searchPlaceholder, &textBrush);
+        searchTarget_->CreateSolidColorBrush(placeholderColor, &textBrush);
     }
     // ui-v3 search: leading magnifier glyph anchors the field's purpose; the
     // text block yields on the right to the clear affordance when present.
     float textLeftDip = 10.0f;
     float rightPadDip = length > 0 ? kSpaceClearArrowMarginDip + 18.0f : 10.0f;
     if (searchGlyphFormat_) {
-        const auto glyphRect = D2D1::RectF(8.0f, 0.0f, 8.0f + UiMetrics::kIconSizeLg,
-                                           static_cast<float>(client.bottom));
+        const auto glyphRect = D2D1::RectF(8.0f, 0.0f, 8.0f + UiMetrics::kIconSizeLg, heightDip);
         if (textBrush) {
             searchTarget_->DrawText(L"\uE721", 1, searchGlyphFormat_.Get(), glyphRect,
                                     textBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         textLeftDip = 8.0f + UiMetrics::kIconSizeLg + UiMetrics::kSpaceS;
     }
+
+    // Keep the native EDIT control's margins synced with our D2D text origin
+    // in physical pixels so caret placement and click hit-testing align.
+    const WORD leftMarginPx = static_cast<WORD>(textLeftDip * safeDpi + 0.5f);
+    const WORD rightMarginPx = static_cast<WORD>(rightPadDip * safeDpi + 0.5f);
+    const LPARAM desiredMargins = MAKELPARAM(leftMarginPx, rightMarginPx);
+    if (desiredMargins != lastSearchEditMargins_) {
+        lastSearchEditMargins_ = desiredMargins;
+        SendMessageW(hwnd, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, desiredMargins);
+    }
+
     const auto textRect = D2D1::RectF(textLeftDip, 3.0f,
-                                      (std::max)(textLeftDip + 20.0f,
-                                                 static_cast<float>(client.right) - rightPadDip),
-                                      static_cast<float>(client.bottom) - 3.0f);
+                                      (std::max)(textLeftDip + 20.0f, widthDip - rightPadDip),
+                                      (std::max)(6.0f, heightDip - 3.0f));
     if (textBrush) {
+        DWORD selStart = 0;
+        DWORD selEnd = 0;
+        if (!isPlaceholder && searchWriteFactory_ && searchFormat_) {
+            SendMessageW(hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
+        }
+        if (!isPlaceholder && selEnd > selStart && selStart < text.size() && searchWriteFactory_ && searchFormat_) {
+            const UINT32 clampedEnd = static_cast<UINT32>((std::min)(static_cast<size_t>(selEnd), text.size()));
+            ComPtr<IDWriteTextLayout> layout;
+            if (SUCCEEDED(searchWriteFactory_->CreateTextLayout(
+                    text.c_str(), static_cast<UINT32>(text.size()), searchFormat_.Get(),
+                    textRect.right - textRect.left, textRect.bottom - textRect.top, &layout))) {
+                UINT32 hitCount = 0;
+                layout->HitTestTextRange(selStart, clampedEnd - selStart, textRect.left, textRect.top,
+                                         nullptr, 0, &hitCount);
+                if (hitCount > 0) {
+                    std::vector<DWRITE_HIT_TEST_METRICS> metrics(hitCount);
+                    if (SUCCEEDED(layout->HitTestTextRange(selStart, clampedEnd - selStart, textRect.left, textRect.top,
+                                                           metrics.data(), hitCount, &hitCount))) {
+                        const D2D1_COLOR_F selColor = highContrast
+                            ? ffui::ToD2DColor(GetSysColor(COLOR_HIGHLIGHT))
+                            : theme.selectionSoft;
+                        ComPtr<ID2D1SolidColorBrush> selBrush;
+                        if (SUCCEEDED(searchTarget_->CreateSolidColorBrush(selColor, &selBrush))) {
+                            for (UINT32 i = 0; i < hitCount; ++i) {
+                                const auto& m = metrics[i];
+                                searchTarget_->FillRectangle(
+                                    D2D1::RectF(m.left, m.top, m.left + m.width, m.top + m.height), selBrush.Get());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         searchTarget_->DrawText(text.c_str(), static_cast<UINT32>(text.size()), searchFormat_.Get(), textRect,
                                 textBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
     const HRESULT drawResult = searchTarget_->EndDraw();
     if (FAILED(drawResult) && drawResult == D2DERR_RECREATE_TARGET) {
         searchResourcesReady_ = false;
+        searchTarget_.Reset();
+        InvalidateRect(hwnd, nullptr, FALSE);
     }
     EndPaint(hwnd, &paint);
 }
@@ -2181,7 +2258,7 @@ void SearchPanel::HandleListMouseLeave() {
 // ui-v3 search: DPI-aware fonts for result rows and the filter bar; recreated
 // only when the system DPI scale changes.
 void SearchPanel::EnsureResultFonts() {
-    const float scale = ffui::UiDpiScale();
+    const float scale = ffui::UiDpiScaleForWindow(owner_);
     if (resultNameFont_ != nullptr && scale == resultFontScale_) return;
     if (resultNameFont_) DeleteObject(resultNameFont_);
     if (resultMatchFont_) DeleteObject(resultMatchFont_);
@@ -2269,18 +2346,7 @@ void SearchPanel::OnSnapshotUpdated() {
         std::lock_guard<std::mutex> lock(candidateCacheMutex_);
         candidateCache_.reset();
     }
-    bool hasPersistentCoverage = false;
-    if (engine_ != nullptr) {
-        const auto snapshot = engine_->ReadSnapshot();
-        if (snapshot) {
-            for (const auto& [path, directory] : *snapshot) {
-                if (directory.volumeRowId != 0) {
-                    hasPersistentCoverage = true;
-                    break;
-                }
-            }
-        }
-    }
+    const bool hasPersistentCoverage = engine_ != nullptr && engine_->HasPersistentCoverage();
     if (persistentCoverage_ != hasPersistentCoverage) {
         persistentCoverage_ = hasPersistentCoverage;
         RefreshScopeLabels();
@@ -2464,7 +2530,9 @@ void SearchPanel::UpdateStatus(const std::wstring& text, StatusKind kind) {
     statusText_ = text;
     if (kind == StatusKind::Searching) {
         progressPhase_ = 0.0f;
-        if (owner_) SetTimer(owner_, kProgressTimer, kProgressTimerMilliseconds, nullptr);
+        if (owner_ && ffui::SystemAnimationsEnabled()) {
+            SetTimer(owner_, kProgressTimer, kProgressTimerMilliseconds, nullptr);
+        }
     } else {
         KillTimer(owner_, kProgressTimer);
     }

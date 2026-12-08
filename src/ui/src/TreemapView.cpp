@@ -1,6 +1,7 @@
 #include "TreemapView.h"
 #include "CategoryEngine.h"
 #include "TreemapFilter.h"
+#include "ffui/SnapshotPathLookup.h"
 #include "UITheme.h"
 #include "UiStyle.h"
 #include "Util.h"
@@ -158,18 +159,29 @@ void TreemapView::OnSnapshotUpdated() {
 }
 
 void TreemapView::EnsureCreated(ID2D1DeviceContext* context, IDWriteFactory* dwriteFactory) {
-    if (resourcesCreated_) return;
+    const bool highContrast = UiSystemHighContrast();
+    if (resourcesCreated_ && highContrastResources_ == highContrast) return;
+    highContrastResources_ = highContrast;
+    backgroundBrush_.Reset();
+    tileBrush_.Reset();
+    textBrush_.Reset();
+    borderBrush_.Reset();
+    hoverBrush_.Reset();
+    hoverOverlayBrush_.Reset();
+    calculatingBrush_.Reset();
     const ffui::UiTheme theme = ffui::GetUiTheme(darkTheme_);
-    context->CreateSolidColorBrush(theme.background, &backgroundBrush_);
-    context->CreateSolidColorBrush(UiSystemHighContrast() ? theme.background : theme.surface, &tileBrush_);
-    context->CreateSolidColorBrush(theme.text, &textBrush_);
-    context->CreateSolidColorBrush(theme.border, &borderBrush_);
-    context->CreateSolidColorBrush(theme.hoverOverlay, &hoverOverlayBrush_);
-    context->CreateSolidColorBrush(theme.treemapCalculating, &calculatingBrush_);
-    dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                     ffui::UiTypeSize(ffui::UiTypeRole::Caption), L"en-us", &textFormat_);
-    textFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    context->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOW)) : theme.background, &backgroundBrush_);
+    context->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_BTNFACE)) : theme.surface, &tileBrush_);
+    context->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.text, &textBrush_);
+    context->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.border, &borderBrush_);
+    context->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_HIGHLIGHT)) : theme.hoverOverlay, &hoverOverlayBrush_);
+    context->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_BTNFACE)) : theme.treemapCalculating, &calculatingBrush_);
+    if (!textFormat_) {
+        dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                         ffui::UiTypeSize(ffui::UiTypeRole::Caption), L"en-us", &textFormat_);
+        if (textFormat_) textFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
     resourcesCreated_ = true;
 }
 
@@ -228,12 +240,12 @@ void TreemapView::BuildTree(const std::wstring& path) {
         return;
     }
 
-    auto it = snapshot->find(path);
-    if (it == snapshot->end()) {
+    const auto* directoryPtr = FindSnapshotDirectory(*snapshot, path);
+    if (directoryPtr == nullptr) {
         emptyStateText_ = std::wstring(kTreemapNoSizedDataStateText);
         return;
     }
-    const auto& directory = it->second;
+    const auto& directory = *directoryPtr;
     if (directory.status != ffprotocol::DirectoryEnumerationStatus::Success) {
         emptyStateText_ = std::wstring(kTreemapNoSizedDataStateText);
         return;
@@ -380,9 +392,11 @@ void TreemapView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFact
 
     // High Contrast suppresses the translucent interaction overlays so the
     // user's system colors are never layered over (see UITheme.h).
-    const bool hoverLiftEnabled = hoveredNode_ != nullptr && !ffui::UiSystemHighContrast();
+    const bool highContrast = ffui::UiSystemHighContrast();
+    const bool hoverLiftEnabled = hoveredNode_ != nullptr && !highContrast;
 
-    for (const auto& rect : layout_) {
+    for (size_t idx = 0; idx < layout_.size(); ++idx) {
+        const auto& rect = layout_[idx];
         const float rx = rect.x * scaleX;
         const float ry = rect.y * scaleY;
         const float rw = rect.width * scaleX;
@@ -409,6 +423,12 @@ void TreemapView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFact
             hoverRing.a *= kHoverRingAlpha;
             if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, hoverRing, &hoverBrush_))) {
                 ffui::UiDrawRoundedRect(context, drawRect, hoverBrush_.Get(), tileRadius, kBorderWidth);
+            }
+        }
+        if (static_cast<int>(idx) == focusedIndex_) {
+            const D2D1_COLOR_F focusColor = highContrast ? ToD2DColor(GetSysColor(COLOR_HIGHLIGHT)) : theme.focusStroke;
+            if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, focusColor, &hoverBrush_))) {
+                ffui::UiDrawRoundedRect(context, drawRect, hoverBrush_.Get(), tileRadius, 2.0f);
             }
         }
 
@@ -541,25 +561,92 @@ bool TreemapView::HandleMouseMove(WPARAM /*wParam*/, LPARAM lParam) {
 
 bool TreemapView::HandleLButtonDown(WPARAM /*wParam*/, LPARAM lParam) {
     if (!visible_.load(std::memory_order_acquire)) return false;
-    std::lock_guard<std::recursive_mutex> lock(uiaMutex_);
-    if (!visible_.load(std::memory_order_acquire) || layout_.empty() ||
-        viewportSize_.width <= 0.0f || viewportSize_.height <= 0.0f) {
-        return false;
-    }
+    std::wstring targetPath;
+    bool targetIsDir = false;
+    NavigateHandler navigate;
+    {
+        std::lock_guard<std::recursive_mutex> lock(uiaMutex_);
+        if (!visible_.load(std::memory_order_acquire) || layout_.empty() ||
+            viewportSize_.width <= 0.0f || viewportSize_.height <= 0.0f) {
+            return false;
+        }
 
-    // Resolve the click independently of hover state. A view switch does not
-    // guarantee a subsequent WM_MOUSEMOVE (for example when the pointer is
-    // already stationary over a tile), so requiring hoveredNode_ made the
-    // first click on a freshly opened treemap a no-op.
-    const float clientX = static_cast<float>(GET_X_LPARAM(lParam));
-    const float clientY = static_cast<float>(GET_Y_LPARAM(lParam));
-    hoveredNode_ = HitTestClientPoint(layout_, clientX, clientY, offsetX_, offsetY_,
-                                       viewportSize_.width, viewportSize_.height);
-    if (navigate_ && hoveredNode_ != nullptr && !hoveredNode_->path.empty()) {
-        navigate_(hoveredNode_->path, hoveredNode_->isDirectory);
+        // Resolve the click independently of hover state. Release uiaMutex_
+        // before invoking navigate_() so UIA callbacks never deadlock (FF-P2-25).
+        const float clientX = static_cast<float>(GET_X_LPARAM(lParam));
+        const float clientY = static_cast<float>(GET_Y_LPARAM(lParam));
+        hoveredNode_ = HitTestClientPoint(layout_, clientX, clientY, offsetX_, offsetY_,
+                                           viewportSize_.width, viewportSize_.height);
+        if (navigate_ && hoveredNode_ != nullptr && !hoveredNode_->path.empty()) {
+            targetPath = hoveredNode_->path;
+            targetIsDir = hoveredNode_->isDirectory;
+            navigate = navigate_;
+        }
+    }
+    if (navigate && !targetPath.empty()) {
+        navigate(targetPath, targetIsDir);
         return true;
     }
     return false;
+}
+
+bool TreemapView::HandleKeyDown(int virtualKey) {
+    if (!visible_.load(std::memory_order_acquire)) return false;
+    std::wstring targetPath;
+    bool targetIsDir = false;
+    NavigateHandler navigate;
+    bool handled = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(uiaMutex_);
+        if (layout_.empty()) return false;
+        const int count = static_cast<int>(layout_.size());
+        switch (virtualKey) {
+            case VK_RIGHT:
+            case VK_DOWN:
+                focusedIndex_ = (focusedIndex_ < 0 || focusedIndex_ + 1 >= count) ? 0 : focusedIndex_ + 1;
+                hoveredNode_ = layout_[static_cast<size_t>(focusedIndex_)].node;
+                handled = true;
+                break;
+            case VK_LEFT:
+            case VK_UP:
+                focusedIndex_ = (focusedIndex_ <= 0) ? count - 1 : focusedIndex_ - 1;
+                hoveredNode_ = layout_[static_cast<size_t>(focusedIndex_)].node;
+                handled = true;
+                break;
+            case VK_HOME:
+                focusedIndex_ = 0;
+                hoveredNode_ = layout_[0].node;
+                handled = true;
+                break;
+            case VK_END:
+                focusedIndex_ = count - 1;
+                hoveredNode_ = layout_[static_cast<size_t>(focusedIndex_)].node;
+                handled = true;
+                break;
+            case VK_RETURN:
+            case VK_SPACE:
+                if (focusedIndex_ >= 0 && focusedIndex_ < count && navigate_) {
+                    TreemapNode* node = layout_[static_cast<size_t>(focusedIndex_)].node;
+                    if (node != nullptr && !node->path.empty()) {
+                        targetPath = node->path;
+                        targetIsDir = node->isDirectory;
+                        navigate = navigate_;
+                        handled = true;
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    if (navigate && !targetPath.empty()) {
+        navigate(targetPath, targetIsDir);
+        return true;
+    }
+    if (handled && owner_ != nullptr) {
+        InvalidateRect(owner_, nullptr, FALSE);
+    }
+    return handled;
 }
 
 void TreemapView::SetVolumeInfo(const TreemapVolumeInfo& volume) {

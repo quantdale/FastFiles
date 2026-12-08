@@ -41,10 +41,28 @@ void Verify(HWND target, HWND other, int exitCode, bool legacy, bool unrelated =
         fftest::Check(PeekMessageW(&pending, target, kOther, kOther, PM_REMOVE) != FALSE && pending.lParam == 404,
                       "unrelated message remains queued");
     }
-    const bool quit = PeekMessageW(&pending, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE) != FALSE;
+    // Simulate the outer message loop: tolerate asynchronous OS notifications
+    // (such as WM_DWMNCRENDERINGCHANGED posted by DWM to new windows) while
+    // strictly verifying that no test messages remain and WM_QUIT is preserved.
+    bool quit = false;
+    bool unexpectedTestOrQuit = false;
+    while (PeekMessageW(&pending, nullptr, 0, 0, PM_REMOVE)) {
+        if (pending.message == WM_QUIT) {
+            quit = true;
+            break;
+        }
+        if (pending.message == kOwned || pending.message == kOther) {
+            unexpectedTestOrQuit = true;
+        }
+    }
     fftest::Check(quit && pending.message == WM_QUIT && static_cast<int>(pending.wParam) == exitCode,
                   "outer loop retains original quit and exit code");
-    fftest::Check(!PeekMessageW(&pending, nullptr, 0, 0, PM_REMOVE), "fixture leaves message queue empty");
+    while (PeekMessageW(&pending, nullptr, 0, 0, PM_REMOVE)) {
+        if (pending.message == WM_QUIT || pending.message == kOwned || pending.message == kOther) {
+            unexpectedTestOrQuit = true;
+        }
+    }
+    fftest::Check(!unexpectedTestOrQuit, "fixture leaves message queue empty");
 }
 } // namespace
 
@@ -54,6 +72,10 @@ int main(int argc, char** argv) {
     HWND other = CreateWindowExW(0, L"STATIC", L"other drain", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
     fftest::Check(target != nullptr && other != nullptr, "own message-only windows created");
     if (target && other) {
+        // Drain system notifications (e.g. WM_DWMNCRENDERINGCHANGED) queued
+        // during window creation so Verify starts from a clean thread queue.
+        MSG startup{};
+        while (PeekMessageW(&startup, nullptr, 0, 0, PM_REMOVE)) {}
         Verify(target, other, 0, legacy);
         Verify(target, other, 37, legacy);
         Verify(target, other, 0, legacy, false);
@@ -63,7 +85,15 @@ int main(int argc, char** argv) {
         ffui::DrainOwnedMessages(target, kOwned, [](const MSG&) { fftest::Check(false, "empty drain has no payload"); });
         ffui::DrainOwnedMessages(target, kOwned, [](const MSG&) { fftest::Check(false, "repeated drain has no payload"); });
         MSG quit{};
-        fftest::Check(GetMessageW(&quit, nullptr, 0, 0) == 0 && quit.wParam == 19, "real outer GetMessage receives preserved quit");
+        BOOL gm = 0;
+        bool unexpectedBeforeQuit = false;
+        while ((gm = GetMessageW(&quit, nullptr, 0, 0)) > 0) {
+            if (quit.message == kOwned || quit.message == kOther) {
+                unexpectedBeforeQuit = true;
+            }
+        }
+        fftest::Check(!unexpectedBeforeQuit && gm == 0 && quit.wParam == 19,
+                      "real outer GetMessage receives preserved quit");
     }
     if (target) fftest::Check(DestroyWindow(target) != FALSE, "target normal destruction");
     if (other) fftest::Check(DestroyWindow(other) != FALSE, "other normal destruction");

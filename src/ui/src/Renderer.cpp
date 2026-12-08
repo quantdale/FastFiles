@@ -38,9 +38,15 @@ bool Renderer::CreateDeviceChain() {
     dxgiFactory_.Reset();
 
     UINT deviceFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-    if (FAILED(D3D11CreateDevice(
-            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, deviceFlags, nullptr, 0,
-            D3D11_SDK_VERSION, &d3dDevice_, nullptr, nullptr))) {
+    HRESULT hrDevice = D3D11CreateDevice(
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, deviceFlags, nullptr, 0,
+        D3D11_SDK_VERSION, &d3dDevice_, nullptr, nullptr);
+    if (FAILED(hrDevice)) {
+        hrDevice = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, deviceFlags, nullptr, 0,
+            D3D11_SDK_VERSION, &d3dDevice_, nullptr, nullptr);
+    }
+    if (FAILED(hrDevice)) {
         return false;
     }
     if (FAILED(d3dDevice_.As(&dxgiDevice_))) {
@@ -212,11 +218,19 @@ void Renderer::ApplyDpi() {
 }
 
 ID2D1DeviceContext* Renderer::BeginFrame() {
+    if (!d2dContext_) {
+        if (!RecreateDeviceChain() || !d2dContext_) {
+            return nullptr;
+        }
+    }
     d2dContext_->BeginDraw();
     return d2dContext_.Get();
 }
 
 void Renderer::EndFrame() {
+    if (!d2dContext_ || !swapChain_) {
+        return;
+    }
     // Device-loss hardening: a failed EndDraw or a failed Present invalidates
     // the render path. D2DERR_RECREATE_TARGET (and DXGI device-removed
     // errors) mean the *D2D device* is lost -- a new swap chain against the

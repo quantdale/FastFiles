@@ -12,6 +12,8 @@
 #include "ffui/StorageRadioState.h"
 #include "ffui/DisplayPath.h"
 #include "ffui/SnapshotAggregate.h"
+#include "ffui/SnapshotPathLookup.h"
+#include "SearchButtonUiaProvider.h"
 #include "UiaHostQuery.h"
 #include "ffsearch/Path.h"
 
@@ -793,6 +795,16 @@ LRESULT CALLBACK StorageAnalysis::StorageButtonSubclassProc(HWND hwnd, UINT mess
                                                             DWORD_PTR refData) {
     auto* self = reinterpret_cast<StorageAnalysis*>(refData);
     if (self == nullptr) return DefSubclassProc(hwnd, message, wParam, lParam);
+    if (message == WM_GETOBJECT && static_cast<LONG>(lParam) == UiaRootObjectId &&
+        !UiaHostQueryGuard::Active(hwnd)) {
+        if (!self->uiaState_) self->uiaState_ = std::make_shared<UiaOwnerState>();
+        auto* provider = new SearchButtonUiaProvider(
+            self->uiaState_, hwnd, SearchButtonKind::InvokeOnly, nullptr,
+            [self]() { return self->Visible(); });
+        const LRESULT result = UiaReturnRawElementProvider(hwnd, wParam, lParam, provider);
+        provider->Release();
+        return result;
+    }
     if (UiSystemHighContrast()) {
         if (message == WM_NCDESTROY) {
             RemoveWindowSubclass(hwnd, StorageButtonSubclassProc, subclassId);
@@ -1277,8 +1289,8 @@ void StorageAnalysis::Hide() {
 void StorageAnalysis::Reposition(const ShellLayoutRect& surfaceRect) {
     lastSurfaceRect_ = surfaceRect;
     if (!visible_) return;
-    const auto scaledDip = [](float dip) {
-        return static_cast<int>(std::lround(ffui::UiScale(dip)));
+    const auto scaledDip = [this](float dip) {
+        return static_cast<int>(std::lround(ffui::UiScaleForWindow(owner_, dip)));
     };
     const auto layout = ffui::ComputeStorageSurfaceLayout(surfaceRect);
     const bool presentationChanged = compactModes_ != layout.compactModes;
@@ -1397,9 +1409,9 @@ void StorageAnalysis::RefreshOverview() {
         // snapshot carries no whole-volume completeness certificate.
         vol.rootAvailable = false;
         if (engineActive_ && snapshot) {
-            auto it = snapshot->find(rootPath);
-            if (it != snapshot->end() &&
-                it->second.status == ffprotocol::DirectoryEnumerationStatus::Success) {
+            const auto* dir = FindSnapshotDirectory(*snapshot, rootPath);
+            if (dir != nullptr &&
+                dir->status == ffprotocol::DirectoryEnumerationStatus::Success) {
                 vol.rootAvailable = true;
             }
         }
@@ -1545,15 +1557,15 @@ void StorageAnalysis::RefreshData(bool snapshotRefresh) {
     std::wstring targetPath = currentPath_;
     if (targetPath.empty()) targetPath = L"";
 
-    auto it = snapshot->find(targetPath);
-    if (it == snapshot->end()) {
+    const auto* directoryPtr = FindSnapshotDirectory(*snapshot, targetPath);
+    if (directoryPtr == nullptr) {
         SetWindowTextW(status_, StorageNotIndexedStatusText(engineActive_));
         items_.clear();
         ListView_SetItemCountEx(list_, 0, LVSICF_NOSCROLL);
         return;
     }
 
-    const auto& directory = it->second;
+    const auto& directory = *directoryPtr;
     if (directory.status != ffprotocol::DirectoryEnumerationStatus::Success) {
         SetWindowTextW(status_, StorageUnavailableStatusText(engineActive_));
         items_.clear();
@@ -1701,10 +1713,11 @@ void StorageAnalysis::ConfigureListColumns() {
     RECT viewport{};
     GetClientRect(list_, &viewport);
     const int viewportWidth = (std::max)(0L, viewport.right - viewport.left);
-    const bool resetDefaults = !recursiveColumns_ || *recursiveColumns_ != recursive || columnsDpi_ != UiDpiScale();
+    const float dpiScale = UiDpiScaleForWindow(owner_);
+    const bool resetDefaults = !recursiveColumns_ || *recursiveColumns_ != recursive || columnsDpi_ != dpiScale;
     if (!resetDefaults && (!recursive || columnsViewportWidth_ == viewportWidth)) return;
     recursiveColumns_ = recursive;
-    columnsDpi_ = UiDpiScale();
+    columnsDpi_ = dpiScale;
     columnsViewportWidth_ = viewportWidth;
     if (!recursive && sortColumn_ == 8) {
         sortColumn_ = 3;
@@ -1717,13 +1730,13 @@ void StorageAnalysis::ConfigureListColumns() {
     int rankingOrder[] = {0, 2, 8, 7, 6, 1, 3, 4, 5};
     if (resetDefaults) {
         for (int index = 0; index < 9; ++index) {
-            ListView_SetColumnWidth(list_, index, Scaled(recursive ? rankingWidths[index] : normalWidths[index]));
+            ListView_SetColumnWidth(list_, index, static_cast<int>(std::lround(static_cast<float>(recursive ? rankingWidths[index] : normalWidths[index]) * dpiScale)));
         }
         ListView_SetColumnOrderArray(list_, 9, recursive ? rankingOrder : normalOrder);
     }
     if (recursive) {
-        const auto widths = ComputeStorageRankingColumnWidths(static_cast<float>(viewportWidth) / UiDpiScale());
-        const auto physical = [](float dip) { return static_cast<int>(std::lround(dip * UiDpiScale())); };
+        const auto widths = ComputeStorageRankingColumnWidths(static_cast<float>(viewportWidth) / dpiScale);
+        const auto physical = [dpiScale](float dip) { return static_cast<int>(std::lround(dip * dpiScale)); };
         const int nameWidth = physical(widths.name);
         const int sizeWidth = physical(widths.size);
         const int locationWidth = (std::max)(physical(64.0f), viewportWidth - nameWidth - sizeWidth);
@@ -2618,6 +2631,20 @@ bool StorageAnalysis::HandleMouseMove(WPARAM wParam, LPARAM lParam) {
 bool StorageAnalysis::HandleLButtonDown(WPARAM wParam, LPARAM lParam) {
     (void)wParam;
     return treemapView_.HandleLButtonDown(wParam, lParam);
+}
+
+bool StorageAnalysis::HandleTreemapKeyDown(int virtualKey) {
+    if (!visible_ || viewMode_ != ViewMode::Treemap) return false;
+    return treemapView_.HandleKeyDown(virtualKey);
+}
+
+void StorageAnalysis::OnDpiChanged() {
+    columnsDpi_ = 0.0f;
+    ConfigureListColumns();
+    for (HWND control : {back_, up_, modeSelector_, categoryFilter_, list_, overview_, status_, modeLabel_,
+                         overviewButton_, drillDown_, largestFolders_, largestFiles_, byCategory_, treemap_}) {
+        if (control != nullptr) InvalidateRect(control, nullptr, TRUE);
+    }
 }
 
 } // namespace ffui

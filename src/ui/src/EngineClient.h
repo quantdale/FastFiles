@@ -98,6 +98,10 @@ public:
     // Same read with the committed generation, used by the browser freshness
     // model to reject an older/out-of-order mapping read.
     std::optional<SnapshotReadResult> ReadSnapshotWithGeneration() const;
+    // Lightweight per-generation cached check for persistent volume coverage
+    // (volumeRowId != 0), avoiding redundant full-snapshot re-parsing in hidden
+    // surfaces on WM_APP_SNAPSHOT_UPDATED (FF-P2-22).
+    bool HasPersistentCoverage() const;
 
     // recovery-degraded-browsing 2.3: restarts the bounded connect cycle
     // from the Unavailable state (invoked by the status-chip retry
@@ -154,6 +158,8 @@ private:
     mutable const uint8_t* mappedView_ = nullptr;
     mutable std::wstring snapshotSectionPrefix_;
     mutable uint64_t mappedGeneration_ = 0;
+    mutable uint64_t cachedCoverageGeneration_ = 0;
+    mutable bool cachedPersistentCoverage_ = false;
     mutable std::mutex mappingMutex_;
 
     std::thread managementThread_;

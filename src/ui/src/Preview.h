@@ -68,9 +68,17 @@ enum class PreviewState {
     TooLarge,         // item exceeds the preview dimension or byte budget
     PermissionDenied, // access to the item was denied
     Unavailable,      // missing, moved, network-unreachable, or locked
+    CloudPlaceholder, // cloud-only placeholder (offline / recall-on-access)
     Loading,          // a request is in flight (shell-resolved)
     Disabled,         // previews turned off in settings (shell-resolved)
 };
+
+inline constexpr uint32_t kCloudPlaceholderAttributes =
+    FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN;
+
+inline bool IsCloudPlaceholderAttributes(uint32_t attributes) noexcept {
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & kCloudPlaceholderAttributes) != 0;
+}
 
 struct PreviewResult {
     PreviewKind kind = PreviewKind::None;
@@ -138,6 +146,8 @@ inline PreviewStatePresentation ResolvePreviewStatePresentation(PreviewState sta
         case PreviewState::Unavailable:
             return {L"Item unavailable",
                     L"The file may have been moved, deleted, or locked by another app."};
+        case PreviewState::CloudPlaceholder:
+            return {L"Cloud-only file", L"Cloud-only file \u2014 open to download."};
         case PreviewState::Disabled:
             return {L"Preview disabled", L"Enable previews in settings to see them here."};
         case PreviewState::Unsupported:
