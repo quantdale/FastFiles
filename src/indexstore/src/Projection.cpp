@@ -1350,7 +1350,7 @@ bool Projection::RebuildVolumeFromStore(Store& store, VolumeRowId volumeRowId, u
     try {
         EnforceMemoryLimit();
     } catch (...) {
-        cleanupToCold();
+        MarkVolumeCold(volumeRowId);
         return false;
     }
     return !NeedsReload(volumeRowId);

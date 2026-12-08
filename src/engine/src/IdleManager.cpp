@@ -20,11 +20,16 @@ void IdleManager::Start(std::chrono::milliseconds idleTimeout,
                          std::function<void()> onIdleTimeout,
                          std::function<void()> onIdleDrop,
                          std::function<void()> onReconnectNeeded) {
+    std::lock_guard<std::mutex> lock(mutex_);
     idleTimeout_ = idleTimeout;
     onIdleTimeout_ = std::move(onIdleTimeout);
     onIdleDrop_ = std::move(onIdleDrop);
     onReconnectNeeded_ = std::move(onReconnectNeeded);
     lastActivity_ = std::chrono::steady_clock::now();
+    droppedForIdle_ = false;
+    dropInFlight_ = false;
+    maintenanceInFlight_ = false;
+    reconnectPending_ = false;
     running_ = true;
     thread_ = std::thread(&IdleManager::MonitorLoop, this);
 }

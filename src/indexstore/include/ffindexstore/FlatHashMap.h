@@ -5,6 +5,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -411,8 +412,13 @@ public:
                 ++liveChildLinks_;
             }
             // FF-P0-07: bound dead-slot overhead to O(liveChildLinks_).
+            // Compaction is a post-commit space optimization; swallow bad_alloc
+            // so a committed insert never throws and breaks caller rollback.
             if (values_.size() > liveChildLinks_ * 2 + 1024) {
-                CompactValues();
+                try {
+                    CompactValues();
+                } catch (const std::bad_alloc&) {
+                }
             }
             return;
         }

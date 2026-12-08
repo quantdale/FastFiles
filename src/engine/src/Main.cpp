@@ -356,6 +356,7 @@ int wmain() {
         ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::VolumeStateTransition,
                                       ffprotocol::DiagnosticCode::FFDIAG_ENGINE_PARK_EVENT_FAILED,
                                       ownPath, {}, L"engine-park-event-failed", GetLastError(), 0});
+        privilegedConnection.Stop();
         return 1;
     }
     WaitForSingleObject(parkEvent, INFINITE);

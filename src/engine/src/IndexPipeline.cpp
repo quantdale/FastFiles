@@ -989,7 +989,14 @@ bool IndexPipeline::ApplyUsnBatchChanges(ffindexstore::VolumeRowId volumeId,
                         } else {
                             // Prune the excluded entry AND, if it is a directory with
                             // descendants, walk its subtree (cycle-safe) so no orphaned
-                            // descendants remain in Store or Projection.
+                            // descendants remain in Store or Projection. If the volume is
+                            // currently cold in the projection, schedule reconciliation so
+                            // any descendants only present in Store are also cleaned up.
+                            if (projection_.NeedsReload(volumeId) &&
+                                ((change.record.attributes & kFileAttributeDirectory) != 0 ||
+                                 renamedDirectoryIds.contains(change.record.id))) {
+                                needsReconciliation = true;
+                            }
                             std::vector<std::pair<ffindexstore::FileId, size_t>> stack;
                             if (excludedFrns.insert(change.record.id).second) {
                                 ruleExcluded.push_back({ffindexstore::EntryChangeKind::Remove, change.record});
@@ -1582,6 +1589,58 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
     // searchable volumes relevant to this request, together with their
     // epochs, rules, residency, and one independent WAL snapshot.
     const auto captureContext = [&](SearchContext& context, const bool prepareProjection) {
+        // Pre-pass: resolve any uncached volume drive letters OUTSIDE mutex_
+        // before capturing the atomic snapshot of epochs, rules, and reader.
+        {
+            std::vector<std::pair<ffindexstore::VolumeRowId, ffindexstore::VolumeKey>> unresolvedVolumes;
+            {
+                const auto preWaitStart = Clock::now();
+                std::lock_guard<std::mutex> preLock(mutex_);
+                lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - preWaitStart).count();
+                const auto preHoldStart = Clock::now();
+                if (store_.IsOpen()) {
+                    const auto preMetadata = store_.GetAllVolumesWithoutEntryCounts();
+                    for (const auto& entry : preMetadata) {
+                        const auto ruleIt = volumeRules_.find(entry.rowId);
+                        if (ruleIt != volumeRules_.end()) {
+                            if (!ruleIt->second.enabled) continue;
+                            if (!NormalizeVolumePrefix(ruleIt->second.key).empty()) continue;
+                        }
+                        if (cachedVolumePrefixes_.contains(entry.rowId)) continue;
+                        unresolvedVolumes.emplace_back(entry.rowId, entry.key);
+                    }
+                }
+                const double preHoldMs = std::chrono::duration<double, std::milli>(Clock::now() - preHoldStart).count();
+                maxLockHoldMs = (std::max)(maxLockHoldMs, preHoldMs);
+            }
+            if (!unresolvedVolumes.empty()) {
+                std::vector<std::pair<ffindexstore::VolumeRowId, std::wstring>> resolved;
+                resolved.reserve(unresolvedVolumes.size());
+                for (const auto& [rowId, key] : unresolvedVolumes) {
+                    const wchar_t driveLetter = ResolveDriveLetterForVolumeKey(key);
+                    if (driveLetter != L'\0') {
+                        std::wstring resolvedPrefix;
+                        resolvedPrefix.push_back(static_cast<wchar_t>(towupper(driveLetter)));
+                        resolvedPrefix.push_back(L':');
+                        resolved.emplace_back(rowId, std::move(resolvedPrefix));
+                    }
+                }
+                if (!resolved.empty()) {
+                    const auto cacheWaitStart = Clock::now();
+                    std::lock_guard<std::mutex> cacheLock(mutex_);
+                    lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - cacheWaitStart).count();
+                    const auto cacheHoldStart = Clock::now();
+                    if (store_.IsOpen()) {
+                        for (auto& [rowId, resolvedPrefix] : resolved) {
+                            cachedVolumePrefixes_.try_emplace(rowId, std::move(resolvedPrefix));
+                        }
+                    }
+                    const double cacheHoldMs = std::chrono::duration<double, std::milli>(Clock::now() - cacheHoldStart).count();
+                    maxLockHoldMs = (std::max)(maxLockHoldMs, cacheHoldMs);
+                }
+            }
+        }
+
         const auto waitStart = Clock::now();
         std::unique_lock<std::mutex> lock(mutex_);
         lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
@@ -1615,31 +1674,6 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
             if (timings != nullptr) {
                 timings->sqliteMetadataMs +=
                     std::chrono::duration<double, std::milli>(Clock::now() - metadataStart).count();
-            }
-            std::vector<std::pair<ffindexstore::VolumeRowId, ffindexstore::VolumeKey>> unresolvedVolumes;
-            for (const auto& metadataEntry : metadata) {
-                if (disabledVolumes.contains(metadataEntry.rowId)) continue;
-                if (configuredPrefixes.contains(metadataEntry.rowId)) continue;
-                if (cachedVolumePrefixes_.contains(metadataEntry.rowId)) continue;
-                unresolvedVolumes.emplace_back(metadataEntry.rowId, metadataEntry.key);
-            }
-            if (!unresolvedVolumes.empty()) {
-                lock.unlock();
-                std::vector<std::pair<ffindexstore::VolumeRowId, std::wstring>> resolved;
-                resolved.reserve(unresolvedVolumes.size());
-                for (const auto& [rowId, key] : unresolvedVolumes) {
-                    const wchar_t driveLetter = ResolveDriveLetterForVolumeKey(key);
-                    std::wstring resolvedPrefix;
-                    if (driveLetter != L'\0') {
-                        resolvedPrefix.push_back(static_cast<wchar_t>(towupper(driveLetter)));
-                        resolvedPrefix.push_back(L':');
-                    }
-                    resolved.emplace_back(rowId, std::move(resolvedPrefix));
-                }
-                lock.lock();
-                for (auto& [rowId, resolvedPrefix] : resolved) {
-                    cachedVolumePrefixes_.try_emplace(rowId, std::move(resolvedPrefix));
-                }
             }
 
             context.prefixes.reserve(metadata.size());
