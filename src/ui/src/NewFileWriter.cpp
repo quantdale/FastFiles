@@ -1,8 +1,7 @@
 #include "NewFileWriter.h"
+#include "ExtendedPath.h"
 
-#include <algorithm>
 #include <array>
-#include <cwctype>
 
 namespace ffui {
 
@@ -10,14 +9,7 @@ NewFileWriteResult WriteNewFile(const std::wstring& path, IStream* stream) {
     if (stream == nullptr) return {E_POINTER};
     HRESULT result = stream->Seek({}, STREAM_SEEK_SET, nullptr);
     if (FAILED(result)) return {result};
-    std::wstring normalized = path;
-    std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
-    std::wstring extended = normalized;
-    if (normalized.rfind(L"\\\\?\\", 0) != 0) {
-        if (normalized.rfind(L"\\\\", 0) == 0) extended = L"\\\\?\\UNC\\" + normalized.substr(2);
-        else if (normalized.size() >= 3 && std::iswalpha(normalized[0]) != 0 && normalized[1] == L':' &&
-                 normalized[2] == L'\\') extended = L"\\\\?\\" + normalized;
-    }
+    const std::wstring extended = ExtendedLengthPath(path);
     // prevent-shortcut-creation-overwrite: CREATE_NEW is the write boundary;
     // DELETE access permits cleanup of this exact file, never a raced path.
     const HANDLE file = CreateFileW(extended.c_str(), GENERIC_WRITE | DELETE, 0, nullptr,

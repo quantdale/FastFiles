@@ -77,6 +77,10 @@ struct FileOperationEvent {
     // completed transfers and per-item failures so an all-skip batch does not
     // report "0 of 0" (close-file-ops-conflict-lifetime-and-outcome-truth D3).
     unsigned int skipped = 0;
+    // Propagated from FileOperationRequest so WindowShell clears Cut clipboard
+    // only on Move completion (FF-P1-13) and reconciles exact Undo tokens (FF-P1-11).
+    bool clearsCutClipboard = false;
+    uint64_t undoToken = 0;
 };
 
 struct FileOperationRequest {
@@ -92,6 +96,8 @@ struct FileOperationRequest {
     // cancel was observed; such requests report Cancelled without starting
     // (close-file-ops-conflict-lifetime-and-outcome-truth D4).
     bool cancelledBeforeStart = false;
+    bool clearsCutClipboard = false;
+    uint64_t undoToken = 0;
 };
 
 class FileOperations {

@@ -649,7 +649,8 @@ void ColumnView::OnMouseDown(D2D1_POINT_2F clientPoint, float scrollOffset, floa
     if (!control && !shift && hit.columnIndex >= 0 && hit.itemIndex >= 0) {
         std::lock_guard<std::mutex> lock(columnsMutex_);
         const auto& columns = ActiveColumns();
-        if (hit.columnIndex < static_cast<int>(columns.size())) {
+        if (hit.columnIndex == ActiveFocusedColumnIndex() &&
+            hit.columnIndex < static_cast<int>(columns.size())) {
             const auto& col = columns[static_cast<size_t>(hit.columnIndex)];
             if (col.selectedIndices.size() > 1 && col.selectedIndices.count(hit.itemIndex) > 0) {
                 pendingCollapsePane_ = activePane_;

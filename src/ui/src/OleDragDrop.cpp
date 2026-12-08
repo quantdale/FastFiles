@@ -26,6 +26,10 @@ UINT PerformedDropEffectFormat() {
     return RegisterClipboardFormatW(CFSTR_PERFORMEDDROPEFFECT);
 }
 
+UINT LogicalPerformedDropEffectFormat() {
+    return RegisterClipboardFormatW(CFSTR_LOGICALPERFORMEDDROPEFFECT);
+}
+
 HRESULT StoreDwordMedium(DWORD value, STGMEDIUM* medium) {
     HGLOBAL storage = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DWORD));
     if (storage == nullptr) return E_OUTOFMEMORY;
@@ -112,6 +116,10 @@ public:
         if (performed != 0 && format->cfFormat == performed) {
             return StoreDwordMedium(performedDropEffect_, medium);
         }
+        const UINT logicalPerformed = LogicalPerformedDropEffectFormat();
+        if (logicalPerformed != 0 && format->cfFormat == logicalPerformed) {
+            return StoreDwordMedium(logicalPerformedDropEffect_, medium);
+        }
         size_t characterCount = 1;
         for (const auto& path : paths_) {
             if (path.size() > SIZE_MAX / sizeof(wchar_t) - characterCount - 1) return E_OUTOFMEMORY;
@@ -150,6 +158,8 @@ public:
         if (preferred != 0 && format->cfFormat == preferred && preferredEffect_ != DROPEFFECT_NONE) return S_OK;
         const UINT performed = PerformedDropEffectFormat();
         if (performed != 0 && format->cfFormat == performed && performedDropEffectWritten_) return S_OK;
+        const UINT logicalPerformed = LogicalPerformedDropEffectFormat();
+        if (logicalPerformed != 0 && format->cfFormat == logicalPerformed && logicalPerformedDropEffectWritten_) return S_OK;
         return DV_E_FORMATETC;
     }
     IFACEMETHODIMP GetCanonicalFormatEtc(FORMATETC*, FORMATETC* output) override {
@@ -161,7 +171,10 @@ public:
         // complete-ole-drag-source-move-effect D1: the drop target publishes
         // what it actually did (MOVE vs COPY) through CFSTR_PERFORMEDDROPEFFECT.
         const UINT performed = PerformedDropEffectFormat();
-        if (performed == 0 || format->cfFormat != performed || format->dwAspect != DVASPECT_CONTENT ||
+        const UINT logicalPerformed = LogicalPerformedDropEffectFormat();
+        const bool isPerformed = performed != 0 && format->cfFormat == performed;
+        const bool isLogical = logicalPerformed != 0 && format->cfFormat == logicalPerformed;
+        if ((!isPerformed && !isLogical) || format->dwAspect != DVASPECT_CONTENT ||
             (format->tymed & TYMED_HGLOBAL) == 0 || medium->tymed != TYMED_HGLOBAL || medium->hGlobal == nullptr) {
             // Unsupported: the caller keeps ownership of the medium.
             return E_NOTIMPL;
@@ -169,8 +182,13 @@ public:
         if (GlobalSize(medium->hGlobal) < sizeof(DWORD)) return E_FAIL;
         void* data = GlobalLock(medium->hGlobal);
         if (data == nullptr) return E_FAIL;
-        performedDropEffect_ = *static_cast<const DWORD*>(data);
-        performedDropEffectWritten_ = true;
+        if (isPerformed) {
+            performedDropEffect_ = *static_cast<const DWORD*>(data);
+            performedDropEffectWritten_ = true;
+        } else {
+            logicalPerformedDropEffect_ = *static_cast<const DWORD*>(data);
+            logicalPerformedDropEffectWritten_ = true;
+        }
         GlobalUnlock(medium->hGlobal);
         if (release) ReleaseStgMedium(medium);
         return S_OK;
@@ -202,6 +220,8 @@ private:
     DWORD preferredEffect_ = DROPEFFECT_NONE;
     DWORD performedDropEffect_ = DROPEFFECT_NONE;
     bool performedDropEffectWritten_ = false;
+    DWORD logicalPerformedDropEffect_ = DROPEFFECT_NONE;
+    bool logicalPerformedDropEffectWritten_ = false;
 };
 
 class FileDropSource final : public IDropSource {

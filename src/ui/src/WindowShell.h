@@ -148,9 +148,10 @@ private:
     // handler while a drag is in flight, so an intra-app MOVE (already queued
     // through QueueTransfer) is never re-completed as an external source delete.
     bool dragDropHandledInWindow_ = false;
-    // Retained while an Undo operation is in flight so cancelling preflight or
-    // the operation restores the entry to operationHistory_ (FF-P1-11).
-    std::optional<ReversibleOperation> pendingUndoOperation_;
+    // Retained while Undo operations are in flight, keyed by monotonic token so
+    // back-to-back Ctrl+Z and unrelated file operations cannot collide (FF-P1-11).
+    uint64_t nextUndoToken_ = 1;
+    std::map<uint64_t, ReversibleOperation> pendingUndos_;
     HWND inlineRename_ = nullptr;
     std::wstring inlineRenamePath_;
     float scrollOffset_ = 0.0f;

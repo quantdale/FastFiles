@@ -1060,6 +1060,12 @@ int main(int argc, char** argv) {
     event = Run(operations, {ffui::FileOperationKind::Copy, {source.wstring()}, nested.wstring(), {}, true});
     Check(event->failures.size() == 1 && conflictQuestionCount == 0 && std::filesystem::exists(nested / L"inner.txt"),
           "copy of a folder into its own subtree was not rejected");
+    event = Run(operations, {ffui::FileOperationKind::Copy, {source.wstring()}, source.wstring(), {}, true});
+    Check(event->failures.size() == 1 && conflictQuestionCount == 0 && std::filesystem::exists(nested / L"inner.txt"),
+          "copy of a folder onto itself was not rejected");
+    event = Run(operations, {ffui::FileOperationKind::Move, {source.wstring()}, source.wstring(), {}, true});
+    Check(event->failures.size() == 1 && conflictQuestionCount == 0 && std::filesystem::exists(nested / L"inner.txt"),
+          "move of a folder onto itself was not rejected");
 
     // FF-P1-11: Batched multi-destination Move Undo restores Keep-Both original
     // names across distinct source folders in one request.

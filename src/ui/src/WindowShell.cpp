@@ -7,6 +7,7 @@
 #include "UiComponents.h" // ui-v3: shared state-panel presentation for details
 
 #include "ConflictDialog.h"
+#include "ExtendedPath.h"
 #include "Util.h"
 #include "ffprotocol/Diagnostics.h"
 #include "ffui/DropFeedbackLayout.h" // ui-v3 drag/drop: pure feedback-geometry seam
@@ -468,27 +469,19 @@ bool WindowShell::InitializeCommands() {
                     }
                 }
                 if (!pathsToPaste.empty() && !destination.empty()) {
-                    if (QueueTransfer(pathsToPaste, destination,
-                                      cut ? FileOperationKind::Move : FileOperationKind::Copy)) {
-                        if (cut) {
-                            // A move consumes the source selection: drop both the
-                            // app-local vector and the shell clipboard content so
-                            // a second paste cannot duplicate the operation.
-                            clipboardPaths_.clear();
-                            clipboardIsCut_ = false;
-                            clipboardSequenceNumber_ = 0;
-                            SyncCutGhost();
-                            if (TryOpenClipboard(hwnd_)) {
-                                EmptyClipboard();
-                                CloseClipboard();
-                            }
-                        }
-                    }
+                    FileOperationRequest request{};
+                    request.kind = cut ? FileOperationKind::Move : FileOperationKind::Copy;
+                    request.sources = pathsToPaste;
+                    request.destination = destination;
+                    request.recordHistory = true;
+                    // FF-P1-13: defer clearing Cut clipboard until Move actually completes.
+                    request.clearsCutClipboard = cut;
+                    fileOperations_.Enqueue(std::move(request));
                 }
             } else if (commandId == L"file.new-folder") {
                 const std::wstring destination = columnView_.ActivePanePath();
                 if (!destination.empty()) {
-                    const auto exists = [](const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; };
+                    const auto exists = [](const std::wstring& path) { return GetFileAttributesW(ExtendedLengthPath(path).c_str()) != INVALID_FILE_ATTRIBUTES; };
                     const std::wstring suggested = exists((std::filesystem::path(destination) / L"New folder").wstring())
                         ? GenerateKeepBothName(destination, L"New folder", exists) : L"New folder";
                     fileOperations_.Enqueue({FileOperationKind::CreateFolder, {}, destination, suggested, true});
@@ -496,7 +489,7 @@ bool WindowShell::InitializeCommands() {
             } else if (commandId == L"file.new-file") {
                 const std::wstring destination = columnView_.ActivePanePath();
                 if (!destination.empty()) {
-                    const auto exists = [](const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; };
+                    const auto exists = [](const std::wstring& path) { return GetFileAttributesW(ExtendedLengthPath(path).c_str()) != INVALID_FILE_ATTRIBUTES; };
                     const std::wstring suggested = exists((std::filesystem::path(destination) / L"New file.txt").wstring())
                         ? GenerateKeepBothName(destination, L"New file.txt", exists) : L"New file.txt";
                     fileOperations_.Enqueue({FileOperationKind::CreateFile, {}, destination, suggested, true});
@@ -515,12 +508,14 @@ bool WindowShell::InitializeCommands() {
                     MessageBoxW(hwnd_, L"There is no reversible file operation to undo in this session.", L"Undo", MB_OK | MB_ICONINFORMATION);
                     return;
                 }
-                pendingUndoOperation_ = *undo;
+                const uint64_t undoToken = nextUndoToken_++;
+                pendingUndos_.emplace(undoToken, *undo);
                 if (undo->kind == ReversibleOperationKind::RecycleDelete) {
                     FileOperationRequest request{};
                     request.kind = FileOperationKind::Restore;
                     request.restorePaths = undo->paths;
                     request.recordHistory = false;
+                    request.undoToken = undoToken;
                     for (const auto& path : undo->paths) request.sources.push_back(path.originalPath);
                     fileOperations_.Enqueue(std::move(request));
                 } else if (undo->kind == ReversibleOperationKind::Rename && undo->paths.size() == 1) {
@@ -529,6 +524,7 @@ bool WindowShell::InitializeCommands() {
                     request.sources = {undo->paths.front().resultingPath};
                     request.newName = std::filesystem::path(undo->paths.front().originalPath).filename().wstring();
                     request.recordHistory = false;
+                    request.undoToken = undoToken;
                     fileOperations_.Enqueue(std::move(request));
                 } else {
                     FileOperationRequest request{};
@@ -536,6 +532,7 @@ bool WindowShell::InitializeCommands() {
                     request.restorePaths = undo->paths;
                     for (const auto& path : undo->paths) request.sources.push_back(path.resultingPath);
                     request.recordHistory = false;
+                    request.undoToken = undoToken;
                     fileOperations_.Enqueue(std::move(request));
                 }
             } else if (commandId == L"item.open" && paths.size() == 1) {
@@ -587,10 +584,13 @@ bool WindowShell::InitializeCommands() {
                         }
                     }
                     if (!pidls.empty()) {
+                        Microsoft::WRL::ComPtr<IShellItemArray> itemArray;
                         Microsoft::WRL::ComPtr<IDataObject> dataObject;
-                        std::vector<PCUITEMID_CHILD> childPidls(pidls.begin(), pidls.end());
-                        if (SUCCEEDED(SHCreateDataObject(nullptr, static_cast<UINT>(childPidls.size()),
-                                                         childPidls.data(), nullptr, IID_PPV_ARGS(&dataObject))) &&
+                        std::vector<LPCITEMIDLIST> constPidls(pidls.begin(), pidls.end());
+                        if (SUCCEEDED(SHCreateShellItemArrayFromIDLists(
+                                static_cast<UINT>(constPidls.size()), constPidls.data(), &itemArray)) &&
+                            itemArray &&
+                            SUCCEEDED(itemArray->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&dataObject))) &&
                             dataObject) {
                             ok = SUCCEEDED(SHMultiFileProperties(dataObject.Get(), 0));
                         }
@@ -752,7 +752,7 @@ bool WindowShell::InitializeCommands() {
                     const bool caseOnlyRename = _wcsicmp(name->c_str(), source.filename().c_str()) == 0;
                     if (!IsValidFileName(*name, &reason)) {
                         MessageBoxW(hwnd_, reason.c_str(), L"Invalid name", MB_OK | MB_ICONWARNING);
-                    } else if (!caseOnlyRename && GetFileAttributesW(sibling.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    } else if (!caseOnlyRename && GetFileAttributesW(ExtendedLengthPath(sibling.wstring()).c_str()) != INVALID_FILE_ATTRIBUTES) {
                         MessageBoxW(hwnd_, L"An item with that name already exists in this folder.", L"Rename", MB_OK | MB_ICONWARNING);
                     } else {
                         fileOperations_.Enqueue({FileOperationKind::Rename, paths, {}, *name, true});
@@ -901,7 +901,7 @@ void WindowShell::FinishInlineRename(bool commit) {
         return;
     }
     const bool caseOnlyRename = _wcsicmp(value.c_str(), std::filesystem::path(path).filename().c_str()) == 0;
-    if (!caseOnlyRename && GetFileAttributesW(sibling.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    if (!caseOnlyRename && GetFileAttributesW(ExtendedLengthPath(sibling.wstring()).c_str()) != INVALID_FILE_ATTRIBUTES) {
         MessageBoxW(hwnd_, L"An item with that name already exists in this folder.", L"Rename", MB_OK | MB_ICONWARNING);
         BeginInlineRename(path);
         return;
@@ -983,9 +983,17 @@ void WindowShell::ShowContextMenu(POINT screenPoint) {
         commandIds.push_back(command->commandId);
         previousCategory = command->category;
     }
+    if (!lastOperationFailures_.empty()) {
+        if (!commandIds.empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | MF_ENABLED, kMenuOperationDetails, L"Last operation errors\u2026");
+    }
     const UINT selected = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                            screenPoint.x, screenPoint.y, hwnd_, nullptr);
     DestroyMenu(menu);
+    if (selected == kMenuOperationDetails) {
+        SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kMenuOperationDetails, 0), 0);
+        return;
+    }
     if (selected >= kContextCommandBase && selected < kContextCommandBase + commandIds.size()) {
         const auto& id = commandIds[selected - kContextCommandBase];
         const auto* command = commandRegistry_.Find(id);
@@ -1292,7 +1300,7 @@ bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
                     // complete-ole-drag-source-move-effect D3: reserve planned
                     // destinations within the batch so two same-basename sources
                     // get distinct .lnk names instead of one overwriting the other.
-                    const auto exists = [](const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; };
+                    const auto exists = [](const std::wstring& path) { return GetFileAttributesW(ExtendedLengthPath(path).c_str()) != INVALID_FILE_ATTRIBUTES; };
                     request.transferPlan = BuildLinkPlan(request.sources, destination, exists);
                     fileOperations_.Enqueue(std::move(request));
                 } else {
@@ -2802,14 +2810,26 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 // Keep fileOpOutstanding_ aligned with live worker queue state
                 // when back-to-back operations are queued (FF-P2-09).
                 fileOpOutstanding_ = fileOperations_.HasOutstandingWork();
-                if (pendingUndoOperation_.has_value() && !event->reversibleOperation.has_value() &&
-                    (event->operation == FileOperationKind::Restore ||
-                     event->operation == FileOperationKind::Move ||
-                     event->operation == FileOperationKind::Rename)) {
-                    if (event->kind == FileOperationEventKind::Cancelled) {
-                        operationHistory_.Push(std::move(*pendingUndoOperation_));
+                // FF-P1-13: clear Cut clipboard only after Move actually completes.
+                if (event->clearsCutClipboard && event->kind == FileOperationEventKind::Completed &&
+                    event->completed > 0 && event->failures.empty()) {
+                    clipboardPaths_.clear();
+                    clipboardIsCut_ = false;
+                    clipboardSequenceNumber_ = 0;
+                    SyncCutGhost();
+                    if (TryOpenClipboard(hwnd_)) {
+                        EmptyClipboard();
+                        CloseClipboard();
                     }
-                    pendingUndoOperation_.reset();
+                }
+                if (event->undoToken != 0) {
+                    auto it = pendingUndos_.find(event->undoToken);
+                    if (it != pendingUndos_.end()) {
+                        if (event->kind == FileOperationEventKind::Cancelled && event->completed == 0) {
+                            operationHistory_.Push(std::move(it->second));
+                        }
+                        pendingUndos_.erase(it);
+                    }
                 }
                 RetainLastOperationFailures(lastOperationFailures_, *event);
                 std::wstring title = event->kind == FileOperationEventKind::Cancelled ? L"FastFiles — cancelled" : L"FastFiles — complete";
@@ -2931,7 +2951,8 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 static_cast<float>(GET_X_LPARAM(lParam)) / scale - shellLayout.contentRect.left,
                 static_cast<float>(GET_Y_LPARAM(lParam)) / scale - shellLayout.contentRect.top);
             const float viewportWidth = shellLayout.details.availableColumnWidthDip;
-            if (point.x < 0.0f || point.x >= viewportWidth || point.y < 0.0f) {
+            const float viewportHeight = shellLayout.details.viewportHeightDip;
+            if (point.x < 0.0f || point.x >= viewportWidth || point.y < 0.0f || point.y >= viewportHeight) {
                 return 0;
             }
             columnView_.OnMouseDown(
@@ -2987,7 +3008,7 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 const DWORD dragEffect = BeginFileDrag(selection, static_cast<DWORD>(wParam));
                 if (!dragDropHandledInWindow_) {
                     auto remainingSources = SourcePathsToDeleteAfterDrag(dragEffect, selection,
-                        [](const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; });
+                        [](const std::wstring& path) { return GetFileAttributesW(ExtendedLengthPath(path).c_str()) != INVALID_FILE_ATTRIBUTES; });
                     if (!remainingSources.empty()) {
                         fileOperations_.Enqueue({FileOperationKind::Delete, std::move(remainingSources), {}, {}, true});
                     }
@@ -3050,7 +3071,8 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 static_cast<float>(GET_X_LPARAM(lParam)) / scale - shellLayout.contentRect.left,
                 static_cast<float>(GET_Y_LPARAM(lParam)) / scale - shellLayout.contentRect.top);
             const float viewportWidth = shellLayout.details.availableColumnWidthDip;
-            if (point.x < 0.0f || point.x >= viewportWidth || point.y < 0.0f) {
+            const float viewportHeight = shellLayout.details.viewportHeightDip;
+            if (point.x < 0.0f || point.x >= viewportWidth || point.y < 0.0f || point.y >= viewportHeight) {
                 return 0;
             }
             columnView_.OnRightMouseDown(point, scrollOffset_, viewportWidth);
