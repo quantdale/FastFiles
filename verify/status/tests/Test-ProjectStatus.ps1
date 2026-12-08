@@ -349,6 +349,25 @@ Check ((Test-JsonSchema -Data $liveLifecycleJson -Schema $liveLifecycleSchema).V
 $liveGit = Invoke-ProjectStatusGit -RepoRoot $repoRoot
 $frontier = Get-ProjectStatusOpenSpecFrontier -RepoRoot $repoRoot
 Check ($liveGit.sha.Length -eq 40 -and $liveGit.branch.Length -gt 0) 'live Git evidence contains branch and SHA'
+
+$detachedFixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ("ff-detached-git-fixture-" + [Guid]::NewGuid().ToString('N'))
+try {
+    New-Item -ItemType Directory -Force -Path $detachedFixtureRoot | Out-Null
+    & git -C $detachedFixtureRoot init --quiet
+    & git -C $detachedFixtureRoot config user.name 'FastFiles Test'
+    & git -C $detachedFixtureRoot config user.email 'test@fastfiles.local'
+    'fixture' | Set-Content -LiteralPath (Join-Path $detachedFixtureRoot 'README.txt') -Encoding utf8
+    & git -C $detachedFixtureRoot add README.txt
+    & git -C $detachedFixtureRoot commit -m 'fixture commit' --quiet
+    $fixtureSha = ((& git -C $detachedFixtureRoot rev-parse HEAD) | Out-String).Trim()
+    & git -C $detachedFixtureRoot checkout --detach --quiet HEAD
+    $detachedGit = Invoke-ProjectStatusGit -RepoRoot $detachedFixtureRoot
+    Check ($detachedGit.branch -eq 'detached' -and $detachedGit.sha -eq $fixtureSha -and -not $detachedGit.dirty) 'detached HEAD resolves explicitly as detached with exact SHA provenance'
+} finally {
+    if (Test-Path -LiteralPath $detachedFixtureRoot) {
+        Remove-Item -LiteralPath $detachedFixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 Check ($frontier.status -eq 'PASS' -and $null -ne $frontier.totalOpenTasks) 'live OpenSpec frontier parses all task ledgers'
 $liveProjection = Get-ProjectStatusFrontierProjection -OpenSpec $frontier
 Check (@($liveProjection.localOpen | Where-Object { $_.change -in @('nonblocking-indexed-read-plane', 'phase8-release-readiness-convergence', 'real-user-dogfooding-release-engineering', 'runtime-certification-and-verifier-convergence', 'ship-ready-ui-ux-hardening-convergence') }).Count -eq 0) 'historical and external campaign tasks do not reappear as active local work'
