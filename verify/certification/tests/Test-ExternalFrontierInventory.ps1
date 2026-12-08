@@ -15,9 +15,9 @@ if (-not (Test-Path -LiteralPath $schemaPath)) { throw "Schema file not found: $
 
 # Test 1: JSON Schema Validation
 Write-Host "  Test 1: JSON schema validation..."
-$pyCmd = "import json, jsonschema; s = json.load(open(r'$schemaPath')); d = json.load(open(r'$frontierPath')); jsonschema.validate(instance=d, schema=s); print('OK')"
-$val = & (Get-Command python).Source -c $pyCmd 2>&1
-if ($val -notmatch 'OK') { throw "Schema validation failed: $val" }
+$schemaErrors = $null
+$schemaValid = Test-Json -Json (Get-Content -Raw -LiteralPath $frontierPath) -SchemaFile $schemaPath -ErrorAction SilentlyContinue -ErrorVariable schemaErrors
+if (-not $schemaValid) { throw "Schema validation failed: $($schemaErrors -join '; ')" }
 Write-Host "    PASS (Schema compliant)" -ForegroundColor Green
 
 # Test 2: Task Count, Mojibake Guard, and Lifecycle Parity

@@ -9,7 +9,6 @@ Write-Host "Running Test-CleanHostCertification.ps1..." -ForegroundColor Cyan
 
 $script:runner = Join-Path $RepoRoot 'verify\certification\Invoke-CleanHostCertification.ps1'
 $schemaPath = Join-Path $RepoRoot 'verify\certification\schemas\certification-result.schema.json'
-$pythonExe = (Get-Command python).Source
 $winPsExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
 if (-not (Test-Path -LiteralPath $script:runner)) { throw "Runner not found at $script:runner" }
@@ -52,9 +51,9 @@ function Assert-True {
 
 function Test-ResultSchema {
     param([string] $JsonPath)
-    $pyCmd = "import json, jsonschema; s = json.load(open(r'$schemaPath')); d = json.load(open(r'$JsonPath')); jsonschema.validate(instance=d, schema=s); print('SCHEMA-OK')"
-    $val = & $pythonExe -c $pyCmd 2>&1
-    if ($val -notmatch 'SCHEMA-OK') { throw "Schema validation failed: $val" }
+    $schemaErrors = $null
+    $schemaValid = Test-Json -Json (Get-Content -Raw -LiteralPath $JsonPath) -SchemaFile $schemaPath -ErrorAction SilentlyContinue -ErrorVariable schemaErrors
+    if (-not $schemaValid) { throw "Schema validation failed: $($schemaErrors -join '; ')" }
 }
 
 function Get-ResultCheck {
