@@ -80,6 +80,7 @@ struct FileOperationEvent {
     // Propagated from FileOperationRequest so WindowShell clears Cut clipboard
     // only on Move completion (FF-P1-13) and reconciles exact Undo tokens (FF-P1-11).
     bool clearsCutClipboard = false;
+    DWORD cutClipboardSequence = 0;
     uint64_t undoToken = 0;
 };
 
@@ -97,6 +98,7 @@ struct FileOperationRequest {
     // (close-file-ops-conflict-lifetime-and-outcome-truth D4).
     bool cancelledBeforeStart = false;
     bool clearsCutClipboard = false;
+    DWORD cutClipboardSequence = 0;
     uint64_t undoToken = 0;
 };
 

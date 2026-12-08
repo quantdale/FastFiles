@@ -69,7 +69,7 @@ public:
                 completedPaths_.back().shellItemId.assign(bytes, bytes + byteCount);
                 CoTaskMemFree(identifier);
             }
-        } else if (SUCCEEDED(result) && recycle_ && recycled == nullptr) {
+        } else if (SUCCEEDED(result) && recycle_ && recycled == nullptr && completedPaths_.size() > priorPaths) {
             // FF-P1-10: never silently drop a non-recycled item when Recycle-Bin
             // deletion was requested; surface an explicit failure record.
             failures_.push_back({ItemPath(item), HRESULT_FROM_WIN32(ERROR_CANNOT_MAKE)});
@@ -442,8 +442,10 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
     // any shell work starts; the user sees it reported as cancelled rather
     // than silently dropped (close-file-ops-conflict-lifetime-and-outcome-truth D4).
     if (cancelBeforeStart) {
-        PostEvent({FileOperationEventKind::Cancelled, input.kind, {}, 0,
-                   static_cast<unsigned int>((std::max)(size_t{1}, input.sources.size())), 0, {}});
+        FileOperationEvent cancelledEvent{FileOperationEventKind::Cancelled, input.kind, {}, 0,
+                   static_cast<unsigned int>((std::max)(size_t{1}, input.sources.size())), 0, {}};
+        cancelledEvent.undoToken = input.undoToken;
+        PostEvent(std::move(cancelledEvent));
         return;
     }
     FileOperationRequest request = input;
@@ -475,6 +477,7 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
                                           static_cast<unsigned int>((std::max)(size_t{1}, rejectedSources.size() + sameFolderMoveNoOps)),
                                           rejectedSources.empty() ? 100u : 0u, std::move(rejectedSources)};
             completion.skipped = sameFolderMoveNoOps;
+            completion.undoToken = request.undoToken;
             PostEvent(std::move(completion));
             return;
         }
@@ -517,6 +520,7 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
             FileOperationEvent completion{FileOperationEventKind::Completed, request.kind, {}, 0,
                 static_cast<unsigned int>(request.restorePaths.size()), 100, {}};
             completion.skipped = skipped;
+            completion.undoToken = request.undoToken;
             PostEvent(std::move(completion));
             return;
         }
@@ -593,6 +597,7 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
             FileOperationEvent completion{FileOperationEventKind::Completed, request.kind, {}, 0,
                 static_cast<unsigned int>(request.restorePaths.size()), 100, {}};
             completion.skipped = skipped;
+            completion.undoToken = request.undoToken;
             PostEvent(std::move(completion));
             return;
         }
@@ -600,13 +605,17 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
     PostEvent({FileOperationEventKind::Started, request.kind, {}, 0, static_cast<unsigned int>(request.sources.size()), 0, {}});
     if (request.kind == FileOperationKind::Rename) {
         if (request.sources.size() != 1 || !IsValidFileName(request.newName)) {
-            PostEvent({FileOperationEventKind::Completed, request.kind, {}, 0, 1, 0,
-                       {{request.newName, HRESULT_FROM_WIN32(ERROR_INVALID_NAME)}}});
+            FileOperationEvent completion{FileOperationEventKind::Completed, request.kind, {}, 0, 1, 0,
+                       {{request.newName, HRESULT_FROM_WIN32(ERROR_INVALID_NAME)}}};
+            completion.undoToken = request.undoToken;
+            PostEvent(std::move(completion));
             return;
         }
         const std::wstring sibling = ParentPath(request.sources.front()) + request.newName;
         if (cancelRequested_.load()) {
-            PostEvent({FileOperationEventKind::Cancelled, request.kind, {}, 0, 1, 0, {}});
+            FileOperationEvent cancelledEvent{FileOperationEventKind::Cancelled, request.kind, {}, 0, 1, 0, {}};
+            cancelledEvent.undoToken = request.undoToken;
+            PostEvent(std::move(cancelledEvent));
             return;
         }
         // preserve-rename-and-creation-destinations 1.2: Shell RenameItem with
@@ -740,6 +749,7 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
         FileOperationEvent completion{FileOperationEventKind::Completed, request.kind, {}, 0, total, 0,
                                       std::move(failures), request.sources};
         completion.skipped = skipped;
+        completion.undoToken = request.undoToken;
         PostEvent(std::move(completion));
         return;
     }
@@ -913,6 +923,7 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
                                   request.kind, {}, completed, total, percent, std::move(failures), std::move(affected)};
     completion.skipped = skipped;
     completion.clearsCutClipboard = request.clearsCutClipboard;
+    completion.cutClipboardSequence = request.cutClipboardSequence;
     completion.undoToken = request.undoToken;
     if (request.recordHistory) {
         auto completedPaths = allCompletedPaths;

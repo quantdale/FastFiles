@@ -476,6 +476,7 @@ bool WindowShell::InitializeCommands() {
                     request.recordHistory = true;
                     // FF-P1-13: defer clearing Cut clipboard until Move actually completes.
                     request.clearsCutClipboard = cut;
+                    request.cutClipboardSequence = cut ? currentClipboardSeq : 0;
                     fileOperations_.Enqueue(std::move(request));
                 }
             } else if (commandId == L"file.new-folder") {
@@ -2810,9 +2811,11 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 // Keep fileOpOutstanding_ aligned with live worker queue state
                 // when back-to-back operations are queued (FF-P2-09).
                 fileOpOutstanding_ = fileOperations_.HasOutstandingWork();
-                // FF-P1-13: clear Cut clipboard only after Move actually completes.
+                // FF-P1-13: clear Cut clipboard only after Move actually completes
+                // and only if the clipboard sequence has not changed in the meantime.
                 if (event->clearsCutClipboard && event->kind == FileOperationEventKind::Completed &&
-                    event->completed > 0 && event->failures.empty()) {
+                    event->completed > 0 && event->failures.empty() &&
+                    (event->cutClipboardSequence == 0 || GetClipboardSequenceNumber() == event->cutClipboardSequence)) {
                     clipboardPaths_.clear();
                     clipboardIsCut_ = false;
                     clipboardSequenceNumber_ = 0;
