@@ -11,6 +11,8 @@
 
 namespace ffui {
 
+class NavigationSidebarUiaProvider;
+
 class NavigationSidebar {
 public:
     struct NavigationTarget {
@@ -45,12 +47,18 @@ public:
     // items without owning the row layout; -1 clears. The focus ring renders
     // independently of hover and selection.
     void SetFocusedRow(int row);
+    int FocusedRow() const { return focusedRow_; }
+    bool IsCollapsed() const;
+    void UpdateLayout();
+    IRawElementProviderFragmentRoot* EnsureUiaProvider();
     // final-product-completion-and-production-readiness 2.2: selected-state for
     // Fast Search / Storage Analysis while those workspaces occupy contentRect.
     enum class ActiveWorkspace { Browse, Home, Search, Storage };
     void SetActiveWorkspace(ActiveWorkspace workspace);
 
 private:
+    friend class NavigationSidebarUiaProvider;
+
     enum class RowKind { Section, Item };
     struct Row {
         RowKind kind;
@@ -65,10 +73,23 @@ private:
     };
     // ui-v3 sidebar: interactive targets of the collapsed icon rail.
     enum class RailHit { None, Home, Search, Storage, Expand };
+    struct UiaRowSnapshot {
+        int rowIndex = -1;
+        int itemKind = 0;
+        uint64_t identityHash = 0;
+        std::wstring name;
+        std::wstring automationId;
+        RECT clientRect{};
+        bool enabled = true;
+        bool selected = false;
+        bool focused = false;
+        bool offscreen = false;
+    };
 
     static LRESULT CALLBACK WindowProcThunk(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     void RebuildRows();
+    void LayoutRows(const RECT& client);
     void Draw(HDC dc, const RECT& client);
     void ToggleSection(int section);
 
@@ -84,6 +105,16 @@ private:
     void ClampScroll(int clientHeight);
     void ToggleCollapsed();
     void ActivateRow(int index, bool openInNewTab);
+    void ActivateRail(RailHit hit, bool openInNewTab);
+    bool IsRailSelected(RailHit hit) const;
+    RECT RailButtonClientRect(RailHit hit) const;
+    std::vector<UiaRowSnapshot> BuildUiaActionableRows() const;
+    bool FindUiaRowByIdentity(int itemKind, uint64_t identityHash, UiaRowSnapshot& out) const;
+    bool FindUiaRowAtClientPoint(POINT clientPt, UiaRowSnapshot& out) const;
+    bool FindFocusedUiaRow(UiaRowSnapshot& out) const;
+    bool FindSelectedUiaRow(UiaRowSnapshot& out) const;
+    void ActivateRowByIdentity(int itemKind, uint64_t identityHash);
+    void FocusRowByIdentity(int itemKind, uint64_t identityHash);
     int NextItemRow(int current, int direction) const;
     void DrawRail(HDC dc, const RECT& client, const UiTheme& theme, bool highContrast, COLORREF background);
     RailHit HitTestRail(const POINT& point, const RECT& client) const;

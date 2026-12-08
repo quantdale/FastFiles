@@ -355,3 +355,38 @@ target_include_directories(ffui_resource_stability_tests PRIVATE ../../src/ui/sr
 target_link_libraries(ffui_resource_stability_tests PRIVATE ffprotocol d3d11 d2d1 dxgi windowscodecs shell32 ole32 user32)
 add_test(NAME ffui_resource_stability_tests COMMAND ffui_resource_stability_tests)
 set_tests_properties(ffui_resource_stability_tests PROPERTIES TIMEOUT 60)
+
+# PR #43 Finding 2: NavigationSidebar UIA fragment root, actionable child
+# providers (expanded rows + collapse toggle + collapsed rail), stale-element
+# rejection, and teardown lifetime safety.
+add_executable(ffsidebar_uia_tests test_sidebar_uia.cpp
+  ../../src/ui/src/NavigationSidebar.cpp
+  ../../src/ui/src/NavigationWorkspace.cpp
+  ../../src/ui/src/RecentFolders.cpp
+  ../../src/ui/src/QuickActions.cpp
+  ../../src/ui/src/UiaProviderBase.cpp
+  ../../src/ui/src/UiaHostQuery.cpp)
+target_include_directories(ffsidebar_uia_tests PRIVATE
+  .. ../../src/ui/src ../../src/ui/include ../../src/protocol/include)
+target_link_libraries(ffsidebar_uia_tests PRIVATE
+  ffprotocol user32 gdi32 comctl32 shell32 ole32 oleaut32 uiautomationcore)
+add_test(NAME ffsidebar_uia_tests COMMAND ffsidebar_uia_tests)
+set_tests_properties(ffsidebar_uia_tests PROPERTIES TIMEOUT 60)
+
+# PR #43 Finding 3: SettingsDialog DPI relayout geometry across 96/144/192 DPI
+# (proportional scaling, zero clipping/overlap across all 6 pages, ListView columns).
+add_executable(ffsettings_dpi_layout_tests test_settings_dpi_layout.cpp)
+target_include_directories(ffsettings_dpi_layout_tests PRIVATE
+  .. ../../src/ui/src ../../src/ui/include ../../src/protocol/include)
+add_test(NAME ffsettings_dpi_layout_tests COMMAND ffsettings_dpi_layout_tests)
+set_tests_properties(ffsettings_dpi_layout_tests PROPERTIES TIMEOUT 30)
+
+# PR #43 Finding 4: WindowShell versioned async file-attribute cache (external
+# modification, replacement, delete/recreate, failed-lookup retry, out-of-order
+# generation guard, and zero synchronous WM_PAINT I/O).
+add_executable(ffasync_file_attribute_cache_tests test_async_file_attribute_cache.cpp)
+target_include_directories(ffasync_file_attribute_cache_tests PRIVATE
+  .. ../../src/ui/src ../../src/ui/include ../../src/protocol/include
+  ../../src/ipc/include ../../src/setup/include ../../src/search/include)
+add_test(NAME ffasync_file_attribute_cache_tests COMMAND ffasync_file_attribute_cache_tests)
+set_tests_properties(ffasync_file_attribute_cache_tests PROPERTIES TIMEOUT 30)

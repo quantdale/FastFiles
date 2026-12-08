@@ -24,6 +24,151 @@ struct VolumeToggle {
     bool inSelection = false; // true when the persisted volume list has an entry for this drive
 };
 
+struct SettingsDialogLayout {
+    int clientWidth = 0;
+    int clientHeight = 0;
+
+    RECT tabControl{};
+    RECT okButton{};
+    RECT cancelButton{};
+
+    // General page
+    RECT appearanceHeader{};
+    RECT themeLabel{};
+    RECT themeCombo{};
+    RECT densityLabel{};
+    RECT densityCombo{};
+    RECT appearanceHint{};
+    RECT previewHeader{};
+    RECT previewCheck{};
+    RECT previewSizeLabel{};
+    RECT previewSizeEdit{};
+    RECT previewSizeHint{};
+
+    // Search page
+    RECT searchScopeCombo{};
+    RECT retainHistoryCheck{};
+
+    // Navigation page
+    RECT startupLabel{};
+    RECT startupPathEdit{};
+    RECT restoreSessionCheck{};
+
+    // Indexing page
+    RECT volumeList{};
+    int volumeColWidth = 0;
+    int statusColWidth = 0;
+    RECT statusDetail{};
+    RECT pauseAllCheck{};
+    RECT ruleList{};
+    int ruleColWidth = 0;
+    int pathColWidth = 0;
+    RECT addRuleButton{};
+    RECT removeRuleButton{};
+    RECT moveUpButton{};
+    RECT moveDownButton{};
+    RECT pauseResumeButton{};
+    RECT addToIndexingButton{};
+    RECT excludeRuleCheck{};
+
+    // Storage page
+    RECT categoryList{};
+    int categoryColWidth = 0;
+    int extensionsColWidth = 0;
+    RECT addCategoryButton{};
+    RECT removeCategoryButton{};
+
+    // Shortcuts page
+    RECT shortcutList{};
+    int commandColWidth = 0;
+    int shortcutColWidth = 0;
+    RECT resetShortcutsButton{};
+};
+
+inline SettingsDialogLayout ComputeSettingsLayout(float dpiScale) {
+    const float scale = dpiScale > 0.0f ? dpiScale : 1.0f;
+    const auto s = [scale](int dip) -> int {
+        return static_cast<int>(static_cast<float>(dip) * scale + 0.5f);
+    };
+    const auto rect = [&s](int x, int y, int w, int h) -> RECT {
+        return RECT{s(x), s(y), s(x + w), s(y + h)};
+    };
+
+    constexpr int kDialogW = 620;
+    constexpr int kDialogH = 520;
+    constexpr int kPad = 12;
+    constexpr int kTabH = 32;
+    constexpr int kCtrlH = 32;
+
+    SettingsDialogLayout out{};
+    out.clientWidth = s(kDialogW);
+    out.clientHeight = s(kDialogH);
+
+    out.tabControl = rect(kPad, kPad, kDialogW - 2 * kPad, kTabH);
+    out.okButton = rect(kDialogW - 180, kDialogH - (kCtrlH + kPad), 80, kCtrlH);
+    out.cancelButton = rect(kDialogW - 90, kDialogH - (kCtrlH + kPad), 80, kCtrlH);
+
+    // General page
+    out.appearanceHeader = rect(kPad, 48, 200, 18);
+    out.themeLabel = rect(kPad, 74, 90, 20);
+    out.themeCombo = rect(kPad + 100, 70, 200, 200);
+    out.densityLabel = rect(kPad, 108, 90, 20);
+    out.densityCombo = rect(kPad + 100, 104, 200, 200);
+    out.appearanceHint = rect(kPad, 142, 460, 18);
+    out.previewHeader = rect(kPad, 170, 200, 18);
+    out.previewCheck = rect(kPad + 100, 194, 220, 22);
+    out.previewSizeLabel = rect(kPad, 224, 240, 20);
+    out.previewSizeEdit = rect(kPad + 100, 248, 200, kCtrlH);
+    out.previewSizeHint = rect(kPad, 286, 460, 18);
+
+    // Search page
+    out.searchScopeCombo = rect(kPad + 100, 50, 200, 200);
+    out.retainHistoryCheck = rect(kPad + 100, 92, 220, 22);
+
+    // Navigation page
+    out.startupLabel = rect(kPad + 100, 50, 160, 20);
+    out.startupPathEdit = rect(kPad + 100, 75, 300, kCtrlH);
+    out.restoreSessionCheck = rect(kPad + 100, 116, 260, 22);
+
+    // Indexing page
+    constexpr int kIndexLeftW = 472;
+    constexpr int kIndexRightX = 496;
+    constexpr int kIndexRightW = 112;
+    out.volumeList = rect(kPad, 50, kIndexLeftW, 174);
+    out.volumeColWidth = s(340);
+    out.statusColWidth = s(124);
+    out.statusDetail = rect(kPad, 228, kIndexLeftW, 44);
+    out.pauseAllCheck = rect(kPad, 276, 220, 22);
+    out.ruleList = rect(kPad, 304, kIndexLeftW, 152);
+    out.ruleColWidth = s(70);
+    out.pathColWidth = s(394);
+    out.addRuleButton = rect(kIndexRightX, 50, kIndexRightW, kCtrlH);
+    out.removeRuleButton = rect(kIndexRightX, 86, kIndexRightW, kCtrlH);
+    out.moveUpButton = rect(kIndexRightX, 122, kIndexRightW, kCtrlH);
+    out.moveDownButton = rect(kIndexRightX, 158, kIndexRightW, kCtrlH);
+    out.pauseResumeButton = rect(kIndexRightX, 194, kIndexRightW, kCtrlH);
+    out.addToIndexingButton = rect(kIndexRightX, 230, kIndexRightW, kCtrlH);
+    out.excludeRuleCheck = rect(kIndexRightX, 276, kIndexRightW, 22);
+
+    // Storage page
+    constexpr int kListW = 496;
+    constexpr int kActionX = 520;
+    constexpr int kActionW = 88;
+    out.categoryList = rect(kPad, 50, kListW, 200);
+    out.categoryColWidth = s(150);
+    out.extensionsColWidth = s(336);
+    out.addCategoryButton = rect(kActionX, 50, kActionW, kCtrlH);
+    out.removeCategoryButton = rect(kActionX, 88, kActionW, kCtrlH);
+
+    // Shortcuts page
+    out.shortcutList = rect(kPad, 50, kListW, 200);
+    out.commandColWidth = s(260);
+    out.shortcutColWidth = s(220);
+    out.resetShortcutsButton = rect(kActionX, 50, kActionW, kCtrlH);
+
+    return out;
+}
+
 class SettingsDialog {
 public:
     SettingsDialog() = default;
@@ -68,6 +213,7 @@ private:
     HBRUSH ThemeControlColor(HDC hdc);
     int Scaled(int dipValue) const;
     void RebuildFonts();
+    void LayoutControls();
 
     void CreateControls(HWND hwnd);
     void PopulateGeneralPage();
@@ -112,6 +258,8 @@ private:
     HWND owner_ = nullptr;
     HWND dialog_ = nullptr;
     HWND tabControl_ = nullptr;
+    HWND okButton_ = nullptr;
+    HWND cancelButton_ = nullptr;
     ffprotocol::Settings* settings_ = nullptr;
     // Draft copy of the settings edited by the dialog. All edits (rules,
     // categories, page controls) land here and are committed to *settings_
