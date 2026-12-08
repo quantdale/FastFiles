@@ -3578,6 +3578,177 @@ void TestReauthenticationFailurePreservesFloorKindForFreshId() {
     manager.Stop();
 }
 
+int CountDurableEntriesForTest(const std::string& dbPath, ffindexstore::VolumeRowId volumeId) {
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(dbPath.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_stmt* stmt = nullptr;
+    int count = -1;
+    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM entries WHERE volume_id = ?1;", -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, volumeId);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            count = sqlite3_column_int(stmt, 0);
+        }
+    }
+    if (stmt) sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return count;
+}
+
+ffprotocol::UsnDeltaV2 MakeUsnV2Record(uint64_t usn, uint64_t frn, uint64_t parentFrn, const std::u16string& name) {
+    ffprotocol::UsnDeltaV2 record{};
+    record.fixed.usn = usn;
+    record.fixed.fileReferenceNumber = frn;
+    record.fixed.parentFileReferenceNumber = parentFrn;
+    record.fixed.reason = 0x00000100u; // USN_REASON_FILE_CREATE
+    record.fixed.fileAttributes = 0;
+    record.fixed.fieldMask = ffprotocol::kUsnFieldName | ffprotocol::kUsnFieldParentId | ffprotocol::kUsnFieldAttributes;
+    record.fixed.fileNameLengthChars = static_cast<uint16_t>(name.size());
+    record.fileName = name;
+    return record;
+}
+
+void TestMftOomDuringReconciliationTakesNonAuthoritativeRetryPath() {
+    ffengine::IndexPipeline pipeline;
+    const auto dbPath = FreshDbPath("engine_vsm_mft_oom_reconcile.db");
+    Check(pipeline.Open(dbPath), "manager MFT-OOM fixture opens");
+    ffindexstore::VolumeKey key;
+    key.serialNumber = 6501;
+    const auto volumeId = pipeline.ResolveVolume(key);
+    Check(pipeline.ApplyMftBatch(volumeId, {
+        MakeMftRecord(5, 5, u"", 0x10, 0),
+        MakeMftRecord(100, 5, u"keep.txt", 0, 10),
+        MakeMftRecord(101, 5, u"stale.txt", 0, 20),
+    }), "manager MFT-OOM fixture seeds initial entries");
+    Check(pipeline.MarkScanComplete(volumeId), "manager MFT-OOM fixture has prior scan authority");
+
+    ffengine::PrivilegedConnection connection;
+    ffengine::VolumeSessionManager manager(pipeline, connection);
+    AddSession(manager, volumeId);
+    manager.Start();
+    auto& session = manager.sessionsByEphemeralId_.at(7);
+    session.scanInProgress = true;
+    session.reconciliationScan = true;
+    pipeline.BeginReconciliationPass(volumeId);
+
+    pipeline.SetProjectionAllocFaultInjector(
+        [volumeId](ffengine::IndexPipeline::ProjectionAllocBoundary boundary, ffindexstore::VolumeRowId id) {
+            return boundary == ffengine::IndexPipeline::ProjectionAllocBoundary::MftBatch && id == volumeId;
+        });
+    connection.scanBatchCallback_(ffprotocol::VolumeId{7}, std::vector<uint8_t>{9}, {
+        MakeMftRecord(5, 5, u"", 0x10, 0),
+        MakeMftRecord(100, 5, u"keep.txt", 0, 10),
+        MakeMftRecord(102, 5, u"oom-added.txt", 0, 30),
+    });
+    pipeline.SetProjectionAllocFaultInjector({});
+    Check(session.scanBatchFailed, "MFT OOM during reconciliation marks the scan non-authoritative");
+    Check(pipeline.IsVolumeEvicted(volumeId), "MFT OOM degrades volume to cold residency");
+
+    connection.scanCompleteCallback_(ffprotocol::VolumeId{7});
+    Check(!pipeline.IsReconciliationPassActive(volumeId),
+          "non-authoritative completion after MFT OOM aborts the incomplete pass");
+    Check(pipeline.GetVolumeMetadata(volumeId)->lastReconciliationTime == 0,
+          "MFT OOM during reconciliation does not publish lastReconciliationTime");
+    Check(RetryOwnerCountForTest(manager, volumeId) == 1,
+          "MFT OOM during reconciliation installs a bounded retry owner");
+    Check(CountDurableEntriesForTest(dbPath, volumeId) == 4,
+          "MFT OOM during reconciliation deletes zero durable entries");
+
+    session.scanInProgress = true;
+    session.reconciliationScan = true;
+    pipeline.BeginReconciliationPass(volumeId);
+    connection.scanBatchCallback_(ffprotocol::VolumeId{7}, std::vector<uint8_t>{10}, {
+        MakeMftRecord(5, 5, u"", 0x10, 0),
+        MakeMftRecord(100, 5, u"keep.txt", 0, 10),
+        MakeMftRecord(102, 5, u"oom-added.txt", 0, 30),
+    });
+    connection.scanCompleteCallback_(ffprotocol::VolumeId{7});
+    Check(!pipeline.IsReconciliationPassActive(volumeId), "clean follow-up pass completes");
+    Check(pipeline.GetVolumeMetadata(volumeId)->lastReconciliationTime != 0,
+          "clean follow-up pass publishes lastReconciliationTime");
+    Check(RetryOwnerCountForTest(manager, volumeId) == 0, "clean follow-up pass clears retry owner");
+    Check(CountDurableEntriesForTest(dbPath, volumeId) == 3,
+          "clean follow-up pass removes only the stale entry");
+    manager.Stop();
+}
+
+void TestUsnOomDuringReconciliationDefersFinalizationUntilCleanPass() {
+    ffengine::IndexPipeline pipeline;
+    const auto dbPath = FreshDbPath("engine_vsm_usn_oom_reconcile.db");
+    Check(pipeline.Open(dbPath), "manager USN-OOM fixture opens");
+    ffindexstore::VolumeKey key;
+    key.serialNumber = 6502;
+    const auto volumeId = pipeline.ResolveVolume(key);
+    Check(pipeline.ApplyMftBatch(volumeId, {
+        MakeMftRecord(5, 5, u"", 0x10, 0),
+        MakeMftRecord(100, 5, u"existing.txt", 0, 10),
+    }), "manager USN-OOM fixture seeds initial entries");
+    Check(pipeline.MarkScanComplete(volumeId), "manager USN-OOM fixture has prior scan authority");
+    Check(pipeline.SetJournalPosition(volumeId, 10, 50), "manager USN-OOM fixture sets journal position");
+
+    ffengine::PrivilegedConnection connection;
+    ffengine::VolumeSessionManager manager(pipeline, connection);
+    AddSession(manager, volumeId);
+    manager.Start();
+    auto& session = manager.sessionsByEphemeralId_.at(7);
+    session.journalIdKnown = true;
+    session.journalId = 10;
+    session.scanInProgress = true;
+    session.reconciliationScan = true;
+    pipeline.BeginReconciliationPass(volumeId);
+
+    connection.scanBatchCallback_(ffprotocol::VolumeId{7}, std::vector<uint8_t>{1}, {
+        MakeMftRecord(5, 5, u"", 0x10, 0),
+        MakeMftRecord(100, 5, u"existing.txt", 0, 10),
+    });
+    Check(!session.scanBatchFailed, "MFT batch succeeds before mid-reconciliation USN OOM");
+
+    pipeline.SetProjectionAllocFaultInjector(
+        [volumeId](ffengine::IndexPipeline::ProjectionAllocBoundary boundary, ffindexstore::VolumeRowId id) {
+            return boundary == ffengine::IndexPipeline::ProjectionAllocBoundary::UsnBatch && id == volumeId;
+        });
+    connection.journalBatchCallback_(ffprotocol::VolumeId{7}, 60, {
+        MakeUsnV2Record(60, 150, 5, u"created-mid-pass.txt"),
+    });
+    pipeline.SetProjectionAllocFaultInjector({});
+    Check(pipeline.IsVolumeEvicted(volumeId), "USN OOM degrades volume to cold residency");
+    Check(pipeline.GetVolumeMetadata(volumeId)->resumeUsn == 50,
+          "USN OOM leaves resumeUsn frozen instead of advancing over the failed apply");
+    Check(session.deferredReconciliation,
+          "USN OOM during in-flight reconciliation defers a follow-up reconciliation");
+
+    connection.scanCompleteCallback_(ffprotocol::VolumeId{7});
+    Check(pipeline.IsReconciliationPassActive(volumeId),
+          "OnScanComplete retains the incomplete pass when FinishReconciliationPass refuses to finalize");
+    Check(pipeline.GetVolumeMetadata(volumeId)->lastReconciliationTime == 0,
+          "USN OOM during reconciliation must not publish lastReconciliationTime");
+    Check(RetryOwnerCountForTest(manager, volumeId) == 1,
+          "USN OOM during reconciliation installs a bounded retry owner via retryFinalization");
+    Check(CountDurableEntriesForTest(dbPath, volumeId) == 3,
+          "USN OOM preserves both MFT rows and the mid-pass USN-created row in SQLite");
+
+    session.scanInProgress = true;
+    session.reconciliationScan = true;
+    pipeline.BeginReconciliationPass(volumeId);
+    connection.scanBatchCallback_(ffprotocol::VolumeId{7}, std::vector<uint8_t>{2}, {
+        MakeMftRecord(5, 5, u"", 0x10, 0),
+        MakeMftRecord(100, 5, u"existing.txt", 0, 10),
+        MakeMftRecord(150, 5, u"created-mid-pass.txt", 0, 10),
+    });
+    connection.scanCompleteCallback_(ffprotocol::VolumeId{7});
+    Check(!pipeline.IsReconciliationPassActive(volumeId),
+          "clean reconciliation pass after USN OOM finalizes cleanly");
+    Check(pipeline.GetVolumeMetadata(volumeId)->lastReconciliationTime != 0,
+          "clean reconciliation pass publishes lastReconciliationTime");
+    Check(RetryOwnerCountForTest(manager, volumeId) == 0,
+          "clean reconciliation pass clears the retry owner");
+    Check(CountDurableEntriesForTest(dbPath, volumeId) == 3,
+          "clean reconciliation pass retains all three durable entries");
+    manager.Stop();
+}
+
 int main() {
     TestProductionClientUsesDataOnlyPipeAccess();
     TestMatchingJournalResumesWithoutReconciliation();
@@ -3628,5 +3799,7 @@ int main() {
     TestBarrierFromNonActiveTransportIsRejected();
     TestDisconnectImmediatelyAfterAcceptedBarrier();
     TestReauthenticationFailurePreservesFloorKindForFreshId();
+    TestMftOomDuringReconciliationTakesNonAuthoritativeRetryPath();
+    TestUsnOomDuringReconciliationDefersFinalizationUntilCleanPass();
     return fftest::FailureCount() == 0 ? 0 : 1;
 }

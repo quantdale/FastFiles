@@ -49,6 +49,7 @@ target_link_libraries(ffengine_volume_session_manager_tests PRIVATE ffindexstore
 # harden-ipc-trust-boundary-gaps 2.2: enables the service-identity verifier
 # seam so the heartbeat revalidation path is testable without production pins.
 target_compile_definitions(ffengine_volume_session_manager_tests PRIVATE FF_PRIVILEGED_CONNECTION_TESTING=1)
+target_compile_definitions(ffengine_volume_session_manager_tests PRIVATE FF_INDEX_PIPELINE_TESTING=1)
 add_test(NAME ffengine_volume_session_manager_tests COMMAND ffengine_volume_session_manager_tests)
 
 # legacy-protocol-correctness-and-raw-volume-cancellation-closure 2.2/2.3:

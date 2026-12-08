@@ -3001,6 +3001,184 @@ void TestMultiTermFilterAndHybridTrigramCanonicalParity() {
     pipeline.Close();
 }
 
+void TestMftOomDuringActiveReconciliationPreservesDurableRows() {
+    const std::string dbPath = FreshDbPath("engine_test_mft_oom_reconcile.db");
+    IndexPipeline pipeline;
+    Check(pipeline.Open(dbPath), "mft-oom-reconcile fixture opens");
+    VolumeKey key;
+    key.serialNumber = 9901;
+    const auto vol = pipeline.ResolveVolume(key);
+    Check(pipeline.ApplyMftBatch(vol, {
+        MakeMftRecord(5, 5, u"", 0x10, 0),
+        MakeMftRecord(100, 5, u"keep.txt", 0, 10),
+        MakeMftRecord(101, 5, u"stale.txt", 0, 20),
+    }), "mft-oom-reconcile fixture seeds initial rows");
+
+    pipeline.BeginReconciliationPass(vol);
+    pipeline.SetProjectionAllocFaultInjector([vol](IndexPipeline::ProjectionAllocBoundary boundary, VolumeRowId id) {
+        return boundary == IndexPipeline::ProjectionAllocBoundary::MftBatch && id == vol;
+    });
+    Check(!pipeline.ApplyMftBatch(vol, {
+        MakeMftRecord(5, 5, u"", 0x10, 0),
+        MakeMftRecord(100, 5, u"keep.txt", 0, 10),
+        MakeMftRecord(102, 5, u"new-during-oom.txt", 0, 30),
+    }), "MFT OOM during active reconciliation returns false");
+    pipeline.SetProjectionAllocFaultInjector({});
+    Check(pipeline.IsVolumeEvicted(vol), "MFT OOM degrades the volume to cold residency");
+
+    const auto durableAfterOom = ReadDurableEntryState(dbPath, vol, FileId{102, 0});
+    Check(durableAfterOom.opened && durableAfterOom.hasTarget && durableAfterOom.entryCount == 4,
+          "MFT OOM preserves the already-committed durable batch");
+
+    pipeline.FinishReconciliationPass(vol);
+    Check(pipeline.IsReconciliationPassActive(vol),
+          "FinishReconciliationPass keeps an OOM-incomplete pass active for retry");
+    const auto durableAfterFinish = ReadDurableEntryState(dbPath, vol, FileId{102, 0});
+    Check(durableAfterFinish.opened && durableAfterFinish.hasTarget && durableAfterFinish.entryCount == 4,
+          "FinishReconciliationPass deletes zero durable entries after MFT OOM");
+
+    pipeline.AbortReconciliationPass(vol);
+    Check(!pipeline.IsReconciliationPassActive(vol), "AbortReconciliationPass clears the incomplete pass");
+
+    pipeline.BeginReconciliationPass(vol);
+    Check(pipeline.ApplyMftBatch(vol, {
+        MakeMftRecord(5, 5, u"", 0x10, 0),
+        MakeMftRecord(100, 5, u"keep.txt", 0, 10),
+        MakeMftRecord(102, 5, u"new-during-oom.txt", 0, 30),
+    }), "clean follow-up reconciliation pass applies");
+    pipeline.FinishReconciliationPass(vol);
+    Check(!pipeline.IsReconciliationPassActive(vol), "clean follow-up reconciliation pass finishes");
+    const auto durableAfterClean = ReadDurableEntryState(dbPath, vol, FileId{101, 0});
+    Check(durableAfterClean.opened && !durableAfterClean.hasTarget && durableAfterClean.entryCount == 3,
+          "clean follow-up reconciliation pass removes only genuinely stale entries");
+    pipeline.Close();
+    std::filesystem::remove(dbPath);
+    std::filesystem::remove(dbPath + "-wal");
+    std::filesystem::remove(dbPath + "-shm");
+}
+
+void TestUsnOomDuringActiveReconciliationPreservesDurableRows() {
+    const std::string dbPath = FreshDbPath("engine_test_usn_oom_reconcile.db");
+    IndexPipeline pipeline;
+    Check(pipeline.Open(dbPath), "usn-oom-reconcile fixture opens");
+    VolumeKey key;
+    key.serialNumber = 9902;
+    const auto vol = pipeline.ResolveVolume(key);
+    Check(pipeline.ApplyMftBatch(vol, {
+        MakeMftRecord(5, 5, u"", 0x10, 0),
+        MakeMftRecord(100, 5, u"existing.txt", 0, 10),
+    }), "usn-oom-reconcile fixture seeds initial rows");
+
+    pipeline.BeginReconciliationPass(vol);
+    Check(pipeline.ApplyMftBatch(vol, {
+        MakeMftRecord(5, 5, u"", 0x10, 0),
+        MakeMftRecord(100, 5, u"existing.txt", 0, 10),
+    }), "reconciliation MFT batch succeeds before USN OOM");
+
+    pipeline.SetProjectionAllocFaultInjector([vol](IndexPipeline::ProjectionAllocBoundary boundary, VolumeRowId id) {
+        return boundary == IndexPipeline::ProjectionAllocBoundary::UsnBatch && id == vol;
+    });
+    Check(!pipeline.ApplyUsnBatch(vol, {MakeUsnRecord(7, 150, 5, u"created-mid-pass.txt", 42)}),
+          "USN OOM during active reconciliation returns false");
+    pipeline.SetProjectionAllocFaultInjector({});
+    Check(pipeline.IsVolumeEvicted(vol), "USN OOM degrades the volume to cold residency");
+
+    pipeline.FinishReconciliationPass(vol);
+    Check(pipeline.IsReconciliationPassActive(vol),
+          "FinishReconciliationPass keeps a USN-OOM-incomplete pass active");
+    const auto durableAfterFinish = ReadDurableEntryState(dbPath, vol, FileId{150, 0});
+    Check(durableAfterFinish.opened && durableAfterFinish.hasTarget && durableAfterFinish.entryCount == 3,
+          "FinishReconciliationPass preserves the USN-created row and all MFT rows after USN OOM");
+
+    pipeline.BeginReconciliationPass(vol);
+    Check(pipeline.ApplyMftBatch(vol, {
+        MakeMftRecord(5, 5, u"", 0x10, 0),
+        MakeMftRecord(100, 5, u"existing.txt", 0, 10),
+        MakeMftRecord(150, 5, u"created-mid-pass.txt", 0, 42),
+    }), "clean follow-up pass after USN OOM applies");
+    pipeline.FinishReconciliationPass(vol);
+    Check(!pipeline.IsReconciliationPassActive(vol), "clean follow-up pass after USN OOM finishes");
+    const auto durableAfterClean = ReadDurableEntryState(dbPath, vol, FileId{150, 0});
+    Check(durableAfterClean.opened && durableAfterClean.hasTarget && durableAfterClean.entryCount == 3,
+          "clean follow-up pass retains all observed entries");
+    pipeline.Close();
+    std::filesystem::remove(dbPath);
+    std::filesystem::remove(dbPath + "-wal");
+    std::filesystem::remove(dbPath + "-shm");
+}
+
+void TestNonReconciliationOomColdFallbackRespectsVolumeRules() {
+    {
+        const std::string dbPath = FreshDbPath("engine_test_oom_cold_no_rules.db");
+        IndexPipeline pipeline;
+        Check(pipeline.Open(dbPath), "no-rules OOM fixture opens");
+        VolumeKey key;
+        key.serialNumber = 9903;
+        const auto vol = pipeline.ResolveVolume(key);
+        Check(pipeline.ApplyMftBatch(vol, {MakeMftRecord(5, 5, u"", 0x10, 0)}),
+              "no-rules OOM fixture seeds root");
+
+        pipeline.SetProjectionAllocFaultInjector([vol](IndexPipeline::ProjectionAllocBoundary boundary, VolumeRowId id) {
+            return boundary == IndexPipeline::ProjectionAllocBoundary::MftBatch && id == vol;
+        });
+        Check(pipeline.ApplyMftBatch(vol, {MakeMftRecord(200, 5, u"cold-mft.txt", 0, 12)}),
+              "non-reconciliation MFT OOM without rules returns true after cold fallback");
+        Check(pipeline.IsVolumeEvicted(vol), "non-reconciliation MFT OOM marks volume cold");
+
+        pipeline.SetProjectionAllocFaultInjector([vol](IndexPipeline::ProjectionAllocBoundary boundary, VolumeRowId id) {
+            return boundary == IndexPipeline::ProjectionAllocBoundary::UsnBatch && id == vol;
+        });
+        Check(pipeline.ApplyUsnBatch(vol, {MakeUsnRecord(9, 201, 5, u"cold-usn.txt", 24)}),
+              "non-reconciliation USN OOM without rules returns true after cold fallback");
+        Check(pipeline.IsVolumeEvicted(vol), "non-reconciliation USN OOM keeps volume cold");
+        pipeline.SetProjectionAllocFaultInjector({});
+
+        const auto durableMft = ReadDurableEntryState(dbPath, vol, FileId{200, 0});
+        const auto durableUsn = ReadDurableEntryState(dbPath, vol, FileId{201, 0});
+        Check(durableMft.opened && durableMft.hasTarget && durableUsn.opened && durableUsn.hasTarget &&
+                  durableUsn.entryCount == 3,
+              "non-reconciliation MFT/USN OOM without rules keeps durable SQLite rows intact");
+        pipeline.Close();
+        std::filesystem::remove(dbPath);
+        std::filesystem::remove(dbPath + "-wal");
+        std::filesystem::remove(dbPath + "-shm");
+    }
+    {
+        const std::string dbPath = FreshDbPath("engine_test_oom_cold_with_rules.db");
+        IndexPipeline pipeline;
+        Check(pipeline.Open(dbPath), "with-rules OOM fixture opens");
+        VolumeKey key;
+        key.serialNumber = 9904;
+        const auto vol = pipeline.ResolveVolume(key);
+        ffprotocol::VolumeSetting setting;
+        setting.key = L"C:";
+        setting.enabled = true;
+        setting.rules.push_back({L"C:\\excluded.txt", false});
+        pipeline.SetVolumeRules(vol, setting);
+        Check(pipeline.ApplyMftBatch(vol, {MakeMftRecord(5, 5, u"", 0x10, 0)}),
+              "with-rules OOM fixture seeds root");
+
+        pipeline.SetProjectionAllocFaultInjector([vol](IndexPipeline::ProjectionAllocBoundary boundary, VolumeRowId id) {
+            return boundary == IndexPipeline::ProjectionAllocBoundary::MftBatch && id == vol;
+        });
+        Check(!pipeline.ApplyMftBatch(vol, {MakeMftRecord(210, 5, u"excluded.txt", 0, 12)}),
+              "non-reconciliation MFT OOM with volume rules returns false");
+        Check(pipeline.IsVolumeEvicted(vol), "with-rules MFT OOM marks volume cold");
+
+        pipeline.SetProjectionAllocFaultInjector([vol](IndexPipeline::ProjectionAllocBoundary boundary, VolumeRowId id) {
+            return boundary == IndexPipeline::ProjectionAllocBoundary::UsnBatch && id == vol;
+        });
+        Check(!pipeline.ApplyUsnBatch(vol, {MakeUsnRecord(11, 211, 5, u"excluded.txt", 24)}),
+              "non-reconciliation USN OOM with volume rules returns false");
+        Check(pipeline.IsVolumeEvicted(vol), "with-rules USN OOM keeps volume cold");
+        pipeline.SetProjectionAllocFaultInjector({});
+        pipeline.Close();
+        std::filesystem::remove(dbPath);
+        std::filesystem::remove(dbPath + "-wal");
+        std::filesystem::remove(dbPath + "-shm");
+    }
+}
+
 int main() {
 
     TestBulkIngestionDefersAnalyzeToMaintenance();
@@ -3043,6 +3221,9 @@ int main() {
     TestRuleExcludedUsnUpsertStaysOutOfSeenSet();
     TestAbortReconciliationPassDropsWithoutRemovals();
     TestMultiTermFilterAndHybridTrigramCanonicalParity();
+    TestMftOomDuringActiveReconciliationPreservesDurableRows();
+    TestUsnOomDuringActiveReconciliationPreservesDurableRows();
+    TestNonReconciliationOomColdFallbackRespectsVolumeRules();
 
     if (fftest::FailureCount() > 0) {
         return 1;
