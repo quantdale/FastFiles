@@ -7,6 +7,7 @@
 #include "UiComponents.h" // ui-v3: shared state-panel presentation for details
 
 #include "ConflictDialog.h"
+#include "ExtendedPath.h"
 #include "Util.h"
 #include "ffprotocol/Diagnostics.h"
 #include "ffui/DropFeedbackLayout.h" // ui-v3 drag/drop: pure feedback-geometry seam
@@ -451,36 +452,37 @@ bool WindowShell::InitializeCommands() {
                 // drop that auxiliary format. Recover the app's own Cut only
                 // while the sequence number and path list still match; this
                 // cannot turn a later external clipboard copy into a move.
+                const DWORD currentClipboardSeq = GetClipboardSequenceNumber();
                 const bool localClipboardCut = CanUseLocalCutClipboardFallback(
                     pathsToPaste, clipboardPaths_, externalCut, clipboardIsCut_,
-                    GetClipboardSequenceNumber(), clipboardSequenceNumber_);
+                    currentClipboardSeq, clipboardSequenceNumber_);
                 bool cut = externalCut || localClipboardCut;
                 if (pathsToPaste.empty() && !clipboardPaths_.empty()) {
-                    pathsToPaste = clipboardPaths_;
-                    cut = clipboardIsCut_;
+                    if (clipboardSequenceNumber_ != 0 && currentClipboardSeq == clipboardSequenceNumber_) {
+                        pathsToPaste = clipboardPaths_;
+                        cut = clipboardIsCut_;
+                    } else {
+                        clipboardPaths_.clear();
+                        clipboardIsCut_ = false;
+                        clipboardSequenceNumber_ = 0;
+                        SyncCutGhost();
+                    }
                 }
                 if (!pathsToPaste.empty() && !destination.empty()) {
-                    if (QueueTransfer(pathsToPaste, destination,
-                                      cut ? FileOperationKind::Move : FileOperationKind::Copy)) {
-                        if (cut) {
-                            // A move consumes the source selection: drop both the
-                            // app-local vector and the shell clipboard content so
-                            // a second paste cannot duplicate the operation.
-                            clipboardPaths_.clear();
-                            clipboardIsCut_ = false;
-                            clipboardSequenceNumber_ = 0;
-                            SyncCutGhost();
-                            if (OpenClipboard(hwnd_)) {
-                                EmptyClipboard();
-                                CloseClipboard();
-                            }
-                        }
-                    }
+                    FileOperationRequest request{};
+                    request.kind = cut ? FileOperationKind::Move : FileOperationKind::Copy;
+                    request.sources = pathsToPaste;
+                    request.destination = destination;
+                    request.recordHistory = true;
+                    // FF-P1-13: defer clearing Cut clipboard until Move actually completes.
+                    request.clearsCutClipboard = cut;
+                    request.cutClipboardSequence = cut ? currentClipboardSeq : 0;
+                    fileOperations_.Enqueue(std::move(request));
                 }
             } else if (commandId == L"file.new-folder") {
                 const std::wstring destination = columnView_.ActivePanePath();
                 if (!destination.empty()) {
-                    const auto exists = [](const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; };
+                    const auto exists = [](const std::wstring& path) { return GetFileAttributesW(ExtendedLengthPath(path).c_str()) != INVALID_FILE_ATTRIBUTES; };
                     const std::wstring suggested = exists((std::filesystem::path(destination) / L"New folder").wstring())
                         ? GenerateKeepBothName(destination, L"New folder", exists) : L"New folder";
                     fileOperations_.Enqueue({FileOperationKind::CreateFolder, {}, destination, suggested, true});
@@ -488,7 +490,7 @@ bool WindowShell::InitializeCommands() {
             } else if (commandId == L"file.new-file") {
                 const std::wstring destination = columnView_.ActivePanePath();
                 if (!destination.empty()) {
-                    const auto exists = [](const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; };
+                    const auto exists = [](const std::wstring& path) { return GetFileAttributesW(ExtendedLengthPath(path).c_str()) != INVALID_FILE_ATTRIBUTES; };
                     const std::wstring suggested = exists((std::filesystem::path(destination) / L"New file.txt").wstring())
                         ? GenerateKeepBothName(destination, L"New file.txt", exists) : L"New file.txt";
                     fileOperations_.Enqueue({FileOperationKind::CreateFile, {}, destination, suggested, true});
@@ -507,11 +509,14 @@ bool WindowShell::InitializeCommands() {
                     MessageBoxW(hwnd_, L"There is no reversible file operation to undo in this session.", L"Undo", MB_OK | MB_ICONINFORMATION);
                     return;
                 }
+                const uint64_t undoToken = nextUndoToken_++;
+                pendingUndos_.emplace(undoToken, *undo);
                 if (undo->kind == ReversibleOperationKind::RecycleDelete) {
                     FileOperationRequest request{};
                     request.kind = FileOperationKind::Restore;
                     request.restorePaths = undo->paths;
                     request.recordHistory = false;
+                    request.undoToken = undoToken;
                     for (const auto& path : undo->paths) request.sources.push_back(path.originalPath);
                     fileOperations_.Enqueue(std::move(request));
                 } else if (undo->kind == ReversibleOperationKind::Rename && undo->paths.size() == 1) {
@@ -520,17 +525,16 @@ bool WindowShell::InitializeCommands() {
                     request.sources = {undo->paths.front().resultingPath};
                     request.newName = std::filesystem::path(undo->paths.front().originalPath).filename().wstring();
                     request.recordHistory = false;
+                    request.undoToken = undoToken;
                     fileOperations_.Enqueue(std::move(request));
                 } else {
-                    for (const auto& path : undo->paths) {
-                        FileOperationRequest request{};
-                        request.kind = FileOperationKind::Move;
-                        request.sources = {path.resultingPath};
-                        request.destination = std::filesystem::path(path.originalPath).parent_path().wstring();
-                        request.transferPlan = {{path.resultingPath, std::filesystem::path(path.originalPath).filename().wstring(), false}};
-                        request.recordHistory = false;
-                        fileOperations_.Enqueue(std::move(request));
-                    }
+                    FileOperationRequest request{};
+                    request.kind = FileOperationKind::Move;
+                    request.restorePaths = undo->paths;
+                    for (const auto& path : undo->paths) request.sources.push_back(path.resultingPath);
+                    request.recordHistory = false;
+                    request.undoToken = undoToken;
+                    fileOperations_.Enqueue(std::move(request));
                 }
             } else if (commandId == L"item.open" && paths.size() == 1) {
                 if (searchPanel_.Visible()) {
@@ -568,8 +572,35 @@ bool WindowShell::InitializeCommands() {
                 const std::wstring target = paths.size() == 1 ? paths.front() : columnView_.ActivePanePath();
                 if (!target.empty()) LaunchTerminalHere(hwnd_, target);
             } else if (commandId == L"item.properties") {
-                if (paths.size() == 1 &&
-                    !SHObjectProperties(hwnd_, SHOP_FILEPATH, paths.front().c_str(), nullptr)) {
+                bool ok = false;
+                if (paths.size() == 1) {
+                    ok = SHObjectProperties(hwnd_, SHOP_FILEPATH, paths.front().c_str(), nullptr) != FALSE;
+                } else if (paths.size() > 1) {
+                    std::vector<PIDLIST_ABSOLUTE> pidls;
+                    pidls.reserve(paths.size());
+                    for (const auto& p : paths) {
+                        PIDLIST_ABSOLUTE pidl = nullptr;
+                        if (SUCCEEDED(SHParseDisplayName(p.c_str(), nullptr, &pidl, 0, nullptr)) && pidl != nullptr) {
+                            pidls.push_back(pidl);
+                        }
+                    }
+                    if (!pidls.empty()) {
+                        Microsoft::WRL::ComPtr<IShellItemArray> itemArray;
+                        Microsoft::WRL::ComPtr<IDataObject> dataObject;
+                        std::vector<LPCITEMIDLIST> constPidls(pidls.begin(), pidls.end());
+                        if (SUCCEEDED(SHCreateShellItemArrayFromIDLists(
+                                static_cast<UINT>(constPidls.size()), constPidls.data(), &itemArray)) &&
+                            itemArray &&
+                            SUCCEEDED(itemArray->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&dataObject))) &&
+                            dataObject) {
+                            ok = SUCCEEDED(SHMultiFileProperties(dataObject.Get(), 0));
+                        }
+                        for (PIDLIST_ABSOLUTE pidl : pidls) {
+                            ILFree(pidl);
+                        }
+                    }
+                }
+                if (!paths.empty() && !ok) {
                     MessageBoxW(hwnd_, L"Windows could not open the item properties.",
                                 L"Properties", MB_OK | MB_ICONERROR);
                 }
@@ -719,9 +750,10 @@ bool WindowShell::InitializeCommands() {
                 if (name && !name->empty() && *name != source.filename().wstring()) {
                     std::wstring reason;
                     const auto sibling = source.parent_path() / *name;
+                    const bool caseOnlyRename = _wcsicmp(name->c_str(), source.filename().c_str()) == 0;
                     if (!IsValidFileName(*name, &reason)) {
                         MessageBoxW(hwnd_, reason.c_str(), L"Invalid name", MB_OK | MB_ICONWARNING);
-                    } else if (GetFileAttributesW(sibling.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    } else if (!caseOnlyRename && GetFileAttributesW(ExtendedLengthPath(sibling.wstring()).c_str()) != INVALID_FILE_ATTRIBUTES) {
                         MessageBoxW(hwnd_, L"An item with that name already exists in this folder.", L"Rename", MB_OK | MB_ICONWARNING);
                     } else {
                         fileOperations_.Enqueue({FileOperationKind::Rename, paths, {}, *name, true});
@@ -869,7 +901,8 @@ void WindowShell::FinishInlineRename(bool commit) {
         BeginInlineRename(path);
         return;
     }
-    if (GetFileAttributesW(sibling.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    const bool caseOnlyRename = _wcsicmp(value.c_str(), std::filesystem::path(path).filename().c_str()) == 0;
+    if (!caseOnlyRename && GetFileAttributesW(ExtendedLengthPath(sibling.wstring()).c_str()) != INVALID_FILE_ATTRIBUTES) {
         MessageBoxW(hwnd_, L"An item with that name already exists in this folder.", L"Rename", MB_OK | MB_ICONWARNING);
         BeginInlineRename(path);
         return;
@@ -951,9 +984,17 @@ void WindowShell::ShowContextMenu(POINT screenPoint) {
         commandIds.push_back(command->commandId);
         previousCategory = command->category;
     }
+    if (!lastOperationFailures_.empty()) {
+        if (!commandIds.empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | MF_ENABLED, kMenuOperationDetails, L"Last operation errors\u2026");
+    }
     const UINT selected = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                            screenPoint.x, screenPoint.y, hwnd_, nullptr);
     DestroyMenu(menu);
+    if (selected == kMenuOperationDetails) {
+        SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kMenuOperationDetails, 0), 0);
+        return;
+    }
     if (selected >= kContextCommandBase && selected < kContextCommandBase + commandIds.size()) {
         const auto& id = commandIds[selected - kContextCommandBase];
         const auto* command = commandRegistry_.Find(id);
@@ -1223,21 +1264,22 @@ bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
     settingsDialog_.SetEngineClient(&engineClient_);
     IDropTarget* dropTarget = nullptr;
     if (FAILED(CreateFileDropTarget(
-            [this](POINTL point) {
-                // stabilize-live-uia-e2e: resolve the drop destination from
-                // the DROP POINT's pane (dual-pane split by content width),
-                // not the active pane: the drag's own mouse-down activates
-                // the source pane, which would make every cross-pane drag
-                // land back in the source folder. The conversion inverts
-                // UiaRectToScreen exactly: screen = (dip + originDip) * scale
-                // + clientOrigin (ClientToScreen of the client origin).
+            [this](POINTL point) -> std::wstring {
+                if (storageAnalysis_.Visible() || searchPanel_.Visible()) {
+                    return {};
+                }
                 const auto shellLayout = CurrentShellLayout();
                 const float scale = CurrentDpiScale();
                 POINT clientOrigin{};
                 ClientToScreen(hwnd_, &clientOrigin);
                 const float clientX = DropPointClientXDip(point, clientOrigin, scale, shellLayout.contentRect.left);
+                const float clientY = static_cast<float>(point.y - clientOrigin.y) / scale - shellLayout.contentRect.top;
                 const float viewportWidth = shellLayout.details.availableColumnWidthDip;
-                if (clientX < 0.0f || clientX >= viewportWidth) {
+                const float viewportHeight = shellLayout.details.viewportHeightDip;
+                if (clientX < 0.0f || clientX >= viewportWidth || clientY < 0.0f || clientY >= viewportHeight) {
+                    return {};
+                }
+                if (!columnView_.IsDualPane()) {
                     return columnView_.ActivePanePath();
                 }
                 return columnView_.PanePath(PaneIndexForDropPoint(clientX, viewportWidth));
@@ -1259,7 +1301,7 @@ bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
                     // complete-ole-drag-source-move-effect D3: reserve planned
                     // destinations within the batch so two same-basename sources
                     // get distinct .lnk names instead of one overwriting the other.
-                    const auto exists = [](const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; };
+                    const auto exists = [](const std::wstring& path) { return GetFileAttributesW(ExtendedLengthPath(path).c_str()) != INVALID_FILE_ATTRIBUTES; };
                     request.transferPlan = BuildLinkPlan(request.sources, destination, exists);
                     fileOperations_.Enqueue(std::move(request));
                 } else {
@@ -1269,7 +1311,7 @@ bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
             // destination emphasis while the drag is over the workspace and
             // clears it on leave/drop. No operation decisions flow through it.
             },
-            [this](bool active, POINTL point, DWORD) { SetDropFeedback(active, point); },
+            [this](bool active, POINTL point, DWORD effect) { SetDropFeedback(active, point, effect); },
             &dropTarget)) || FAILED(RegisterDragDrop(hwnd_, dropTarget))) {
         if (dropTarget != nullptr) dropTarget->Release();
         return false;
@@ -1672,10 +1714,6 @@ void WindowShell::Render() {
     } else {
         columnView_.Render(context, renderer_.DWriteFactory(), viewportSize, scrollOffset_, pane1FrameScroll);
     }
-    // ui-v3 drag/drop: destination emphasis paints over the browse surface but
-    // under the details card, so a drag over the workspace reads as an accent
-    // strip on the target pane split without obscuring file rows.
-    DrawDropTargetFeedback(context, shellLayout);
     // Search and Storage own the alternate workspace surface, including its
     // status/control region.  Do not leave the browse Details/status layer
     // underneath their native children; it would create a stale overlapping
@@ -1688,6 +1726,10 @@ void WindowShell::Render() {
         RenderDetails(context, detailsLayout);
     }
     context->SetTransform(D2D1::Matrix3x2F::Identity());
+    // ui-v3 drag/drop: DrawDropTargetFeedback paints in root client DIP space
+    // (ComputeDropFeedbackGeometry already includes shellLayout.contentRect),
+    // so it MUST run after resetting the content-translation transform (FF-P2-05).
+    DrawDropTargetFeedback(context, shellLayout);
 
     // Cross-fade composite: draw the captured previous frame over the freshly
     // themed scene, fading it out over ~150 ms.
@@ -1799,8 +1841,8 @@ std::wstring WindowShell::FileTypeFor(const std::wstring& path) const {
 // ui-v3 drag/drop: presentation-only feedback state from the IDropTarget
 // sink. Converts the screen drop point to content-space DIP exactly like the
 // destination provider so the emphasis lands on the pane the drop would use.
-void WindowShell::SetDropFeedback(bool active, POINTL point) {
-    if (!active) {
+void WindowShell::SetDropFeedback(bool active, POINTL point, DWORD effect) {
+    if (!active || effect == DROPEFFECT_NONE || storageAnalysis_.Visible() || searchPanel_.Visible()) {
         if (!dropFeedbackActive_) return;
         dropFeedbackActive_ = false;
         dropFeedbackValid_ = false;
@@ -1813,9 +1855,13 @@ void WindowShell::SetDropFeedback(bool active, POINTL point) {
     ClientToScreen(hwnd_, &clientOrigin);
     const float clientX =
         DropPointClientXDip(point, clientOrigin, scale, shellLayout.contentRect.left);
+    const float clientY =
+        static_cast<float>(point.y - clientOrigin.y) / scale - shellLayout.contentRect.top;
     const float viewportWidth = shellLayout.details.availableColumnWidthDip;
+    const float viewportHeight = shellLayout.details.viewportHeightDip;
     dropFeedbackXDip = clientX;
-    dropFeedbackValid_ = clientX >= 0.0f && clientX < viewportWidth;
+    dropFeedbackValid_ = clientX >= 0.0f && clientX < viewportWidth &&
+                         clientY >= 0.0f && clientY < viewportHeight;
     dropFeedbackActive_ = true;
     RequestRepaint();
 }
@@ -2762,8 +2808,32 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 RequestRepaint();
             } else if (event->kind == FileOperationEventKind::Completed || event->kind == FileOperationEventKind::Cancelled) {
                 // The operation is no longer outstanding; Escape must not claim
-                // a cancellation is in flight when nothing is running.
-                fileOpOutstanding_ = false;
+                // Keep fileOpOutstanding_ aligned with live worker queue state
+                // when back-to-back operations are queued (FF-P2-09).
+                fileOpOutstanding_ = fileOperations_.HasOutstandingWork();
+                // FF-P1-13: clear Cut clipboard only after Move actually completes
+                // and only if the clipboard sequence has not changed in the meantime.
+                if (event->clearsCutClipboard && event->kind == FileOperationEventKind::Completed &&
+                    event->completed > 0 && event->failures.empty() &&
+                    (event->cutClipboardSequence == 0 || GetClipboardSequenceNumber() == event->cutClipboardSequence)) {
+                    clipboardPaths_.clear();
+                    clipboardIsCut_ = false;
+                    clipboardSequenceNumber_ = 0;
+                    SyncCutGhost();
+                    if (TryOpenClipboard(hwnd_)) {
+                        EmptyClipboard();
+                        CloseClipboard();
+                    }
+                }
+                if (event->undoToken != 0) {
+                    auto it = pendingUndos_.find(event->undoToken);
+                    if (it != pendingUndos_.end()) {
+                        if (event->kind == FileOperationEventKind::Cancelled && event->completed == 0) {
+                            operationHistory_.Push(std::move(it->second));
+                        }
+                        pendingUndos_.erase(it);
+                    }
+                }
                 RetainLastOperationFailures(lastOperationFailures_, *event);
                 std::wstring title = event->kind == FileOperationEventKind::Cancelled ? L"FastFiles — cancelled" : L"FastFiles — complete";
                 if (!event->failures.empty()) {
@@ -2884,7 +2954,8 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 static_cast<float>(GET_X_LPARAM(lParam)) / scale - shellLayout.contentRect.left,
                 static_cast<float>(GET_Y_LPARAM(lParam)) / scale - shellLayout.contentRect.top);
             const float viewportWidth = shellLayout.details.availableColumnWidthDip;
-            if (point.x < 0.0f || point.x >= viewportWidth || point.y < 0.0f) {
+            const float viewportHeight = shellLayout.details.viewportHeightDip;
+            if (point.x < 0.0f || point.x >= viewportWidth || point.y < 0.0f || point.y >= viewportHeight) {
                 return 0;
             }
             columnView_.OnMouseDown(
@@ -2893,6 +2964,7 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 (GetKeyState(VK_SHIFT) & 0x8000) != 0);
             navigationWorkspace_.ActivatePane(static_cast<size_t>(columnView_.ActivePane()));
             dragOrigin_ = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            dragStartedInGesture_ = false;
             dragArmed_ = !columnView_.ActiveSelectionPaths().empty();
             ReconcileBrowseInteraction(true);
             return 0;
@@ -2928,17 +3000,21 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 (std::abs(GET_X_LPARAM(lParam) - dragOrigin_.x) >= GetSystemMetrics(SM_CXDRAG) ||
                  std::abs(GET_Y_LPARAM(lParam) - dragOrigin_.y) >= GetSystemMetrics(SM_CYDRAG))) {
                 dragArmed_ = false;
+                dragStartedInGesture_ = true;
+                dragDropHandledInWindow_ = false;
                 const std::vector<std::wstring> selection = columnView_.ActiveSelectionPaths();
-                // complete-ole-drag-source-move-effect D1: consume the negotiated
-                // drag effect. A MOVE the target did not perform itself (sources
-                // still exist) completes as a Recycle-Bin delete of those sources
-                // through the same worker as the menu Delete; COPY/LINK never
-                // delete, and a target that already moved the files is left alone.
+                // complete-ole-drag-source-move-effect D1 + FF-P0-03: consume the
+                // negotiated drag effect ONLY for external targets. An intra-app
+                // drop sets dragDropHandledInWindow_ = true and queues its own
+                // transfer; the drag source must NEVER additionally delete the
+                // still-unmoved source files!
                 const DWORD dragEffect = BeginFileDrag(selection, static_cast<DWORD>(wParam));
-                auto remainingSources = SourcePathsToDeleteAfterDrag(dragEffect, selection,
-                    [](const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; });
-                if (!remainingSources.empty()) {
-                    fileOperations_.Enqueue({FileOperationKind::Delete, std::move(remainingSources), {}, {}, true});
+                if (!dragDropHandledInWindow_) {
+                    auto remainingSources = SourcePathsToDeleteAfterDrag(dragEffect, selection,
+                        [](const std::wstring& path) { return GetFileAttributesW(ExtendedLengthPath(path).c_str()) != INVALID_FILE_ATTRIBUTES; });
+                    if (!remainingSources.empty()) {
+                        fileOperations_.Enqueue({FileOperationKind::Delete, std::move(remainingSources), {}, {}, true});
+                    }
                 }
                 return 0;
             }
@@ -2976,23 +3052,34 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
             return 0;
         }
 
-        case WM_LBUTTONUP:
+        case WM_LBUTTONUP: {
+            const bool dragged = dragStartedInGesture_;
             dragArmed_ = false;
+            dragStartedInGesture_ = false;
+            columnView_.OnLeftMouseUp(dragged);
+            if (!dragged) {
+                ReconcileBrowseInteraction(false);
+            }
             return 0;
+        }
 
         case WM_RBUTTONDOWN: {
             SetFocus(hwnd_);
+            if (storageAnalysis_.Visible() || searchPanel_.Visible()) {
+                return 0;
+            }
             const auto shellLayout = CurrentShellLayout();
             const float scale = CurrentDpiScale();
             D2D1_POINT_2F point = D2D1::Point2F(
                 static_cast<float>(GET_X_LPARAM(lParam)) / scale - shellLayout.contentRect.left,
                 static_cast<float>(GET_Y_LPARAM(lParam)) / scale - shellLayout.contentRect.top);
-            columnView_.OnMouseDown(point, scrollOffset_, shellLayout.details.availableColumnWidthDip, false, false);
-            navigationWorkspace_.ActivatePane(static_cast<size_t>(columnView_.ActivePane()));
-            const std::wstring activePath = columnView_.ActivePanePath();
-            if (!activePath.empty() && activePath != navigationWorkspace_.ActiveContext().currentPath) {
-                navigationWorkspace_.Navigate(activePath);
+            const float viewportWidth = shellLayout.details.availableColumnWidthDip;
+            const float viewportHeight = shellLayout.details.viewportHeightDip;
+            if (point.x < 0.0f || point.x >= viewportWidth || point.y < 0.0f || point.y >= viewportHeight) {
+                return 0;
             }
+            columnView_.OnRightMouseDown(point, scrollOffset_, viewportWidth);
+            navigationWorkspace_.ActivatePane(static_cast<size_t>(columnView_.ActivePane()));
             navigationChrome_.Refresh();
             RefreshSelectionPresentation();
             RequestRepaint();

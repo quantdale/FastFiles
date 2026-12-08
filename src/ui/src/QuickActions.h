@@ -7,6 +7,7 @@
 
 namespace ffui {
 
+bool TryOpenClipboard(HWND owner);
 bool CopyTextToClipboard(HWND owner, const std::wstring& text);
 bool CopyPathsToClipboard(HWND owner, const std::vector<std::wstring>& paths);
 // Publishes a shell-compatible file list. `cut` uses the standard

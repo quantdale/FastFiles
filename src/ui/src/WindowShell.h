@@ -142,11 +142,16 @@ private:
     // an external clipboard replacement can never inherit that move intent.
     DWORD clipboardSequenceNumber_ = 0;
     bool dragArmed_ = false;
+    bool dragStartedInGesture_ = false;
     POINT dragOrigin_{};
     // complete-ole-drag-source-move-effect: set by this window's own drop
     // handler while a drag is in flight, so an intra-app MOVE (already queued
     // through QueueTransfer) is never re-completed as an external source delete.
     bool dragDropHandledInWindow_ = false;
+    // Retained while Undo operations are in flight, keyed by monotonic token so
+    // back-to-back Ctrl+Z and unrelated file operations cannot collide (FF-P1-11).
+    uint64_t nextUndoToken_ = 1;
+    std::map<uint64_t, ReversibleOperation> pendingUndos_;
     HWND inlineRename_ = nullptr;
     std::wstring inlineRenamePath_;
     float scrollOffset_ = 0.0f;
@@ -195,7 +200,7 @@ private:
     bool dropFeedbackValid_ = false;
     float dropFeedbackXDip = 0.0f;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> dropStrokeBrush_;
-    void SetDropFeedback(bool active, POINTL point);
+    void SetDropFeedback(bool active, POINTL point, DWORD effect = DROPEFFECT_COPY);
     void DrawDropTargetFeedback(ID2D1DeviceContext* context, const ffui::MainShellLayout& shellLayout);
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> dividerBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> progressBrush_;

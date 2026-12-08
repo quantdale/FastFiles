@@ -150,7 +150,10 @@ void CheckPostPreflightCollision(ffui::FileOperations& operations, const std::fi
     conflictQuestionCount = 0;
     const int beforeTerminal = terminalEventCount;
     conflictObserver = [&](const ffui::FileOperationConflictQuestion& question) {
-        const auto expectedSource = kind == ffui::FileOperationKind::Restore ? target : source;
+        // FF-P1-10: Restore conflict prompts resolve the actual recycled/holding
+        // item path as `source` (not `target`) so ConflictDialog displays the
+        // incoming item's real size and timestamp.
+        const auto expectedSource = source;
         const bool exact = question.source == (expectedSource / L"second.txt").wstring() &&
             question.destination == (target / L"second.txt").wstring();
         Check(exact, "only the expected second collision prompts");
@@ -368,7 +371,10 @@ std::wstring DiscoverGeneratedMoveName(ffui::FileOperations& operations, const s
     bool appeared = false;
     conflictQuestionCount = 0;
     conflictObserver = [&](const ffui::FileOperationConflictQuestion& question) {
-        const auto expectedSource = kind == ffui::FileOperationKind::Restore ? target : source;
+        // FF-P1-10: Restore conflict prompts resolve the actual recycled/holding
+        // item path as `source` (not `target`) so ConflictDialog displays the
+        // incoming item's real size and timestamp.
+        const auto expectedSource = source;
         const bool exact = question.source == (expectedSource / L"trigger.txt").wstring() &&
                            question.destination == (target / L"trigger.txt").wstring();
         Check(exact, "name discovery reaches exact later prompt");
@@ -424,11 +430,11 @@ void CheckReplacementOverlap(ffui::FileOperations& operations, const std::filesy
     const int beforeTerminal = terminalEventCount;
     conflictObserver = [&](const ffui::FileOperationConflictQuestion& question) {
         if (grouped && question.destination == (target / L"other.txt").wstring()) {
-            const auto expectedOther = kind == ffui::FileOperationKind::Restore ? target : source;
+            const auto expectedOther = source;
             Check(question.source == (expectedOther / L"other.txt").wstring(), "exact second approved replacement source");
             return ffui::ConflictDecision{ffui::ConflictChoice::Replace, false};
         }
-        const auto expectedSource = kind == ffui::FileOperationKind::Restore ? replacementTarget : replacementSource;
+        const auto expectedSource = replacementSource;
         const bool exact = question.source == expectedSource.wstring() && question.destination == replacementTarget.wstring();
         Check(exact, "mixed overlap reaches exact approved replacement prompt");
         if (!exact) return ffui::ConflictDecision{ffui::ConflictChoice::Cancel, false};
@@ -1033,20 +1039,59 @@ int main(int argc, char** argv) {
               ReadText(source / L"undo-move (2).txt") == "moved away",
           "undo move silently overwrote an occupied target instead of applying conflict policy");
 
-    // Self-target transfers must be rejected without prompting the user.
+    // Owner Decision #4 (FF-P1-09): same-folder Copy performs safe in-place
+    // duplication with collision-free naming without prompting, while same-folder
+    // Move is a safe no-op without source deletion. Folder-into-subtree remains rejected.
     WriteText(source / L"self.txt", "self");
     conflictQuestionCount = 0;
     conflictDecision = {ffui::ConflictChoice::Replace, true};
     event = Run(operations, {ffui::FileOperationKind::Copy, {(source / L"self.txt").wstring()}, source.wstring(), {}, true});
-    Check(event->failures.size() == 1 && event->failures.front().path == (source / L"self.txt").wstring() &&
-              conflictQuestionCount == 0 && ReadText(source / L"self.txt") == "self",
-          "copy onto itself was not rejected as a self-target transfer");
+    Check(event->failures.empty() && conflictQuestionCount == 0 &&
+              ReadText(source / L"self.txt") == "self" &&
+              ReadText(source / L"self (2).txt") == "self",
+          "same-folder copy must safely duplicate with collision-free Keep-Both naming");
+    event = Run(operations, {ffui::FileOperationKind::Move, {(source / L"self.txt").wstring()}, source.wstring(), {}, true});
+    Check(event->failures.empty() && event->skipped == 1 && conflictQuestionCount == 0 &&
+              ReadText(source / L"self.txt") == "self",
+          "same-folder move must be a safe no-op without deleting source");
     const auto nested = source / L"nested";
     std::filesystem::create_directories(nested);
     WriteText(nested / L"inner.txt", "inner");
     event = Run(operations, {ffui::FileOperationKind::Copy, {source.wstring()}, nested.wstring(), {}, true});
     Check(event->failures.size() == 1 && conflictQuestionCount == 0 && std::filesystem::exists(nested / L"inner.txt"),
           "copy of a folder into its own subtree was not rejected");
+    event = Run(operations, {ffui::FileOperationKind::Copy, {source.wstring()}, source.wstring(), {}, true});
+    Check(event->failures.size() == 1 && conflictQuestionCount == 0 && std::filesystem::exists(nested / L"inner.txt"),
+          "copy of a folder onto itself was not rejected");
+    event = Run(operations, {ffui::FileOperationKind::Move, {source.wstring()}, source.wstring(), {}, true});
+    Check(event->failures.size() == 1 && conflictQuestionCount == 0 && std::filesystem::exists(nested / L"inner.txt"),
+          "move of a folder onto itself was not rejected");
+
+    // FF-P1-11: Batched multi-destination Move Undo restores Keep-Both original
+    // names across distinct source folders in one request.
+    const auto undoDirA = root / L"batch-undo-a";
+    const auto undoDirB = root / L"batch-undo-b";
+    const auto undoDest = root / L"batch-undo-dest";
+    std::filesystem::create_directories(undoDirA);
+    std::filesystem::create_directories(undoDirB);
+    std::filesystem::create_directories(undoDest);
+    WriteText(undoDest / L"kept.txt", "from-a");
+    WriteText(undoDest / L"kept (2).txt", "from-b");
+    ffui::FileOperationRequest batchedUndo{};
+    batchedUndo.kind = ffui::FileOperationKind::Move;
+    batchedUndo.recordHistory = false;
+    batchedUndo.restorePaths = {
+        {(undoDirA / L"kept.txt").wstring(), (undoDest / L"kept.txt").wstring(), {}},
+        {(undoDirB / L"kept.txt").wstring(), (undoDest / L"kept (2).txt").wstring(), {}},
+    };
+    batchedUndo.sources = {(undoDest / L"kept.txt").wstring(), (undoDest / L"kept (2).txt").wstring()};
+    event = Run(operations, std::move(batchedUndo));
+    Check(event->failures.empty() && event->completed == 2 &&
+              ReadText(undoDirA / L"kept.txt") == "from-a" &&
+              ReadText(undoDirB / L"kept.txt") == "from-b" &&
+              !std::filesystem::exists(undoDest / L"kept.txt") &&
+              !std::filesystem::exists(undoDest / L"kept (2).txt"),
+          "batched multi-destination Move Undo must restore original filenames across folders");
 
     const auto duplicateSourceA = root / L"duplicate-source-a";
     const auto duplicateSourceB = root / L"duplicate-source-b";

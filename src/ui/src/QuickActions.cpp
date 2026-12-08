@@ -25,6 +25,7 @@ struct NamePromptState {
     std::optional<std::wstring> result;
     bool done = false;
     HBRUSH themeBrush = nullptr;
+    HBRUSH editBrush = nullptr;
     HFONT bodyFont = nullptr;
 };
 
@@ -96,19 +97,7 @@ LRESULT CALLBACK NamePromptProc(HWND window, UINT message, WPARAM wParam, LPARAM
             const UiTheme theme = GetUiTheme(gUiDarkTheme);
             SetTextColor(dc, ToColorRef(theme.searchText));
             SetBkColor(dc, ToColorRef(theme.surfaceElevated));
-            // Self-healing one-entry cache: recreated whenever the elevated
-            // surface color changes (theme flip).
-            static HBRUSH cachedEditBrush = nullptr;
-            static COLORREF cachedColor = 0;
-            const COLORREF elevated = ToColorRef(theme.surfaceElevated);
-            if (cachedEditBrush == nullptr || cachedColor != elevated) {
-                if (cachedEditBrush != nullptr) {
-                    DeleteObject(cachedEditBrush);
-                }
-                cachedEditBrush = CreateSolidBrush(elevated);
-                cachedColor = elevated;
-            }
-            return reinterpret_cast<LRESULT>(cachedEditBrush);
+            return reinterpret_cast<LRESULT>(state->editBrush != nullptr ? state->editBrush : state->themeBrush);
         }
         case WM_DESTROY:
             state->done = true;
@@ -364,10 +353,12 @@ std::optional<std::wstring> PromptForLeafName(HWND owner, const std::wstring& ti
     windowClass.lpszClassName = kNamePromptClass;
     RegisterClassExW(&windowClass);
 
-    NamePromptState state{owner, nullptr, initialValue, std::nullopt, false, nullptr, nullptr};
+    NamePromptState state{owner, nullptr, initialValue, std::nullopt, false, nullptr, nullptr, nullptr};
     // ui-v3 secondary surfaces: themed resources live for the dialog's
     // lifetime and are freed after the modal loop.
-    state.themeBrush = CreateSolidBrush(ToColorRef(GetUiTheme(gUiDarkTheme).background));
+    const UiTheme promptTheme = GetUiTheme(gUiDarkTheme);
+    state.themeBrush = CreateSolidBrush(ToColorRef(promptTheme.background));
+    state.editBrush = CreateSolidBrush(ToColorRef(promptTheme.surfaceElevated));
     const int bodyHeight = -static_cast<int>(UiScale(UiMetrics::kFontSizeBody));
     state.bodyFont = CreateFontW(bodyHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -382,6 +373,7 @@ std::optional<std::wstring> PromptForLeafName(HWND owner, const std::wstring& ti
                                   owner, nullptr, instance, &state);
     if (prompt == nullptr) {
         if (state.themeBrush != nullptr) DeleteObject(state.themeBrush);
+        if (state.editBrush != nullptr) DeleteObject(state.editBrush);
         if (state.bodyFont != nullptr) DeleteObject(state.bodyFont);
         return std::nullopt;
     }
@@ -415,6 +407,7 @@ std::optional<std::wstring> PromptForLeafName(HWND owner, const std::wstring& ti
     SetForegroundWindow(owner);
     SetFocus(owner);
     if (state.themeBrush != nullptr) DeleteObject(state.themeBrush);
+    if (state.editBrush != nullptr) DeleteObject(state.editBrush);
     if (state.bodyFont != nullptr) DeleteObject(state.bodyFont);
     return state.result;
 }

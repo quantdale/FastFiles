@@ -1,4 +1,5 @@
 #include "OwnedMessageDrain.h"
+#include "ExtendedPath.h"
 #include "FileOperations.h"
 #include "NewFileWriter.h"
 
@@ -27,8 +28,9 @@ constexpr auto kProgressPostInterval = std::chrono::milliseconds(34);
 
 class ProgressSink final : public IFileOperationProgressSink {
 public:
-    ProgressSink(const FileOperations& owner, FileOperationKind operation, std::atomic<bool>& cancelled)
-        : owner_(owner), operation_(operation), cancelled_(cancelled) {}
+    ProgressSink(const FileOperations& owner, FileOperationKind operation, std::atomic<bool>& cancelled,
+                 bool recycle = false)
+        : owner_(owner), operation_(operation), cancelled_(cancelled), recycle_(recycle) {}
 
     IFACEMETHODIMP QueryInterface(REFIID iid, void** object) override {
         if (object == nullptr) return E_POINTER;
@@ -67,6 +69,10 @@ public:
                 completedPaths_.back().shellItemId.assign(bytes, bytes + byteCount);
                 CoTaskMemFree(identifier);
             }
+        } else if (SUCCEEDED(result) && recycle_ && recycled == nullptr && completedPaths_.size() > priorPaths) {
+            // FF-P1-10: never silently drop a non-recycled item when Recycle-Bin
+            // deletion was requested; surface an explicit failure record.
+            failures_.push_back({ItemPath(item), HRESULT_FROM_WIN32(ERROR_CANNOT_MAKE)});
         }
         return callbackResult;
     }
@@ -89,7 +95,8 @@ public:
 
         FileOperationEvent event{FileOperationEventKind::Progress, operation_, currentItem_, completed_, total,
                                  total == 0 ? 0u : static_cast<unsigned int>((100ull * soFar) / total), {}};
-        if (samples_.size() >= 2 && now - samples_.front().first >= std::chrono::seconds(1)) {
+        if (samples_.size() >= 2 && now - samples_.front().first >= std::chrono::seconds(1) &&
+            soFar >= samples_.front().second && total >= soFar) {
             const double elapsed = std::chrono::duration<double>(now - samples_.front().first).count();
             const double advanced = static_cast<double>(soFar - samples_.front().second);
             if (advanced > 0.0 && elapsed > 0.0) {
@@ -161,6 +168,7 @@ private:
     const FileOperations& owner_;
     FileOperationKind operation_;
     std::atomic<bool>& cancelled_;
+    bool recycle_ = false;
     std::wstring currentItem_;
     std::vector<FileOperationFailure> failures_;
     std::vector<ReversiblePath> completedPaths_;
@@ -198,28 +206,21 @@ bool OrdinalEquals(const std::wstring& left, const std::wstring& right) {
                                 right.c_str(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
 }
 
-// A transfer whose source already lives in the destination folder, or whose
-// source folder contains the destination, would copy a folder onto itself or
-// into its own subtree. The shell answers such requests with a misleading
-// conflict prompt whose Replace can destroy the only copy, so callers must
-// reject them up front.
-bool IsSelfTargetTransfer(const std::wstring& source, const std::wstring& destinationFolder) {
+// A transfer whose source folder equals the destination or contains the
+// destination would copy/move a folder onto itself or into its own subtree.
+bool IsFolderIntoSelfOrDescendant(const std::wstring& source, const std::wstring& destinationFolder) {
     if (source.empty() || destinationFolder.empty()) return false;
-    const std::wstring sourceParent = NormalizedDirectory(ParentPath(source));
+    const std::wstring normSource = NormalizedDirectory(source);
     const std::wstring destination = NormalizedDirectory(destinationFolder);
-    if (OrdinalEquals(sourceParent, destination)) return true;
-    const std::wstring sourcePrefix = NormalizedDirectory(source) + L"\\";
+    if (OrdinalEquals(normSource, destination)) return true;
+    const std::wstring sourcePrefix = normSource + L"\\";
     if (destination.size() <= sourcePrefix.size()) return false;
     return OrdinalEquals(destination.substr(0, sourcePrefix.size()), sourcePrefix);
 }
 
-// Win32 file APIs without the extended-length prefix silently fail past
-// MAX_PATH; shell items keep their unprefixed form.
-std::wstring ExtendedLengthPath(const std::wstring& path) {
-    if (path.size() >= 4 && path.compare(0, 4, L"\\\\?\\") == 0) return path;
-    if (path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\') return L"\\\\?\\UNC\\" + path.substr(2);
-    if (path.size() >= 2 && std::iswalpha(path[0]) != 0 && path[1] == L':') return L"\\\\?\\" + path;
-    return path;
+bool IsSameFolderTransfer(const std::wstring& source, const std::wstring& destinationFolder) {
+    if (source.empty() || destinationFolder.empty()) return false;
+    return OrdinalEquals(NormalizedDirectory(ParentPath(source)), NormalizedDirectory(destinationFolder));
 }
 
 bool PathExistsWin32(const std::wstring& path) {
@@ -441,41 +442,96 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
     // any shell work starts; the user sees it reported as cancelled rather
     // than silently dropped (close-file-ops-conflict-lifetime-and-outcome-truth D4).
     if (cancelBeforeStart) {
-        PostEvent({FileOperationEventKind::Cancelled, input.kind, {}, 0,
-                   static_cast<unsigned int>((std::max)(size_t{1}, input.sources.size())), 0, {}});
+        FileOperationEvent cancelledEvent{FileOperationEventKind::Cancelled, input.kind, {}, 0,
+                   static_cast<unsigned int>((std::max)(size_t{1}, input.sources.size())), 0, {}};
+        cancelledEvent.undoToken = input.undoToken;
+        PostEvent(std::move(cancelledEvent));
         return;
     }
     FileOperationRequest request = input;
     std::vector<FileOperationFailure> rejectedSources;
     std::vector<RestorePlanItem> restorePlan;
     unsigned int skipped = 0;
+    unsigned int sameFolderMoveNoOps = 0;
     if (request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move) {
-        // Self-target rejection covers every caller (drop, paste, undo):
-        // copying a folder onto itself or into its own subtree must never
-        // reach the shell, whose Replace answer can destroy the source.
+        // Owner Decision #4:
+        // - Copying/moving a folder onto itself or into its own subtree is always rejected.
+        // - Moving an item into its own parent folder is a safe no-op (no deletion, no misleading error).
+        // - Copying an item into its own parent folder creates a collision-free Keep-Both duplicate.
         std::vector<std::wstring> validSources;
         for (const auto& source : request.sources) {
-            if (IsSelfTargetTransfer(source, request.destination)) {
+            if (IsFolderIntoSelfOrDescendant(source, request.destination)) {
                 rejectedSources.push_back({source, HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER)});
+            } else if (IsSameFolderTransfer(source, request.destination)) {
+                if (request.kind == FileOperationKind::Move) {
+                    ++sameFolderMoveNoOps;
+                } else {
+                    validSources.push_back(source);
+                }
             } else {
                 validSources.push_back(source);
             }
         }
         if (validSources.empty()) {
-            PostEvent({FileOperationEventKind::Completed, request.kind, {}, 0,
-                       static_cast<unsigned int>(rejectedSources.size()), 0, std::move(rejectedSources)});
+            FileOperationEvent completion{FileOperationEventKind::Completed, request.kind, {}, 0,
+                                          static_cast<unsigned int>((std::max)(size_t{1}, rejectedSources.size() + sameFolderMoveNoOps)),
+                                          rejectedSources.empty() ? 100u : 0u, std::move(rejectedSources)};
+            completion.skipped = sameFolderMoveNoOps;
+            completion.undoToken = request.undoToken;
+            PostEvent(std::move(completion));
             return;
         }
         request.sources = std::move(validSources);
     }
-    // Copy/Move always go through conflict planning — including undo-shaped
-    // requests that arrive with a pre-baked plan — so an occupied target is
-    // never silently overwritten under FOF_NOCONFIRMATION.
-    if (request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move) {
+    // Copy/Move always go through conflict planning so an occupied target is
+    // never silently overwritten under FOF_NOCONFIRMATION. For same-folder Copy
+    // duplication (Owner Decision #4), automatically pick KeepBoth so the source
+    // is never offered for self-replacement. Batched multi-destination Move Undo
+    // carries request.restorePaths and uses BuildRestorePlan so distinct
+    // destination folders share one request-scoped "Apply to all remaining"
+    // choice and preserve Keep-Both original filenames.
+    const bool isBatchedMoveUndo = request.kind == FileOperationKind::Move && !request.restorePaths.empty();
+    if (isBatchedMoveUndo) {
+        auto resolveMoveUndoSourcePath = [&](const std::wstring& originalPath) -> std::wstring {
+            for (const auto& rp : request.restorePaths) {
+                if (_wcsicmp(rp.originalPath.c_str(), originalPath.c_str()) == 0 && !rp.resultingPath.empty()) {
+                    return rp.resultingPath;
+                }
+            }
+            return originalPath;
+        };
+        const auto plan = BuildRestorePlan(request.restorePaths,
+            [](const std::wstring& path) { return PathExistsWin32(path); },
+            [this, &resolveMoveUndoSourcePath](const std::wstring& source, const std::wstring& destination) {
+                return RequestConflictDecision(resolveMoveUndoSourcePath(source), destination);
+            });
+        if (!plan) {
+            FileOperationEvent cancelledEvent{FileOperationEventKind::Cancelled, request.kind, {}, 0,
+                       static_cast<unsigned int>((std::max)(size_t{1}, request.restorePaths.size())), 0, {}};
+            cancelledEvent.undoToken = request.undoToken;
+            PostEvent(std::move(cancelledEvent));
+            return;
+        }
+        restorePlan = *plan;
+        skipped = static_cast<unsigned int>(request.restorePaths.size() - restorePlan.size());
+        request.sources.clear();
+        for (const auto& item : restorePlan) request.sources.push_back(request.restorePaths[item.restoreIndex].resultingPath);
+        if (restorePlan.empty()) {
+            FileOperationEvent completion{FileOperationEventKind::Completed, request.kind, {}, 0,
+                static_cast<unsigned int>(request.restorePaths.size()), 100, {}};
+            completion.skipped = skipped;
+            completion.undoToken = request.undoToken;
+            PostEvent(std::move(completion));
+            return;
+        }
+    } else if (request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move) {
         const size_t plannedSourceCount = request.sources.size();
         const auto plan = BuildTransferPlan(request.sources, request.destination,
             [](const std::wstring& path) { return PathExistsWin32(path); },
-            [this](const std::wstring& source, const std::wstring& destination) {
+            [this, kind = request.kind, dest = request.destination](const std::wstring& source, const std::wstring& destination) {
+                if (kind == FileOperationKind::Copy && IsSameFolderTransfer(source, dest)) {
+                    return ConflictDecision{ConflictChoice::KeepBoth, false};
+                }
                 return RequestConflictDecision(source, destination);
             });
         if (!plan) {
@@ -489,10 +545,10 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
         // Every source that received no plan item was skipped at the conflict
         // prompt. A skip is a user decision, not a failure, and must still be
         // visible in the batch outcome (design D3).
-        skipped = static_cast<unsigned int>(plannedSourceCount - request.sources.size());
+        skipped = static_cast<unsigned int>(plannedSourceCount - request.sources.size()) + sameFolderMoveNoOps;
         if (request.sources.empty()) {
             FileOperationEvent completion{FileOperationEventKind::Completed, request.kind, {}, 0,
-                                          static_cast<unsigned int>(plannedSourceCount), 100, {}};
+                                          static_cast<unsigned int>(plannedSourceCount + sameFolderMoveNoOps), 100, {}};
             completion.skipped = skipped;
             PostEvent(std::move(completion));
             return;
@@ -502,14 +558,35 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
         // original-vision-journey-recovery 4.11: the checkbox applies to this
         // entire restore request, including distinct original folders. Finish
         // preflight before submitting any Shell item; later Cancel mutates none.
+        auto resolveRestoreSourcePath = [&](const std::wstring& originalPath) -> std::wstring {
+            for (const auto& rp : request.restorePaths) {
+                if (_wcsicmp(rp.originalPath.c_str(), originalPath.c_str()) == 0) {
+                    if (!rp.shellItemId.empty()) {
+                        wchar_t recycledBuf[MAX_PATH * 4]{};
+                        if (SHGetPathFromIDListEx(reinterpret_cast<PCIDLIST_ABSOLUTE>(rp.shellItemId.data()),
+                                                  recycledBuf, static_cast<DWORD>(std::size(recycledBuf)),
+                                                  GPFIDL_DEFAULT)) {
+                            return recycledBuf;
+                        }
+                    }
+                    if (!rp.resultingPath.empty()) {
+                        return rp.resultingPath;
+                    }
+                    break;
+                }
+            }
+            return originalPath;
+        };
         const auto plan = BuildRestorePlan(request.restorePaths,
             [](const std::wstring& path) { return PathExistsWin32(path); },
-            [this](const std::wstring& source, const std::wstring& destination) {
-                return RequestConflictDecision(source, destination);
+            [this, &resolveRestoreSourcePath](const std::wstring& source, const std::wstring& destination) {
+                return RequestConflictDecision(resolveRestoreSourcePath(source), destination);
             });
         if (!plan) {
-            PostEvent({FileOperationEventKind::Cancelled, request.kind, {}, 0,
-                       static_cast<unsigned int>((std::max)(size_t{1}, request.restorePaths.size())), 0, {}});
+            FileOperationEvent cancelledEvent{FileOperationEventKind::Cancelled, request.kind, {}, 0,
+                       static_cast<unsigned int>((std::max)(size_t{1}, request.restorePaths.size())), 0, {}};
+            cancelledEvent.undoToken = request.undoToken;
+            PostEvent(std::move(cancelledEvent));
             return;
         }
         restorePlan = *plan;
@@ -520,6 +597,7 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
             FileOperationEvent completion{FileOperationEventKind::Completed, request.kind, {}, 0,
                 static_cast<unsigned int>(request.restorePaths.size()), 100, {}};
             completion.skipped = skipped;
+            completion.undoToken = request.undoToken;
             PostEvent(std::move(completion));
             return;
         }
@@ -527,13 +605,17 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
     PostEvent({FileOperationEventKind::Started, request.kind, {}, 0, static_cast<unsigned int>(request.sources.size()), 0, {}});
     if (request.kind == FileOperationKind::Rename) {
         if (request.sources.size() != 1 || !IsValidFileName(request.newName)) {
-            PostEvent({FileOperationEventKind::Completed, request.kind, {}, 0, 1, 0,
-                       {{request.newName, HRESULT_FROM_WIN32(ERROR_INVALID_NAME)}}});
+            FileOperationEvent completion{FileOperationEventKind::Completed, request.kind, {}, 0, 1, 0,
+                       {{request.newName, HRESULT_FROM_WIN32(ERROR_INVALID_NAME)}}};
+            completion.undoToken = request.undoToken;
+            PostEvent(std::move(completion));
             return;
         }
         const std::wstring sibling = ParentPath(request.sources.front()) + request.newName;
         if (cancelRequested_.load()) {
-            PostEvent({FileOperationEventKind::Cancelled, request.kind, {}, 0, 1, 0, {}});
+            FileOperationEvent cancelledEvent{FileOperationEventKind::Cancelled, request.kind, {}, 0, 1, 0, {}};
+            cancelledEvent.undoToken = request.undoToken;
+            PostEvent(std::move(cancelledEvent));
             return;
         }
         // preserve-rename-and-creation-destinations 1.2: Shell RenameItem with
@@ -542,6 +624,7 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
         const HRESULT result = RenameWithoutReplacement(request.sources.front(), sibling);
         FileOperationEvent completion{FileOperationEventKind::Completed, request.kind, {},
                                       SUCCEEDED(result) ? 1u : 0u, 1, SUCCEEDED(result) ? 100u : 0u, {}};
+        completion.undoToken = request.undoToken;
         if (FAILED(result)) completion.failures.push_back({sibling, result});
         else {
             completion.affectedPaths = {request.sources.front(), sibling};
@@ -651,7 +734,8 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
         // and cancellation remain on ProgressSink and the native shell UI.
         // FOF_SILENT suppresses only the duplicate Shell progress dialog.
         setupResult = operation->SetOperationFlags(baseFlags | (transfer ? FOF_RENAMEONCOLLISION : 0) |
-            (request.kind == FileOperationKind::Delete && request.recycle ? FOF_ALLOWUNDO : 0));
+            (request.kind == FileOperationKind::Delete && request.recycle
+                ? (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE) : 0));
     }
     if (SUCCEEDED(setupResult) && transfer && hasReplacement) {
         setupResult = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&replacementOperation));
@@ -665,10 +749,11 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
         FileOperationEvent completion{FileOperationEventKind::Completed, request.kind, {}, 0, total, 0,
                                       std::move(failures), request.sources};
         completion.skipped = skipped;
+        completion.undoToken = request.undoToken;
         PostEvent(std::move(completion));
         return;
     }
-    auto* sink = new ProgressSink(*this, request.kind, cancelRequested_);
+    auto* sink = new ProgressSink(*this, request.kind, cancelRequested_, request.recycle);
     DWORD cookie = 0;
     const HRESULT adviseResult = operation->Advise(sink, &cookie);
     DWORD replacementCookie = 0;
@@ -679,8 +764,8 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
     bool replacementSubmitted = false;
     std::vector<ReplacementTarget> replacementTargets;
     std::vector<FileOperationFailure> submissionFailures;
-    Microsoft::WRL::ComPtr<IShellItem> destination = MakeItem(request.destination);
-    if (SUCCEEDED(submitResult) && !destination &&
+    Microsoft::WRL::ComPtr<IShellItem> destination = isBatchedMoveUndo ? nullptr : MakeItem(request.destination);
+    if (SUCCEEDED(submitResult) && !isBatchedMoveUndo && !destination &&
         (request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move)) {
         // An unparsable destination (e.g. an unsupported long path) must not
         // reach the shell with a null target item.
@@ -688,7 +773,31 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
         if (request.sources.empty()) submissionFailures.push_back({request.destination, submitResult});
         else for (const auto& source : request.sources) submissionFailures.push_back({source, submitResult});
     }
-    if (SUCCEEDED(submitResult) && (request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move || request.kind == FileOperationKind::Delete)) {
+    if (SUCCEEDED(submitResult) && isBatchedMoveUndo) {
+        for (const auto& planned : restorePlan) {
+            const auto& restore = request.restorePaths[planned.restoreIndex];
+            auto source = MakeItem(restore.resultingPath);
+            const std::wstring originalName = std::filesystem::path(restore.originalPath).filename().wstring();
+            auto restoreFolder = MakeItem(std::filesystem::path(restore.originalPath).parent_path().wstring());
+            if (!source || !restoreFolder) {
+                submissionFailures.push_back({restore.resultingPath, HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)});
+                continue;
+            }
+            const std::wstring& name = planned.destinationName.empty() ? originalName : planned.destinationName;
+            sink->RegisterRoot(source.Get());
+            IFileOperation* targetOperation = planned.replacesExisting ? replacementOperation.Get() : operation.Get();
+            const HRESULT itemResult = targetOperation->MoveItem(source.Get(), restoreFolder.Get(), name.c_str(), nullptr);
+            if (FAILED(itemResult)) submissionFailures.push_back({restore.resultingPath, itemResult});
+            else if (planned.replacesExisting) {
+                replacementSubmitted = true;
+                replacementTargets.push_back({restore.resultingPath,
+                    (std::filesystem::path(restore.originalPath).parent_path() / name).wstring()});
+            } else {
+                ordinarySubmitted = true;
+                ++ordinarySubmittedCount;
+            }
+        }
+    } else if (SUCCEEDED(submitResult) && (request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move || request.kind == FileOperationKind::Delete)) {
         for (size_t sourceIndex = 0; sourceIndex < request.sources.size(); ++sourceIndex) {
             const auto& sourcePath = request.sources[sourceIndex];
             auto source = MakeItem(sourcePath);
@@ -784,7 +893,12 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
     failures.insert(failures.end(), submissionFailures.begin(), submissionFailures.end());
     const auto allCompletedPaths = sink->CompletedPaths();
     const std::vector<ReplacementTarget> noUnexecutedReplacements;
-    CompleteOperationFailures(failures, submitResult, cancelRequested_.load(), request.sources, request.destination, allCompletedPaths,
+    const std::wstring failureDestination = !request.destination.empty()
+        ? request.destination
+        : (!request.restorePaths.empty()
+            ? std::filesystem::path(request.restorePaths.front().originalPath).parent_path().wstring()
+            : std::wstring{});
+    CompleteOperationFailures(failures, submitResult, cancelRequested_.load(), request.sources, failureDestination, allCompletedPaths,
                               reportUnexecuted ? replacementTargets : noUnexecutedReplacements);
     failures.insert(failures.end(), rejectedSources.begin(), rejectedSources.end());
     const unsigned int total = static_cast<unsigned int>((std::max)(size_t{1}, request.sources.size() + rejectedSources.size() + skipped));
@@ -797,9 +911,20 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
             : static_cast<unsigned int>((100ull * completed) / total);
     std::vector<std::wstring> affected = request.sources;
     if (!request.destination.empty()) affected.push_back(request.destination);
+    if (isBatchedMoveUndo || request.kind == FileOperationKind::Restore) {
+        for (const auto& rp : request.restorePaths) {
+            if (!rp.originalPath.empty()) {
+                affected.push_back(rp.originalPath);
+                affected.push_back(std::filesystem::path(rp.originalPath).parent_path().wstring());
+            }
+        }
+    }
     FileOperationEvent completion{cancelled ? FileOperationEventKind::Cancelled : FileOperationEventKind::Completed,
                                   request.kind, {}, completed, total, percent, std::move(failures), std::move(affected)};
     completion.skipped = skipped;
+    completion.clearsCutClipboard = request.clearsCutClipboard;
+    completion.cutClipboardSequence = request.cutClipboardSequence;
+    completion.undoToken = request.undoToken;
     if (request.recordHistory) {
         auto completedPaths = allCompletedPaths;
         if (request.kind == FileOperationKind::Move) {

@@ -246,8 +246,15 @@ public:
     void OnKeyDown(int virtualKey);
 
     // Mouse hit-testing entry point (translates a client-area point into
-    // a column/item index and calls ActivateItem).
+    // a column/item index and calls ActivateItem). Plain clicks on an already
+    // multi-selected item defer collapsing the selection until OnLeftMouseUp so
+    // dragging a multi-selection preserves all selected items (FF-P1-14).
     void OnMouseDown(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth, bool control, bool shift);
+    void OnLeftMouseUp(bool dragStarted);
+    // Right-click preserves an existing multi-selection when the hit item is
+    // already selected, selects an unselected item without opening folders or
+    // activating Home items, and never triggers navigation (FF-P1-12).
+    void OnRightMouseDown(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth);
 
     // Task 3 restyle: paint-only hover tracking (reuses OnMouseDown's hit-test
     // math minus the activation — hovering never selects), the repaint bridge
@@ -589,6 +596,12 @@ private:
         D2D1_RECT_F recentSearches{0.0f, 0.0f, 0.0f, 0.0f};
     };
     std::array<HomeClearButtons, 2> homeClearButtons_{};
+
+    // Deferred multi-selection collapse on plain left-click so a drag gesture
+    // starting on a multi-selected row drags the entire selection (FF-P1-14).
+    int pendingCollapsePane_ = -1;
+    int pendingCollapseColumn_ = -1;
+    int pendingCollapseItem_ = -1;
 };
 
 // Converts a navigation-surface point into the active pane's local column and

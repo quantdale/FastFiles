@@ -8,7 +8,9 @@ namespace ffui {
 inline void ApplySelectionClick(std::set<int>& selected, int& anchor, int& focus,
                                 int itemIndex, bool control, bool shift) {
     if (shift && anchor >= 0) {
-        selected.clear();
+        if (!control) {
+            selected.clear();
+        }
         const int first = (std::min)(anchor, itemIndex);
         const int last = (std::max)(anchor, itemIndex);
         for (int index = first; index <= last; ++index) selected.insert(index);

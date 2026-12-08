@@ -220,9 +220,19 @@ ConflictDecision ShowConflictDialog(HWND owner, const std::wstring& source, cons
     RECT ownerRect{};
     GetWindowRect(owner, &ownerRect);
     const int width = ScaleInt(660);
-    const int height = ScaleInt(300);
-    const int x = ownerRect.left + ((ownerRect.right - ownerRect.left) - width) / 2;
-    const int y = ownerRect.top + ((ownerRect.bottom - ownerRect.top) - height) / 2;
+    const int height = ScaleInt(320);
+    int x = ownerRect.left + ((ownerRect.right - ownerRect.left) - width) / 2;
+    int y = ownerRect.top + ((ownerRect.bottom - ownerRect.top) - height) / 2;
+    HMONITOR monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO monitorInfo{};
+    monitorInfo.cbSize = sizeof(monitorInfo);
+    if (monitor != nullptr && GetMonitorInfoW(monitor, &monitorInfo)) {
+        const RECT& work = monitorInfo.rcWork;
+        if (x + width > work.right) x = work.right - width;
+        if (y + height > work.bottom) y = work.bottom - height;
+        if (x < work.left) x = work.left;
+        if (y < work.top) y = work.top;
+    }
     HWND dialog = CreateWindowExW(WS_EX_DLGMODALFRAME, kConflictWindowClass, L"File name conflict",
                                   WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, width, height,
                                   owner, nullptr, GetModuleHandleW(nullptr), &state);
@@ -258,19 +268,31 @@ ConflictDecision ShowConflictDialog(HWND owner, const std::wstring& source, cons
                                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(kHeadlineId)),
                                          nullptr, nullptr);
 
-    // Bounded metadata reads for display only — failures degrade to "unknown".
-    auto describeSide = [](const std::wstring& path) -> std::pair<std::wstring, std::wstring> {
-        std::error_code ec;
-        const std::filesystem::directory_entry entry{path, ec};
-        unsigned long long size = 0;
-        if (!ec) {
-            const auto sizeResult = entry.file_size(ec);
-            if (!ec) size = static_cast<unsigned long long>(sizeResult);
+    // Bounded metadata reads for display only — failures degrade cleanly.
+    auto formatFileTime = [](const FILETIME& ft) -> std::wstring {
+        FILETIME localFt{};
+        SYSTEMTIME st{};
+        if (!FileTimeToLocalFileTime(&ft, &localFt) || !FileTimeToSystemTime(&localFt, &st)) {
+            return {};
         }
-        if (ec) {
+        wchar_t buf[64]{};
+        swprintf_s(buf, L"%04u-%02u-%02u %02u:%02u",
+                   st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+        return buf;
+    };
+    auto describeSide = [&](const std::wstring& path) -> std::pair<std::wstring, std::wstring> {
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
             return {L"Size unknown", L""};
         }
-        return {FormatSizeBytes(size), L""};
+        const std::wstring modified = formatFileTime(data.ftLastWriteTime);
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            return {modified.empty() ? L"Folder" : (L"Folder \u2022 Modified " + modified), modified};
+        }
+        const unsigned long long size =
+            (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+        const std::wstring sizeText = FormatSizeBytes(size);
+        return {modified.empty() ? sizeText : (sizeText + L" \u2022 Modified " + modified), modified};
     };
     const auto [sourceSizeText, unusedSource] = describeSide(source);
     const auto [destinationSizeText, unusedDestination] = describeSide(destination);

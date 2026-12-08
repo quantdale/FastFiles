@@ -309,11 +309,58 @@ int main() {
             performedMedium.pUnkForRelease = nullptr;
             Check(SUCCEEDED(effectObject->SetData(&performed, &performedMedium, TRUE)),
                   "the data object did not accept the target's performed drop effect");
-            Check(PerformedDropEffectFromDataObject(effectObject) == DROPEFFECT_MOVE,
+            Check(PerformedDropEffectFromDataObject(effectObject) == std::optional<DWORD>(DROPEFFECT_MOVE),
                   "the performed drop effect was not read back from the data object");
+            // Explicit DROPEFFECT_NONE must be distinguished from absent (std::nullopt).
+            HGLOBAL noneStorage = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+            if (noneStorage != nullptr) {
+                auto* noneVal = static_cast<DWORD*>(GlobalLock(noneStorage));
+                if (noneVal != nullptr) {
+                    *noneVal = DROPEFFECT_NONE;
+                    GlobalUnlock(noneStorage);
+                }
+                STGMEDIUM noneMedium{};
+                noneMedium.tymed = TYMED_HGLOBAL;
+                noneMedium.hGlobal = noneStorage;
+                Check(SUCCEEDED(effectObject->SetData(&performed, &noneMedium, TRUE)),
+                      "SetData must accept explicit DROPEFFECT_NONE");
+                const auto parsedNone = PerformedDropEffectFromDataObject(effectObject);
+                Check(parsedNone.has_value() && *parsedNone == DROPEFFECT_NONE,
+                      "explicit DROPEFFECT_NONE must return optional(DROPEFFECT_NONE), not nullopt");
+            }
         }
         effectObject->Release();
     }
+    // Absent performed drop effect returns std::nullopt; CFSTR_LOGICALPERFORMEDDROPEFFECT works as fallback.
+    IDataObject* logicalObj = nullptr;
+    if (SUCCEEDED(CreateFileDataObject({L"C:\\one.txt"}, &logicalObj))) {
+        Check(!PerformedDropEffectFromDataObject(logicalObj).has_value(),
+              "fresh data object must return std::nullopt for PerformedDropEffectFromDataObject");
+        HGLOBAL logicalStorage = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+        if (logicalStorage != nullptr) {
+            auto* val = static_cast<DWORD*>(GlobalLock(logicalStorage));
+            if (val != nullptr) {
+                *val = DROPEFFECT_COPY;
+                GlobalUnlock(logicalStorage);
+            }
+            const UINT logicalFmt = RegisterClipboardFormatW(CFSTR_LOGICALPERFORMEDDROPEFFECT);
+            FORMATETC logicalFe{static_cast<CLIPFORMAT>(logicalFmt), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+            STGMEDIUM logicalMedium{};
+            logicalMedium.tymed = TYMED_HGLOBAL;
+            logicalMedium.hGlobal = logicalStorage;
+            Check(SUCCEEDED(logicalObj->SetData(&logicalFe, &logicalMedium, TRUE)),
+                  "FileDataObject::SetData must accept CFSTR_LOGICALPERFORMEDDROPEFFECT");
+            Check(PerformedDropEffectFromDataObject(logicalObj) == std::optional<DWORD>(DROPEFFECT_COPY),
+                  "PerformedDropEffectFromDataObject must fall back to CFSTR_LOGICALPERFORMEDDROPEFFECT");
+        }
+        logicalObj->Release();
+    }
+    Check(DetermineDropEffect(0, DROPEFFECT_COPY | DROPEFFECT_MOVE, {}, L"C:\\target") == DROPEFFECT_NONE,
+          "empty source list must produce DROPEFFECT_NONE");
+    Check(DetermineDropEffect(MK_CONTROL, DROPEFFECT_COPY | DROPEFFECT_MOVE, {L"C:\\one.txt"}, L"") == DROPEFFECT_NONE,
+          "Ctrl modifier over empty destination must still produce DROPEFFECT_NONE");
+    Check(DetermineDropEffect(MK_SHIFT, DROPEFFECT_COPY | DROPEFFECT_MOVE, {L"C:\\one.txt"}, L"") == DROPEFFECT_NONE,
+          "Shift modifier over empty destination must still produce DROPEFFECT_NONE");
     Check(DetermineDropEffect(0, DROPEFFECT_COPY | DROPEFFECT_MOVE, {L"C:\\one.txt"}, L"C:\\target") == DROPEFFECT_MOVE,
           "same-volume default drag effect wrong");
     Check(DetermineDropEffect(0, DROPEFFECT_COPY | DROPEFFECT_MOVE, {L"C:\\one.txt"}, L"D:\\target") == DROPEFFECT_COPY,

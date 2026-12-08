@@ -248,11 +248,11 @@ bool RegisterFileOperationCommands(CommandRegistry& registry, const BaselineHand
     bool ok = true;
     // ui-v3 command-palette: the trailing strings are presentation-only
     // disabled reasons surfaced by the palette; semantics are unchanged.
-    ok = RegisterOne(registry, handlers, L"file.new-folder", L"New Folder", L"File", AppliesTo(SelectionKind::Empty), ShortcutScope::ActiveView, KeyChord{'N', static_cast<uint8_t>(ModifierControl | ModifierShift)}, {}, L"Available when nothing is selected") && ok;
-    ok = RegisterOne(registry, handlers, L"file.new-file", L"New File", L"File", AppliesTo(SelectionKind::Empty), ShortcutScope::ActiveView, std::nullopt, {}, L"Available when nothing is selected") && ok;
+    ok = RegisterOne(registry, handlers, L"file.new-folder", L"New Folder", L"File", kAnySelection, ShortcutScope::ActiveView, KeyChord{'N', static_cast<uint8_t>(ModifierControl | ModifierShift)}, {}, L"Requires a browsable folder") && ok;
+    ok = RegisterOne(registry, handlers, L"file.new-file", L"New File", L"File", kAnySelection, ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a browsable folder") && ok;
     ok = RegisterOne(registry, handlers, L"file.copy", L"Copy", L"File", kAnyItem, ShortcutScope::ActiveView, KeyChord{'C', ModifierControl}, {}, L"Requires a selection") && ok;
     ok = RegisterOne(registry, handlers, L"file.cut", L"Cut", L"File", kAnyItem, ShortcutScope::ActiveView, KeyChord{'X', ModifierControl}, {}, L"Requires a selection") && ok;
-    ok = RegisterOne(registry, handlers, L"file.paste", L"Paste", L"File", AppliesTo(SelectionKind::Empty), ShortcutScope::ActiveView, KeyChord{'V', ModifierControl}, [](const CommandContext& c) { return c.clipboardCompatible; }, L"No compatible files on the Clipboard") && ok;
+    ok = RegisterOne(registry, handlers, L"file.paste", L"Paste", L"File", kAnySelection, ShortcutScope::ActiveView, KeyChord{'V', ModifierControl}, [](const CommandContext& c) { return c.clipboardCompatible; }, L"No compatible files on the Clipboard") && ok;
     ok = RegisterOne(registry, handlers, L"file.rename", L"Rename", L"File", kSingleItem, ShortcutScope::ActiveView, KeyChord{VK_F2, ModifierNone}, {}, L"Requires a single selected item") && ok;
     ok = RegisterOne(registry, handlers, L"file.delete", L"Delete", L"File", kAnyItem, ShortcutScope::ActiveView, KeyChord{VK_DELETE, ModifierNone}, {}, L"Requires a selection") && ok;
     ok = RegisterOne(registry, handlers, L"file.delete-permanently", L"Delete Permanently", L"File", kAnyItem, ShortcutScope::ActiveView, KeyChord{VK_DELETE, ModifierShift}, {}, L"Requires a selection") && ok;
