@@ -1,6 +1,23 @@
 # Fast Files — Agent Workstate
 
-## Current frontier — repository-wide audit and remediation (2026-11-17 resume)
+## Current frontier — FastFiles Master Plan v2.0 Phase B Autonomous Implementation (2026-12-08)
+
+- **Authorization & Scope:** Gate A explicitly approved by owner on **FastFiles Master Plan v2.0** (base `c103dae0bce5d1658c46160247fabdd10b47c6fd`, Waves 1–3, OpenSpec Changes C1–C6). Wave 4 (Changes 7–8) remains deferred. All six binding Owner Decisions (`OD-1..OD-6`) and two Phase B Owner Authorizations remain in force:
+  - **A1 (Codex Quota Waiver):** `chatgpt-codex-connector` hit usage quota on PR #39; owner authorized merging PRs on **6/6 green hosted CI + fresh independent adversarial `research` subagent review** while Codex quota is exhausted.
+  - **A2 (Detached-HEAD `ProjectStatus.psm1` Fix):** Owner authorized representing detached HEAD explicitly as `'detached'` in `Invoke-ProjectStatusGit` (verified only after `git symbolic-ref -q HEAD` exits non-zero) with unit test coverage.
+- **Execution Governance (Context Resilience Directive):** Strict orchestrator-first delegation via bounded context-isolated `change-implementer` subagents and fresh `research` adversarial reviewers per PR. Compaction telemetry monitored in `transcript.jsonl` (proactive handoff at 3 compactions; fresh-session recommendation at 4).
+- **Host Safety (Preserved):** Live `FastFilesIndexSvc` (`Running`/`Automatic`), root `build/debug/` (Scheduled Task `FastFilesEngine`), `%LOCALAPPDATA%\FastFiles`, and Windows certificate stores remain completely untouched. All builds/tests run in isolated out-of-tree worktrees (`_ff_wt_c1..c6`).
+- **Completed & Active PRs (derive live CI/merge state externally via `gh pr list` / `gh pr checks`):**
+  - **PR #39 (`plan/master-plan-v2-gate-a`):** MERGED to `main` (`34a67c8`). Finalized Master Plan v2.0, 79-finding register (`docs/agent/FINDINGS_REGISTER_2026-12-08.md`), ExecPlan, 6 OpenSpec changes, immutable local snapshot (`D:\Documents\tryPython\_AgentArtifacts\FastFiles\sessions\20261208-phase-a-baseline\plan-snapshot-v2.0`), and detached-HEAD `ProjectStatus.psm1` fix (`Test-ProjectStatus.ps1` 77/77 PASS; `pull_request` CI `48030197591` 6/6 PASS).
+  - **Change 1 (`harden-privilege-and-installer-lifecycle`, PR #40):** Implemented, independently reviewed (`abf0b722` `PASS_WITH_AMENDMENTS` -> all 10 findings remediated), `openspec/lifecycle.json` marked `completed`, snapshot equivalence fixture aligned (`69c0329`), hosted CI running.
+  - **Change 2 (`repair-fileops-safety-and-explorer-dragdrop`, PR #41):** Implemented (`f4bd65a`), independently reviewed (`78b3e80e` `FAIL` -> all 12 findings remediated in `278336e`), independently re-reviewed (`4237306d` `PASS_WITH_AMENDMENTS` -> all 3 remaining items remediated in `696d19e`). Verified 16/16 Debug & 16/16 `release-test` CTests PASS, 0 warnings, all policy/drift/OpenSpec/`verify.ps1 status` PASS. Interactive desktop `SendInput` E2E (`tasks.md` `3.4`/`5.1`) honestly left unchecked/deferred due to non-interactive desktop session.
+  - **Change 3 (`harden-engine-memory-concurrency-and-search-correctness`, `_ff_wt_c3`):** In progress via isolated `change-implementer` subagent.
+  - **Remaining Waves:** Change 4 (`stabilize-native-ui-resources-dpi-and-accessibility`, incl. `FF-P1-33`), Change 5 (`accelerate-startup-and-indexed-search-workloads`, `>= 20`-rep benchmarks + 1M search profiling), Change 6 (`converge-distribution-crt-asan-and-release-qualification`, incl. OD-2 `/MT` CRT + `FF-P1-34`), and final campaign reconciliation.
+- **NEXT EXACT ACTION:** Merge PR #40 and PR #41 on 6/6 green hosted CI (non-force), complete independent review and PR #42 for Change 3, then proceed sequentially through Changes 4, 5, and 6.
+
+---
+
+## Historical frontier — repository-wide audit and remediation (2026-11-17 resume)
 
 - **Current authorization:** Goal mode remains deactivated, but owner explicitly renewed the broader request: complete the remaining production-readiness work, not just the prior guard repair. Continue the evidence-driven repository audit and integrated acceptance autonomously, one primary frontier at a time. No authorization to mutate signing/trust/service state or fabricate external qualification; do not use Goal tools.
 - **Live reconciliation:** fetched clean main at `0a1c443fa9068c6099503d09a7f37d7bb0548108`, equal to origin/main, no unpublished branches or other worktrees. Wave-3 publication and both post-commit local gates already happened (logs inspected). Hosted run `43565293329`: five jobs SUCCESS; Debug fails only `ffverify_process_reaper_ps_tests`, normalized extended-path identity assertion. Fix this live failure before the queued store/search audit.
