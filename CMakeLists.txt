@@ -131,6 +131,14 @@ configure_file(
   "${FASTFILES_GENERATED_INCLUDE_DIR}/ffsetup/PinnedSignaturesConfig.h"
   @ONLY)
 
+if(MSVC)
+  # Owner Decision #2 (FF-P1-29): link shipped Release and release-test
+  # binaries statically against the MSVC CRT (/MT) so clean Windows 10/11
+  # hosts never fail with STATUS_DLL_NOT_FOUND, while keeping Debug and
+  # ASan on /MDd (required by MSVC AddressSanitizer).
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:DebugDLL>")
+endif()
+
 # Add the vendored C target before applying first-party warning and analysis
 # policy. SQLite keeps its own warning configuration in its subdirectory and
 # must not fail FastFiles analysis on Windows SDK annotations.
@@ -141,6 +149,12 @@ if(MSVC)
   # decoded through the active legacy code page (which produces mojibake).
   add_compile_options(/W4 /WX /permissive- /sdl /guard:cf /Zc:__cplusplus /utf-8)
   add_link_options(/DYNAMICBASE /NXCOMPAT /guard:cf)
+  # Restrict implicit DLL imports to System32 for all shipped/standard builds.
+  # ASan builds link clang_rt.asan_dynamic-x86_64.dll from the MSVC toolchain
+  # PATH, which LOAD_LIBRARY_SEARCH_SYSTEM32 (0x800) would reject.
+  if(NOT CMAKE_CXX_FLAGS MATCHES "fsanitize=address")
+    add_link_options(/DEPENDENTLOADFLAG:0x800)
+  endif()
 endif()
 
 if(MSVC AND FASTFILES_STATIC_ANALYSIS)

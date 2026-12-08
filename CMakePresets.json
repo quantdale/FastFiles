@@ -62,8 +62,10 @@
       "description": "Debug build with MSVC AddressSanitizer for fuzz/test runs. CMAKE_CXX_FLAGS inlines the MSVC defaults (/DWIN32 /D_WINDOWS /GR /EHsc) because preset cache variables replace compiler-default flags rather than append; the repository-wide /W4 policy supplies the warning level, and /RTC1 is dropped from CMAKE_CXX_FLAGS_DEBUG (incompatible with /fsanitize=address).",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_FLAGS": "/DWIN32 /D_WINDOWS /fsanitize=address",
+        "CMAKE_C_FLAGS_DEBUG": "/Ob0 /Od",
         "CMAKE_CXX_FLAGS": "/DWIN32 /D_WINDOWS /GR /EHsc /fsanitize=address",
-        "CMAKE_CXX_FLAGS_DEBUG": "/MDd /Ob0 /Od",
+        "CMAKE_CXX_FLAGS_DEBUG": "/Ob0 /Od",
         "CMAKE_EXE_LINKER_FLAGS": "/INCREMENTAL:NO"
       }
     }

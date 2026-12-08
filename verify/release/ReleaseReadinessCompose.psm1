@@ -233,21 +233,31 @@ function Invoke-DirectCMakeAsanGate {
             -DurationMs $configure.durationMs -Required $true -Detail 'ASAN configure failed' `
             -Artifacts @($configure.logPath)
     }
-    $build = Invoke-ReadinessProcess -FilePath $CMakePath -Arguments @('--build', '--preset', 'asan', '--target', 'ffprotocol_fuzz_tests', 'ffipc_framing_tests', 'ffipc_listener_lifecycle_tests') `
+    $asanTargets = @(
+        'ffprotocol_fuzz_tests', 'ffprotocol_tests',
+        'ffipc_framing_tests', 'ffipc_listener_lifecycle_tests',
+        'ffvolumescanner_terminal_tests', 'ffmftparser_tests', 'ffusnrecord_tests',
+        'ffsetup_package_trust_tests', 'ffsetup_pipe_access_tests',
+        'ffindexstore_projection_tests', 'ffindexstore_flat_hash_map_tests',
+        'ffindexstore_store_projection_model_tests',
+        'ffengine_snapshot_publisher_tests', 'ffengine_index_pipeline_tests'
+    )
+    $build = Invoke-ReadinessProcess -FilePath $CMakePath -Arguments (@('--build', '--preset', 'asan', '--target') + $asanTargets) `
         -LogPath (Join-Path $LogDirectory 'asan-build.log') -TimeoutSeconds 1800
     if ($build.status -ne 'PASS') {
         return New-ReadinessGate -Id 'asan-protocol-ipc' -Status 'FAIL' -Reason 'asan-build-failed' `
-            -DurationMs ($configure.durationMs + $build.durationMs) -Required $true -Detail 'ASAN protocol/IPC fuzz target build failed' `
+            -DurationMs ($configure.durationMs + $build.durationMs) -Required $true -Detail 'ASAN expanded security/parser/store/engine target build failed' `
             -Artifacts @($configure.logPath, $build.logPath)
     }
+    $asanRegex = '^(' + ($asanTargets -join '|') + ')$'
     $tests = Invoke-ReadinessProcess -FilePath $CTestPath `
-        -Arguments @('--test-dir', (Join-Path $RepoRoot 'build\asan'), '-R', '^(ffprotocol_fuzz_tests|ffipc_framing_tests|ffipc_listener_lifecycle_tests)$', '--output-on-failure') `
+        -Arguments @('--test-dir', (Join-Path $RepoRoot 'build\asan'), '-R', $asanRegex, '--output-on-failure') `
         -LogPath (Join-Path $LogDirectory 'asan-tests.log') -TimeoutSeconds 600
     $asanReason = if ($tests.status -eq 'PASS') { $null } else { 'asan-fuzz-tests-failed' }
     New-ReadinessGate -Id 'asan-protocol-ipc' -Status (Get-ProcessGateStatus -ProcessResult $tests) `
         -Reason $asanReason `
         -DurationMs ($configure.durationMs + $build.durationMs + $tests.durationMs) -Required $true `
-        -Detail 'MSVC AddressSanitizer protocol, IPC framing, and listener lifecycle targets' `
+        -Detail 'MSVC AddressSanitizer expanded protocol, IPC, NTFS parser, setup trust/ACL, SQLite/store, and engine targets' `
         -Artifacts @($configure.logPath, $build.logPath, $tests.logPath)
 }
 

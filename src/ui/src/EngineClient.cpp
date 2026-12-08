@@ -139,7 +139,7 @@ void EngineClient::LaunchEngineIfNotRunning(const std::wstring& pipeName) {
         STARTUPINFOW startupInfo{};
         startupInfo.cb = sizeof(startupInfo);
         PROCESS_INFORMATION processInfo{};
-        if (CreateProcessW(launchPath.c_str(), nullptr, nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+        if (CreateProcessW(launchPath.c_str(), nullptr, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
                            &startupInfo, &processInfo)) {
             CloseHandle(processInfo.hThread);
             CloseHandle(processInfo.hProcess);

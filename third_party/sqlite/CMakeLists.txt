@@ -20,13 +20,16 @@ target_compile_definitions(sqlite3 PUBLIC
   SQLITE_OMIT_DEPRECATED
   SQLITE_OMIT_LOAD_EXTENSION
   SQLITE_ENABLE_FTS5
+  SQLITE_DQS=0
+  SQLITE_TRUSTED_SCHEMA=0
 )
 
 if(MSVC)
   # Vendored, unmodified third-party C source -- do not hold it to this
   # project's own /W4 /WX bar (task 1.1 note: "bundled/statically-linked
-  # dependency", not first-party code).
-  target_compile_options(sqlite3 PRIVATE /W0 /wd4100 /wd4267)
+  # dependency", not first-party code). Compile with /guard:cf so CFG
+  # coverage extends into SQLite indirect calls (FF-P2-31).
+  target_compile_options(sqlite3 PRIVATE /W0 /wd4100 /wd4267 /guard:cf)
   # Silence the same source's warnings without disabling the whole-project
   # /WX for anyone consuming this target. /analyze- too: the FTS5 code paths
   # pull winnt.h rotation intrinsics whose SAL declarations trip C28301

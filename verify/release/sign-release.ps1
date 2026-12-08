@@ -224,6 +224,9 @@ try {
         if ($Provider -eq 'CertificateStore') {
             $arguments += @('/sha1', $providerThumbprint, '/a')
         } else {
+            # FF-P3-05: Prefer CertificateStore/HSM/KSP in production release
+            # pipelines; PFX mode must pass /p to signtool.exe, which is visible
+            # to same-user process telemetry on the signing host.
             $arguments += @('/f', [IO.Path]::GetFullPath($PfxPath), '/p', $pfxSecret, '/sha1', $providerThumbprint)
         }
         if ($TimestampUrl) { $arguments += @('/tr', $TimestampUrl, '/td', 'SHA256') }

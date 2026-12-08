@@ -105,31 +105,42 @@ function Invoke-Lane {
 }
 
 # 4. Dispatch Lanes
+# When no -Include* switch is passed, audit all 4 lanes; otherwise run only
+# the explicitly requested lanes.
 $certDir = Join-Path $RepoRoot 'verify\certification'
+$anyExplicitLane = $IncludeCleanHostInstall -or $IncludePrivilegedNtfs -or $IncludeProductionSigning -or $IncludeProvider
 
 # Lane 1: Clean-Host
-$cleanHostScript = Join-Path $certDir 'Invoke-CleanHostCertification.ps1'
-$cleanHostArgs = @{}
-if ($IncludeCleanHostInstall) { $cleanHostArgs['InstallCandidate'] = $true }
-if ($CandidatePath) { $cleanHostArgs['CandidatePath'] = $CandidatePath }
-Invoke-Lane -LaneName "clean-host" -ScriptPath $cleanHostScript -ArgsList $cleanHostArgs
+if ((-not $anyExplicitLane) -or $IncludeCleanHostInstall) {
+    $cleanHostScript = Join-Path $certDir 'Invoke-CleanHostCertification.ps1'
+    $cleanHostArgs = @{}
+    if ($IncludeCleanHostInstall) { $cleanHostArgs['InstallCandidate'] = $true }
+    if ($CandidatePath) { $cleanHostArgs['CandidatePath'] = $CandidatePath }
+    Invoke-Lane -LaneName "clean-host" -ScriptPath $cleanHostScript -ArgsList $cleanHostArgs
+}
 
 # Lane 2: Privileged NTFS
-$privNtfsScript = Join-Path $certDir 'Invoke-PrivilegedNtfsCertification.ps1'
-$privNtfsArgs = @{}
-Invoke-Lane -LaneName "privileged-ntfs" -ScriptPath $privNtfsScript -ArgsList $privNtfsArgs
+if ((-not $anyExplicitLane) -or $IncludePrivilegedNtfs) {
+    $privNtfsScript = Join-Path $certDir 'Invoke-PrivilegedNtfsCertification.ps1'
+    $privNtfsArgs = @{}
+    Invoke-Lane -LaneName "privileged-ntfs" -ScriptPath $privNtfsScript -ArgsList $privNtfsArgs
+}
 
 # Lane 3: Production Signing
-$signingScript = Join-Path $certDir 'Invoke-SigningCertification.ps1'
-$signingArgs = @{}
-if ($CandidatePath) { $signingArgs['CandidatePath'] = $CandidatePath }
-if ($SignerThumbprint) { $signingArgs['SignerThumbprint'] = $SignerThumbprint }
-Invoke-Lane -LaneName "production-signing" -ScriptPath $signingScript -ArgsList $signingArgs
+if ((-not $anyExplicitLane) -or $IncludeProductionSigning) {
+    $signingScript = Join-Path $certDir 'Invoke-SigningCertification.ps1'
+    $signingArgs = @{}
+    if ($CandidatePath) { $signingArgs['CandidatePath'] = $CandidatePath }
+    if ($SignerThumbprint) { $signingArgs['SignerThumbprint'] = $SignerThumbprint }
+    Invoke-Lane -LaneName "production-signing" -ScriptPath $signingScript -ArgsList $signingArgs
+}
 
 # Lane 4: Provider
-$providerScript = Join-Path $certDir 'Invoke-ProviderCertification.ps1'
-$providerArgs = @{ Provider = 'real' }
-Invoke-Lane -LaneName "external-provider" -ScriptPath $providerScript -ArgsList $providerArgs
+if ((-not $anyExplicitLane) -or $IncludeProvider) {
+    $providerScript = Join-Path $certDir 'Invoke-ProviderCertification.ps1'
+    $providerArgs = @{ Provider = 'real' }
+    Invoke-Lane -LaneName "external-provider" -ScriptPath $providerScript -ArgsList $providerArgs
+}
 
 # 5. Synthesize Aggregate State (No "Success by Skip")
 $stopwatch.Stop()

@@ -27,10 +27,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Test 1 runner failed with exit code $LASTEXITCODE" }
     if (-not (Test-Path -LiteralPath $tempJson)) { throw "Output JSON was not created" }
 
-    # Validate schema via python
-    $pyCmd = "import json, jsonschema; s = json.load(open(r'$schemaPath')); d = json.load(open(r'$tempJson')); jsonschema.validate(instance=d, schema=s); print('OK')"
-    $val = & (Get-Command python).Source -c $pyCmd 2>&1
-    if ($val -notmatch 'OK') { throw "Schema validation failed: $val" }
+    # Validate schema natively via PowerShell 7 Test-Json
+    $schemaErrors = $null
+    $schemaValid = Test-Json -Json (Get-Content -Raw -LiteralPath $tempJson) -SchemaFile $schemaPath -ErrorAction SilentlyContinue -ErrorVariable schemaErrors
+    if (-not $schemaValid) { throw "Schema validation failed: $($schemaErrors -join '; ')" }
 
     $json = Get-Content -LiteralPath $tempJson -Raw | ConvertFrom-Json
     if ($json.disposition -ne 'PASS') { throw "Expected PASS, got $($json.disposition)" }

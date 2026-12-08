@@ -28,10 +28,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Test 1 runner failed with exit code $LASTEXITCODE" }
     if (-not (Test-Path -LiteralPath $tempJson)) { throw "Output JSON was not created" }
 
-    # Validate schema via python
-    $pyCmd = "import json, jsonschema; s = json.load(open(r'$schemaPath')); d = json.load(open(r'$tempJson')); jsonschema.validate(instance=d, schema=s); print('OK')"
-    $val = & (Get-Command python).Source -c $pyCmd 2>&1
-    if ($val -notmatch 'OK') { throw "Schema validation failed: $val" }
+    # Validate schema natively via PowerShell 7 Test-Json
+    $schemaErrors = $null
+    $schemaValid = Test-Json -Json (Get-Content -Raw -LiteralPath $tempJson) -SchemaFile $schemaPath -ErrorAction SilentlyContinue -ErrorVariable schemaErrors
+    if (-not $schemaValid) { throw "Schema validation failed: $($schemaErrors -join '; ')" }
 
     $json = Get-Content -LiteralPath $tempJson -Raw | ConvertFrom-Json
     if ($json.disposition -ne 'PASS') { throw "Expected PASS, got $($json.disposition)" }
@@ -255,9 +255,9 @@ try {
     if ($json7.stabilityLegs.cleanup -ne 'PASS') { throw "Expected stability leg cleanup=PASS, got $($json7.stabilityLegs.cleanup)" }
     if ($json7.disposition -ne 'PASS') { throw "Expected disposition PASS for a clean idle run, got $($json7.disposition)" }
     # Schema still validates with the new mode/cleanup fields.
-    $pyCmd7 = "import json, jsonschema; s = json.load(open(r'$schemaPath')); d = json.load(open(r'$test7Json')); jsonschema.validate(instance=d, schema=s); print('OK')"
-    $val7 = & (Get-Command python).Source -c $pyCmd7 2>&1
-    if ($val7 -notmatch 'OK') { throw "Schema validation failed with new fields: $val7" }
+    $schemaErrors7 = $null
+    $schemaValid7 = Test-Json -Json (Get-Content -Raw -LiteralPath $test7Json) -SchemaFile $schemaPath -ErrorAction SilentlyContinue -ErrorVariable schemaErrors7
+    if (-not $schemaValid7) { throw "Schema validation failed with new fields: $($schemaErrors7 -join '; ')" }
     Write-Host "    PASS (mode=idle-only, SKIPPED leg, cleanup census clean, schema valid)" -ForegroundColor Green
 } finally {
     if (Test-Path -LiteralPath $test7Json) { Remove-Item -LiteralPath $test7Json -Force -ErrorAction SilentlyContinue }

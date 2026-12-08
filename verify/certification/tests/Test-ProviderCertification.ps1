@@ -31,9 +31,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Runner failed with exit code $LASTEXITCODE" }
     if (-not (Test-Path -LiteralPath $tempJson)) { throw "Output JSON was not created" }
 
-    $pyCmd = "import json, jsonschema; s = json.load(open(r'$schemaPath')); d = json.load(open(r'$tempJson')); jsonschema.validate(instance=d, schema=s); print('OK')"
-    $val = & (Get-Command python).Source -c $pyCmd 2>&1
-    if ($val -notmatch 'OK') { throw "Schema validation failed: $val" }
+    $schemaErrors = $null
+    $schemaValid = Test-Json -Json (Get-Content -Raw -LiteralPath $tempJson) -SchemaFile $schemaPath -ErrorAction SilentlyContinue -ErrorVariable schemaErrors
+    if (-not $schemaValid) { throw "Schema validation failed: $($schemaErrors -join '; ')" }
 
     $json = Get-Content -LiteralPath $tempJson -Raw | ConvertFrom-Json
     if ($json.lane -ne 'vision-provider' -and $json.lane -ne 'external-provider') { throw "Expected lane vision-provider or external-provider, got $($json.lane)" }
@@ -308,35 +308,21 @@ foreach ($entry in $matrixResults) {
 }
 Write-Host "    PASS (No PASS without execution proof; capabilities honest)" -ForegroundColor Green
 
-# Test 7: Schema validation for representative artifacts (when python+jsonschema exist).
+# Test 7: Schema validation for representative artifacts (native PowerShell 7 Test-Json).
 Write-Host "  Test 7: Representative artifacts validate against certification schema..."
-$pythonCmd = Get-Command python -ErrorAction SilentlyContinue
-$schemaOk = $false
-if ($null -ne $pythonCmd) {
+foreach ($name in @('success', 'preflight-unavailable', 'cleanup-failure')) {
+    $workDir = New-EnvCertWorkDir
     try {
-        $probe = & $pythonCmd.Source -c "import jsonschema; print('OK')" 2>&1
-        if ($probe -match 'OK') { $schemaOk = $true }
-    } catch {
-        $schemaOk = $false
+        $adapter = New-ProviderFixtureAdapter -Scenario $name
+        $outPath = Join-Path $workDir 'result.json'
+        & $envRunner -Provider hyperv -ProviderAdapter $adapter -OutputPath $outPath -RepoRoot $RepoRoot | Out-Null
+        $schemaErrors = $null
+        $schemaValid = Test-Json -Json (Get-Content -Raw -LiteralPath $outPath) -SchemaFile $schemaPath -ErrorAction SilentlyContinue -ErrorVariable schemaErrors
+        if (-not $schemaValid) { throw "Schema validation failed for $name : $($schemaErrors -join '; ')" }
+        Write-Host "    PASS schema ($name)" -ForegroundColor Green
+    } finally {
+        if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
-}
-if ($schemaOk) {
-    foreach ($name in @('success', 'preflight-unavailable', 'cleanup-failure')) {
-        $workDir = New-EnvCertWorkDir
-        try {
-            $adapter = New-ProviderFixtureAdapter -Scenario $name
-            $outPath = Join-Path $workDir 'result.json'
-            & $envRunner -Provider hyperv -ProviderAdapter $adapter -OutputPath $outPath -RepoRoot $RepoRoot | Out-Null
-            $pyCmd = "import json, jsonschema; s = json.load(open(r'$schemaPath')); d = json.load(open(r'$outPath')); jsonschema.validate(instance=d, schema=s); print('OK')"
-            $val = & $pythonCmd.Source -c $pyCmd 2>&1
-            if ($val -notmatch 'OK') { throw "Schema validation failed for $name : $val" }
-            Write-Host "    PASS schema ($name)" -ForegroundColor Green
-        } finally {
-            if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue }
-        }
-    }
-} else {
-    Write-Host "    SKIPPED (python+jsonschema unavailable; structural checks already passed)" -ForegroundColor Yellow
 }
 
 Write-Host "All Test-ProviderCertification tests PASSED!" -ForegroundColor Green

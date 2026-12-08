@@ -15,9 +15,9 @@ if (-not (Test-Path -LiteralPath $schemaPath)) { throw "Schema not found at $sch
 
 function Assert-ResultSchema {
     param([string] $JsonPath)
-    $pyCmd = "import json, jsonschema; s = json.load(open(r'$schemaPath')); d = json.load(open(r'$JsonPath')); jsonschema.validate(instance=d, schema=s); print('OK')"
-    $val = & (Get-Command python).Source -c $pyCmd 2>&1
-    if ($val -notmatch 'OK') { throw "Schema validation failed: $val" }
+    $schemaErrors = $null
+    $schemaValid = Test-Json -Json (Get-Content -Raw -LiteralPath $JsonPath) -SchemaFile $schemaPath -ErrorAction SilentlyContinue -ErrorVariable schemaErrors
+    if (-not $schemaValid) { throw "Schema validation failed: $($schemaErrors -join '; ')" }
 }
 
 function Get-Check {

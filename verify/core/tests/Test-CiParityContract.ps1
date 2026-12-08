@@ -59,7 +59,7 @@ $manifestJobs = @($manifestJobs | Sort-Object -Unique)
 $joinedWorkflow = $workflowJobs -join '|'
 $joinedManifest = $manifestJobs -join '|'
 Check (($joinedWorkflow -eq $joinedManifest)) ("job manifest matches current workflow (workflow=[" + ($workflowJobs -join ',') + "] orchestrator=[" + ($manifestJobs -join ',') + "]")
-Check ($orchestrator -match 'ffvolumescanner_terminal_tests' -and $orchestrator -match '4 targets \+ 4 tests') 'local ASan parity includes the scanner worker-boundary fixture from hosted CI'
+Check ($orchestrator -match 'ffvolumescanner_terminal_tests' -and $orchestrator -match '14 targets \+ 14 tests') 'local ASan parity includes the expanded 14-target suite from hosted CI'
 
 # Every job must be cited by hosted line-range reference in the orchestrator
 # (the parity mapping itself, not just the names).

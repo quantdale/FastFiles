@@ -1278,5 +1278,17 @@ $diagnosticPolicyOutput = & (Get-Command pwsh).Source -NoProfile -NonInteractive
 $diagnosticPolicyExit = $LASTEXITCODE
 Check ($diagnosticPolicyExit -eq 0) 'source/configuration policy rejects the unsigned-authentication bypass in shipped configurations'
 
+# FF-P1-30: privileged-release.ps1 fail-closed rollup and real journal-open evidence checks
+Check ((Get-PrivilegedReleaseRollupStatus -Checks @([pscustomobject]@{ status = 'PASS' }, [pscustomobject]@{ status = 'REQUIRED-BUT-UNAVAILABLE' })) -eq 'REQUIRED-BUT-UNAVAILABLE') 'privileged-release rollup never upgrades REQUIRED-BUT-UNAVAILABLE to PASS'
+Check ((Get-PrivilegedReleaseExitCode -Status 'REQUIRED-BUT-UNAVAILABLE') -eq 2) 'privileged-release REQUIRED-BUT-UNAVAILABLE exits 2 (non-zero)'
+Check ((Get-PrivilegedReleaseRollupStatus -Checks @([pscustomobject]@{ status = 'FAIL' }, [pscustomobject]@{ status = 'REQUIRED-BUT-UNAVAILABLE' })) -eq 'FAIL') 'privileged-release FAIL takes precedence over REQUIRED-BUT-UNAVAILABLE'
+Check ((Get-PrivilegedReleaseExitCode -Status 'FAIL') -eq 1) 'privileged-release FAIL exits 1'
+Check ((Get-PrivilegedReleaseRollupStatus -Checks @([pscustomobject]@{ status = 'PASS' })) -eq 'PASS') 'privileged-release all-PASS checks roll up to PASS'
+Check ((Get-PrivilegedReleaseExitCode -Status 'PASS') -eq 0) 'privileged-release PASS exits 0'
+Check ((Get-PrivilegedReleaseRollupStatus -Checks @()) -eq 'FAIL') 'privileged-release empty check list fails closed'
+Check (Test-JournalOpenDiagnosticText -Text 'codeName=FFDIAG_RAW_VOLUME_OPEN path=\\.\C: state=usn-journal-opened outcome=succeeded privilegeEnabled=1') 'journal evidence matcher accepts authenticated usn-journal-opened line'
+Check (-not (Test-JournalOpenDiagnosticText -Text 'codeName=FFDIAG_RAW_VOLUME_OPEN path=\\.\C: state=raw-volume-open outcome=succeeded privilegeEnabled=1')) 'journal evidence matcher rejects generic raw-volume-open without usn-journal-opened state'
+Check (-not (Test-JournalOpenDiagnosticText -Text 'codeName=FFDIAG_RAW_VOLUME_OPEN path=\\.\C: state=usn-journal-opened outcome=succeeded privilegeEnabled=0')) 'journal evidence matcher rejects disabled privilege'
+
 Write-Host "Failures: $failures"
 exit $(if ($failures -eq 0) { 0 } else { 1 })

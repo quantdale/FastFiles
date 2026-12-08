@@ -1752,6 +1752,42 @@ function Write-ReleaseJson {
     $Value | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $Path -Encoding utf8NoBOM
 }
 
+function Get-PrivilegedReleaseRollupStatus {
+    param([Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Checks)
+    if ($null -eq $Checks -or @($Checks).Count -eq 0) { return 'FAIL' }
+    if (@($Checks | Where-Object { $_.status -eq 'FAIL' }).Count -gt 0) { return 'FAIL' }
+    if (@($Checks | Where-Object { $_.status -eq 'BLOCKED_EXTERNAL' }).Count -gt 0) { return 'BLOCKED_EXTERNAL' }
+    if (@($Checks | Where-Object { $_.status -eq 'REQUIRED-BUT-UNAVAILABLE' }).Count -gt 0) { return 'REQUIRED-BUT-UNAVAILABLE' }
+    if (@($Checks | Where-Object { $_.status -eq 'SKIPPED' }).Count -gt 0) { return 'SKIPPED' }
+    if (@($Checks | Where-Object { $_.status -ne 'PASS' }).Count -gt 0) { return 'FAIL' }
+    return 'PASS'
+}
+
+function Get-PrivilegedReleaseExitCode {
+    param([Parameter(Mandatory)] [string] $Status)
+    switch ($Status) {
+        'PASS' { return 0 }
+        'BLOCKED_EXTERNAL' { return 2 }
+        'REQUIRED-BUT-UNAVAILABLE' { return 2 }
+        'SKIPPED' { return 2 }
+        default { return 1 }
+    }
+}
+
+function Test-JournalOpenDiagnosticText {
+    param([AllowNull()] [string] $Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $false }
+    foreach ($line in ($Text -split "`r?`n")) {
+        if ($line -match 'codeName=FFDIAG_RAW_VOLUME_OPEN' -and
+            $line -match 'state=usn-journal-opened' -and
+            $line -match 'outcome=succeeded' -and
+            $line -match 'privilegeEnabled=1') {
+            return $true
+        }
+    }
+    return $false
+}
+
 Export-ModuleMember -Function @(
     'Normalize-Thumbprint',
     'Test-ThumbprintFormat',
@@ -1787,5 +1823,8 @@ Export-ModuleMember -Function @(
     'Get-ReleaseReadinessStatus',
     'Get-ReleaseSignatureMatrix',
     'Get-CleanHostPreflight',
-    'Write-ReleaseJson'
+    'Write-ReleaseJson',
+    'Get-PrivilegedReleaseRollupStatus',
+    'Get-PrivilegedReleaseExitCode',
+    'Test-JournalOpenDiagnosticText'
 )

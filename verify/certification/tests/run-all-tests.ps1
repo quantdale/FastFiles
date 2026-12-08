@@ -1,12 +1,17 @@
 [CmdletBinding()]
 param(
-    [string] $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
+    [string] $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path,
+    [switch] $HeadlessOnly
 )
 
 $ErrorActionPreference = 'Stop'
 
 $testDir = Join-Path $RepoRoot 'verify\certification\tests'
+$buildDependentTests = @('Test-LongRunCertification.ps1', 'Test-ResourceSoak.ps1')
 $testFiles = @(Get-ChildItem -LiteralPath $testDir -Filter "Test-*.ps1" -File | Sort-Object Name)
+if ($HeadlessOnly) {
+    $testFiles = @($testFiles | Where-Object { $_.Name -notin $buildDependentTests })
+}
 
 Write-Host "=================================================================" -ForegroundColor Cyan
 Write-Host "Running FastFiles Certification Test Suite ($($testFiles.Count) test suites)" -ForegroundColor Cyan

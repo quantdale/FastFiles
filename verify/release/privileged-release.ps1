@@ -70,7 +70,17 @@ function Wait-ForRawVolumeEvidence {
 
 function Wait-ForJournalEvidence {
     param([Parameter(Mandatory)] [int] $Timeout)
-    [pscustomobject]@{ status = 'NOT_SEPARATELY_INSTRUMENTED'; logs = @(Find-DiagnosticLogs); evidence = 'The current product diagnostics expose raw-volume success but not a distinct journal-open event. The driver proves post-scan mutation propagation through the real aggregate path and records this limitation.' }
+    $deadline = (Get-Date).AddSeconds($Timeout)
+    do {
+        foreach ($path in @(Find-DiagnosticLogs)) {
+            $text = Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue
+            if (Test-JournalOpenDiagnosticText -Text $text) {
+                return [pscustomobject]@{ status = 'PASS'; logs = @($path); evidence = 'usn-journal-opened succeeded with enabled privilege' }
+            }
+        }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    [pscustomobject]@{ status = 'REQUIRED-BUT-UNAVAILABLE'; logs = @(Find-DiagnosticLogs); evidence = 'No authenticated service USN journal-open success diagnostic observed before timeout.' }
 }
 
 function Invoke-IndexAggregateProbe {
@@ -219,15 +229,16 @@ try {
         $mftPassed = $raw.status -eq 'PASS' -and $initialAggregate -and $initialAggregate.passed
         $usnPassed = $journal.status -eq 'PASS' -and $raw.status -eq 'PASS' -and $mutationAggregate -and $mutationAggregate.passed
         $checks.Add([pscustomobject]@{ id = 'mft'; status = if ($mftPassed) { 'PASS' } else { 'REQUIRED-BUT-UNAVAILABLE' }; reason = if ($mftPassed) { $null } else { 'MFT_RUNTIME_EVIDENCE_NOT_OBSERVED' }; detail = [pscustomobject]@{ rawVolume = $raw; initialAggregate = $initialAggregate } })
-        $checks.Add([pscustomobject]@{ id = 'usn'; status = if ($usnPassed) { 'PASS' } else { 'REQUIRED-BUT-UNAVAILABLE' }; reason = if ($usnPassed) { $null } else { 'USN_RUNTIME_EVIDENCE_NOT_OBSERVED' }; detail = [pscustomobject]@{ journal = $journal; mutationAggregate = $mutationAggregate; acceptance = 'raw-volume-authentication plus real post-scan aggregate mutation; journal-open metadata remains separately uninstrumented' } })
+        $checks.Add([pscustomobject]@{ id = 'usn'; status = if ($usnPassed) { 'PASS' } else { 'REQUIRED-BUT-UNAVAILABLE' }; reason = if ($usnPassed) { $null } else { 'USN_RUNTIME_EVIDENCE_NOT_OBSERVED' }; detail = [pscustomobject]@{ journal = $journal; mutationAggregate = $mutationAggregate; acceptance = 'raw-volume-authentication plus authenticated usn-journal-opened diagnostic plus real post-scan aggregate mutation' } })
         $checks.Add([pscustomobject]@{ id = 'index-population-and-query'; status = if ($initialAggregate -and $initialAggregate.passed -and $mutationAggregate -and $mutationAggregate.passed) { 'PASS' } else { 'REQUIRED-BUT-UNAVAILABLE' }; reason = if ($initialAggregate -and $initialAggregate.passed -and $mutationAggregate -and $mutationAggregate.passed) { $null } else { 'INDEX_AGGREGATE_PROBE_NOT_CONFIRMED' }; detail = [pscustomobject]@{ database = $dbPath; probe = $aggregateProbe; initial = $initialAggregate; afterMutation = $mutationAggregate } })
         $checks.Add([pscustomobject]@{ id = 'privileged-path'; status = if ($mftPassed -and $usnPassed) { 'PASS' } else { 'REQUIRED-BUT-UNAVAILABLE' }; reason = if ($mftPassed -and $usnPassed) { $null } else { 'END_TO_END_RUNTIME_NOT_CONFIRMED' }; detail = 'Real installed service, engine, diagnostics, controlled fixture mutation, and aggregate probe evidence are required.' })
     }
 
-    $result = [pscustomobject]@{ status = if (@($checks | Where-Object status -eq 'FAIL').Count -gt 0) { 'FAIL' } elseif (@($checks | Where-Object status -eq 'BLOCKED_EXTERNAL').Count -gt 0) { 'BLOCKED_EXTERNAL' } else { 'PASS' }; output = $output; kitRoot = $kitRoot; packageRoot = $package; checks = @($checks); transaction = $transaction }
+    $overallStatus = Get-PrivilegedReleaseRollupStatus -Checks @($checks)
+    $result = [pscustomobject]@{ status = $overallStatus; output = $output; kitRoot = $kitRoot; packageRoot = $package; checks = @($checks); transaction = $transaction }
     Write-ReleaseJson -Value $manifest -Path (Join-Path $output 'artifact-manifest.json')
     Write-ReleaseJson -Value ([pscustomobject]@{ schemaVersion = 1; kind = 'fastfiles-privileged-release-result'; status = $result.status; checks = @($checks); transaction = $transaction; kitRoot = $kitRoot; packageRoot = $package }) -Path (Join-Path $output 'privileged-release-result.json')
-    $exitCode = if ($result.status -eq 'PASS') { 0 } elseif ($result.status -eq 'BLOCKED_EXTERNAL') { 2 } else { 1 }
+    $exitCode = Get-PrivilegedReleaseExitCode -Status $result.status
 } catch {
     $checks.Add([pscustomobject]@{ id = 'driver'; status = 'FAIL'; reason = 'DRIVER_EXCEPTION'; detail = $_.Exception.Message })
     $errorMessage = $_.Exception.Message

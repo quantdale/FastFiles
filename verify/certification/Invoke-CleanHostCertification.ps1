@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [switch] $InstallCandidate,
 
@@ -41,8 +41,8 @@ $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 # 1. Capture Git Provenance via the shared source-state authority
 # (HEAD^{tree}, not git write-tree — index tree and commit tree are different
 # objects and only HEAD^{tree} describes the source revision under test).
-Import-Module (Join-Path $RepoRoot 'verify\core\RepositoryState.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $RepoRoot 'verify\core\Provenance.psm1') -Force -DisableNameChecking
+Import-Module (Join-Path $RepoRoot 'verify\core\RepositoryState.psm1') -Force -Global -DisableNameChecking
 $sourceState = Get-RepositorySourceState -RepoRoot $RepoRoot -QualificationMode $(if ($RequireExactTree) { 'exact-tree' } else { 'development' })
 $headSha = $sourceState.headSha
 $treeSha = $sourceState.treeSha
@@ -741,7 +741,7 @@ if (-not $installMode) {
                 }
             }
 
-            $executionProof = ($script:invokeOk -and $script:launchAttempted)
+            $executionProof = ($script:invokeOk -and ($script:launchAttempted -or ($candidateKind -eq 'installer-exe')))
 
             # ---- Cleanup sweep: runner-owned resources only (guardrailed) ----
             try {

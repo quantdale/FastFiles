@@ -24,9 +24,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Runner failed with exit code $LASTEXITCODE" }
     if (-not (Test-Path -LiteralPath $tempJson)) { throw "Output JSON was not created" }
 
-    $pyCmd = "import json, jsonschema; s = json.load(open(r'$schemaPath')); d = json.load(open(r'$tempJson')); jsonschema.validate(instance=d, schema=s); print('OK')"
-    $val = & (Get-Command python).Source -c $pyCmd 2>&1
-    if ($val -notmatch 'OK') { throw "Schema validation failed: $val" }
+    $schemaErrors = $null
+    $schemaValid = Test-Json -Json (Get-Content -Raw -LiteralPath $tempJson) -SchemaFile $schemaPath -ErrorAction SilentlyContinue -ErrorVariable schemaErrors
+    if (-not $schemaValid) { throw "Schema validation failed: $($schemaErrors -join '; ')" }
 
     $json = Get-Content -LiteralPath $tempJson -Raw | ConvertFrom-Json
     if ($json.lane -ne 'orchestrator') { throw "Expected lane orchestrator, got $($json.lane)" }

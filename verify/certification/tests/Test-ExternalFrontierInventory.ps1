@@ -15,23 +15,54 @@ if (-not (Test-Path -LiteralPath $schemaPath)) { throw "Schema file not found: $
 
 # Test 1: JSON Schema Validation
 Write-Host "  Test 1: JSON schema validation..."
-$pyCmd = "import json, jsonschema; s = json.load(open(r'$schemaPath')); d = json.load(open(r'$frontierPath')); jsonschema.validate(instance=d, schema=s); print('OK')"
-$val = & (Get-Command python).Source -c $pyCmd 2>&1
-if ($val -notmatch 'OK') { throw "Schema validation failed: $val" }
+$schemaErrors = $null
+$schemaValid = Test-Json -Json (Get-Content -Raw -LiteralPath $frontierPath) -SchemaFile $schemaPath -ErrorAction SilentlyContinue -ErrorVariable schemaErrors
+if (-not $schemaValid) { throw "Schema validation failed: $($schemaErrors -join '; ')" }
 Write-Host "    PASS (Schema compliant)" -ForegroundColor Green
 
-# Test 2: Task Count and Structure
-Write-Host "  Test 2: Task counts and structural integrity..."
-$frontier = Get-Content -LiteralPath $frontierPath -Raw | ConvertFrom-Json
-if ($frontier.tasks.Count -ne 25) { throw "Expected 25 tasks, found $($frontier.tasks.Count)" }
-if ($frontier.summary.totalTasks -ne 25) { throw "Expected summary.totalTasks == 25, got $($frontier.summary.totalTasks)" }
+# Test 2: Task Count, Mojibake Guard, and Lifecycle Parity
+Write-Host "  Test 2: Task counts, structural integrity, and lifecycle parity..."
+$frontierRaw = Get-Content -LiteralPath $frontierPath -Raw
+if ($frontierRaw -match '[\u00C2\u00C3][\u0080-\u00BF]' -or $frontierRaw -match 'â€”|â€œ|â€|Â§') {
+    throw "external-frontier.json contains UTF-8 mojibake sequences"
+}
+$frontier = $frontierRaw | ConvertFrom-Json
+$taskCount = @($frontier.tasks).Count
+if ($taskCount -lt 1) { throw "Expected at least 1 frontier task, found $taskCount" }
+if ($frontier.summary.totalTasks -ne $taskCount) { throw "Expected summary.totalTasks == $taskCount, got $($frontier.summary.totalTasks)" }
 
 $groupSum = 0
 foreach ($prop in $frontier.summary.byFrontierGroup.PSObject.Properties) {
     $groupSum += $prop.Value
 }
-if ($groupSum -ne 25) { throw "Frontier group breakdown does not sum to 25 (got $groupSum)" }
-Write-Host "    PASS (25 tasks accounted for)" -ForegroundColor Green
+if ($groupSum -ne $taskCount) { throw "Frontier group breakdown does not sum to $taskCount (got $groupSum)" }
+
+$lifecyclePath = Join-Path $RepoRoot 'openspec\lifecycle.json'
+if (-not (Test-Path -LiteralPath $lifecyclePath)) { throw "Lifecycle file not found: $lifecyclePath" }
+$lifecycle = Get-Content -LiteralPath $lifecyclePath -Raw | ConvertFrom-Json
+$expectedKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+foreach ($change in $lifecycle.changes) {
+    if ($change.state -in @('external-evidence-only', 'active')) {
+        foreach ($override in @($change.taskOverrides)) {
+            if ($override.disposition -in @('external', 'mixed')) {
+                [void]$expectedKeys.Add("$($change.name)::$($override.task)")
+            }
+        }
+    }
+}
+$actualKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+foreach ($task in $frontier.tasks) {
+    $key = "$($task.change)::$($task.taskId)"
+    if (-not $actualKeys.Add($key)) {
+        throw "Duplicate frontier task entry: $key"
+    }
+}
+$missingFromFrontier = @($expectedKeys | Where-Object { -not $actualKeys.Contains($_) } | Sort-Object)
+$extraInFrontier = @($actualKeys | Where-Object { -not $expectedKeys.Contains($_) } | Sort-Object)
+if ($missingFromFrontier.Count -gt 0 -or $extraInFrontier.Count -gt 0) {
+    throw "external-frontier.json parity mismatch with openspec/lifecycle.json. Missing=[$($missingFromFrontier -join ', ')] Extra=[$($extraInFrontier -join ', ')]"
+}
+Write-Host "    PASS ($taskCount tasks accounted for and synchronized with openspec/lifecycle.json)" -ForegroundColor Green
 
 # Test 3: Command Executability and Parameter Validation (Section 49)
 Write-Host "  Test 3: Command executability, script resolution, and parameter verification..."
@@ -84,7 +115,7 @@ foreach ($task in $frontier.tasks) {
         throw "Task $($task.taskId) is marked requiresOperatorInput=true but command has no placeholder tokens: $cmd"
     }
 }
-Write-Host "    PASS (All 25 commands resolve to valid scripts and declared parameters)" -ForegroundColor Green
+Write-Host "    PASS (All $taskCount commands resolve to valid scripts and declared parameters)" -ForegroundColor Green
 
 # Test 4: Task-to-Lane Semantic Alignment (Section 50)
 Write-Host "  Test 4: Task-to-lane semantic consistency and anti-mismatch gates..."
@@ -136,7 +167,7 @@ foreach ($task in $frontier.tasks) {
         }
     }
 }
-Write-Host "    PASS (Zero semantic mismatches across all 25 frontier tasks)" -ForegroundColor Green
+Write-Host "    PASS (Zero semantic mismatches across all $taskCount frontier tasks)" -ForegroundColor Green
 
 # Test 5: Capability-aware execution contract (campaign sections 12-13, 26.14-16)
 Write-Host "  Test 5: Runner capability coverage for every task contract..."
@@ -209,6 +240,6 @@ foreach ($task in $frontier.tasks) {
         throw "Task $($task.change)/$($task.taskId) is READY_EXTERNAL but its execution contract is incomplete (predicate/assertions/cleanup required)."
     }
 }
-Write-Host "    PASS (all 25 task contracts covered by runner capabilities with honest readiness)" -ForegroundColor Green
+Write-Host "    PASS (all $taskCount task contracts covered by runner capabilities with honest readiness)" -ForegroundColor Green
 
 Write-Host "All Test-ExternalFrontierInventory tests PASSED!" -ForegroundColor Green

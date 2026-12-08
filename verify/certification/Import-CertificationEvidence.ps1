@@ -153,10 +153,10 @@ foreach ($jsonFile in $jsonFiles) {
     }
 
     if (Test-Path -LiteralPath $schemaFile) {
-        $pyCmd = "import json, jsonschema; s = json.load(open(r'$schemaFile')); d = json.load(open(r'$jsonFile')); jsonschema.validate(instance=d, schema=s); print('OK')"
-        $val = & (Get-Command python).Source -c $pyCmd 2>&1
-        if ($val -notmatch 'OK') {
-            throw "Schema validation failed for $artifactName against $([IO.Path]::GetFileName($schemaFile)): $val"
+        $schemaErrors = $null
+        $schemaValid = Test-Json -Json (Get-Content -Raw -LiteralPath $jsonFile) -SchemaFile $schemaFile -ErrorAction SilentlyContinue -ErrorVariable schemaErrors
+        if (-not $schemaValid) {
+            throw "Schema validation failed for $artifactName against $([IO.Path]::GetFileName($schemaFile)): $($schemaErrors -join '; ')"
         }
         Write-Host "  Schema check: PASS ($([IO.Path]::GetFileName($schemaFile)))" -ForegroundColor Green
     }
