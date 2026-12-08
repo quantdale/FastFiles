@@ -1,3 +1,4 @@
 #include <windows.h>
 
 1 RT_MANIFEST "FastFiles.manifest"
+101 ICON "FastFiles.ico"

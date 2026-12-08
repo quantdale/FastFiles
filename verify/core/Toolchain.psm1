@@ -74,7 +74,7 @@ function Find-VSToolchain {
     # newest instance is the only usable one (preview/partial installs are
     # common on developer machines and hosted images).
     $install = $installs |
-        Sort-Object -Property installationVersion -Descending |
+        Sort-Object -Property { try { [version]$_.installationVersion } catch { [version]'0.0' } } -Descending |
         Where-Object {
             $_.installationPath -and
             (Test-Path -LiteralPath (Join-Path $_.installationPath 'VC\Auxiliary\Build\vcvarsall.bat') -PathType Leaf)

@@ -40,6 +40,7 @@ target_link_libraries(ffindexsvcprobes PUBLIC ffprotocol ffsetup)
 
 add_executable(FastFilesIndexSvc
   src/Main.cpp
+  src/FastFilesIndexSvc.rc
   src/DllHardening.cpp
   src/DiagnosticsHardening.cpp
   src/StalenessMonitor.cpp
@@ -70,6 +71,9 @@ source_group("Service/Implementation" FILES
   src/VolumeScanner.cpp src/UsnJournalReader.cpp)
 source_group("Service/Private Headers" FILES ${FF_INDEXSVC_PRIVATE_HEADERS})
 set_target_properties(FastFilesIndexSvc PROPERTIES FOLDER "App/Service")
+
+# /MANIFEST:NO prevents a duplicate linker-generated RT_MANIFEST alongside FastFilesIndexSvc.rc.
+target_link_options(FastFilesIndexSvc PRIVATE "/MANIFEST:NO")
 
 fastfiles_add_version_resource(FastFilesIndexSvc "FastFilesIndexSvc.exe" "FastFiles privileged index service")
 

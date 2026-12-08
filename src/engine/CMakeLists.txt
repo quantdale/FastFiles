@@ -1,5 +1,6 @@
-add_executable(FastFilesEngine
+add_executable(FastFilesEngine WIN32
   src/Main.cpp
+  src/FastFilesEngine.rc
   src/PrivilegedConnection.cpp
   src/DegradedModeEnumerator.cpp
   src/DirectoryWatcher.cpp
@@ -30,6 +31,10 @@ source_group("Engine/Implementation" FILES
   src/VolumeSessionManager.cpp)
 source_group("Engine/Private Headers" FILES ${FF_ENGINE_PRIVATE_HEADERS})
 set_target_properties(FastFilesEngine PROPERTIES FOLDER "App/Engine")
+
+# WIN32 subsystem prevents console flash on logon/launch while retaining wmain().
+# /MANIFEST:NO prevents a duplicate linker-generated RT_MANIFEST alongside FastFilesEngine.rc.
+target_link_options(FastFilesEngine PRIVATE "/ENTRY:wmainCRTStartup" "/MANIFEST:NO")
 
 fastfiles_add_version_resource(FastFilesEngine "FastFilesEngine.exe" "FastFiles index engine")
 

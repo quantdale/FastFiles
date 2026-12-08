@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "ffipc/PipeFraming.h"
+#include "ffprotocol/Diagnostics.h"
 #include "ffprotocol/Records.h"
 
 #include "MftParser.h"
@@ -246,6 +247,25 @@ JournalStreamOutcome RunUsnJournalStream(
     if (!SendJournalOpened(pipe, writeMutex, volumeId, static_cast<uint64_t>(journalData.UsnJournalID),
                             static_cast<uint64_t>(journalData.NextUsn), transportFailed)) {
         return JournalStreamOutcome::Ended;
+    }
+
+    // FF-P1-30: record metadata-only journal-open evidence (volume path +
+    // privilege state, zero file content) so privileged release qualification
+    // can distinguish authenticated USN journal acquisition from MFT scan open.
+    {
+        const TokenPrivilegeState tokenState = CaptureTokenPrivilegeState();
+        ffprotocol::DiagnosticEvent event{};
+        event.category = ffprotocol::DiagnosticCategory::VolumeStateTransition;
+        event.code = ffprotocol::DiagnosticCode::FFDIAG_RAW_VOLUME_OPEN;
+        event.path = volumePath;
+        event.state = L"usn-journal-opened";
+        event.outcome = L"succeeded";
+        event.accountName = tokenState.accountName;
+        event.accountSid = tokenState.accountSid;
+        event.privilegeHeld = tokenState.backupPrivilegeHeld;
+        event.privilegeEnabled = tokenState.backupPrivilegeEnabled;
+        event.errorCode = ERROR_SUCCESS;
+        ffprotocol::AppendDiagnostic(event);
     }
 
     NTFS_VOLUME_DATA_BUFFER volumeData{};

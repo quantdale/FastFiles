@@ -1,4 +1,4 @@
-<#[
+<#
 .SYNOPSIS
     Verifies that the unsigned-authentication diagnostic escape hatch is
     explicitly limited to disposable Debug builds.

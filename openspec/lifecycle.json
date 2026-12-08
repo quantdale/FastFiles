@@ -1511,7 +1511,7 @@
     },
     {
       "name": "legacy-protocol-correctness-and-raw-volume-cancellation-closure",
-      "state": "active",
+      "state": "external-evidence-only",
       "evidence": [
         {
           "kind": "repository-path",

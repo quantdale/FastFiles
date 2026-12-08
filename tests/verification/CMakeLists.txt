@@ -109,4 +109,21 @@ if(FF_PWSH_EXECUTABLE)
             "${PROJECT_SOURCE_DIR}/verify/core/tests/Test-DisplayMatrixHarness.ps1"
   )
   set_tests_properties(ffverify_display_matrix_harness_ps_tests PROPERTIES TIMEOUT 60)
+  # converge-distribution-crt-asan-and-release-qualification 3.1/3.3:
+  # fail-closed privileged-release rollup + journal-open matcher contract
+  # and non-mutating certification test suites.
+  add_test(
+    NAME ffverify_privileged_release_rollup_ps_tests
+    COMMAND "${FF_PWSH_EXECUTABLE}" -NoProfile -ExecutionPolicy Bypass -File
+            "${PROJECT_SOURCE_DIR}/verify/release/tests/Test-PrivilegedReleaseRollup.ps1"
+            -RepoRoot "${PROJECT_SOURCE_DIR}"
+  )
+  set_tests_properties(ffverify_privileged_release_rollup_ps_tests PROPERTIES TIMEOUT 60)
+  add_test(
+    NAME ffverify_certification_contracts_ps_tests
+    COMMAND "${FF_PWSH_EXECUTABLE}" -NoProfile -ExecutionPolicy Bypass -File
+            "${PROJECT_SOURCE_DIR}/verify/certification/tests/run-all-tests.ps1"
+            -RepoRoot "${PROJECT_SOURCE_DIR}" -HeadlessOnly
+  )
+  set_tests_properties(ffverify_certification_contracts_ps_tests PROPERTIES TIMEOUT 180)
 endif()

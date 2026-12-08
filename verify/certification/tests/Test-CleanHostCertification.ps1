@@ -89,6 +89,13 @@ function New-FakeExe {
     return $dest
 }
 
+function New-FakePortableZip {
+    param([string] $Dir, [string] $SourceExePath, [string] $ZipName = 'FastFiles-portable.zip')
+    $zipPath = Join-Path $Dir $ZipName
+    Compress-Archive -LiteralPath $SourceExePath -DestinationPath $zipPath -Force
+    return $zipPath
+}
+
 function Invoke-CertRunner {
     param(
         [switch] $InstallCandidate,
@@ -221,7 +228,8 @@ try {
     # 4. A real staged journey with execution proof passes and advertises capabilities.
     Invoke-NamedTest -Name 'GreenPortableJourney-PassesWithExecutionProof' -Body {
         $d = New-CampaignTestDir
-        $cand = New-FakeExe -Dir $d -Name 'FastFiles.exe'
+        $fakeExe = New-FakeExe -Dir $d -Name 'FastFiles.exe'
+        $cand = New-FakePortableZip -Dir $d -SourceExePath $fakeExe
         $r = Invoke-CertRunner -InstallCandidate -AcknowledgeHostContamination -CandidatePath $cand -LaunchArgs '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 15"'
         Assert-CommonContract -Json $r.Json -RawText $r.Raw -TestName 'green'
         Assert-True ($r.Json.status -eq 'PASS') "green journey must be PASS, got $($r.Json.status) ($($r.Json.failureReason))"
@@ -276,8 +284,9 @@ try {
     # 7. Launch failure (non-executable candidate) is FAIL.
     Invoke-NamedTest -Name 'LaunchFailure-IsFail' -Body {
         $d = New-CampaignTestDir
-        $cand = Join-Path $d 'FastFiles.exe'
-        New-Item -ItemType File -Path $cand -Force | Out-Null
+        $badExe = Join-Path $d 'FastFiles.exe'
+        New-Item -ItemType File -Path $badExe -Force | Out-Null
+        $cand = New-FakePortableZip -Dir $d -SourceExePath $badExe -ZipName 'FastFiles-bad-launch.zip'
         $r = Invoke-CertRunner -InstallCandidate -AcknowledgeHostContamination -CandidatePath $cand
         Assert-CommonContract -Json $r.Json -RawText $r.Raw -TestName 'launch-fail'
         Assert-True ($r.Json.status -eq 'FAIL') "launch failure must be FAIL, got $($r.Json.status)"
@@ -334,7 +343,8 @@ try {
     # 10. Cleanup failure surfaces in the result and forces FAIL, never hidden.
     Invoke-NamedTest -Name 'CleanupFailure-Surfaces' -Body {
         $d = New-CampaignTestDir
-        $cand = New-FakeExe -Dir $d -Name 'FastFiles.exe'
+        $fakeExe = New-FakeExe -Dir $d -Name 'FastFiles.exe'
+        $cand = New-FakePortableZip -Dir $d -SourceExePath $fakeExe -ZipName 'FastFiles-orphan.zip'
         $orphanArgs = '-NoProfile -NonInteractive -Command "$me=[Diagnostics.Process]::GetCurrentProcess().MainModule.FileName; Start-Process -FilePath $me -ArgumentList ''-NoProfile'',''-NonInteractive'',''-Command'',''Start-Sleep -Seconds 60''; Start-Sleep -Seconds 20"'
         $staged = $null
         try {
@@ -363,6 +373,18 @@ try {
         } else {
             Assert-True ($r.Json.status -eq 'REQUIRED-BUT-UNAVAILABLE') "expected REQUIRED-BUT-UNAVAILABLE, got $($r.Json.status)"
         }
+    }
+
+    # 12. Portable FastFiles.exe without embedded PrivateBuild identity fails closed on provenance.
+    Invoke-NamedTest -Name 'PortableExeWithoutIdentity-FailsClosed' -Body {
+        $d = New-CampaignTestDir
+        $cand = New-FakeExe -Dir $d -Name 'FastFiles.exe'
+        $r = Invoke-CertRunner -InstallCandidate -AcknowledgeHostContamination -CandidatePath $cand
+        Assert-CommonContract -Json $r.Json -RawText $r.Raw -TestName 'missing-identity'
+        Assert-True ($r.Json.status -eq 'FAIL') "portable exe without PrivateBuild must FAIL, got $($r.Json.status)"
+        $prov = Get-ResultCheck -Json $r.Json -Id 'install-artifact-provenance'
+        Assert-True ($prov.status -eq 'FAIL') "install-artifact-provenance must FAIL, got $($prov.status)"
+        Assert-True ($prov.message -match 'MISSING_IDENTITY') "provenance failure must report MISSING_IDENTITY, got: $($prov.message)"
     }
 } finally {
     foreach ($f in $script:resultFiles) {

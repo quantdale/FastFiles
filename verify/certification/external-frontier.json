@@ -1,22 +1,22 @@
 {
   "schemaVersion": 2,
-  "generatedAtUtc": "2026-09-04T04:59:23.280889Z",
+  "generatedAtUtc": "2026-12-08T00:00:00Z",
   "summary": {
-    "totalTasks": 25,
+    "totalTasks": 21,
     "byFrontierGroup": {
-      "physical-environment": 7,
-      "external-provider": 8,
+      "physical-environment": 4,
+      "external-provider": 7,
       "production-signing": 5,
-      "privileged-ntfs": 2,
-      "clean-host": 3
+      "privileged-ntfs": 3,
+      "clean-host": 2
     },
     "byStatus": {
-      "BLOCKED_ENVIRONMENT": 10,
-      "REQUIRED-BUT-UNAVAILABLE": 15
+      "BLOCKED_ENVIRONMENT": 7,
+      "REQUIRED-BUT-UNAVAILABLE": 14
     },
     "byReadiness": {
-      "NOT_IMPLEMENTED": 0,
-      "READY_EXTERNAL": 25
+      "NOT_IMPLEMENTED": 1,
+      "READY_EXTERNAL": 20
     }
   },
   "tasks": [
@@ -104,7 +104,7 @@
     {
       "change": "completion-integrity-hardening-and-release-certification",
       "taskId": "6.15",
-      "description": "major user-journey/UIA smoke available on the current host; \u00e2\u20ac\u201d interactive foreground live journey remains host-sensitive; visual catalog 14/14 PASS with UIA-driven Home/dual-pane/Filters, headless UIA 94/94 PASS; full live foreground classified `BLOCKED_ENVIRONMENT` per `evidence/uia-live-determinism-root-cause.md` and `openspec/changes/final-product-completion-and-production-readiness/evidence/external-blockers.md`",
+      "description": "major user-journey/UIA smoke available on the current host; — interactive foreground live journey remains host-sensitive; visual catalog 14/14 PASS with UIA-driven Home/dual-pane/Filters, headless UIA 94/94 PASS; full live foreground classified `BLOCKED_ENVIRONMENT` per `evidence/uia-live-determinism-root-cause.md` and `openspec/changes/final-product-completion-and-production-readiness/evidence/external-blockers.md`",
       "frontierGroup": "physical-environment",
       "lane": "interactive-uia",
       "disposition": "external",
@@ -166,194 +166,9 @@
       "operatorInputs": []
     },
     {
-      "change": "runtime-certification-and-verifier-convergence",
-      "taskId": "1.3",
-      "description": "Measure clean focused and complete UIA executions and select a manifest-declared finite capability budget; document why the budget is sufficient for the supported matrix and how timeout evidence is collected.",
-      "frontierGroup": "physical-environment",
-      "lane": "interactive-uia",
-      "disposition": "external",
-      "categories": [
-        "interactive"
-      ],
-      "status": "BLOCKED_ENVIRONMENT",
-      "reason": "requires an attached interactive desktop or physical display configuration",
-      "nextAction": "Run the semantic UIA/visual command in the required interactive desktop configuration.",
-      "requiredCapabilities": [
-        "uia-core-smoke"
-      ],
-      "requiredCredentials": [],
-      "requiredPrivileges": [
-        "none"
-      ],
-      "requiredHostProperties": [
-        "interactive-desktop",
-        "supported-dpi-100-or-150",
-        "supported-theme-and-contrast"
-      ],
-      "evidenceRequirements": [
-        "interactive-session-detected",
-        "zero-failure-across-iterations",
-        "timing-and-stability-metrics"
-      ],
-      "executionCommand": "pwsh -File verify/certification/Invoke-UiaLongRunCertification.ps1 -Scenario core-smoke -Iterations 25",
-      "requiresOperatorInput": false,
-      "resultSchema": "verify/certification/schemas/long-run-result.schema.json",
-      "readiness": "READY_EXTERNAL",
-      "certificationLane": "interactive-uia",
-      "executionMode": "uia-scenario",
-      "scenarioIds": [
-        "core-smoke"
-      ],
-      "requiredDimensions": [],
-      "minimumIterations": 25,
-      "requiredAssertions": [
-        "launch-main-window",
-        "home-activation",
-        "dual-pane-toggle",
-        "search-open-filters"
-      ],
-      "requiredArtifacts": [
-        "long-run-json",
-        "sidecar-sha256"
-      ],
-      "cleanupRequirements": [
-        "campaign-processes",
-        "temporary-directories",
-        "provider-vms",
-        "fixtures",
-        "file-handles"
-      ],
-      "successPredicate": "disposition==PASS with zero failed assertions",
-      "operatorInputs": []
-    },
-    {
-      "change": "runtime-certification-and-verifier-convergence",
-      "taskId": "7.2",
-      "description": "Add campaign evidence for root cause, result contract, repeatability/order matrix, final UIA outcome, validation ladder, hosted SHA/result, external prerequisites, and final Git handoff; preserve historical evidence unchanged. (Root cause, result contract, validation ladder, and external boundaries are recorded; final UIA/hosted/final-handoff evidence remains pending.)",
-      "frontierGroup": "physical-environment",
-      "lane": "interactive-uia",
-      "disposition": "external",
-      "categories": [
-        "interactive"
-      ],
-      "status": "BLOCKED_ENVIRONMENT",
-      "reason": "requires an attached interactive desktop or physical display configuration",
-      "nextAction": "Run the semantic UIA/visual command in the required interactive desktop configuration.",
-      "requiredCapabilities": [
-        "uia-core-smoke",
-        "uia-keyboard-navigation"
-      ],
-      "requiredCredentials": [],
-      "requiredPrivileges": [
-        "none"
-      ],
-      "requiredHostProperties": [
-        "interactive-desktop",
-        "supported-dpi-100-or-150",
-        "supported-theme-and-contrast"
-      ],
-      "evidenceRequirements": [
-        "interactive-session-detected",
-        "zero-failure-across-iterations",
-        "timing-and-stability-metrics"
-      ],
-      "executionCommand": "pwsh -File verify/certification/Invoke-UiaLongRunCertification.ps1 -Scenario rapid-input -Iterations 25",
-      "requiresOperatorInput": false,
-      "resultSchema": "verify/certification/schemas/long-run-result.schema.json",
-      "readiness": "READY_EXTERNAL",
-      "certificationLane": "interactive-uia",
-      "executionMode": "uia-scenario",
-      "scenarioIds": [
-        "rapid-input"
-      ],
-      "requiredDimensions": [],
-      "minimumIterations": 25,
-      "requiredAssertions": [
-        "command-palette-open-close",
-        "dual-pane-enable-2-panes",
-        "single-pane-restore",
-        "search-filters-disclosure-contents",
-        "search-close-verified"
-      ],
-      "requiredArtifacts": [
-        "long-run-json",
-        "iteration-ledger",
-        "sidecar-sha256"
-      ],
-      "cleanupRequirements": [
-        "campaign-processes",
-        "temporary-directories",
-        "provider-vms",
-        "fixtures",
-        "file-handles"
-      ],
-      "successPredicate": "disposition==PASS with zero failed assertions",
-      "operatorInputs": []
-    },
-    {
-      "change": "runtime-certification-and-verifier-convergence",
-      "taskId": "8.2",
-      "description": "Run a bounded final repeatability/ordering/soak matrix with recorded seeds and classify every PASS, SKIP, BLOCKED, FAIL, timeout, and cleanup result without retry-until-green behavior.",
-      "frontierGroup": "physical-environment",
-      "lane": "interactive-uia",
-      "disposition": "external",
-      "categories": [
-        "interactive"
-      ],
-      "status": "BLOCKED_ENVIRONMENT",
-      "reason": "requires an attached interactive desktop or physical display configuration",
-      "nextAction": "Run the semantic UIA/visual command in the required interactive desktop configuration.",
-      "requiredCapabilities": [
-        "uia-core-smoke"
-      ],
-      "requiredCredentials": [],
-      "requiredPrivileges": [
-        "none"
-      ],
-      "requiredHostProperties": [
-        "interactive-desktop",
-        "supported-dpi-100-or-150",
-        "supported-theme-and-contrast"
-      ],
-      "evidenceRequirements": [
-        "interactive-session-detected",
-        "zero-failure-across-iterations",
-        "timing-and-stability-metrics"
-      ],
-      "executionCommand": "pwsh -File verify/certification/Invoke-UiaLongRunCertification.ps1 -Scenario core-smoke -Iterations 25",
-      "requiresOperatorInput": false,
-      "resultSchema": "verify/certification/schemas/long-run-result.schema.json",
-      "readiness": "READY_EXTERNAL",
-      "certificationLane": "interactive-uia",
-      "executionMode": "uia-scenario",
-      "scenarioIds": [
-        "core-smoke"
-      ],
-      "requiredDimensions": [],
-      "minimumIterations": 25,
-      "requiredAssertions": [
-        "launch-main-window",
-        "dual-pane-toggle",
-        "search-open-filters"
-      ],
-      "requiredArtifacts": [
-        "long-run-json",
-        "sidecar-sha256"
-      ],
-      "cleanupRequirements": [
-        "campaign-processes",
-        "temporary-directories",
-        "provider-vms",
-        "fixtures",
-        "file-handles"
-      ],
-      "successPredicate": "disposition==PASS with recorded seeds and classified cleanup",
-      "operatorInputs": []
-    },
-    {
       "change": "autonomous-runtime-verification",
       "taskId": "2.3",
-      "description": "Implement disposable/isolated provider adapters (Hyper-V, VMware, VirtualBox, Windows Sandbox, GitHub Actions Windows runner, self-hosted runner) behind the interface, with at least one snapshot-restorable reference implementation validated end-to-end \u00e2\u20ac\u201d not yet implementable; prerequisites re-audited 2026-08-03: the local provider is implemented and validated (\u00c2\u00a72.2) and this host is now elevated with hyper-v PASS in verify.ps1 doctor; a configured VM FastFiles-Matrix (Gen2, v12.0, Off) exists with a valid dynamic parent C:\\VMs\\FastFiles-Matrix.vhdx (64 GB) but holds no lawful guest OS.",
+      "description": "Implement disposable/isolated provider adapters (Hyper-V, VMware, VirtualBox, Windows Sandbox, GitHub Actions Windows runner, self-hosted runner) behind the interface, with at least one snapshot-restorable reference implementation validated end-to-end — not yet implementable; prerequisites re-audited 2026-08-03: the local provider is implemented and validated (section 2.2) and this host is now elevated with hyper-v PASS in verify.ps1 doctor; a configured VM FastFiles-Matrix (Gen2, v12.0, Off) exists with a valid dynamic parent C:\\VMs\\FastFiles-Matrix.vhdx (64 GB) but holds no lawful guest OS.",
       "frontierGroup": "external-provider",
       "lane": "environment-provider",
       "disposition": "external",
@@ -431,7 +246,7 @@
     {
       "change": "autonomous-runtime-verification",
       "taskId": "2.4",
-      "description": "Verify the same capability runs unchanged across `local` and a disposable provider, with logs/artifacts collected back to the run tree \u00e2\u20ac\u201d blocked on 2.3 (re-audited 2026-08-03: VM exists but no guest OS; see 2.3).",
+      "description": "Verify the same capability runs unchanged across `local` and a disposable provider, with logs/artifacts collected back to the run tree — blocked on 2.3 (re-audited 2026-08-03: VM exists but no guest OS; see 2.3).",
       "frontierGroup": "external-provider",
       "lane": "environment-provider",
       "disposition": "external",
@@ -661,86 +476,9 @@
       ]
     },
     {
-      "change": "runtime-certification-and-verifier-convergence",
-      "taskId": "5.3",
-      "description": "Add supported-wrapper coverage for single scenarios, groups, mixed/isolated selections, seeded order permutations, back-to-back runs, interrupted-run recovery, Search/pane/degraded-engine transitions, and Explorer-assisted boundaries where available.",
-      "frontierGroup": "external-provider",
-      "lane": "environment-provider",
-      "disposition": "external",
-      "categories": [
-        "external-provider"
-      ],
-      "status": "REQUIRED-BUT-UNAVAILABLE",
-      "reason": "requires an isolated/provider execution target or lawful source image",
-      "nextAction": "Supply a lawful Windows guest/template and run the provider preflight before the task capability.",
-      "requiredCapabilities": [
-        "hyperv-provision",
-        "guest-execution",
-        "provider-rollback"
-      ],
-      "requiredCredentials": [
-        "provider-api-key-or-guest-credentials"
-      ],
-      "requiredPrivileges": [
-        "none"
-      ],
-      "requiredHostProperties": [
-        "windows-hyperv-feature",
-        "clean-reference-guest-vhdx"
-      ],
-      "evidenceRequirements": [
-        "provider-preflight-verified",
-        "guest-image-presence-checked",
-        "clean-teardown-verified"
-      ],
-      "executionCommand": "pwsh -File verify/certification/Invoke-EnvironmentProviderCertification.ps1 -Provider hyperv",
-      "requiresOperatorInput": false,
-      "resultSchema": "verify/certification/schemas/certification-result.schema.json",
-      "readiness": "READY_EXTERNAL",
-      "certificationLane": "environment-provider",
-      "executionMode": "provider-execution",
-      "scenarioIds": [
-        "hyperv-lifecycle"
-      ],
-      "requiredDimensions": [
-        "provider:hyperv"
-      ],
-      "minimumIterations": 0,
-      "requiredAssertions": [
-        "provision",
-        "activate",
-        "wait-ready",
-        "guest-channel",
-        "transfer-payload",
-        "execute-payload",
-        "collect-results",
-        "provenance-verified",
-        "rollback",
-        "cleanup",
-        "residue-check"
-      ],
-      "requiredArtifacts": [
-        "provider-result-json",
-        "guest-logs",
-        "structured-results",
-        "sidecar-sha256"
-      ],
-      "cleanupRequirements": [
-        "provider-vms",
-        "checkpoints",
-        "guest-sessions",
-        "temporary-directories",
-        "file-handles"
-      ],
-      "successPredicate": "laneStatus==PASS with EXECUTE_PAYLOAD provenance-verified and cleanup clean",
-      "operatorInputs": [
-        "lawful-windows-guest-image"
-      ]
-    },
-    {
       "change": "zero-touch-autonomous-engineering",
       "taskId": "6.3",
-      "description": "Build unattended-install config (`autounattend.xml`); create temp automation account; enable WinRM (HTTPS or credential-secured) or another secure channel \u00e2\u20ac\u201d REQUIRED-BUT-UNAVAILABLE: no Windows guest can be provisioned (no install media / clean template). The autounattend authoring + account + WinRM channel are part of the guest provisioning flow that cannot run without a rightful guest.",
+      "description": "Build unattended-install config (`autounattend.xml`); create temp automation account; enable WinRM (HTTPS or credential-secured) or another secure channel — REQUIRED-BUT-UNAVAILABLE: no Windows guest can be provisioned (no install media / clean template). The autounattend authoring + account + WinRM channel are part of the guest provisioning flow that cannot run without a rightful guest.",
       "frontierGroup": "external-provider",
       "lane": "environment-provider",
       "disposition": "external",
@@ -817,7 +555,7 @@
     {
       "change": "zero-touch-autonomous-engineering",
       "taskId": "6.4",
-      "description": "Install VS Build Tools + Windows SDK + pwsh prerequisites in the guest; create a clean reference snapshot \u00e2\u20ac\u201d REQUIRED-BUT-UNAVAILABLE: no guest to install into or snapshot.",
+      "description": "Install VS Build Tools + Windows SDK + pwsh prerequisites in the guest; create a clean reference snapshot — REQUIRED-BUT-UNAVAILABLE: no guest to install into or snapshot.",
       "frontierGroup": "external-provider",
       "lane": "environment-provider",
       "disposition": "external",
@@ -894,7 +632,7 @@
     {
       "change": "zero-touch-autonomous-engineering",
       "taskId": "6.6",
-      "description": "Validate the same capability runs unchanged across `local` and the disposable VM; collect logs/artifacts back to the run tree \u00e2\u20ac\u201d provider plumbing demonstrated (test-code-signing runs under both `-Provider local` and `-Provider hyperv`, exit 0), but the VM-gated execution against a real disposable guest is REQUIRED-BUT-UNAVAILABLE (no guest can be provisioned). Cross-provider runtime equivalence on a live guest cannot be validated until media is supplied.",
+      "description": "Validate the same capability runs unchanged across `local` and the disposable VM; collect logs/artifacts back to the run tree — provider plumbing demonstrated (test-code-signing runs under both `-Provider local` and `-Provider hyperv`, exit 0), but the VM-gated execution against a real disposable guest is REQUIRED-BUT-UNAVAILABLE (no guest can be provisioned). Cross-provider runtime equivalence on a live guest cannot be validated until media is supplied.",
       "frontierGroup": "external-provider",
       "lane": "environment-provider",
       "disposition": "external",
@@ -1445,81 +1183,6 @@
       ]
     },
     {
-      "change": "runtime-certification-and-verifier-convergence",
-      "taskId": "8.3",
-      "description": "Run supported full UIA validation and unsigned release-candidate qualification; record any real external blocker and do not claim production-signed or privileged clean-host certification.",
-      "frontierGroup": "clean-host",
-      "lane": "clean-host",
-      "disposition": "external",
-      "categories": [
-        "clean-host",
-        "interactive",
-        "elevated"
-      ],
-      "status": "REQUIRED-BUT-UNAVAILABLE",
-      "reason": "requires an uncontaminated supported Windows host; requires an attached interactive desktop or physical display configuration; requires an elevated or privileged validation context",
-      "nextAction": "Run on a clean supported Windows host and attach the task-specific evidence.",
-      "requiredCapabilities": [
-        "clean-install",
-        "installed-runtime",
-        "uninstall-cleanup"
-      ],
-      "requiredCredentials": [],
-      "requiredPrivileges": [
-        "elevated"
-      ],
-      "requiredHostProperties": [
-        "uncontaminated-supported-windows-host",
-        "no-development-residue"
-      ],
-      "evidenceRequirements": [
-        "conflict-free-environment",
-        "clean-install-and-run",
-        "clean-uninstall-and-zero-residue"
-      ],
-      "executionCommand": "pwsh -File verify/certification/Invoke-CleanHostCertification.ps1 -InstallCandidate -CandidatePath <path-to-candidate>",
-      "requiresOperatorInput": true,
-      "resultSchema": "verify/certification/schemas/certification-result.schema.json",
-      "readiness": "READY_EXTERNAL",
-      "certificationLane": "clean-host",
-      "executionMode": "install-certification",
-      "scenarioIds": [],
-      "requiredDimensions": [
-        "host:clean"
-      ],
-      "minimumIterations": 0,
-      "requiredAssertions": [
-        "artifact-exists",
-        "hash-captured",
-        "precondition-clean",
-        "invoke-install",
-        "exit-status-zero",
-        "files-created",
-        "launch-from-installed-location",
-        "readiness",
-        "smoke",
-        "graceful-shutdown",
-        "orphan-census-clean",
-        "uninstall-performed",
-        "residue-clean"
-      ],
-      "requiredArtifacts": [
-        "clean-host-result-json",
-        "installed-binary-hash",
-        "sidecar-sha256"
-      ],
-      "cleanupRequirements": [
-        "temporary-directories",
-        "installed-state",
-        "file-handles"
-      ],
-      "successPredicate": "laneStatus==PASS with all legs PASS and cleanup clean",
-      "operatorInputs": [
-        "installable-candidate",
-        "elevation-where-required"
-      ]
-    },
-    {
       "change": "close-independent-validation-gaps",
       "taskId": "4.2",
       "description": "Authorized production signer/pins and opt-in `CurrentUser\\Root` trusted-acceptance (expiry transition / RFC3161) remain `BLOCKED_EXTERNAL` / host-policy gated.",
@@ -1788,6 +1451,74 @@
       "operatorInputs": [
         "installable-candidate",
         "elevation-where-required"
+      ]
+    },
+    {
+      "change": "legacy-protocol-correctness-and-raw-volume-cancellation-closure",
+      "taskId": "5.4",
+      "description": "Inherited residual-hardening 2.3: prove a finite in-process completion bound for arbitrary synchronous raw-volume DeviceIoControl (remains unchecked until future overlapped/helper-process architecture + clean-host elevated validation).",
+      "frontierGroup": "privileged-ntfs",
+      "lane": "privileged-ntfs",
+      "disposition": "external",
+      "categories": [
+        "elevated",
+        "clean-host"
+      ],
+      "status": "REQUIRED-BUT-UNAVAILABLE",
+      "reason": "requires elevated clean-host validation and future raw-volume cancellation architecture",
+      "nextAction": "Implement bounded raw-volume cancellation architecture and run elevated NTFS certification on an authorized host.",
+      "requiredCapabilities": [
+        "raw-volume-read",
+        "mft-observer-semantics",
+        "usn-observer-semantics"
+      ],
+      "requiredCredentials": [],
+      "requiredPrivileges": [
+        "elevated",
+        "SeBackupPrivilege",
+        "SeRestorePrivilege"
+      ],
+      "requiredHostProperties": [
+        "windows-10-or-11",
+        "ntfs-filesystem",
+        "raw-volume-access-enabled"
+      ],
+      "evidenceRequirements": [
+        "read-only-raw-mft-access",
+        "cancellation-bound-proof"
+      ],
+      "executionCommand": "pwsh -File verify/certification/Invoke-PrivilegedNtfsCertification.ps1 -VolumeRoot C: -DiagnosticFixtureDirectory <dir>",
+      "requiresOperatorInput": true,
+      "resultSchema": "verify/certification/schemas/certification-result.schema.json",
+      "readiness": "NOT_IMPLEMENTED",
+      "implementationGap": "No finite in-process completion bound is proven for arbitrary synchronous raw-volume DeviceIoControl; cooperative simulated-driver tests are not treated as closing this task.",
+      "certificationLane": "privileged-ntfs",
+      "executionMode": "ntfs-ground-truth",
+      "scenarioIds": [],
+      "requiredDimensions": [
+        "volume:C"
+      ],
+      "minimumIterations": 0,
+      "requiredAssertions": [
+        "elevation",
+        "raw-handle-read-only",
+        "cancellation-bound-proof",
+        "handles-closed",
+        "fixture-cleanup"
+      ],
+      "requiredArtifacts": [
+        "ntfs-result-json",
+        "sidecar-sha256"
+      ],
+      "cleanupRequirements": [
+        "fixtures",
+        "file-handles",
+        "temporary-directories"
+      ],
+      "successPredicate": "laneStatus==PASS with finite raw-volume cancellation completion bound proven",
+      "operatorInputs": [
+        "elevation",
+        "campaign-fixture-directory"
       ]
     }
   ]

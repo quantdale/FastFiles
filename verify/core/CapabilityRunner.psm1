@@ -10,6 +10,36 @@
 Import-Module (Join-Path $PSScriptRoot 'RunTree.psm1') -Force -Global
 Import-Module (Join-Path $PSScriptRoot 'ResultModel.psm1') -Force -Global
 
+# FF-P1-34: Process.Path reads MainModule.FileName, which is module-derived and
+# can return empty or ntdll.dll during early loader startup. Query the kernel-
+# authoritative full Win32 image path directly from the process handle instead.
+if (-not ('FastFiles.Verify.ProcessImage' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+namespace FastFiles.Verify {
+    public static class ProcessImage {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool QueryFullProcessImageNameW(
+            SafeProcessHandle process, uint flags, StringBuilder name, ref uint size);
+
+        public static string Read(SafeProcessHandle process) {
+            var name = new StringBuilder(32768);
+            uint size = (uint)name.Capacity;
+            if (!QueryFullProcessImageNameW(process, 0, name, ref size)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            return name.ToString();
+        }
+    }
+}
+'@
+}
+
 function ConvertTo-WorkerArgument {
     param([Parameter(Mandatory)] [string] $Value)
     '"' + ($Value -replace '(\\*)"', '$1$1\"') + '"'
@@ -114,14 +144,19 @@ function Get-VerificationBuildProcessSnapshot {
 
 function Test-VerificationProcessIdentityCurrent {
     param([Parameter(Mandatory)] [pscustomobject] $Identity)
+    $process = $null
     try {
         $process = Get-Process -Id ([int]$Identity.pid) -ErrorAction Stop
-        $path = Get-VerificationNormalizedExecutablePath -Path ([string]$process.Path)
+        $rawPath = [FastFiles.Verify.ProcessImage]::Read($process.SafeHandle)
+        if ([string]::IsNullOrWhiteSpace($rawPath)) { return $false }
+        $path = Get-VerificationNormalizedExecutablePath -Path $rawPath
         if (-not $path.Equals([string]$Identity.path, [StringComparison]::OrdinalIgnoreCase)) { return $false }
         $actualStart = $process.StartTime.ToUniversalTime()
         $expectedStart = [DateTime]::Parse([string]$Identity.startTimeUtc).ToUniversalTime()
         return [math]::Abs(($actualStart - $expectedStart).TotalSeconds) -lt 2
-    } catch { return $false }
+    } catch { return $false } finally {
+        if ($null -ne $process) { $process.Dispose() }
+    }
 }
 
 function Stop-VerificationOwnedBuildProcesses {

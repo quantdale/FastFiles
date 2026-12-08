@@ -1,0 +1,4 @@
+#include <windows.h>
+
+1 RT_MANIFEST "../../../cmake/FastFilesCommon.manifest"
+101 ICON "../../ui/src/FastFiles.ico"

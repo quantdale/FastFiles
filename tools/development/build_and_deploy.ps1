@@ -57,7 +57,7 @@ if (-not $SkipTests) {
     Write-Host "`n[3/4] Running tests with ctest --preset debug..." -ForegroundColor Yellow
     ctest --preset debug --output-on-failure
     if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Some tests failed. Review output above."
+        Write-Error "Tests failed (exit $LASTEXITCODE). Aborting."
     } else {
         Write-Host "All tests passed." -ForegroundColor Green
     }
@@ -79,17 +79,15 @@ if ($Commit) {
         Write-Error "governance refused commit: $($govCommit.message)"
     }
 
-    # Check git status
-    $status = git status --short
-    if (-not $status) {
-        Write-Host "No changes to commit." -ForegroundColor Green
-        return
+    # Require explicit pre-staged changes; never blindly run `git add -A`.
+    git diff --cached --quiet
+    if ($LASTEXITCODE -eq 0) {
+        Write-Error "No staged changes to commit. Stage the intended files with 'git add <files>' before passing -Commit."
     }
-    
-    Write-Host "`nChanges to commit:" -ForegroundColor Cyan
-    $status | ForEach-Object { Write-Host "  $_" }
-    
-    git add -A
+
+    Write-Host "`nStaged changes to commit:" -ForegroundColor Cyan
+    git diff --cached --stat | ForEach-Object { Write-Host "  $_" }
+
     git commit -m $CommitMessage
     if ($LASTEXITCODE -ne 0) {
         Write-Error "Git commit failed."

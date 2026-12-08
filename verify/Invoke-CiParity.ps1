@@ -209,13 +209,13 @@ exit $LASTEXITCODE
     }
 
     # ---- Step 6: ASAN slice (exact hosted target/test list) ----
-    Invoke-ParityStep -Id 'asan-slice' -HostedRef 'ci.yml:83-114 asan 4 targets + 4 tests' -NeedsToolchain -Command @'
+    Invoke-ParityStep -Id 'asan-slice' -HostedRef 'ci.yml:83-114 asan 14 targets + 14 tests' -NeedsToolchain -Command @'
 Set-Location '{ROOT}'
 & $t.CMakeExe --preset asan
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $t.CMakeExe --build --preset asan --target ffprotocol_fuzz_tests ffipc_framing_tests ffipc_listener_lifecycle_tests ffvolumescanner_terminal_tests
+& $t.CMakeExe --build --preset asan --target ffprotocol_fuzz_tests ffprotocol_tests ffipc_framing_tests ffipc_listener_lifecycle_tests ffvolumescanner_terminal_tests ffmftparser_tests ffusnrecord_tests ffsetup_package_trust_tests ffsetup_pipe_access_tests ffindexstore_projection_tests ffindexstore_flat_hash_map_tests ffindexstore_store_projection_model_tests ffengine_snapshot_publisher_tests ffengine_index_pipeline_tests
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $t.CTestExe --test-dir build/asan -R '^(ffprotocol_fuzz_tests|ffipc_framing_tests|ffipc_listener_lifecycle_tests|ffvolumescanner_terminal_tests)$' --output-on-failure
+& $t.CTestExe --test-dir build/asan -R '^(ffprotocol_fuzz_tests|ffprotocol_tests|ffipc_framing_tests|ffipc_listener_lifecycle_tests|ffvolumescanner_terminal_tests|ffmftparser_tests|ffusnrecord_tests|ffsetup_package_trust_tests|ffsetup_pipe_access_tests|ffindexstore_projection_tests|ffindexstore_flat_hash_map_tests|ffindexstore_store_projection_model_tests|ffengine_snapshot_publisher_tests|ffengine_index_pipeline_tests)$' --output-on-failure
 exit $LASTEXITCODE
 '@ | Out-Null
 
@@ -231,6 +231,10 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & '{ROOT}\verify\status\tests\Test-ProjectStatus.ps1'
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & '{ROOT}\verify\providers\tests\Test-ProviderContract.ps1'
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& '{ROOT}\verify\release\tests\Test-PrivilegedReleaseRollup.ps1'
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& '{ROOT}\verify\certification\tests\run-all-tests.ps1' -HeadlessOnly
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Get-ChildItem -Path (Join-Path '{ROOT}' 'verify\visual\tests\*.ps1') | ForEach-Object {
     & $_.FullName

@@ -2,9 +2,11 @@
 
 #include <windows.h>
 #include <aclapi.h>
+#include <objbase.h>
 #define SECURITY_WIN32
 #include <security.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <tlhelp32.h>
 #include <werapi.h>
 
@@ -504,6 +506,85 @@ bool SetRegistryString(HKEY key, const wchar_t* name, const std::wstring& value)
         static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
 }
 
+bool SetRegistryDword(HKEY key, const wchar_t* name, DWORD value) {
+    return RegSetValueExW(key, name, 0, REG_DWORD,
+        reinterpret_cast<const BYTE*>(&value), sizeof(value)) == ERROR_SUCCESS;
+}
+
+DWORD EstimateInstallSizeKb(const std::wstring& installDir) {
+    uint64_t totalBytes = 0;
+    std::error_code ec;
+    for (const auto& name : PackageBinaryNames()) {
+        const auto sz = std::filesystem::file_size(std::filesystem::path(installDir) / name, ec);
+        if (!ec) {
+            totalBytes += static_cast<uint64_t>(sz);
+        }
+        ec.clear();
+    }
+    if (totalBytes == 0) {
+        return 0;
+    }
+    const uint64_t kb = (totalBytes + 1023ULL) / 1024ULL;
+    return kb > static_cast<uint64_t>(MAXDWORD) ? MAXDWORD : static_cast<DWORD>(kb);
+}
+
+std::wstring GetStartMenuShortcutPath() {
+    PWSTR commonPrograms = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_CommonPrograms, 0, nullptr, &commonPrograms)) ||
+        commonPrograms == nullptr) {
+        return L"";
+    }
+    std::wstring result(commonPrograms);
+    CoTaskMemFree(commonPrograms);
+    return result + L"\\FastFiles.lnk";
+}
+
+bool CreateStartMenuShortcut(const std::wstring& targetExePath, const std::wstring& installDir) {
+    const std::wstring shortcutPath = GetStartMenuShortcutPath();
+    if (shortcutPath.empty()) {
+        return false;
+    }
+    const DWORD existingAttrs = GetFileAttributesW(shortcutPath.c_str());
+    if (existingAttrs != INVALID_FILE_ATTRIBUTES && (existingAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return false;
+    }
+
+    const HRESULT comInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool shouldUninit = SUCCEEDED(comInit);
+    if (FAILED(comInit) && comInit != RPC_E_CHANGED_MODE) {
+        return false;
+    }
+
+    bool ok = false;
+    IShellLinkW* shellLink = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&shellLink))) && shellLink != nullptr) {
+        if (SUCCEEDED(shellLink->SetPath(targetExePath.c_str())) &&
+            SUCCEEDED(shellLink->SetWorkingDirectory(installDir.c_str())) &&
+            SUCCEEDED(shellLink->SetDescription(L"FastFiles")) &&
+            SUCCEEDED(shellLink->SetIconLocation(targetExePath.c_str(), 0))) {
+            IPersistFile* persistFile = nullptr;
+            if (SUCCEEDED(shellLink->QueryInterface(IID_PPV_ARGS(&persistFile))) && persistFile != nullptr) {
+                ok = SUCCEEDED(persistFile->Save(shortcutPath.c_str(), TRUE));
+                persistFile->Release();
+            }
+        }
+        shellLink->Release();
+    }
+
+    if (shouldUninit) {
+        CoUninitialize();
+    }
+    return ok;
+}
+
+void RemoveStartMenuShortcut() {
+    const std::wstring shortcutPath = GetStartMenuShortcutPath();
+    if (!shortcutPath.empty()) {
+        DeleteFileW(shortcutPath.c_str());
+    }
+}
+
 bool RegisterUninstallMetadata(const std::wstring& installerPath, const std::wstring& installDir,
                                const std::wstring& displayVersion = ffsetup::kProductVersion) {
     HKEY key = nullptr;
@@ -513,12 +594,18 @@ bool RegisterUninstallMetadata(const std::wstring& installerPath, const std::wst
         return false;
     }
     const std::wstring uninstallCommand = L"\"" + installerPath + L"\" /uninstall";
+    const std::wstring displayIcon = installDir + L"\\" + kUiExeName + L",0";
+    const DWORD estimatedSizeKb = EstimateInstallSizeKb(installDir);
     const bool ok = SetRegistryString(key, L"DisplayName", ffsetup::kProductName)
         && SetRegistryString(key, L"DisplayVersion", displayVersion)
         && SetRegistryString(key, L"Publisher", ffsetup::kPublisherName)
         && SetRegistryString(key, L"InstallLocation", installDir)
+        && SetRegistryString(key, L"DisplayIcon", displayIcon)
         && SetRegistryString(key, L"UninstallString", uninstallCommand)
-        && SetRegistryString(key, L"QuietUninstallString", uninstallCommand);
+        && SetRegistryString(key, L"QuietUninstallString", uninstallCommand)
+        && SetRegistryDword(key, L"NoModify", 1)
+        && SetRegistryDword(key, L"NoRepair", 1)
+        && SetRegistryDword(key, L"EstimatedSize", estimatedSizeKb);
     RegCloseKey(key);
     return ok;
 }
@@ -716,6 +803,9 @@ bool RestoreServiceState(const std::wstring& installDir, const std::wstring& scr
     if (!RegisterUninstallMetadata(installDir + L"\\" + kInstallerExeName, installDir,
                                    priorManifest->release.productVersion)) {
         std::fwprintf(stderr, L"FastFilesSetup: rollback could not restore the prior uninstall metadata\n");
+    }
+    if (!CreateStartMenuShortcut(installDir + L"\\" + kUiExeName, installDir)) {
+        std::fwprintf(stderr, L"FastFilesSetup: rollback could not restore the Start Menu shortcut\n");
     }
     if (!ffsetup::RegisterEngineScheduledTask(installDir + L"\\" + ffsetup::kEngineExeName).success) {
         std::fwprintf(stderr, L"FastFilesSetup: rollback could not re-register the engine scheduled task\n");
@@ -975,7 +1065,10 @@ int RunInstall() {
             const FreshInstallRollbackPlan plan = DecideFreshInstallRollback(artifacts);
             if (plan.unregisterService) ffsetup::UnregisterIndexService();
             if (plan.unregisterTask) ffsetup::UnregisterEngineScheduledTask();
-            if (plan.unregisterMetadata) UnregisterUninstallMetadata();
+            if (plan.unregisterMetadata) {
+                UnregisterUninstallMetadata();
+                RemoveStartMenuShortcut();
+            }
             if (plan.resetAcl) ResetInstallDirectoryAcl(installDir);
             if (plan.deleteBinaries) DeleteInstalledBinaries(installDir);
             if (plan.deleteGroup) ffsetup::DeleteAuthorizedClientGroup();
@@ -1030,6 +1123,12 @@ int RunInstall() {
         return 1;
     }
 
+    if (!CreateStartMenuShortcut(installDir + L"\\" + kUiExeName, installDir)) {
+        std::fwprintf(stderr, L"FastFilesSetup: failed to create the Start Menu shortcut\n");
+        rollback();
+        return 1;
+    }
+
     // Task 3.2 / spec "Failed upgrade restores the prior service": the
     // post-install startup verification decides whether the upgrade stays.
     if (!VerifyServiceStartedFresh()) {
@@ -1053,6 +1152,7 @@ int RunUninstall(const std::wstring& runningInstallerPath) {
         return 1;
     }
 
+    RemoveStartMenuShortcut();
     UnregisterUninstallMetadata();
     ffsetup::UnregisterEngineScheduledTask();
     ffsetup::UnregisterIndexService();
