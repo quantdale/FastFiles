@@ -76,6 +76,7 @@ private:
     // Layout markers captured at construction (lane C Finding 2).
     const void* entriesData_ = nullptr;
     size_t mapBuckets_ = 0;
+    uint64_t structuralMutationCounter_ = 0;
 };
 
 // The compact, RAM-resident view of the index that search/browse/storage-
@@ -104,8 +105,9 @@ public:
 
     // A zero value restores the production default. The limit is measured
     // from the projection's owned capacity and index storage, not from the
-    // database file size.
-    void SetMaximumMemoryBytes(size_t maximumBytes);
+    // database file size. Returns true when at least one eviction/compaction
+    // pass ran (which repacks all row slots).
+    bool SetMaximumMemoryBytes(size_t maximumBytes);
     size_t MaximumMemoryBytes() const noexcept { return maximumMemoryBytes_; }
     size_t EstimatedMemoryBytes() const noexcept;
     bool IsMemoryPressureHigh() const noexcept;
@@ -308,6 +310,10 @@ public:
     void SetRemovalMaintenanceMode(RemovalMaintenanceMode mode) noexcept {
         removalMaintenanceMode_ = mode;
     }
+    // Deterministic OOM-injection seam for testing std::bad_alloc recovery
+    // without overriding global operator new (which conflicts with ASan).
+    // When countdown > 0, the Nth guarded allocation point throws std::bad_alloc.
+    static void SetTestingFailAllocAfter(uint64_t countdown) noexcept;
 #endif
 
     // large-index-lifecycle-and-search-scalability review-remediation (P2-A):
@@ -350,6 +356,11 @@ public:
     // forced-eviction state without depending on LRU victim order. Data stays
     // durable in Store; a no-op for an unknown/empty volume.
     void EvictVolume(VolumeRowId volumeRowId);
+    // Marks a volume cold unconditionally (even if it currently has zero
+    // resident rows) and performs best-effort removal/compaction of any
+    // partial rows without propagating std::bad_alloc. Used by post-commit
+    // OOM recovery so durable StoreReadSession becomes authoritative.
+    void MarkVolumeCold(VolumeRowId volumeRowId) noexcept;
 
     // file-preview-and-properties §6.2 / storage-analysis §3.1: walks the
     // in-memory subtree rooted at `parentFrn` and returns the aggregate item
@@ -368,6 +379,7 @@ public:
         uint64_t allocatedBytesKnownCount = 0;
         uint64_t allocatedBytesTotalCount = 0;
         bool complete = true;
+        bool truncatedOrOverflowed = false;
     };
     std::optional<FolderAggregate> GetFolderAggregate(VolumeRowId volumeRowId, FileId parentFrn) const;
     const ProjectionEntry& EntryAt(uint32_t index) const { return entries_[index]; }
@@ -515,6 +527,7 @@ private:
     mutable std::vector<uint64_t> lastAccessTimes_;
     std::unordered_set<VolumeRowId> evictedVolumes_;
     bool enforcingMemoryLimit_ = true;
+    uint64_t structuralMutationCounter_ = 0;
     // memory-bounded-indexed-scale 3.1: monotonic policy observability.
     uint64_t subtreeEvictionCount_ = 0;
     uint64_t coldReloadCount_ = 0;

@@ -61,12 +61,44 @@ void TestProbeDistanceAbortsInsertion() {
           "the last key before probe abort remains readable");
 }
 
+void TestTombstoneReuseAvoidsUnboundedGrowth() {
+    ffindexstore::FlatHashMap<int, int> map;
+    for (int round = 0; round < 500; ++round) {
+        map.insert(round, round);
+        map.erase(round);
+    }
+    Check(map.size() == 0, "repeated insert/erase leaves map empty");
+    Check(map.bucket_count() <= 64, "tombstone reuse prevents unbounded table growth");
+}
+
+void TestFlatChildrenMapInterleavedInsertsStayLinear() {
+    ffindexstore::FlatChildrenMap children;
+    constexpr uint32_t kDirectories = 64;
+    constexpr uint32_t kTotalRows = 20000;
+    for (uint32_t row = 0; row < kTotalRows; ++row) {
+        const ffindexstore::EntryKey parent{1, ffindexstore::FileId{row % kDirectories + 1, 0}};
+        children.insert(parent, row);
+    }
+    Check(children.LiveChildLinkCount() == kTotalRows,
+          "FlatChildrenMap retains all 20,000 interleaved child links");
+    Check(children.ChildLinkCount() <= kTotalRows * 4 + 2048,
+          "FlatChildrenMap bounds dead-slot overhead to O(M) under interleaved multi-directory inserts");
+    size_t verified = 0;
+    for (uint32_t dir = 0; dir < kDirectories; ++dir) {
+        const auto span = children.find(ffindexstore::EntryKey{1, ffindexstore::FileId{dir + 1, 0}});
+        verified += span.size();
+    }
+    Check(verified == kTotalRows, "all 20,000 interleaved children are readable across all directories");
+}
+
 } // namespace
 
 int main() {
     TestOperatorBracketGrowsBeforeFullCapacity();
     TestProbeBoundTriggersBoundedGrowth();
     TestProbeDistanceAbortsInsertion();
+    TestTombstoneReuseAvoidsUnboundedGrowth();
+    TestFlatChildrenMapInterleavedInsertsStayLinear();
 
     if (fftest::FailureCount() > 0) {
         std::fprintf(stderr, "%d test(s) failed\n", fftest::FailureCount());

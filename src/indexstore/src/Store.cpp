@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -122,13 +123,6 @@ constexpr char kSchemaV3Sql[] =
 uint64_t NowEpochSeconds() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count());
-}
-
-uint64_t DatabaseFileSize(const std::string& path) {
-    std::error_code error;
-    const uintmax_t size = std::filesystem::file_size(path, error);
-    if (error || size > std::numeric_limits<uint64_t>::max()) return 0;
-    return static_cast<uint64_t>(size);
 }
 
 // Manual, dependency-free UTF-16 <-> UTF-8 conversion (surrogate-pair
@@ -291,8 +285,20 @@ EntryRecord ReadEntryRecord(sqlite3_stmt* stmt) {
     return record;
 }
 
+uint64_t DatabaseFileSize(const std::string& path) {
+    // Decode UTF-8 explicitly into UTF-16 so std::filesystem::path does not
+    // interpret the string using the Windows ANSI code page on non-ASCII profiles.
+    const std::u16string widePath = Utf8ToUtf16(path.data(), static_cast<int>(path.size()));
+    std::error_code error;
+    const uintmax_t size = std::filesystem::file_size(std::filesystem::path(widePath), error);
+    if (error || size > std::numeric_limits<uint64_t>::max()) return 0;
+    return static_cast<uint64_t>(size);
+}
+
 Store::FolderAggregate QueryFolderAggregate(sqlite3* db, VolumeRowId volumeRowId,
                                              FileId parentFrn, bool* outSuccess) {
+    constexpr size_t kMaxFolderAggregateDepth = 4096;
+    constexpr uint32_t kFileAttributeDirectory = 0x00000010;
     Store::FolderAggregate result{};
     if (outSuccess != nullptr) *outSuccess = false;
     if (db == nullptr) return result;
@@ -310,35 +316,84 @@ Store::FolderAggregate QueryFolderAggregate(sqlite3* db, VolumeRowId volumeRowId
     }
     if (existsResult != SQLITE_ROW) return result;
 
-    Statement stmt(db,
-        "WITH RECURSIVE subtree AS ("
-        "  SELECT volume_id, frn_low, frn_high, size_bytes, allocated_size_bytes, 1 AS depth"
-        "  FROM entries"
-        "  WHERE volume_id=? AND frn_low=? AND frn_high=?"
-        "  UNION ALL"
-        "  SELECT e.volume_id, e.frn_low, e.frn_high, e.size_bytes, e.allocated_size_bytes, s.depth + 1"
-        "  FROM entries e INDEXED BY idx_entries_parent"
-        "  JOIN subtree s ON e.volume_id=s.volume_id"
-        "    AND e.parent_frn_low=s.frn_low AND e.parent_frn_high=s.frn_high"
-        "    AND NOT (e.frn_low = e.parent_frn_low AND e.frn_high = e.parent_frn_high)"
-        ")"
-        "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0), COALESCE(SUM(allocated_size_bytes), 0), "
-        "       COUNT(allocated_size_bytes), COUNT(*)"
-        " FROM subtree"
-        " WHERE depth > 1;");
-    if (!stmt.Valid()) return result;
-    sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(volumeRowId));
-    sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(parentFrn.low));
-    sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(parentFrn.high));
-    const int stepResult = sqlite3_step(stmt);
-    if (stepResult == SQLITE_ROW) {
-        result.itemCount = static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
-        result.totalSizeBytes = static_cast<uint64_t>(sqlite3_column_int64(stmt, 1));
-        result.totalAllocatedSizeBytes = static_cast<uint64_t>(sqlite3_column_int64(stmt, 2));
-        result.allocatedBytesKnownCount = static_cast<uint64_t>(sqlite3_column_int64(stmt, 3));
-        result.allocatedBytesTotalCount = static_cast<uint64_t>(sqlite3_column_int64(stmt, 4));
-        if (outSuccess != nullptr) *outSuccess = true;
+    // Iterative cycle- and depth-guarded traversal with saturating uint64_t
+    // summation in C++ (avoids infinite recursion on 2-node parent cycles and
+    // SQLite SUM's silent REAL promotion / INT64_MAX truncation).
+    Statement childrenStmt(db,
+        "SELECT frn_low, frn_high, size_bytes, allocated_size_bytes, attributes"
+        " FROM entries INDEXED BY idx_entries_parent"
+        " WHERE volume_id=? AND parent_frn_low=? AND parent_frn_high=?;");
+    if (!childrenStmt.Valid()) return result;
+
+    const auto saturatingAdd = [](uint64_t& destination, uint64_t value, bool& overflowed) {
+        if ((std::numeric_limits<uint64_t>::max)() - destination < value) {
+            destination = (std::numeric_limits<uint64_t>::max)();
+            overflowed = true;
+            return;
+        }
+        destination += value;
+    };
+
+    std::vector<std::pair<FileId, size_t>> stack;
+    stack.emplace_back(parentFrn, 0);
+    std::unordered_set<EntryKey, EntryKeyHash> visited;
+    visited.insert(EntryKey{volumeRowId, parentFrn});
+
+    bool overflowed = false;
+    bool cycleOrDepthExceeded = false;
+    while (!stack.empty()) {
+        const auto [current, depth] = stack.back();
+        stack.pop_back();
+
+        sqlite3_reset(childrenStmt);
+        sqlite3_bind_int64(childrenStmt, 1, static_cast<sqlite3_int64>(volumeRowId));
+        sqlite3_bind_int64(childrenStmt, 2, static_cast<sqlite3_int64>(current.low));
+        sqlite3_bind_int64(childrenStmt, 3, static_cast<sqlite3_int64>(current.high));
+
+        int stepResult = SQLITE_OK;
+        while ((stepResult = sqlite3_step(childrenStmt)) == SQLITE_ROW) {
+            const FileId childFrn{
+                static_cast<uint64_t>(sqlite3_column_int64(childrenStmt, 0)),
+                static_cast<uint64_t>(sqlite3_column_int64(childrenStmt, 1))};
+            // Skip self-parented NTFS volume root sentinel without flagging a cycle.
+            if (childFrn == current) {
+                continue;
+            }
+            if (!visited.insert(EntryKey{volumeRowId, childFrn}).second) {
+                cycleOrDepthExceeded = true;
+                continue;
+            }
+            const uint64_t sizeBytes = static_cast<uint64_t>(sqlite3_column_int64(childrenStmt, 2));
+            const bool allocatedKnown = sqlite3_column_type(childrenStmt, 3) != SQLITE_NULL;
+            const uint64_t allocatedBytes = allocatedKnown
+                ? static_cast<uint64_t>(sqlite3_column_int64(childrenStmt, 3))
+                : 0;
+            const uint32_t attributes = static_cast<uint32_t>(sqlite3_column_int64(childrenStmt, 4));
+
+            ++result.itemCount;
+            saturatingAdd(result.totalSizeBytes, sizeBytes, overflowed);
+            ++result.allocatedBytesTotalCount;
+            if (allocatedKnown) {
+                saturatingAdd(result.totalAllocatedSizeBytes, allocatedBytes, overflowed);
+                ++result.allocatedBytesKnownCount;
+            }
+            if ((attributes & kFileAttributeDirectory) != 0 || attributes == 0) {
+                if (depth + 1 >= kMaxFolderAggregateDepth) {
+                    cycleOrDepthExceeded = true;
+                } else {
+                    stack.emplace_back(childFrn, depth + 1);
+                }
+            }
+        }
+        if (stepResult != SQLITE_DONE) {
+            return Store::FolderAggregate{};
+        }
     }
+
+    result.truncatedOrOverflowed = overflowed || cycleOrDepthExceeded;
+    result.complete = !result.truncatedOrOverflowed
+        && result.allocatedBytesKnownCount == result.allocatedBytesTotalCount;
+    if (outSuccess != nullptr) *outSuccess = true;
     return result;
 }
 
@@ -555,7 +610,8 @@ bool CandidateIndexUpsert(sqlite3* db, CandidateStatements& stmts, int64_t volum
     sqlite3_bind_text(stmts.termsUpdate, 1, folded.data(), static_cast<int>(folded.size()), SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmts.termsUpdate, 2, termRowid);
     if (sqlite3_step(stmts.termsUpdate) != SQLITE_DONE) return false;
-    if (sqlite3_changes(db) == 0) {
+    const bool isNewRow = sqlite3_changes(db) == 0;
+    if (isNewRow) {
         sqlite3_reset(stmts.termsInsert);
         sqlite3_bind_int64(stmts.termsInsert, 1, termRowid);
         sqlite3_bind_text(stmts.termsInsert, 2, folded.data(), static_cast<int>(folded.size()), SQLITE_TRANSIENT);
@@ -568,10 +624,11 @@ bool CandidateIndexUpsert(sqlite3* db, CandidateStatements& stmts, int64_t volum
     const auto exceptionStart = std::chrono::steady_clock::now();
     const bool exceptional = ffindexstore::foldclassification::NameRequiresCandidateSideSet(
         nameUtf16.c_str(), nameUtf16.size());
-    sqlite3_reset(stmts.markException);
-    sqlite3_bind_int64(stmts.markException, 1, termRowid);
-    if (sqlite3_step(stmts.markException) != SQLITE_DONE) return false;
-    if (!exceptional) {
+    if (exceptional) {
+        sqlite3_reset(stmts.markException);
+        sqlite3_bind_int64(stmts.markException, 1, termRowid);
+        if (sqlite3_step(stmts.markException) != SQLITE_DONE) return false;
+    } else if (!isNewRow) {
         sqlite3_reset(stmts.clearException);
         sqlite3_bind_int64(stmts.clearException, 1, termRowid);
         if (sqlite3_step(stmts.clearException) != SQLITE_DONE) return false;
@@ -612,9 +669,10 @@ bool CandidateIndexRemoveVolume(sqlite3* db, int64_t volumeRowId) {
         // identities after only a partial enumeration of their FTS rows.
         if (step != SQLITE_DONE) return false;
     }
+    Statement clearTerm(db, "DELETE FROM entry_name_terms WHERE rowid=?;");
+    if (!clearTerm.Valid()) return false;
     for (const int64_t rowid : rowids) {
-        Statement clearTerm(db, "DELETE FROM entry_name_terms WHERE rowid=?;");
-        if (!clearTerm.Valid()) return false;
+        sqlite3_reset(clearTerm);
         sqlite3_bind_int64(clearTerm, 1, rowid);
         if (sqlite3_step(clearTerm) != SQLITE_DONE) return false;
     }
@@ -761,6 +819,7 @@ bool Store::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed,
         Close();
         return false;
     }
+    sqlite3_busy_timeout(db_, 250);
 
     // task 1.7: verify before trusting anything already on disk. A brand
     // new, empty file passes trivially, so this is safe to run
@@ -1654,71 +1713,7 @@ uint64_t Store::CountEntries(VolumeRowId volumeRowId) {
 }
 
 Store::FolderAggregate Store::GetFolderAggregate(VolumeRowId volumeRowId, FileId parentFrn) {
-    FolderAggregate result = {0, 0};
-    if (db_ == nullptr) {
-        return result;
-    }
-
-    // Verify the root exists first so we can return {0,0} for an unknown
-    // folder. The caller wraps this in std::optional and treats {0,0}
-    // as "not found" only when the root is absent.
-    {
-        Statement exists(db_, "SELECT 1 FROM entries WHERE volume_id=? AND frn_low=? AND frn_high=?;");
-        if (!exists.Valid()) {
-            return result;
-        }
-        sqlite3_bind_int64(exists, 1, static_cast<sqlite3_int64>(volumeRowId));
-        sqlite3_bind_int64(exists, 2, static_cast<sqlite3_int64>(parentFrn.low));
-        sqlite3_bind_int64(exists, 3, static_cast<sqlite3_int64>(parentFrn.high));
-        if (sqlite3_step(exists) != SQLITE_ROW) {
-            return result;
-        }
-    }
-
-    // Recursive CTE over the parent->child relationship. The root row is
-    // the anchor; every subsequent generation joins on parent_frn == the
-    // prior generation's frn. Self-parented rows (the NTFS volume root,
-    // whose parent is itself) are excluded from the recursive term --
-    // mirroring Projection::Upsert's root-sentinel guard -- so the root
-    // never re-enters the walk as its own child and the recursion
-    // terminates. We exclude the anchor itself from the aggregate by
-    // counting only rows produced by the recursive term (depth > 1).
-    // allocated-size-storage-accuracy D7: the allocated subtotal sums only
-    // non-NULL rows and the known/total counts are the completeness pair;
-    // SUM semantics follow the existing size_bytes handling (SQLite
-    // promotes to floating point on 64-bit overflow, which is why the
-    // store-side aggregate is the evicted-volume fallback while the
-    // projection-side walk applies saturating checked arithmetic).
-    Statement stmt(db_,
-        "WITH RECURSIVE subtree AS ("
-        "  SELECT volume_id, frn_low, frn_high, size_bytes, allocated_size_bytes, 1 AS depth"
-        "  FROM entries"
-        "  WHERE volume_id=? AND frn_low=? AND frn_high=?"
-        "  UNION ALL"
-        "  SELECT e.volume_id, e.frn_low, e.frn_high, e.size_bytes, e.allocated_size_bytes, s.depth + 1"
-        "  FROM entries e INDEXED BY idx_entries_parent"
-        "  JOIN subtree s ON e.volume_id=s.volume_id"
-        "    AND e.parent_frn_low=s.frn_low AND e.parent_frn_high=s.frn_high"
-        "    AND NOT (e.frn_low = e.parent_frn_low AND e.frn_high = e.parent_frn_high)"
-        ")"
-        "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0), COALESCE(SUM(allocated_size_bytes), 0), "
-        "       COUNT(allocated_size_bytes), COUNT(*)"
-        " FROM subtree"
-        " WHERE depth > 1;");
-    if (!stmt.Valid()) {
-        return result;
-    }
-    sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(volumeRowId));
-    sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(parentFrn.low));
-    sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(parentFrn.high));
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        result.itemCount = static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
-        result.totalSizeBytes = static_cast<uint64_t>(sqlite3_column_int64(stmt, 1));
-        result.totalAllocatedSizeBytes = static_cast<uint64_t>(sqlite3_column_int64(stmt, 2));
-        result.allocatedBytesKnownCount = static_cast<uint64_t>(sqlite3_column_int64(stmt, 3));
-        result.allocatedBytesTotalCount = static_cast<uint64_t>(sqlite3_column_int64(stmt, 4));
-    }
-    return result;
+    return QueryFolderAggregate(db_, volumeRowId, parentFrn, nullptr);
 }
 
 StoreReadSession::StoreReadSession(std::string dbPathUtf8, StoreReadSessionOptions options)

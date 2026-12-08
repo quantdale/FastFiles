@@ -114,6 +114,9 @@ bool ResultLess(const SearchResult& left, const SearchResult& right,
     // projection or streamed cold from the durable store. Duplicate
     // basenames across folders previously fell through to stable-sort
     // input order, which is enumeration-order dependent.
+    if (const int byName = CompareOrdinal(left.candidate.name, right.candidate.name); byName != 0) {
+        return byName < 0;
+    }
     if (const int byFolder = CompareOrdinal(left.candidate.folder, right.candidate.folder); byFolder != 0) {
         return byFolder < 0;
     }
@@ -356,6 +359,7 @@ SearchResponse ExecuteSearchViews(const CandidateViewEnumerator& enumerate,
         }
         ++response.candidatesVisited;
         if (diagnostics != nullptr && diagnostics->projectionOnly) return true;
+        if (request.persistentOnly && !candidate.persistentIndexed) return true;
 
         std::optional<Candidate> ownedCandidate;
         if (diagnostics != nullptr) ++diagnostics->pathNeededDecisions;
@@ -376,7 +380,8 @@ SearchResponse ExecuteSearchViews(const CandidateViewEnumerator& enumerate,
                                            diagnostics != nullptr ? &diagnostics->match : nullptr)) return true;
             if (diagnostics != nullptr) ++diagnostics->pathLookups;
             ownedCandidate = materialize(candidate);
-            if (!ownedCandidate || (request.candidateFilter && !request.candidateFilter(*ownedCandidate))) {
+            if (!ownedCandidate || (request.candidateFilter && !request.candidateFilter(*ownedCandidate)) ||
+                (request.persistentOnly && !ownedCandidate->persistentIndexed)) {
                 return true;
             }
         }

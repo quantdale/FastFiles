@@ -527,6 +527,7 @@ void EngineClient::ReaderLoop() {
                 {
                     std::lock_guard<std::mutex> lock(volumeCallbackMutex_);
                     callback = std::move(onForgetUnavailableVolume_);
+                    pendingForgetVolumeRowId_ = 0;
                 }
                 if (callback) {
                     callback(payload);
@@ -718,6 +719,7 @@ void EngineClient::ManagementLoop() {
         ClosePipe();
         FailIndexedSearchCallbacks();
         FailFolderAggregateCallbacks();
+        FailVolumeAndStatusCallbacks();
         invalidationCv_.notify_all();
         UnmapSnapshotSection();
         if (!running_) {
@@ -771,6 +773,34 @@ void EngineClient::FailFolderAggregateCallbacks() {
         // request cannot be resolved; on disconnect it is the honest
         // "no result will ever arrive" signal for the pending cell.
         callback(requestId, ffprotocol::FolderAggregateStatus::NotFound, 0, 0, 0, 0, 0);
+    }
+}
+
+void EngineClient::FailVolumeAndStatusCallbacks() {
+    UnavailableVolumesCallback unavailable;
+    ForgetUnavailableVolumeCallback forget;
+    int64_t forgetVolumeRowId = 0;
+    {
+        std::lock_guard<std::mutex> lock(volumeCallbackMutex_);
+        unavailable = std::move(onUnavailableVolumes_);
+        forget = std::move(onForgetUnavailableVolume_);
+        forgetVolumeRowId = pendingForgetVolumeRowId_;
+        pendingForgetVolumeRowId_ = 0;
+    }
+    if (unavailable) {
+        unavailable({});
+    }
+    if (forget) {
+        forget({forgetVolumeRowId, ffprotocol::ForgetUnavailableVolumeStatus::Failed});
+    }
+
+    VolumeStatusCallback volumeStatus;
+    {
+        std::lock_guard<std::mutex> lock(volumeStatusCallbackMutex_);
+        volumeStatus = std::move(onVolumeStatus_);
+    }
+    if (volumeStatus) {
+        volumeStatus({});
     }
 }
 
@@ -855,6 +885,9 @@ void EngineClient::Stop() {
     if (invalidationThread_.joinable()) {
         invalidationThread_.join();
     }
+    FailIndexedSearchCallbacks();
+    FailFolderAggregateCallbacks();
+    FailVolumeAndStatusCallbacks();
     UnmapSnapshotSection();
     if (shutdownEvent_ != nullptr) {
         CloseHandle(shutdownEvent_);
@@ -1010,6 +1043,7 @@ void EngineClient::ForgetUnavailableVolume(int64_t volumeRowId, ForgetUnavailabl
     {
         std::lock_guard<std::mutex> lock(volumeCallbackMutex_);
         onForgetUnavailableVolume_ = std::move(callback);
+        pendingForgetVolumeRowId_ = volumeRowId;
     }
     const ffprotocol::ForgetUnavailableVolumePayload payload{volumeRowId};
     const bool sent = WriteCurrentFrame(static_cast<uint16_t>(ffprotocol::UiMessageType::ForgetUnavailableVolume),

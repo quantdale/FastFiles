@@ -131,6 +131,8 @@ private:
     // Fails every in-flight FolderAggregate callback with NotFound so a UI
     // folder-size cell never spins forever after the engine disconnects.
     void FailFolderAggregateCallbacks();
+    // Fails any stranded volume/status callbacks when the control pipe drops.
+    void FailVolumeAndStatusCallbacks();
     bool MapSnapshotGeneration(const std::wstring& sectionPrefix, uint64_t generation);
     void UnmapSnapshotSection();
     void LaunchEngineIfNotRunning(const std::wstring& pipeName);
@@ -175,6 +177,7 @@ private:
     std::mutex volumeCallbackMutex_;
     UnavailableVolumesCallback onUnavailableVolumes_;
     ForgetUnavailableVolumeCallback onForgetUnavailableVolume_;
+    int64_t pendingForgetVolumeRowId_ = 0;
     std::mutex aggregateCallbackMutex_;
     // Storage-analysis issues overlapping subtree requests concurrently; the
     // callback for each in-flight request is keyed by its request id so a

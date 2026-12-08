@@ -264,8 +264,10 @@ PrivilegedConnection::PipePtr PrivilegedConnection::ConnectVerifyAndHandshake() 
     // anything it says -- symmetric to the service's own client
     // verification (design.md D4 "Symmetric Mutual Authentication").
     if (!VerifyServiceIdentity(pipe->handle)) {
-        std::lock_guard<std::mutex> lock(pipeStateMutex_);
-        if (connectingPipe_ == pipe) connectingPipe_.reset();
+        {
+            std::lock_guard<std::mutex> lock(pipeStateMutex_);
+            if (connectingPipe_ == pipe) connectingPipe_.reset();
+        }
         SetState(ConnectionState::Disconnected, UnavailableReason::UnverifiedServiceIdentity);
         return nullptr;
     }
@@ -276,16 +278,20 @@ PrivilegedConnection::PipePtr PrivilegedConnection::ConnectVerifyAndHandshake() 
     if (!ffipc::WriteFrameOverlapped(
             pipe->handle, static_cast<uint16_t>(MessageType::Handshake), &request, sizeof(request),
             std::chrono::steady_clock::now() + kHandshakeReplyTimeout)) {
-        std::lock_guard<std::mutex> lock(pipeStateMutex_);
-        if (connectingPipe_ == pipe) connectingPipe_.reset();
+        {
+            std::lock_guard<std::mutex> lock(pipeStateMutex_);
+            if (connectingPipe_ == pipe) connectingPipe_.reset();
+        }
         SetState(ConnectionState::Disconnected, UnavailableReason::ServiceNotRunning);
         return nullptr;
     }
 
     auto reply = ffipc::ReadFrameOverlapped(pipe->handle, std::chrono::steady_clock::now() + kHandshakeReplyTimeout);
     if (!reply) {
-        std::lock_guard<std::mutex> lock(pipeStateMutex_);
-        if (connectingPipe_ == pipe) connectingPipe_.reset();
+        {
+            std::lock_guard<std::mutex> lock(pipeStateMutex_);
+            if (connectingPipe_ == pipe) connectingPipe_.reset();
+        }
         SetState(ConnectionState::Disconnected, UnavailableReason::ServiceNotRunning);
         return nullptr;
     }
@@ -293,8 +299,10 @@ PrivilegedConnection::PipePtr PrivilegedConnection::ConnectVerifyAndHandshake() 
     switch (static_cast<MessageType>(reply->header.messageType)) {
         case MessageType::HandshakeAck: {
             if (reply->payload.size() != sizeof(ffprotocol::HandshakeAckPayload)) {
-                std::lock_guard<std::mutex> lock(pipeStateMutex_);
-                if (connectingPipe_ == pipe) connectingPipe_.reset();
+                {
+                    std::lock_guard<std::mutex> lock(pipeStateMutex_);
+                    if (connectingPipe_ == pipe) connectingPipe_.reset();
+                }
                 SetState(ConnectionState::Disconnected, UnavailableReason::HandshakeRejected);
                 return nullptr;
             }
@@ -302,8 +310,10 @@ PrivilegedConnection::PipePtr PrivilegedConnection::ConnectVerifyAndHandshake() 
             std::memcpy(&ack, reply->payload.data(), sizeof(ack));
             if (!ffprotocol::IsVersionCompatible(ffprotocol::kCurrentProtocolVersion, ack.negotiatedVersion)
                 || ack.negotiatedVersion.major > ffprotocol::kCurrentProtocolVersion.major) {
-                std::lock_guard<std::mutex> lock(pipeStateMutex_);
-                if (connectingPipe_ == pipe) connectingPipe_.reset();
+                {
+                    std::lock_guard<std::mutex> lock(pipeStateMutex_);
+                    if (connectingPipe_ == pipe) connectingPipe_.reset();
+                }
                 SetState(ConnectionState::Disconnected, UnavailableReason::IncompatibleProtocolVersion);
                 return nullptr;
             }

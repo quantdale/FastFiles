@@ -314,6 +314,8 @@ public:
         uint64_t totalAllocatedSizeBytes = 0;
         uint64_t allocatedBytesKnownCount = 0;
         uint64_t allocatedBytesTotalCount = 0;
+        bool complete = true;
+        bool truncatedOrOverflowed = false;
     };
     FolderAggregate GetFolderAggregate(VolumeRowId volumeRowId, FileId parentFrn);
 

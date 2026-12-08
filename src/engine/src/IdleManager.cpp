@@ -79,21 +79,23 @@ void IdleManager::MonitorLoop() {
         // open" conjunct (NotifyUiWindowOpen) was never wired to any
         // UI->engine signal, so it was removed rather than kept as dead code
         // that could never be true.
-        if (!droppedForIdle_ && idleFor >= idleTimeout_) {
-            droppedForIdle_ = true;
+        if (!droppedForIdle_ && !maintenanceInFlight_ && idleFor >= idleTimeout_) {
+            maintenanceInFlight_ = true;
             // D1: epoch of this idle decision. Activity during the unlocked
-            // maintenance callback invalidates the drop for this epoch.
+            // maintenance callback invalidates the drop for this epoch without
+            // falsely triggering a reconnect before onIdleDrop_ has ever run.
             const unsigned long long epoch = activityGeneration_;
             lock.unlock();
             if (onIdleTimeout_) {
                 onIdleTimeout_();
             }
             lock.lock();
-            if (activityGeneration_ == epoch && droppedForIdle_) {
-                // Maintenance finished without activity. Run the drop outside
-                // the mutex, but keep dropInFlight_ set under it so activity
-                // that lands during the drop defers its reconnect instead of
-                // reconnecting before the drop.
+            maintenanceInFlight_ = false;
+            if (running_ && activityGeneration_ == epoch && !droppedForIdle_) {
+                // Maintenance finished without activity and Stop() was not called.
+                // Run the drop outside the mutex, keeping dropInFlight_ set under
+                // it so activity arriving during the drop defers its reconnect.
+                droppedForIdle_ = true;
                 dropInFlight_ = true;
                 lock.unlock();
                 if (onIdleDrop_) {
@@ -101,7 +103,7 @@ void IdleManager::MonitorLoop() {
                 }
                 lock.lock();
                 dropInFlight_ = false;
-                if (reconnectPending_) {
+                if (running_ && reconnectPending_) {
                     reconnectPending_ = false;
                     droppedForIdle_ = false;
                     lock.unlock();

@@ -900,6 +900,10 @@ void UiServer::SetEngineStatus(bool privilegedPathActive) {
 
 bool UiServer::SendDirectoryError(const ClientConnectionPtr& client, const std::wstring& path,
                                    ffprotocol::DirectoryErrorReason reason) {
+    if (path.size() > ffprotocol::kMaxPathLengthChars ||
+        !ffprotocol::IsUiPathLengthValid(static_cast<uint16_t>(path.size()))) {
+        return false;
+    }
     std::vector<uint8_t> payload(sizeof(ffprotocol::DirectoryErrorPayload) + path.size() * sizeof(wchar_t));
     ffprotocol::DirectoryErrorPayload header{reason, static_cast<uint16_t>(path.size())};
     std::memcpy(payload.data(), &header, sizeof(header));
@@ -986,6 +990,9 @@ void UiServer::HandleRequestDirectory(const ClientConnectionPtr& client, const s
 
 void UiServer::HandleRequestFolderAggregate(const ClientConnectionPtr& client,
                                             const std::vector<uint8_t>& framePayload) {
+    if (onActivity) {
+        onActivity();
+    }
     if (framePayload.size() != sizeof(ffprotocol::RequestFolderAggregatePayload)) {
         return;
     }
@@ -1004,7 +1011,10 @@ void UiServer::HandleRequestFolderAggregate(const ClientConnectionPtr& client,
         SendFolderAggregateResult(client, request.requestId, ffprotocol::FolderAggregateStatus::NotFound, 0, 0, 0, 0, 0);
     } else {
         const auto& aggregate = *aggregateOpt;
-        SendFolderAggregateResult(client, request.requestId, ffprotocol::FolderAggregateStatus::Resolved,
+        const auto status = aggregate.truncatedOrOverflowed
+            ? ffprotocol::FolderAggregateStatus::Incomplete
+            : ffprotocol::FolderAggregateStatus::Resolved;
+        SendFolderAggregateResult(client, request.requestId, status,
                                   aggregate.itemCount, aggregate.totalSizeBytes,
                                   aggregate.totalAllocatedSizeBytes, aggregate.allocatedBytesKnownCount,
                                   aggregate.allocatedBytesTotalCount);
@@ -1013,6 +1023,9 @@ void UiServer::HandleRequestFolderAggregate(const ClientConnectionPtr& client,
 
 bool UiServer::HandleRequestIndexedSearch(const ClientConnectionPtr& client,
                                           const std::vector<uint8_t>& framePayload) {
+    if (onActivity) {
+        onActivity();
+    }
     const auto request = ffprotocol::ParseIndexedSearchRequest(framePayload.data(), framePayload.size());
     if (!request) {
         return false;
@@ -1061,29 +1074,26 @@ void UiServer::HandleConnection(HANDLE pipe, const std::shared_ptr<ConnectionGat
 
         switch (*messageType) {
             case UiMessageType::Subscribe: {
+                if (subscribed) {
+                    goto disconnected; // duplicate Subscribe on same connection
+                }
                 // fix-initial-snapshot-handshake: never acknowledge a
-                // subscription with an unusable snapshot. UiServer::Start
-                // commits a usable generation before exposing the listener,
-                // so this branch is unreachable in normal operation; it is a
-                // fail-closed guard so an internal regression surfaces as a
-                // stage-specific diagnostic instead of an infinite client
-                // reconnect loop over an advertised invalid generation.
-                if (snapshot_.SectionName().empty() || snapshot_.CurrentGeneration() == 0) {
+                // subscription with an unusable snapshot.
+                const uint64_t ackGeneration = snapshot_.CurrentGeneration();
+                const std::wstring sectionName = snapshot_.SectionName();
+                if (sectionName.empty() || ackGeneration == 0) {
                     ffprotocol::AppendDiagnostic(ffprotocol::MakeDiagnosticEvent(ffprotocol::DiagnosticCategory::IndexingError,
                                                   ffprotocol::DiagnosticCode::FFDIAG_SNAPSHOT_SUBSCRIBE_INVALID,
                                                   {}, {}, L"subscribe-without-valid-snapshot",
                                                   ERROR_INVALID_STATE, 0));
                     goto disconnected;
                 }
-                {
-                    std::lock_guard<std::mutex> lock(clientsMutex_);
-                    subscribedClients_.push_back(client);
-                }
-                subscribed = true;
 
-                const std::wstring& sectionName = snapshot_.SectionName();
+                // FF-P1-18: write SubscribeAck + initial EngineStatus BEFORE
+                // registering in subscribedClients_ so BroadcastGeneration can
+                // never interleave a NewGeneration frame ahead of SubscribeAck.
                 std::vector<uint8_t> payload(sizeof(ffprotocol::SubscribeAckPayload) + sectionName.size() * sizeof(wchar_t));
-                ffprotocol::SubscribeAckPayload header{snapshot_.CurrentGeneration(), static_cast<uint16_t>(sectionName.size())};
+                ffprotocol::SubscribeAckPayload header{ackGeneration, static_cast<uint16_t>(sectionName.size())};
                 std::memcpy(payload.data(), &header, sizeof(header));
                 std::memcpy(payload.data() + sizeof(header), sectionName.data(), sectionName.size() * sizeof(wchar_t));
 
@@ -1092,6 +1102,18 @@ void UiServer::HandleConnection(HANDLE pipe, const std::shared_ptr<ConnectionGat
                     goto disconnected;
                 }
                 BroadcastEngineStatus(client);
+                {
+                    std::lock_guard<std::mutex> lock(clientsMutex_);
+                    subscribedClients_.push_back(client);
+                }
+                subscribed = true;
+                const uint64_t latestGeneration = snapshot_.CurrentGeneration();
+                if (latestGeneration > ackGeneration) {
+                    const ffprotocol::NewGenerationPayload catchUp{latestGeneration};
+                    if (!client->Write(static_cast<uint16_t>(UiMessageType::NewGeneration), &catchUp, sizeof(catchUp))) {
+                        goto disconnected;
+                    }
+                }
                 break;
             }
 
@@ -1155,6 +1177,7 @@ void UiServer::HandleConnection(HANDLE pipe, const std::shared_ptr<ConnectionGat
     }
 
     case UiMessageType::RequestVolumeStatus:
+        if (onActivity) onActivity();
         if (!frame->payload.empty() || !SendVolumeStatus(client)) goto disconnected;
         break;
 

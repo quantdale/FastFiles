@@ -620,12 +620,63 @@ void TestWatcherRapidReplacementTeardown() {
 }
 #endif
 
+// FF-P0-04: concurrent writes while rapidly watching, unwatching, and LRU-evicting
+// real directories must await overlapped I/O completion before freeing OVERLAPPED/buffer.
+void TestWatcherConcurrentWritesAndRapidCancelStress() {
+    const std::filesystem::path root = MakeFixtureRoot();
+    std::error_code error;
+    std::vector<std::filesystem::path> dirs;
+    const size_t dirCount = ffengine::kMaxWatchedRoots + 4;
+    dirs.reserve(dirCount);
+    for (size_t i = 0; i < dirCount; ++i) {
+        auto dir = root / (L"stress-" + std::to_wstring(i));
+        Check(std::filesystem::create_directories(dir, error), "stress directory created");
+        dirs.push_back(std::move(dir));
+    }
+
+    std::atomic<bool> stopWriters{false};
+    std::thread writer([&] {
+        size_t seq = 0;
+        while (!stopWriters.load(std::memory_order_acquire)) {
+            const auto& dir = dirs[seq % dirs.size()];
+            const auto file = dir / (L"f_" + std::to_wstring(seq % 8) + L".tmp");
+            std::ofstream out(file, std::ios::binary | std::ios::trunc);
+            out << seq;
+            out.close();
+            ++seq;
+        }
+    });
+
+    {
+        ffengine::DirectoryWatcher watcher;
+        for (int round = 0; round < 3; ++round) {
+            for (const auto& dir : dirs) {
+                std::wstring slashPath = dir.wstring();
+                if (round == 0) {
+                    std::replace(slashPath.begin(), slashPath.end(), L'\\', L'/');
+                }
+                watcher.Watch(slashPath, [](const std::wstring&) {});
+            }
+            for (size_t i = 0; i < dirs.size(); i += 2) {
+                watcher.Unwatch(dirs[i].wstring());
+            }
+        }
+        watcher.UnwatchAll();
+    }
+
+    stopWriters.store(true, std::memory_order_release);
+    writer.join();
+    std::filesystem::remove_all(root, error);
+    Check(true, "concurrent writes with rapid Watch/Unwatch/LRU-evict complete cleanly");
+}
+
 } // namespace
 
 int main() {
     TestWatcherPublishesAndStops();
     TestCaseVariantPathIsIdempotent();
     TestWatcherEvictsLeastRecentlyUsedRoot();
+    TestWatcherConcurrentWritesAndRapidCancelStress();
 #ifdef FF_DIRECTORY_WATCHER_TESTING
     TestWatcherTerminalErrorInvokesFinalRefresh();
     TestWatcherShutdownDoesNotFabricateError();

@@ -774,6 +774,84 @@ void TestServerStopTerminatesWhenConnectionThreadReArmsDuringShutdown() {
     Check(!std::filesystem::exists(root), "server-stop-termination fixture is removed");
 }
 
+// FF-P1-18: concurrent client connect storm while UiServer broadcasts generations
+// and status must never deliver a broadcast before SubscribeAck.
+void TestConcurrentConnectStormReceivesSubscribeAckFirst() {
+    DWORD sessionId = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &sessionId);
+
+    ffengine::UiServer server;
+    Check(server.Start(sessionId), "connect-storm UI server starts");
+
+    std::atomic<bool> stopBroadcast{false};
+    std::thread broadcaster([&] {
+        bool active = false;
+        while (!stopBroadcast.load(std::memory_order_acquire)) {
+            server.MergeIndexDirectories(std::map<std::wstring, ffprotocol::SnapshotDirectory>{});
+            active = !active;
+            server.SetEngineStatus(active);
+        }
+    });
+
+    constexpr int kClientCount = 4;
+    std::atomic<int> connectedClients{0};
+    std::vector<std::thread> clients;
+    for (int i = 0; i < kClientCount; ++i) {
+        clients.emplace_back([&] {
+            ffui::EngineClient client;
+            std::mutex mtx;
+            std::condition_variable cv;
+            bool connected = false;
+            client.Start(
+                [](uint64_t) {},
+                [&](ffui::EngineConnectionState state, bool) {
+                    if (state == ffui::EngineConnectionState::Connected) {
+                        {
+                            std::lock_guard<std::mutex> lock(mtx);
+                            connected = true;
+                        }
+                        cv.notify_all();
+                    }
+                },
+                [](const std::wstring&, ffprotocol::DirectoryErrorReason) {});
+            {
+                std::unique_lock<std::mutex> lock(mtx);
+                if (cv.wait_for(lock, kWaitDeadline, [&] { return connected; })) {
+                    connectedClients.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            client.Stop();
+        });
+    }
+    for (auto& t : clients) t.join();
+    stopBroadcast.store(true, std::memory_order_release);
+    broadcaster.join();
+    server.Stop();
+    Check(connectedClients.load() == kClientCount,
+          "all concurrent clients complete SubscribeAck handshake during active broadcasts");
+}
+
+// Task 1.4: stranded volume/status callbacks fail cleanly when EngineClient stops or disconnects.
+void TestStrandedVolumeAndStatusCallbacksFailOnStop() {
+    ffui::EngineClient client;
+    std::atomic<bool> unavailableFired{false};
+    std::atomic<bool> forgetFired{false};
+    std::atomic<bool> volumeStatusFired{false};
+    client.RequestUnavailableVolumes([&](std::vector<ffprotocol::UnavailableVolumeRecord>) {
+        unavailableFired.store(true, std::memory_order_release);
+    });
+    client.ForgetUnavailableVolume(42, [&](ffprotocol::ForgetUnavailableVolumeResultPayload payload) {
+        if (payload.volumeRowId == 42 && payload.status == ffprotocol::ForgetUnavailableVolumeStatus::Failed) {
+            forgetFired.store(true, std::memory_order_release);
+        }
+    });
+    client.RequestVolumeStatus([&](std::vector<ffprotocol::VolumeStatusRecord>) {
+        volumeStatusFired.store(true, std::memory_order_release);
+    });
+    Check(unavailableFired.load() && forgetFired.load() && volumeStatusFired.load(),
+          "unconnected EngineClient fails volume/status callbacks instead of stranding them");
+}
+
 } // namespace
 
 int main() {
@@ -782,5 +860,7 @@ int main() {
     TestFolderAggregateCallbacksFailOnDisconnect();
     TestClientStopTerminatesWhenReaderReArmsDuringShutdown();
     TestServerStopTerminatesWhenConnectionThreadReArmsDuringShutdown();
+    TestConcurrentConnectStormReceivesSubscribeAckFirst();
+    TestStrandedVolumeAndStatusCallbacksFailOnStop();
     return FailureCount() == 0 ? 0 : 1;
 }

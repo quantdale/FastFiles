@@ -100,6 +100,7 @@ bool SnapshotPublisher::Start(DWORD sessionId) {
 }
 
 void SnapshotPublisher::Stop() {
+    std::lock_guard<std::mutex> lock(publishMutex_);
     if (view_ != nullptr) {
         UnmapViewOfFile(view_);
         view_ = nullptr;
@@ -113,6 +114,7 @@ void SnapshotPublisher::Stop() {
 }
 
 std::wstring SnapshotPublisher::CurrentSectionName() const {
+    std::lock_guard<std::mutex> lock(publishMutex_);
     if (sectionPrefix_.empty()) return {};
     return GenerationSectionName(sectionPrefix_, generation_.load());
 }

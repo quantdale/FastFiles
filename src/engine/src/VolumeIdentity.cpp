@@ -50,6 +50,12 @@ wchar_t ResolveDriveLetterForVolumeKey(const ffindexstore::VolumeKey& key) {
         if ((driveMask & (1u << (letter - L'A'))) == 0) {
             continue;
         }
+        const wchar_t rootPath[] = {letter, L':', L'\\', L'\0'};
+        const UINT driveType = GetDriveTypeW(rootPath);
+        if (driveType == DRIVE_REMOTE || driveType == DRIVE_CDROM ||
+            driveType == DRIVE_NO_ROOT_DIR || driveType == DRIVE_UNKNOWN) {
+            continue;
+        }
         auto candidate = ResolveVolumeKeyForDriveLetter(letter);
         if (candidate && *candidate == key) {
             return letter;

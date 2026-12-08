@@ -54,6 +54,7 @@ private:
     std::condition_variable cv_;
     std::chrono::steady_clock::time_point lastActivity_;
     bool droppedForIdle_ = false;
+    bool maintenanceInFlight_ = false;
     // Set while onIdleDrop_ is executing so activity cannot clear the dropped
     // state and reconnect before the drop lands (D1).
     bool dropInFlight_ = false;

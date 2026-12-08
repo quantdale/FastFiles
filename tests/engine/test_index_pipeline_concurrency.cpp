@@ -1133,6 +1133,90 @@ void TestDurableFallbackCancellationAndReadFailureAreFailClosed() {
     pipeline.Close();
 }
 
+// FF-P0-06: evicting Volume A via UnloadVolumeFromProjection compacts entries_
+// for ALL volumes; a scoped trigram search on Volume B paused at Matching must
+// detect structural invalidation and return exact canonical results with zero OOB.
+void TestTwoVolumeEvictionDuringScopedSearch() {
+    ffengine::IndexPipeline pipeline;
+    Check(pipeline.Open(FreshDbPath("engine_test_two_vol_eviction_scoped.db")),
+          "two-volume eviction pipeline opens");
+    ffindexstore::VolumeKey keyA;
+    keyA.serialNumber = 9501;
+    const auto volA = pipeline.ResolveVolume(keyA);
+    ffprotocol::VolumeSetting settingA;
+    settingA.key = L"C:";
+    pipeline.SetVolumeRules(volA, settingA);
+
+    ffindexstore::VolumeKey keyB;
+    keyB.serialNumber = 9502;
+    const auto volB = pipeline.ResolveVolume(keyB);
+    ffprotocol::VolumeSetting settingB;
+    settingB.key = L"D:";
+    pipeline.SetVolumeRules(volB, settingB);
+
+    std::vector<ffprotocol::MftRecordV1> batchA;
+    batchA.push_back(MakeRecord(5, 5, u".", 0x10));
+    for (uint64_t i = 10; i < 60; ++i) {
+        batchA.push_back(MakeRecord(i, 5, u"alpha_file_" + std::u16string(1, static_cast<char16_t>(u'a' + (i % 26))) + u".txt"));
+    }
+    Check(pipeline.ApplyMftBatch(volA, batchA), "volume A populated");
+
+    std::vector<ffprotocol::MftRecordV1> batchB;
+    batchB.push_back(MakeRecord(5, 5, u".", 0x10));
+    for (uint64_t i = 10; i < 60; ++i) {
+        batchB.push_back(MakeRecord(i, 5, u"bravo_target_" + std::u16string(1, static_cast<char16_t>(u'a' + (i % 26))) + u".txt"));
+    }
+    Check(pipeline.ApplyMftBatch(volB, batchB), "volume B populated");
+
+    PhaseBarrier matchingBarrier;
+    std::atomic<bool> pausedOnce{false};
+    pipeline.SetSearchTestHooks({[&](const ffengine::IndexPipeline::SearchPhase phase) {
+        if (phase != ffengine::IndexPipeline::SearchPhase::Matching) return;
+        bool expected = false;
+        if (pausedOnce.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            matchingBarrier.ArriveAndWait();
+        }
+    }});
+
+    ffprotocol::IndexedSearchRequest request;
+    request.requestId = 901;
+    request.scope = 2; // CurrentDrive
+    request.scopePath = L"D:\\";
+    request.maxResults = 100;
+    request.query = L"bravo_target";
+
+    ffengine::IndexPipeline::SearchTimings timings;
+    ffprotocol::IndexedSearchResponse response;
+    std::thread search([&] { response = pipeline.SearchIndexed(request, &timings); });
+    Check(matchingBarrier.WaitForArrival(), "scoped search on Volume B reaches Matching");
+    pipeline.UnloadVolumeFromProjection(volA);
+    matchingBarrier.Release();
+    search.join();
+    pipeline.SetSearchTestHooks({});
+
+    Check(response.status == ffprotocol::IndexedSearchStatus::Completed,
+          "scoped search on Volume B completes after Volume A eviction");
+    Check(response.candidates.size() == 50,
+          "scoped search on Volume B returns all 50 exact matches after structural compaction");
+
+    // Hot vs cold parity for volume-root query "C:":
+    ffprotocol::IndexedSearchRequest rootReq;
+    rootReq.requestId = 902;
+    rootReq.scope = 3; // AllIndexedLocations
+    rootReq.maxResults = 64;
+    rootReq.query = L"C:";
+    const auto coldRoot = pipeline.SearchIndexed(rootReq);
+    Check(coldRoot.status == ffprotocol::IndexedSearchStatus::Completed && coldRoot.candidates.size() == 1,
+          "cold search for C: matches volume A root");
+    pipeline.RebuildAll({});
+    const auto hotRoot = pipeline.SearchIndexed(rootReq);
+    Check(hotRoot.status == ffprotocol::IndexedSearchStatus::Completed && hotRoot.candidates.size() == 1 &&
+              hotRoot.candidates.front().name == coldRoot.candidates.front().name,
+          "hot view search for C: matches cold search identically on volume-root entries");
+
+    pipeline.Close();
+}
+
 } // namespace
 
 int main() {
@@ -1150,6 +1234,7 @@ int main() {
     TestSustainedUsnChurnUsesDurableFallback();
     TestDurableFallbackSnapshotStaysStableWhileWriterCommits();
     TestDurableFallbackCancellationAndReadFailureAreFailClosed();
+    TestTwoVolumeEvictionDuringScopedSearch();
     if (fftest::FailureCount() > 0) {
         std::fprintf(stderr, "%d test(s) failed\n", fftest::FailureCount());
         return 1;

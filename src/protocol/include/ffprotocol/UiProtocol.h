@@ -149,9 +149,10 @@ struct RequestFolderAggregatePayload {
 };
 
 enum class FolderAggregateStatus : uint16_t {
-    Resolved = 1,  // itemCount + totalSizeBytes are valid
-    Pending = 2,   // engine is computing asynchronously; result follows later
-    NotFound = 3,  // the requested folder is not known to the index
+    Resolved = 1,   // itemCount + totalSizeBytes are valid
+    Pending = 2,    // engine is computing asynchronously; result follows later
+    NotFound = 3,   // the requested folder is not known to the index
+    Incomplete = 4, // aggregate truncated by cycle/depth limit or uint64_t saturation
 };
 
 struct FolderAggregateResultPayload {

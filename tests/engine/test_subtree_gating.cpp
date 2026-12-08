@@ -207,6 +207,57 @@ void TestUsnUpsertHonorsRules() {
           "USN upsert under the excluded subtree is pruned");
 }
 
+// FF-P1-19: moving a populated folder (500 files) via USN into an excluded subtree
+// must prune all 500 descendants so searching returns Completed with 0 results,
+// and moving an excluded directory out into an included path triggers reconciliation.
+void TestUsnMoveIntoExcludedSubtreePrunesAllDescendants() {
+    ffengine::IndexPipeline pipeline;
+    Check(pipeline.Open(FreshDbPath("subtree_usn_move_prune.db")), "pipeline opens for USN move prune test");
+    ffindexstore::VolumeKey key{};
+    key.serialNumber = 0x5152;
+    const auto vol = pipeline.ResolveVolume(key);
+
+    ffprotocol::VolumeSetting setting;
+    setting.key = L"C:";
+    setting.enabled = true;
+    setting.rules.push_back({L"C:\\Excluded", false});
+    pipeline.SetVolumeRules(vol, setting);
+
+    std::vector<ffprotocol::MftRecordV1> initial;
+    initial.push_back(MakeMftRecord(5, 5, u"", kDir, 0));
+    initial.push_back(MakeMftRecord(10, 5, u"Kept", kDir, 0));
+    initial.push_back(MakeMftRecord(30, 10, u"Populated", kDir, 0));
+    for (uint64_t i = 0; i < 500; ++i) {
+        const std::wstring wname = L"child_" + std::to_wstring(i) + L".txt";
+        initial.push_back(MakeMftRecord(1000 + i, 30, std::u16string(wname.begin(), wname.end()), 0, 10));
+    }
+    Check(pipeline.ApplyMftBatch(vol, initial), "initial 500-file folder indexed");
+
+    // Move/rename Populated (FRN 30) to C:\Excluded via USN rename.
+    Check(pipeline.ApplyUsnBatch(vol, std::vector<ffprotocol::UsnDeltaV1>{
+        MakeUsnRecord(30, 5, u"Excluded", kDir, 10, 0x00002000u),
+    }), "USN move into excluded subtree succeeds");
+
+    ffprotocol::IndexedSearchRequest req;
+    req.requestId = 1;
+    req.scope = 3; // AllIndexedLocations
+    req.maxResults = 100;
+    req.query = L"child_";
+    const auto response = pipeline.SearchIndexed(req);
+    Check(response.status == ffprotocol::IndexedSearchStatus::Completed && response.candidates.empty(),
+          "all 500 descendants are pruned and search completes with 0 results");
+
+    // Moving a previously-excluded directory (FRN 9000, not in projection) into Kept (FRN 10)
+    // via USN rename triggers volume reconciliation callback.
+    ffindexstore::VolumeRowId reconciledVol = 0;
+    pipeline.SetVolumeReconciliationCallback([&](ffindexstore::VolumeRowId id) { reconciledVol = id; });
+    Check(pipeline.ApplyUsnBatch(vol, std::vector<ffprotocol::UsnDeltaV1>{
+        MakeUsnRecord(9000, 10, u"Unexcluded", 0x10, 11, 0x00002000u),
+    }), "USN move out of excluded subtree succeeds");
+    Check(reconciledVol == vol, "moving previously-excluded directory into included path triggers reconciliation");
+    pipeline.Close();
+}
+
 } // namespace
 
 int main() {
@@ -216,6 +267,7 @@ int main() {
     TestReconciliationRemovesNowExcludedEntry();
     TestRebuildHonorsRules();
     TestUsnUpsertHonorsRules();
+    TestUsnMoveIntoExcludedSubtreePrunesAllDescendants();
     if (fftest::FailureCount() > 0) {
         std::printf("\n%d FAILURE(S)\n", fftest::FailureCount());
         return 1;

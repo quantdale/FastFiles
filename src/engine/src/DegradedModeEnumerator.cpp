@@ -1,5 +1,6 @@
 #include "DegradedModeEnumerator.h"
 
+#include <algorithm>
 #include <windows.h>
 
 namespace ffengine {
@@ -7,16 +8,21 @@ namespace ffengine {
 namespace {
 
 std::wstring ExtendedApiPath(const std::wstring& path) {
-    if (path.starts_with(L"\\\\?\\") || path.starts_with(L"\\\\.\\")) {
-        return path;
+    std::wstring normalized = path;
+    std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
+    if (normalized.starts_with(L"\\\\?\\") || normalized.starts_with(L"\\\\.\\")) {
+        return normalized;
     }
-    if (path.starts_with(L"\\\\")) {
-        return L"\\\\?\\UNC\\" + path.substr(2);
+    if (normalized.starts_with(L"\\\\")) {
+        return L"\\\\?\\UNC\\" + normalized.substr(2);
     }
-    if (path.size() >= 2 && path[1] == L':') {
-        return L"\\\\?\\" + path;
+    if (normalized.size() >= 2 && normalized[1] == L':') {
+        if (normalized.size() == 2) {
+            normalized.push_back(L'\\');
+        }
+        return L"\\\\?\\" + normalized;
     }
-    return path;
+    return normalized;
 }
 
 EnumerationStatus ClassifyOpenError(DWORD error) {
@@ -47,7 +53,8 @@ EnumerationResult EnumerateDirectoryDegraded(const std::wstring& directoryPath) 
 
     WIN32_FIND_DATAW findData{};
     HANDLE handle = FindFirstFileExW(
-        searchPath.c_str(), FindExInfoBasic, &findData, FindExSearchNameMatch, nullptr, 0);
+        searchPath.c_str(), FindExInfoBasic, &findData, FindExSearchNameMatch, nullptr,
+        FIND_FIRST_EX_LARGE_FETCH);
     if (handle == INVALID_HANDLE_VALUE) {
         result.status = ClassifyOpenError(GetLastError());
         return result;

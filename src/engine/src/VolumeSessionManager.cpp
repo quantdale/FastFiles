@@ -113,17 +113,29 @@ void VolumeSessionManager::SendSessionTeardown(ffprotocol::VolumeId ephemeralId,
 
 void VolumeSessionManager::ReloadConfiguration(std::vector<ffprotocol::VolumeSetting> volumes) {
     std::vector<std::pair<ffprotocol::VolumeId, VolumeSession>> toStop;
+    std::vector<std::pair<ffprotocol::VolumeId, ffindexstore::VolumeRowId>> toReconcile;
     {
         std::scoped_lock lock(mutex_, wakeMutex_);
+        const auto previousVolumes = std::move(configuredVolumes_);
         configuredVolumes_ = std::move(volumes);
-        // settings-and-appearance §9.2: a volume that was disabled (or
-        // removed from the persisted selection) while a session was live
-        // is torn down immediately -- no waiting for an engine restart.
-        // The volume stays marked available (disabling is not
-        // unavailability); only the session, its privileged-path work,
-        // and its published directories go away. retry-ownership-and-focus-escape-closure D2: any retry intent the
-        // session owned moves to the durable floor first, so re-enabling the
-        // volume later cannot silently drop it.
+        const auto rulesChanged = [&](wchar_t letter, const ffprotocol::VolumeSetting& updated) {
+            const auto prev = std::find_if(previousVolumes.begin(), previousVolumes.end(), [letter](const auto& volume) {
+                return !volume.key.empty() && static_cast<wchar_t>(towupper(volume.key.front())) == letter;
+            });
+            if (prev == previousVolumes.end()) {
+                return !updated.rules.empty();
+            }
+            if (prev->rules.size() != updated.rules.size()) {
+                return true;
+            }
+            for (size_t i = 0; i < prev->rules.size(); ++i) {
+                if (prev->rules[i].path != updated.rules[i].path ||
+                    prev->rules[i].include != updated.rules[i].include) {
+                    return true;
+                }
+            }
+            return false;
+        };
         const auto disabledAt = std::chrono::steady_clock::now();
         for (auto it = sessionsByEphemeralId_.begin(); it != sessionsByEphemeralId_.end();) {
             const wchar_t letter = static_cast<wchar_t>(towupper(it->second.driveLetter));
@@ -136,6 +148,9 @@ void VolumeSessionManager::ReloadConfiguration(std::vector<ffprotocol::VolumeSet
                 // ingestion pipeline picks up rule changes without waiting for
                 // the next EnumerateVolumes poll (settings-and-appearance 2.5).
                 pipeline_.SetVolumeRules(it->second.durableId, *configured);
+                if (rulesChanged(letter, *configured)) {
+                    toReconcile.emplace_back(ffprotocol::VolumeId{it->first}, it->second.durableId);
+                }
                 ++it;
                 continue;
             }
@@ -151,6 +166,9 @@ void VolumeSessionManager::ReloadConfiguration(std::vector<ffprotocol::VolumeSet
         if (onVolumeUnavailable_) {
             onVolumeUnavailable_(session.durableId, session.driveLetter);
         }
+    }
+    for (const auto& [ephemeralId, durableId] : toReconcile) {
+        TriggerReconciliation(ephemeralId, durableId);
     }
     RefreshProjectionScanState();
     // Re-enumeration makes newly enabled volumes enter the normal session
@@ -245,12 +263,28 @@ void VolumeSessionManager::Start() {
         OnJournalBatchV3(id, latestUsn, std::move(records));
     });
     connection_.SetJournalResumeInvalidCallback([this](ffprotocol::VolumeId id) { OnJournalResumeInvalid(id); });
+    pipeline_.SetVolumeReconciliationCallback([this](ffindexstore::VolumeRowId durableId) {
+        std::optional<ffprotocol::VolumeId> ephemeralId;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& [eph, session] : sessionsByEphemeralId_) {
+                if (session.durableId == durableId) {
+                    ephemeralId = ffprotocol::VolumeId{eph};
+                    break;
+                }
+            }
+        }
+        if (ephemeralId.has_value()) {
+            TriggerReconciliation(*ephemeralId, durableId);
+        }
+    });
 
     running_ = true;
     reconciliationThread_ = std::thread(&VolumeSessionManager::ReconciliationSchedulerLoop, this);
 }
 
 void VolumeSessionManager::Stop() {
+    pipeline_.SetVolumeReconciliationCallback({});
     bool wasRunning = false;
     {
         // Publish the stop while holding the scheduler's wait mutex. A notify
@@ -431,9 +465,9 @@ void VolumeSessionManager::OnVolumeList(std::vector<ffprotocol::VolumeInfo> volu
 bool VolumeSessionManager::StartOrResumeVolume(ffprotocol::VolumeId ephemeralId, const VolumeSession& session) {
     {
         std::scoped_lock lock(mutex_, wakeMutex_);
-        const std::wstring key(1, session.driveLetter);
-        const auto configured = std::find_if(configuredVolumes_.begin(), configuredVolumes_.end(), [&key](const auto& volume) {
-            return !volume.key.empty() && towupper(volume.key.front()) == key.front();
+        const wchar_t upperLetter = static_cast<wchar_t>(towupper(session.driveLetter));
+        const auto configured = std::find_if(configuredVolumes_.begin(), configuredVolumes_.end(), [upperLetter](const auto& volume) {
+            return !volume.key.empty() && static_cast<wchar_t>(towupper(volume.key.front())) == upperLetter;
         });
         if (configured != configuredVolumes_.end() && !configured->enabled) return false;
         // settings-and-appearance §9.1: paused volumes are never (re)started.
@@ -1224,7 +1258,8 @@ void VolumeSessionManager::OnJournalOpened(ffprotocol::VolumeId volumeId, uint64
         pipeline_.SetJournalPosition(durableId, journalId, currentUsn);
         TriggerReconciliation(volumeId, durableId);
     } else {
-        pipeline_.SetJournalPosition(durableId, journalId, meta ? meta->resumeUsn : currentUsn);
+        const uint64_t nextResumeUsn = (meta && meta->journalId.has_value()) ? meta->resumeUsn : currentUsn;
+        pipeline_.SetJournalPosition(durableId, journalId, nextResumeUsn);
     }
 }
 
@@ -1606,7 +1641,8 @@ void VolumeSessionManager::ReconciliationSchedulerLoop() {
                 if (IsPausedLocked(session.driveLetter)) {
                     continue; // settings-and-appearance §9.1: no reconciliation while paused
                 }
-                if (now - meta->lastReconciliationTime >= kReconciliationIntervalFileTime) {
+                if (now >= meta->lastReconciliationTime &&
+                    (now - meta->lastReconciliationTime) >= kReconciliationIntervalFileTime) {
                     due.emplace_back(ffprotocol::VolumeId{ephemeralValue}, session.durableId);
                 }
             }

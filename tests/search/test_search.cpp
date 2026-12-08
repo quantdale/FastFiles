@@ -268,6 +268,50 @@ int main() {
               malformedHistory.Queries().front() == L"valid query",
           "search history ignores malformed UTF-8 and overlong persisted queries");
 
+    // Path normalization: 2-char drive roots, forward slashes, and case-insensitive extended UNC.
+    Check(ffsearch::SameVolume(L"c:", L"C:\\Users\\Alice"), "SameVolume recognizes 2-char drive root");
+    Check(ffsearch::SameVolume(L"C:/Users/Alice", L"c:\\Other"), "SameVolume normalizes forward slashes");
+    Check(ffsearch::VolumeId(L"c:") == ffsearch::VolumeId(L"C:\\foo"), "VolumeId matches 2-char drive root");
+    Check(ffsearch::SameVolume(L"\\\\?\\unc\\Server\\Share\\dir", L"\\\\server\\share\\file"),
+          "SameVolume matches case-insensitive extended UNC prefix");
+
+    // ResultLess tie-break by name before folder, and ExecuteSearchViews honors persistentOnly.
+    {
+        std::vector<ffsearch::SearchResult> tieBreak{
+            {{L"beta.txt", L"C:\\a", 10, 0, false, 0, 1, 1, 0, true}, ffsearch::MatchTier::Exact},
+            {{L"alpha.txt", L"C:\\z", 10, 0, false, 0, 1, 2, 0, true}, ffsearch::MatchTier::Exact},
+        };
+        ffsearch::SortResults(tieBreak, ffsearch::SortField::Size, false);
+        Check(tieBreak[0].candidate.name == L"alpha.txt" && tieBreak[1].candidate.name == L"beta.txt",
+              "ResultLess breaks ties by ordinal filename before folder");
+
+        std::vector<ffsearch::Candidate> mixed{
+            {L"keep.txt", L"C:\\a", 1, 0, false, 0, 1, 10, 0, true},
+            {L"transient.txt", L"C:\\a", 1, 0, false, 0, 1, 11, 0, false},
+        };
+        ffsearch::SearchRequest viewReq{ffsearch::ParseQuery(L"txt", registry),
+                                        ffsearch::SearchScope::AllIndexedLocations};
+        viewReq.persistentOnly = true;
+        auto viewRes = ffsearch::ExecuteSearchViews(
+            [&](const ffsearch::CandidateViewVisitor& visit) {
+                for (const auto& c : mixed) {
+                    std::u16string name16(c.name.begin(), c.name.end());
+                    ffsearch::CandidateView v{name16, c.folder, c.sizeBytes, c.modifiedTime, c.isDirectory,
+                                              c.createdTime, c.volumeId, c.id, c.parentId, c.persistentIndexed};
+                    if (!visit(v)) break;
+                }
+            },
+            viewReq,
+            [&](const ffsearch::CandidateView& v) -> std::optional<ffsearch::Candidate> {
+                for (const auto& c : mixed) {
+                    if (c.id == v.id) return c;
+                }
+                return std::nullopt;
+            });
+        Check(viewRes.results.size() == 1 && viewRes.results.front().candidate.name == L"keep.txt",
+              "ExecuteSearchViews honors persistentOnly on AllIndexedLocations scope");
+    }
+
     std::error_code cleanupError;
     std::filesystem::remove(historyPath.parent_path(), cleanupError);
     return fftest::FailureCount() == 0 ? 0 : 1;

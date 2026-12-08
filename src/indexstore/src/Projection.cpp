@@ -4,6 +4,8 @@
 #include <atomic>
 #include <iterator>
 #include <limits>
+#include <new>
+#include <utility>
 #include <windows.h>
 
 #include "ffindexstore/Store.h"
@@ -58,7 +60,35 @@ std::atomic<uint8_t> gFoldProbe[65536]; // FoldProbe per UTF-16 unit; idempotent
 // simulate a host ordinal table that equates them with ASCII. Never set in
 // production code (see header seam).
 std::atomic<uint8_t> gTestingForceFoldExceptional[65536];
+std::atomic<uint64_t> gTestingFailAllocCountdown{0};
+
+void MaybeInjectTestingBadAlloc() {
+    uint64_t current = gTestingFailAllocCountdown.load(std::memory_order_relaxed);
+    while (current > 0) {
+        if (gTestingFailAllocCountdown.compare_exchange_weak(
+                current, current - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            if (current == 1) {
+                throw std::bad_alloc();
+            }
+            return;
+        }
+    }
+}
+#else
+inline void MaybeInjectTestingBadAlloc() noexcept {}
 #endif
+
+struct ScopedBoolRestore {
+    bool& target;
+    bool saved;
+    ScopedBoolRestore(bool& targetRef, bool newValue) noexcept
+        : target(targetRef), saved(targetRef) {
+        target = newValue;
+    }
+    ~ScopedBoolRestore() noexcept { target = saved; }
+    ScopedBoolRestore(const ScopedBoolRestore&) = delete;
+    ScopedBoolRestore& operator=(const ScopedBoolRestore&) = delete;
+};
 
 bool UnitMayFoldToAscii(const char16_t unit) {
     const uint16_t raw = static_cast<uint16_t>(unit);
@@ -127,16 +157,14 @@ void EraseSorted(std::vector<uint32_t>& values, uint32_t value) {
 constexpr size_t kPerEntryFilenameRemovalThreshold = 256;
 } // namespace
 
-void Projection::SetMaximumMemoryBytes(const size_t maximumBytes) {
+bool Projection::SetMaximumMemoryBytes(const size_t maximumBytes) {
     maximumMemoryBytes_ = maximumBytes == 0 ? kDefaultMaximumMemoryBytes : maximumBytes;
     // An explicit limit change is synchronous and strict even during a bulk
     // scan; ingestion-path watermarks still defer per-record compaction but an
     // explicit caller expectation (e.g. tests or a settings change) must not be
     // silently ignored until the scan ends.
-    const bool wasEnforcing = enforcingMemoryLimit_;
-    enforcingMemoryLimit_ = true;
-    EnforceMemoryLimitTo(maximumMemoryBytes_);
-    enforcingMemoryLimit_ = wasEnforcing;
+    ScopedBoolRestore restoreEnforcing(enforcingMemoryLimit_, true);
+    return EnforceMemoryLimitTo(maximumMemoryBytes_);
 }
 
 bool Projection::EnforceMemoryLimitNow() {
@@ -168,6 +196,10 @@ void Projection::SetTestingFoldExceptionalUnit(const char16_t unit, const bool e
     // testing-only fold-exceptional override; process-wide and idempotent.
     gTestingForceFoldExceptional[static_cast<uint16_t>(unit)].store(
         exceptional ? 1 : 0, std::memory_order_release);
+}
+
+void Projection::SetTestingFailAllocAfter(const uint64_t countdown) noexcept {
+    gTestingFailAllocCountdown.store(countdown, std::memory_order_release);
 }
 #endif
 
@@ -408,6 +440,7 @@ void Projection::EvictSubtree(const EntryKey& rootKey) {
     if (removalOrder.size() > kPerEntryFilenameRemovalThreshold) {
         InvalidateFilenameIndex();
         denseIterationOrderValid_ = false;
+        ++structuralMutationCounter_;
         for (const EntryKey& key : removalOrder) {
             idToIndex_.erase(key);
         }
@@ -435,12 +468,32 @@ void Projection::EvictVolume(const VolumeRowId volumeRowId) {
     if (keys.empty()) return;
     InvalidateFilenameIndex();
     denseIterationOrderValid_ = false;
+    ++structuralMutationCounter_;
     for (const EntryKey& key : keys) {
         idToIndex_.erase(key);
     }
     evictedVolumes_.insert(volumeRowId);
     ++subtreeEvictionCount_;
     CompactStorage();
+}
+
+void Projection::MarkVolumeCold(const VolumeRowId volumeRowId) noexcept {
+    InvalidateFilenameIndex();
+    denseIterationOrderValid_ = false;
+    ++structuralMutationCounter_;
+    try {
+        evictedVolumes_.insert(volumeRowId);
+    } catch (...) {
+    }
+    try {
+        RemoveVolume(volumeRowId, false);
+        CompactStorage();
+    } catch (...) {
+        try {
+            RemoveVolume(volumeRowId, false);
+        } catch (...) {
+        }
+    }
 }
 
 void Projection::CompactStorage() {
@@ -480,6 +533,7 @@ void Projection::CompactStorage() {
     parentToChildren_ = std::move(compactedChildren);
     namePool_ = std::move(compactedNames);
     denseIterationOrderValid_ = true;
+    ++structuralMutationCounter_;
 }
 
 bool Projection::EnforceMemoryLimit() {
@@ -527,19 +581,24 @@ bool Projection::EnforceMemoryLimit() {
 
 bool Projection::EnforceMemoryLimitTo(const size_t targetBytes) {
     if (!enforcingMemoryLimit_) return false;
+    constexpr size_t kMaxFineGrainedPasses = 8;
     bool evictedAny = false;
+    for (size_t pass = 0; pass < kMaxFineGrainedPasses; ++pass) {
+        if (EstimatedMemoryBytes() <= targetBytes) break;
+        const size_t before = EstimatedMemoryBytes();
+        if (!EnforceMemoryLimitOnceTo(targetBytes)) break;
+        evictedAny = true;
+        if (EstimatedMemoryBytes() >= before) break;
+    }
     while (EstimatedMemoryBytes() > targetBytes) {
         const auto victim = LeastRecentlyUsedEntry();
         if (!victim.has_value()) break;
         const size_t before = EstimatedMemoryBytes();
-        EvictSubtree(*victim);
-        CompactStorage();
+        EvictVolume(victim->volumeRowId);
         evictedAny = true;
-        // memory-bounded-indexed-scale 3.1: the multi-pass shrink path records
-        // each pass exactly like the single-shot watermark path.
         lastEvictionBytesBefore_ = before;
         lastEvictionBytesAfter_ = EstimatedMemoryBytes();
-        if (EstimatedMemoryBytes() >= before && idToIndex_.empty()) break;
+        if (lastEvictionBytesAfter_ >= before) break;
     }
     return evictedAny;
 }
@@ -588,6 +647,7 @@ bool Projection::ReloadAllEvictedVolumes(Store& store) {
 }
 
 void Projection::Reserve(size_t expectedEntryCount) {
+    MaybeInjectTestingBadAlloc();
     entries_.reserve(expectedEntryCount);
     idToIndex_.reserve(expectedEntryCount);
     // Names recur constantly across a real tree (D2's rationale) -- a
@@ -621,6 +681,7 @@ void Projection::CompactEntriesForIterationOrder() {
     entries_ = std::move(reordered);
     lastAccessTimes_ = std::move(reorderedAccessTimes);
     denseIterationOrderValid_ = true;
+    ++structuralMutationCounter_;
 }
 
 void Projection::InvalidateFilenameIndex() noexcept {
@@ -692,6 +753,7 @@ void Projection::RemoveFromChildrenList(const EntryKey& parentKey, uint32_t inde
 }
 
 void Projection::Upsert(VolumeRowId volumeRowId, const EntryRecord& record) {
+    MaybeInjectTestingBadAlloc();
     const EntryKey key{volumeRowId, record.id};
     const uint32_t* pIndex = idToIndex_.find(key);
     if (pIndex != nullptr) {
@@ -707,19 +769,15 @@ void Projection::Upsert(VolumeRowId volumeRowId, const EntryRecord& record) {
             }
         }
         const NameId nameId = namePool_.Intern(record.name);
-        if (filenameIndexValid_) RemoveFilenameIndexEntry(index, oldName);
 
         if (entry.parentFrn != record.parentId) {
-            RemoveFromChildrenList(EntryKey{volumeRowId, entry.parentFrn}, index);
-            // A self-referential parent (record.parentId == record.id) is
-            // the volume-root sentinel (NTFS record 5's parent is itself),
-            // not a real containment relationship -- it must not make the
-            // root list itself as its own child in a directory listing.
             if (record.parentId != record.id) {
                 parentToChildren_.insert(EntryKey{volumeRowId, record.parentId}, index);
             }
+            RemoveFromChildrenList(EntryKey{volumeRowId, entry.parentFrn}, index);
         }
 
+        if (filenameIndexValid_) RemoveFilenameIndexEntry(index, oldName);
         entry.parentFrn = record.parentId;
         entry.nameId = nameId;
         entry.sizeBytes = record.sizeBytes;
@@ -737,7 +795,6 @@ void Projection::Upsert(VolumeRowId volumeRowId, const EntryRecord& record) {
     }
 
     const NameId nameId = namePool_.Intern(record.name);
-    denseIterationOrderValid_ = false;
     ProjectionEntry entry;
     entry.volumeRowId = volumeRowId;
     entry.frn = record.id;
@@ -753,24 +810,50 @@ void Projection::Upsert(VolumeRowId volumeRowId, const EntryRecord& record) {
     entry.nameAsciiLower = IsAsciiLower(record.name);
     entry.nameIsAscii = IsAscii(record.name);
 
-    uint32_t index;
-    if (!freeList_.empty()) {
+    const bool reusedFreeSlot = !freeList_.empty();
+    uint32_t index = 0;
+    if (reusedFreeSlot) {
         index = freeList_.back();
-        freeList_.pop_back();
-        entries_[index] = entry;
     } else {
         index = static_cast<uint32_t>(entries_.size());
-        entries_.push_back(entry);
     }
 
-    if (index >= lastAccessTimes_.size()) {
-        lastAccessTimes_.resize(static_cast<size_t>(index) + 1, 0);
+    bool pushedEntry = false;
+    bool poppedFreeSlot = false;
+    bool insertedId = false;
+    try {
+        if (reusedFreeSlot) {
+            freeList_.pop_back();
+            poppedFreeSlot = true;
+            entries_[index] = entry;
+            ++structuralMutationCounter_;
+        } else {
+            entries_.push_back(entry);
+            pushedEntry = true;
+        }
+        if (index >= lastAccessTimes_.size()) {
+            lastAccessTimes_.resize(static_cast<size_t>(index) + 1, 0);
+        }
+        lastAccessTimes_[index] = 0;
+        idToIndex_.insert(key, index);
+        insertedId = true;
+        if (record.parentId != record.id) {
+            parentToChildren_.insert(EntryKey{volumeRowId, record.parentId}, index);
+        }
+    } catch (...) {
+        if (insertedId) {
+            idToIndex_.erase(key);
+        }
+        if (pushedEntry && !entries_.empty()) {
+            entries_.pop_back();
+        } else if (poppedFreeSlot) {
+            // Re-pushing onto freeList_ never allocates because we just popped from it.
+            freeList_.push_back(index);
+        }
+        throw;
     }
-    lastAccessTimes_[index] = 0;
-    idToIndex_.insert(key, index);
-    if (record.parentId != record.id) {
-        parentToChildren_.insert(EntryKey{volumeRowId, record.parentId}, index);
-    }
+
+    denseIterationOrderValid_ = false;
     TouchIndex(index);
     AddFilenameIndexEntry(index);
 }
@@ -862,6 +945,7 @@ void Projection::Remove(VolumeRowId volumeRowId, FileId frn) {
     constexpr bool skipChildUnlink = false;
 #endif
     denseIterationOrderValid_ = false;
+    ++structuralMutationCounter_;
     const uint32_t index = *pIndex;
     if (!skipFilenameMaintenance) {
         RemoveFilenameIndexEntry(index, namePool_.Get(entries_[index].nameId));
@@ -934,16 +1018,19 @@ ProjectionEntryCursor::ProjectionEntryCursor(const Projection& projection)
     : projection_(&projection), dense_(projection.denseIterationOrderValid_),
       iterator_(dense_ ? EntryMap::Iterator{} : projection.idToIndex_.begin()),
       entriesData_(projection.entries_.data()),
-      mapBuckets_(projection.idToIndex_.bucket_count()) {}
+      mapBuckets_(projection.idToIndex_.bucket_count()),
+      structuralMutationCounter_(projection.structuralMutationCounter_) {}
 
 bool ProjectionEntryCursor::Stale() const noexcept {
     if (projection_ == nullptr) return false;
     // large-index-lifecycle-and-search-scalability review-lane C Finding 2:
-    // entries_ reallocation/reorder or flat-table growth re-places row slots
-    // under the iterator, which would silently skip rows. In-place updates
-    // and appends within reserved capacity leave these markers untouched.
+    // entries_ reallocation/reorder, flat-table growth, or slot tombstoning
+    // disturbs the layout under the iterator, which would silently skip rows
+    // or expose tombstoned slots. In-place updates and appends within reserved
+    // capacity leave these markers untouched.
     return projection_->entries_.data() != entriesData_ ||
-           projection_->idToIndex_.bucket_count() != mapBuckets_;
+           projection_->idToIndex_.bucket_count() != mapBuckets_ ||
+           projection_->structuralMutationCounter_ != structuralMutationCounter_;
 }
 
 bool ProjectionEntryCursor::Next(const ProjectionEntry*& entry) {
@@ -1069,8 +1156,10 @@ std::optional<Projection::FolderAggregate> Projection::GetFolderAggregate(Volume
         return std::nullopt;
     }
 
-    std::vector<FileId> stack;
-    stack.push_back(parentFrn);
+    std::vector<std::pair<FileId, size_t>> stack;
+    stack.emplace_back(parentFrn, 0);
+    std::unordered_set<EntryKey, EntryKeyHash> visited;
+    visited.insert(EntryKey{volumeRowId, parentFrn});
 
     // allocated-size-storage-accuracy D7: checked, saturating addition --
     // a representationally impossible total must not wrap into a
@@ -1086,13 +1175,18 @@ std::optional<Projection::FolderAggregate> Projection::GetFolderAggregate(Volume
     };
 
     bool overflowed = false;
+    bool cycleOrDepthExceeded = false;
     while (!stack.empty()) {
-        FileId current = stack.back();
+        const auto [current, depth] = stack.back();
         stack.pop_back();
 
         auto children = ChildIndices(volumeRowId, current);
         for (uint32_t childIndex : children) {
             const auto& child = EntryAt(childIndex);
+            if (!visited.insert(EntryKey{volumeRowId, child.frn}).second) {
+                cycleOrDepthExceeded = true;
+                continue;
+            }
             ++result.itemCount;
             saturatingAdd(result.totalSizeBytes, child.sizeBytes, overflowed);
             ++result.allocatedBytesTotalCount;
@@ -1101,14 +1195,20 @@ std::optional<Projection::FolderAggregate> Projection::GetFolderAggregate(Volume
                 ++result.allocatedBytesKnownCount;
             }
             if ((child.attributes & kFileAttributeDirectory) != 0) {
-                stack.push_back(child.frn);
+                if (depth + 1 >= kMaxProjectionPathDepth) {
+                    cycleOrDepthExceeded = true;
+                } else {
+                    stack.emplace_back(child.frn, depth + 1);
+                }
             }
         }
     }
 
-    // Complete only when every descendant's allocated size is known AND no
-    // sum saturated -- a partial or wrapped subtotal is never exact.
-    result.complete = !overflowed && result.allocatedBytesKnownCount == result.allocatedBytesTotalCount;
+    // Complete only when every descendant's allocated size is known, no sum
+    // saturated, and no parent-child cycle or depth cap truncated the walk.
+    result.truncatedOrOverflowed = overflowed || cycleOrDepthExceeded;
+    result.complete = !result.truncatedOrOverflowed
+        && result.allocatedBytesKnownCount == result.allocatedBytesTotalCount;
     return result;
 }
 
@@ -1163,55 +1263,50 @@ Projection::PathResult Projection::ReconstructPathUntil(
 }
 
 bool Projection::RebuildVolumeFromStore(Store& store, VolumeRowId volumeRowId, uint64_t expectedEntryCount) {
-    const bool wasEnforcingMemoryLimit = enforcingMemoryLimit_;
-    enforcingMemoryLimit_ = false;
-    bool volumePresent = false;
-    idToIndex_.ForEach([&](const EntryKey& key, const uint32_t) {
-        if (key.volumeRowId == volumeRowId) volumePresent = true;
-    });
-    if (volumePresent || NeedsReload(volumeRowId)) {
-        // large-index-lifecycle-and-search-scalability 4.4: the rebuild
-        // discards and re-streams every row and rebuilds the accelerator
-        // once at the end, so per-entry accelerator maintenance during the
-        // removal is pure waste (the measured 40x replacement-rebuild
-        // pathology). keepFilenameIndexCurrent=false skips the double rebuild.
-        RemoveVolume(volumeRowId, false);
-        CompactStorage();
-    }
-    evictedVolumes_.erase(volumeRowId);
-    denseIterationOrderValid_ = false;
-    filenameIndexValid_ = false;
-    // large-index-lifecycle-and-search-scalability review-lane D P1-2,
-    // corrected by the 2026-10-29 post-completion audit: bound the reload
-    // transient on MEASURED growth instead of predicting it with a row-cost
-    // prior. The original pre-check used a flat 512 bytes/row guess whenever
-    // the projection was empty, so at the default budget it rejected every
-    // volume above lowWatermark/512 = 819,200 rows -- including 1M-row
-    // volumes whose measured size (~338 MB) fits under the 400 MiB
-    // watermark. That silently left warm startup hydration (RebuildAll) and
-    // cold reload permanently cold for such volumes while every search fell
-    // back to the durable cold stream. No prior is sound here: modeled row
-    // cost ranges from tens of bytes to several kilobytes with name length,
-    // so the P1-2 guard is enforced DURING the stream on the estimate. A
-    // volume that fits loads exactly; a genuinely oversized volume is
-    // aborted at the early-enforcement watermark (bounded transient and
-    // bounded work per attempt -- never streamed in full above the
-    // watermark) and stays cold, preserving the P1-2 outcome (no eviction
-    // thrash, no empty export loop) without the false positives.
-    const size_t lowWatermark = maximumMemoryBytes_ - maximumMemoryBytes_ / 5;
-    // Entry records alone must never be pre-allocated beyond what the
-    // watermark could hold; geometric growth covers the fitting path and an
-    // oversized volume cannot claim its full entry array up front.
-    const size_t reserveCapRows = (lowWatermark / 2) / sizeof(ProjectionEntry);
-    Reserve(EntryCount() + (std::min)(expectedEntryCount, reserveCapRows));
-    // large-index-lifecycle-and-search-scalability review-lane D P2-2:
-    // allocation failure mid-stream must fall into the same cleanup as a
-    // failed durable read -- a partial stream left the volume looking hot and
-    // complete, silently missing rows forever. Store::ForEachEntry does not
-    // catch visitor exceptions.
-    bool streamed = false;
-    bool fitViolation = false;
+    // RAII guard ensures enforcingMemoryLimit_ is always restored even if an
+    // allocation failure throws out of Reserve, CompactStorage, or post-steps.
+    ScopedBoolRestore restoreEnforcing(enforcingMemoryLimit_, false);
+
+    // Mark the volume cold before mutating anything so any std::bad_alloc in
+    // Reserve/stream/post-steps leaves it cleanly marked cold without needing
+    // a new hash-node allocation in the catch block.
+    evictedVolumes_.insert(volumeRowId);
+
+    const auto cleanupToCold = [&]() noexcept {
+        InvalidateFilenameIndex();
+        try {
+            RemoveVolume(volumeRowId, false);
+            CompactStorage();
+        } catch (...) {
+            // Best-effort in-place cleanup if even compaction ran out of memory:
+            // drop this volume's keys from idToIndex_ so no partial hot rows remain.
+            denseIterationOrderValid_ = false;
+            ++structuralMutationCounter_;
+            try {
+                RemoveVolume(volumeRowId, false);
+            } catch (...) {
+            }
+        }
+    };
+
     try {
+        bool volumePresent = false;
+        idToIndex_.ForEach([&](const EntryKey& key, const uint32_t) {
+            if (key.volumeRowId == volumeRowId) volumePresent = true;
+        });
+        if (volumePresent) {
+            RemoveVolume(volumeRowId, false);
+            CompactStorage();
+        }
+        denseIterationOrderValid_ = false;
+        filenameIndexValid_ = false;
+
+        const size_t lowWatermark = maximumMemoryBytes_ - maximumMemoryBytes_ / 5;
+        const size_t reserveCapRows = (lowWatermark / 2) / sizeof(ProjectionEntry);
+        Reserve(EntryCount() + (std::min)(expectedEntryCount, reserveCapRows));
+
+        bool streamed = false;
+        bool fitViolation = false;
         constexpr size_t kFitCheckIntervalRows = 4096;
         size_t streamedRows = 0;
         streamed = store.ForEachEntryUntil(volumeRowId, [&](const EntryRecord& record) {
@@ -1223,44 +1318,41 @@ bool Projection::RebuildVolumeFromStore(Store& store, VolumeRowId volumeRowId, u
             }
             return true;
         });
+        if (streamed && !fitViolation && EstimatedMemoryBytes() > lowWatermark) {
+            fitViolation = true; // volumes below the interval check land here
+        }
+        if (!streamed || fitViolation) {
+            cleanupToCold();
+            enforcingMemoryLimit_ = restoreEnforcing.saved;
+            try {
+                EnforceMemoryLimit();
+            } catch (...) {
+            }
+            return false;
+        }
+        CompactEntriesForIterationOrder();
+        if (!bulkScanActive_) {
+            RebuildFilenameIndex();
+        }
+        ShrinkBulkRebuildCapacity();
+        evictedVolumes_.erase(volumeRowId);
     } catch (...) {
-        streamed = false;
-    }
-    if (streamed && !fitViolation && EstimatedMemoryBytes() > lowWatermark) {
-        fitViolation = true; // volumes below the interval check land here
-    }
-    if (!streamed || fitViolation) {
-        // completion-integrity-hardening-and-release-certification 4.1.2:
-        // a failed durable read may have delivered a prefix of the rows, and
-        // a fit abort stops mid-stream by design. Do not expose either
-        // prefix as a resident volume; retain the cold marker so a later
-        // rebuild can retry from the durable source.
-        RemoveVolume(volumeRowId, false);
-        CompactStorage();
-        evictedVolumes_.insert(volumeRowId);
-        enforcingMemoryLimit_ = wasEnforcingMemoryLimit;
-        EnforceMemoryLimit();
+        cleanupToCold();
+        enforcingMemoryLimit_ = restoreEnforcing.saved;
+        try {
+            EnforceMemoryLimit();
+        } catch (...) {
+        }
         return false;
     }
-    CompactEntriesForIterationOrder();
-    // large-index-lifecycle-and-search-scalability review-lane C Finding 6:
-    // do not resurrect the accelerator while a bulk scan deliberately keeps
-    // it disabled (the incremental Upsert path would then pay quadratic
-    // posting inserts for the rest of the scan).
-    if (!bulkScanActive_) {
-        RebuildFilenameIndex();
+
+    enforcingMemoryLimit_ = restoreEnforcing.saved;
+    try {
+        EnforceMemoryLimit();
+    } catch (...) {
+        cleanupToCold();
+        return false;
     }
-    // performance-closure-and-multisurface-acceleration 8.3: a bulk rebuild
-    // grows the name arena, the offset table, the flat child-index array, and
-    // the trigram posting vectors by geometric reallocation, so each holds
-    // unused capacity afterwards. Release that slack once the bulk load is
-    // complete; content is unchanged and the next incremental mutation grows
-    // the storage again with the usual amortized behavior. The projection's
-    // id->index table is deliberately NOT shrunk: its 2x flat-open-addressing
-    // sizing is the designed <=75% occupancy bound, not slack.
-    ShrinkBulkRebuildCapacity();
-    enforcingMemoryLimit_ = wasEnforcingMemoryLimit;
-    EnforceMemoryLimit();
     return !NeedsReload(volumeRowId);
 }
 

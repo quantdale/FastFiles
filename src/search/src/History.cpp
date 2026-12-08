@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <exception>
 #include <fstream>
@@ -19,6 +20,9 @@ namespace {
 
 constexpr size_t kMaxHistoryLineBytes =
     static_cast<size_t>(ffprotocol::kMaxIndexedSearchQueryLengthChars) * 4 + 64;
+constexpr size_t kMaxHistoryFileBytes = 4 * 1024 * 1024;
+constexpr size_t kMaxHistoryEntries = 1000;
+std::atomic<uint64_t> gTempSaveCounter{0};
 
 // Ordinal case-insensitive equality, matching the case-insensitive matching
 // semantics of the search itself and the lexical case-insensitive dedup used
@@ -85,9 +89,17 @@ std::optional<std::string> WideToUtf8(const std::wstring& wide) {
 bool SearchHistory::Load(const std::filesystem::path& path) {
     queries_.clear();
     timestamps_.clear();
+    std::error_code sizeError;
+    const uintmax_t fileSize = std::filesystem::file_size(path, sizeError);
+    if (!sizeError && fileSize > kMaxHistoryFileBytes) {
+        return false;
+    }
     std::ifstream input(path, std::ios::binary);
     if (!input) return true;
+    size_t bytesRead = 0;
     for (std::string line; std::getline(input, line);) {
+        bytesRead += line.size() + 1;
+        if (bytesRead > kMaxHistoryFileBytes) break;
         if (!line.empty() && line.back() == '\r') line.pop_back(); // tolerate legacy text-mode files
         if (line.size() > kMaxHistoryLineBytes) continue;
         const auto wideLine = Utf8ToWide(line);
@@ -103,6 +115,7 @@ bool SearchHistory::Load(const std::filesystem::path& path) {
             FindCaseInsensitive(queries_, query) == queries_.end()) {
             queries_.push_back(std::move(query));
             timestamps_.push_back(timestamp);
+            if (queries_.size() >= kMaxHistoryEntries) break;
         }
     }
     return !input.bad();
@@ -113,44 +126,56 @@ bool SearchHistory::Save(const std::filesystem::path& path) const {
     std::error_code error;
     if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path(), error);
     if (error) return false;
-    const std::wstring parentW = path.parent_path().wstring();
-    // Use a unique temp name so two concurrent saves don't collide on
-    // "<file>.tmp" and a crash-left stale .tmp can't be silently reused.
-    // When there's no parent (bare filename), fall back to "<file>.tmp".
-    std::filesystem::path temporary;
-    if (parentW.empty()) {
-        temporary = std::filesystem::path(path.wstring() + L".tmp");
-    } else {
-        wchar_t uniqueTemp[MAX_PATH * 4] = {};
-        if (GetTempFileNameW(parentW.c_str(), L"ffh", 0, uniqueTemp) == 0) {
-            return false;
-        }
-        temporary = uniqueTemp;
-    }
-    std::ofstream output(temporary, std::ios::trunc | std::ios::binary);
-    if (!output) return false;
+
+    std::string serialized;
     for (size_t index = 0; index < queries_.size(); ++index) {
         if (index >= timestamps_.size() || queries_[index].empty() ||
             queries_[index].size() > ffprotocol::kMaxIndexedSearchQueryLengthChars) {
-            output.close();
-            DeleteFileW(temporary.c_str());
             return false;
         }
         const auto encoded = WideToUtf8(queries_[index]);
         if (!encoded) {
-            output.close();
-            DeleteFileW(temporary.c_str());
             return false;
         }
-        output << timestamps_[index] << '\t' << *encoded << '\n';
-        if (!output) {
-            output.close();
-            DeleteFileW(temporary.c_str());
-            return false;
-        }
+        serialized += std::to_string(timestamps_[index]);
+        serialized.push_back('\t');
+        serialized += *encoded;
+        serialized.push_back('\n');
     }
-    output.close();
-    if (!output) {
+
+    // Create a fresh exclusive temp file via CREATE_NEW (never following a
+    // pre-existing symlink or racing another saver on a fixed ".tmp" name).
+    const DWORD pid = GetCurrentProcessId();
+    HANDLE fileHandle = INVALID_HANDLE_VALUE;
+    std::filesystem::path temporary;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const uint64_t seq = gTempSaveCounter.fetch_add(1, std::memory_order_relaxed) + 1;
+        temporary = std::filesystem::path(
+            path.wstring() + L"." + std::to_wstring(pid) + L"." + std::to_wstring(seq) + L".tmp");
+        fileHandle = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (fileHandle != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() != ERROR_FILE_EXISTS) return false;
+    }
+    if (fileHandle == INVALID_HANDLE_VALUE) return false;
+
+    bool writeOk = true;
+    size_t offset = 0;
+    while (offset < serialized.size()) {
+        const DWORD chunk = static_cast<DWORD>((std::min)(
+            serialized.size() - offset, static_cast<size_t>(1024 * 1024)));
+        DWORD written = 0;
+        if (!WriteFile(fileHandle, serialized.data() + offset, chunk, &written, nullptr) || written != chunk) {
+            writeOk = false;
+            break;
+        }
+        offset += written;
+    }
+    if (writeOk && !FlushFileBuffers(fileHandle)) {
+        writeOk = false;
+    }
+    CloseHandle(fileHandle);
+    if (!writeOk) {
         DeleteFileW(temporary.c_str());
         return false;
     }
