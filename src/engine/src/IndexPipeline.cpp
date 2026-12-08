@@ -885,22 +885,23 @@ bool IndexPipeline::ApplyMftBatchChanges(ffindexstore::VolumeRowId volumeId,
 #endif
     } catch (const std::bad_alloc&) {
         // Durable SQLite already committed this batch. Degrade this volume
-        // cleanly to cold residency and advance structural epochs so active
-        // searches restart onto durable StoreReadSession.
+        // cleanly to cold residency, immediately mark any active reconciliation
+        // pass incomplete and release its seen-set before any further work that
+        // could allocate, then advance structural epochs so active searches
+        // restart onto durable StoreReadSession.
         projection_.MarkVolumeCold(volumeId);
-        AdvanceResidencyEpochsForStructuralChangeLocked();
-        if (!changes.empty()) {
-            AdvanceQueryVisibleEpochLocked(volumeId, QueryMutationReason::EntryMutation);
-        }
-        MaybeReportProjectionMemoryPressureLocked();
         auto it = reconciliationSeen_.find(volumeId);
         const bool reconciliationActive = (it != reconciliationSeen_.end());
         if (reconciliationActive) {
             it->second.incomplete = true;
             it->second.seen.clear();
-            return false;
         }
-        if (hasRulesForVolume) {
+        AdvanceResidencyEpochsForStructuralChangeLocked();
+        if (!changes.empty()) {
+            AdvanceQueryVisibleEpochLocked(volumeId, QueryMutationReason::EntryMutation);
+        }
+        MaybeReportProjectionMemoryPressureLocked();
+        if (reconciliationActive || hasRulesForVolume) {
             return false;
         }
     }
@@ -1103,19 +1104,18 @@ bool IndexPipeline::ApplyUsnBatchChanges(ffindexstore::VolumeRowId volumeId,
             }
         } catch (const std::bad_alloc&) {
             projection_.MarkVolumeCold(volumeId);
-            AdvanceResidencyEpochsForStructuralChangeLocked();
-            if (!changes.empty()) {
-                AdvanceQueryVisibleEpochLocked(volumeId, QueryMutationReason::EntryMutation);
-            }
-            MaybeReportProjectionMemoryPressureLocked();
             auto it = reconciliationSeen_.find(volumeId);
             const bool reconciliationActive = (it != reconciliationSeen_.end());
             if (reconciliationActive) {
                 it->second.incomplete = true;
                 it->second.seen.clear();
-                return false;
             }
-            if (hasRulesForUsnVolume) {
+            AdvanceResidencyEpochsForStructuralChangeLocked();
+            if (!changes.empty()) {
+                AdvanceQueryVisibleEpochLocked(volumeId, QueryMutationReason::EntryMutation);
+            }
+            MaybeReportProjectionMemoryPressureLocked();
+            if (reconciliationActive || hasRulesForUsnVolume) {
                 return false;
             }
         }
