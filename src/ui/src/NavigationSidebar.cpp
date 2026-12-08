@@ -202,14 +202,18 @@ constexpr int kSidebarItemKindDrive = 4;
 constexpr int kSidebarItemKindKnownFolder = 5;
 constexpr int kSidebarItemKindBookmark = 6;
 
-SAFEARRAY* MakeSidebarIntArray(const std::vector<int>& values) {
+SAFEARRAY* MakeSidebarRuntimeId(const std::vector<int>& values) {
     if (values.empty()) return nullptr;
-    SAFEARRAYBOUND bound{static_cast<ULONG>(values.size()), 0};
+    SAFEARRAYBOUND bound{static_cast<ULONG>(values.size() + 1), 0};
     SAFEARRAY* array = SafeArrayCreate(VT_I4, 1, &bound);
     if (array == nullptr) return nullptr;
-    for (LONG i = 0; i < static_cast<LONG>(values.size()); ++i) {
-        int val = values[static_cast<size_t>(i)];
-        (void)SafeArrayPutElement(array, &i, &val);
+    LONG idx = 0;
+    int appendMarker = UiaAppendRuntimeId;
+    (void)SafeArrayPutElement(array, &idx, &appendMarker);
+    for (size_t i = 0; i < values.size(); ++i) {
+        idx = static_cast<LONG>(i + 1);
+        int val = values[i];
+        (void)SafeArrayPutElement(array, &idx, &val);
     }
     return array;
 }
@@ -218,9 +222,10 @@ SAFEARRAY* MakeSidebarUnknownArray(const std::vector<IRawElementProviderSimple*>
     SAFEARRAYBOUND bound{static_cast<ULONG>(items.size()), 0};
     SAFEARRAY* array = SafeArrayCreate(VT_UNKNOWN, 1, &bound);
     if (array == nullptr) return nullptr;
+    // SafeArrayPutElement on a VT_UNKNOWN SAFEARRAY calls AddRef() internally;
+    // do not AddRef manually or every GetSelection() call leaks a COM reference.
     for (LONG i = 0; i < static_cast<LONG>(items.size()); ++i) {
         if (items[static_cast<size_t>(i)] != nullptr) {
-            items[static_cast<size_t>(i)]->AddRef();
             (void)SafeArrayPutElement(array, &i, items[static_cast<size_t>(i)]);
         }
     }
@@ -619,7 +624,7 @@ public:
         if (retVal == nullptr) return E_POINTER;
         *retVal = nullptr;
         if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
-        *retVal = MakeSidebarIntArray(UiaSidebarToggleRuntimeId());
+        *retVal = MakeSidebarRuntimeId(UiaSidebarToggleRuntimeId());
         return S_OK;
     }
 
@@ -782,7 +787,7 @@ public:
         if (retVal == nullptr) return E_POINTER;
         *retVal = nullptr;
         if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
-        *retVal = MakeSidebarIntArray(UiaSidebarRailRuntimeId(static_cast<int>(hit_)));
+        *retVal = MakeSidebarRuntimeId(UiaSidebarRailRuntimeId(static_cast<int>(hit_)));
         return S_OK;
     }
 
@@ -948,7 +953,7 @@ public:
         *retVal = nullptr;
         RowSnapshot row{};
         if (!Resolve(row)) return UIA_E_ELEMENTNOTAVAILABLE;
-        *retVal = MakeSidebarIntArray(UiaSidebarRowRuntimeId(itemKind_, identityHash_));
+        *retVal = MakeSidebarRuntimeId(UiaSidebarRowRuntimeId(itemKind_, identityHash_));
         return S_OK;
     }
 
@@ -984,6 +989,7 @@ public:
     STDMETHODIMP Invoke() noexcept override {
         RowSnapshot row{};
         if (!Resolve(row)) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (!row.enabled) return UIA_E_ELEMENTNOTENABLED;
         owner_->ActivateRowByIdentity(itemKind_, identityHash_);
         return S_OK;
     }
@@ -991,6 +997,7 @@ public:
     STDMETHODIMP Select() noexcept override {
         RowSnapshot row{};
         if (!Resolve(row)) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (!row.enabled) return UIA_E_ELEMENTNOTENABLED;
         owner_->ActivateRowByIdentity(itemKind_, identityHash_);
         return S_OK;
     }
@@ -1104,6 +1111,7 @@ void NavigationSidebar::EnsureRowVisible(int index) {
     RECT client{};
     GetClientRect(window_, &client);
     const int headerH = Scaled(UiMetrics::kControlHeight);
+    const int previousScrollY = scrollY_;
     const RECT& r = rows_[static_cast<size_t>(index)].bounds;
     if (r.top < headerH) {
         scrollY_ -= (headerH - r.top);
@@ -1111,6 +1119,9 @@ void NavigationSidebar::EnsureRowVisible(int index) {
         scrollY_ += (r.bottom - client.bottom);
     }
     ClampScroll(client.bottom);
+    if (scrollY_ != previousScrollY) {
+        LayoutRows(client);
+    }
 }
 
 bool NavigationSidebar::Initialize(HWND owner, NavigationWorkspace* workspace, NavigateHandler navigate) {
@@ -1455,6 +1466,7 @@ void NavigationSidebar::FocusRowByIdentity(int itemKind, uint64_t identityHash) 
     if (!FindUiaRowByIdentity(itemKind, identityHash, row)) return;
     SetFocusedRow(row.rowIndex);
     EnsureRowVisible(row.rowIndex);
+    UpdateLayout();
     if (window_ != nullptr && IsWindow(window_)) {
         ::SetFocus(window_);
     }

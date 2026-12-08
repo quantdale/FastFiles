@@ -60,6 +60,14 @@ std::vector<int> GetRuntimeIdVector(IRawElementProviderFragment* fragment, HRESU
     return ids;
 }
 
+std::vector<int> ExpectedChildRuntimeId(const std::vector<int>& suffix) {
+    std::vector<int> expected;
+    expected.reserve(suffix.size() + 1);
+    expected.push_back(UiaAppendRuntimeId);
+    expected.insert(expected.end(), suffix.begin(), suffix.end());
+    return expected;
+}
+
 std::vector<Microsoft::WRL::ComPtr<IRawElementProviderFragment>> EnumerateChildren(IRawElementProviderFragment* parent) {
     std::vector<Microsoft::WRL::ComPtr<IRawElementProviderFragment>> out;
     Microsoft::WRL::ComPtr<IRawElementProviderFragment> current;
@@ -98,6 +106,7 @@ int main() {
     workspace.State().bookmarks.clear();
     workspace.AddBookmark(L"C:\\TestBookmarkAlpha", L"BookmarkAlpha");
     workspace.AddBookmark(L"C:\\TestBookmarkBeta", L"BookmarkBeta");
+    workspace.State().bookmarks.push_back({L"", L"UnavailableBookmark"});
 
     std::vector<ffui::NavigationSidebar::NavigationTarget> activations;
     auto sidebar = std::make_unique<ffui::NavigationSidebar>();
@@ -142,13 +151,15 @@ int main() {
     Check(GetBstrProperty(toggleSimple.Get(), UIA_NamePropertyId) == L"Collapse navigation",
           "toggle Name is Collapse navigation");
     const auto toggleRid = GetRuntimeIdVector(expandedChildren[0].Get());
-    Check(toggleRid == ffui::UiaSidebarToggleRuntimeId(), "toggle runtime ID uses kUiaNsSidebar");
+    Check(toggleRid == ExpectedChildRuntimeId(ffui::UiaSidebarToggleRuntimeId()),
+          "toggle runtime ID prepends UiaAppendRuntimeId and uses kUiaNsSidebar");
 
     // Verify section headers are skipped and actionable rows have valid properties + rects
     Microsoft::WRL::ComPtr<IRawElementProviderFragment> homeRow;
     Microsoft::WRL::ComPtr<IRawElementProviderFragment> searchRow;
     Microsoft::WRL::ComPtr<IRawElementProviderFragment> storageRow;
     Microsoft::WRL::ComPtr<IRawElementProviderFragment> bookmarkAlphaRow;
+    Microsoft::WRL::ComPtr<IRawElementProviderFragment> unavailableRow;
     bool sawSectionHeader = false;
     for (size_t i = 1; i < expandedChildren.size(); ++i) {
         Microsoft::WRL::ComPtr<IRawElementProviderSimple> simple;
@@ -160,8 +171,8 @@ int main() {
         Check(GetIntProperty(simple.Get(), UIA_ControlTypePropertyId) == UIA_ListItemControlTypeId,
               "actionable row control type is ListItem");
         const auto rid = GetRuntimeIdVector(expandedChildren[i].Get());
-        Check(rid.size() == 5 && rid[0] == ffui::kUiaNsSidebar && rid[1] == 3,
-              "row runtime ID is namespace-scoped with stable hash");
+        Check(rid.size() == 6 && rid[0] == UiaAppendRuntimeId && rid[1] == ffui::kUiaNsSidebar && rid[2] == 3,
+              "row runtime ID prepends UiaAppendRuntimeId and is namespace-scoped with stable hash");
         UiaRect rect{};
         Check(SUCCEEDED(expandedChildren[i]->get_BoundingRectangle(&rect)) && rect.width > 0 && rect.height > 0,
               "row has non-empty bounding rect");
@@ -169,10 +180,24 @@ int main() {
         if (name == L"Fast Search") searchRow = expandedChildren[i];
         if (name == L"Storage Analysis") storageRow = expandedChildren[i];
         if (name == L"BookmarkAlpha") bookmarkAlphaRow = expandedChildren[i];
+        if (name == L"UnavailableBookmark") unavailableRow = expandedChildren[i];
     }
     Check(!sawSectionHeader, "non-interactive section headers are not exposed as children");
-    Check(homeRow != nullptr && searchRow != nullptr && storageRow != nullptr && bookmarkAlphaRow != nullptr,
-          "Home, Fast Search, Storage Analysis, and BookmarkAlpha rows found");
+    Check(homeRow != nullptr && searchRow != nullptr && storageRow != nullptr &&
+              bookmarkAlphaRow != nullptr && unavailableRow != nullptr,
+          "Home, Fast Search, Storage Analysis, BookmarkAlpha, and UnavailableBookmark rows found");
+
+    // Disabled row must reject Invoke() and Select() with UIA_E_ELEMENTNOTENABLED
+    {
+        Microsoft::WRL::ComPtr<IInvokeProvider> unavailInvoke;
+        Microsoft::WRL::ComPtr<ISelectionItemProvider> unavailSelect;
+        Check(SUCCEEDED(unavailableRow.As(&unavailInvoke)) && SUCCEEDED(unavailableRow.As(&unavailSelect)),
+              "unavailable row implements Invoke and SelectionItem");
+        Check(unavailInvoke->Invoke() == UIA_E_ELEMENTNOTENABLED,
+              "Invoke on disabled row returns UIA_E_ELEMENTNOTENABLED");
+        Check(unavailSelect->Select() == UIA_E_ELEMENTNOTENABLED,
+              "Select on disabled row returns UIA_E_ELEMENTNOTENABLED");
+    }
 
     // 2. ElementProviderFromPoint hits toggle and rows
     UiaRect toggleRect{};
@@ -182,7 +207,7 @@ int main() {
                                                    toggleRect.top + toggleRect.height / 2.0, &hitToggle)) &&
               hitToggle != nullptr,
           "ElementProviderFromPoint hits collapse toggle");
-    Check(GetRuntimeIdVector(hitToggle.Get()) == ffui::UiaSidebarToggleRuntimeId(),
+    Check(GetRuntimeIdVector(hitToggle.Get()) == ExpectedChildRuntimeId(ffui::UiaSidebarToggleRuntimeId()),
           "ElementProviderFromPoint returned collapse toggle runtime ID");
 
     UiaRect searchRect{};
@@ -228,7 +253,14 @@ int main() {
         SafeArrayGetLBound(selArr, 1, &lb);
         SafeArrayGetUBound(selArr, 1, &ub);
         Check(ub - lb + 1 == 1, "GetSelection returns 1 active element");
+        IUnknown* selUnk = nullptr;
+        Check(SUCCEEDED(SafeArrayGetElement(selArr, &lb, &selUnk)) && selUnk != nullptr,
+              "GetSelection SAFEARRAY contains valid IUnknown");
         SafeArrayDestroy(selArr);
+        if (selUnk != nullptr) {
+            const ULONG remaining = selUnk->Release();
+            Check(remaining == 0, "GetSelection SAFEARRAY destruction leaks zero COM references");
+        }
     }
 
     activations.clear();
@@ -271,6 +303,10 @@ int main() {
               "rail button control type is Button");
         Check(GetBstrProperty(rs.Get(), UIA_NamePropertyId) == expectedRailNames[i],
               "rail button accessible name matches");
+        const auto railRid = GetRuntimeIdVector(railChildren[i].Get());
+        Check(railRid.size() == 5 && railRid[0] == UiaAppendRuntimeId && railRid[1] == ffui::kUiaNsSidebar &&
+                  railRid[2] == 2,
+              "rail button runtime ID prepends UiaAppendRuntimeId and uses kUiaNsSidebar");
         UiaRect rr{};
         Check(SUCCEEDED(railChildren[i]->get_BoundingRectangle(&rr)) && rr.width > 0 && rr.height > 0,
               "rail button has non-empty bounding rect");
