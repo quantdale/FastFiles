@@ -1,0 +1,27 @@
+# Harden privilege boundaries, IPC framing, and installer lifecycle
+
+## Why
+
+The 2026-12-08 Phase A repository audit on verified baseline `c103dae0bce5d1658c46160247fabdd10b47c6fd` confirmed two P0 LocalSystem/elevated privilege-boundary hijack primitives in `%ProgramData%\FastFiles` handling, seven P1 defects breaking installer upgrade/rollback, DLL search-order hardening, `PipeListener` admission/exception isolation, silent-stream client revalidation, and `PipeFraming` timeout-vs-completion byte-stream synchronization, plus five P2/P3 defects in USN V2 compatibility, raw NTFS/USN scanning, redacted diagnostic export, `noexcept` boundaries, and protocol bounds (`FF-P0-01`, `FF-P0-02`, `FF-P1-01..07`, `FF-P2-01..04`, `FF-P3-01`).
+
+Specifically:
+1. Unprivileged local users can pre-create `C:\ProgramData\FastFiles` or plant junctions before `FastFilesIndexSvc` (`LocalSystem`) or elevated `FastFilesSetup.exe` runs, because `DiagnosticsHardening.cpp` uses path-based `SetNamedSecurityInfoW` without resetting ownership (`psidOwner = nullptr`) and opens `service.log` without `FILE_FLAG_OPEN_REPARSE_POINT`, while `ScratchPath.cpp` creates `InstallScratch` with `nullptr` security attributes and `DeleteKnownTree` deletes by path after enumeration.
+2. Upgrades are broken end-to-end: `VerifyServiceStartedFresh` reads the elevated admin user's `%LOCALAPPDATA%` log while `LocalSystem` writes to `systemprofile`/`PROGRAMDATA`, causing clean hosts to skip verification and existing hosts to fail and trigger rollback; `RestoreServiceState` then unconditionally aborts because `BackupServiceState` places `install-state.txt` inside the exact-inventory `Backup` directory, leaving `Backup/` behind and permanently wedging future upgrades.
+3. `PipeListener` accepts `PIPE_UNLIMITED_INSTANCES` with uncaught `std::thread`/callback exceptions that terminate `LocalSystem`; `PipeFraming::CollectCancelledOperation` discards consumed bytes on timeout-vs-completion races; and `ServiceConnection` blocks up to 300s on idle read deadlines, bypassing 20s periodic peer revalidation during silent streaming.
+
+## What Changes
+
+- **Owner Decision #3 incorporated:** Exclude test-only `--run-candidate-matrix` from production `Release` `FastFilesIndexSvc` builds (retaining it behind a Debug/diagnostic compile guard) and exclude unsupported `ReFS` from `EnumerateFixedNtfsVolumes()` until ReFS scanning is implemented, preserving truthful degraded-mode fallback on ReFS volumes.
+- **Owner Decision #5 incorporated:** Retain the `external-evidence-only` disposition for `legacy-protocol-correctness-and-raw-volume-cancellation-closure` task `5.4` (synchronous raw-volume `DeviceIoControl` finite kernel completion bound) while applying safely achievable mitigations (`UsnJournalReader` inner-loop `shouldStop` polling, `CancelIoEx` on failed `JournalResumeInvalid` writes, RAII `ScopedVolumeHandle`, truthful diagnostic logging).
+- Harden `DiagnosticsHardening.cpp`, `ScratchPath.cpp`, and `DeleteKnownTree` with handle-based reparse rejection, admin-only `SECURITY_ATTRIBUTES`, and owner verification/reset (`OWNER_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION`).
+- Repair installer upgrade/rollback (`Backup\payload\` separation for `install-state.txt`, cleanup on pre-stage abort and post-rollback, POSIX/deferred `.old` self-delete, machine-scope UTF-8 `VerifyServiceStartedFresh`, `Global\FastFiles.Install.Mutex` with admin-only SD, `SHGetKnownFolderPath` in `IsInstalledUninstaller`, handle-pinned `StopRunningClientProcesses`, `S-1-5-32-545` task SID).
+- Enforce `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` at `FastFilesSetup` `wmain()` and `FastFilesIndexSvc` `wmain()` (engine and UI DLL hardening are owned by Changes 3 and 4; linker `/DEPENDENTLOADFLAG:0x800` is owned by Change 6).
+- Bound `PipeListener` concurrent connections with `try/catch` isolation; fix `PipeFraming::CollectCancelledOperation` to inspect `GetOverlappedResult` before returning `Timeout`; wake `ServiceConnection` at `min(idleDeadline, nextRevalidation)` and pass `shutdownEvent` to handshake reads.
+- Fix USN V2 mask (`kUsnFieldMaskV2` vs `V3`) and `{2,0}` live downgrade; harden `VolumeScanner`/`UsnJournalReader` (`recordBytesReturned`, `recordSize` cap, 16-bit MFT `SequenceNumber`, `DRIVE_FIXED`+NTFS revalidation); fix `Diagnostics.cpp` space-in-path redaction and UTF-8 bundle export; guard allocating/COM `noexcept` boundaries and `RevertToSelf()` failures; tighten snapshot/response parser bounds; add ASan fuzz/regression harnesses for MFT, USN, manifest, and settings parsers.
+
+## Impact
+
+- **Affected capabilities:** `privileged-index-service`, `index-health-and-diagnostics`, `raw-volume-privilege-model`, `installer-lifecycle-security`.
+- **Owned files (parallel-safe within Wave 1):** `src/protocol/{include,src}/{Records,Diagnostics,SnapshotFormat,UiProtocol}` (excluding `FolderAggregateResultV2` overflow flag owned by Change 3), `src/ipc/`, `src/indexsvc/`, `src/setup/`, `src/installer/`, and corresponding `tests/{protocol,ipc,indexsvc,setup}/`.
+- **Dependencies:** None (Wave 1A). Change 6 depends on Change 1's installer/service hardening.
+- **Non-goals:** No changes to `establish-architecture-foundation` D1–D6 closed command surface or LocalSystem constrained-broker model, no weakening of fail-closed production Release Authenticode pins, no host service/trust-store mutation, and no overlapped rewrite of raw-volume `DeviceIoControl` without an elevated live-volume test environment.

@@ -92,6 +92,16 @@ function Invoke-ProjectStatusGit {
     if ($LASTEXITCODE -ne 0) { throw "Unable to resolve Git HEAD: $sha" }
     $branch = ((& git -C $RepoRoot branch --show-current 2>&1) | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) { throw 'Unable to resolve the current Git branch.' }
+    if ([string]::IsNullOrWhiteSpace($branch)) {
+        # Detached HEAD (e.g., GitHub Actions pull_request refs/pull/N/merge or
+        # an isolated detached worktree): confirm HEAD is genuinely detached
+        # rather than masking a symbolic-ref resolution failure.
+        & git -C $RepoRoot symbolic-ref -q HEAD *> $null
+        if ($LASTEXITCODE -eq 0) {
+            throw 'Unable to resolve the current Git branch.'
+        }
+        $branch = 'detached'
+    }
     $statusLines = @(git -C $RepoRoot status --porcelain=v1 2>&1)
     if ($LASTEXITCODE -ne 0) { throw 'Unable to inspect Git status.' }
     & git -C $RepoRoot diff --check *> $null

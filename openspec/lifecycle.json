@@ -2024,6 +2024,102 @@
       ],
       "supersededBy": null,
       "taskOverrides": []
+    },
+    {
+      "name": "harden-privilege-and-installer-lifecycle",
+      "state": "active",
+      "evidence": [
+        {
+          "kind": "repository-path",
+          "path": "openspec/changes/harden-privilege-and-installer-lifecycle/proposal.md"
+        },
+        {
+          "kind": "repository-path",
+          "path": "openspec/changes/harden-privilege-and-installer-lifecycle/tasks.md"
+        }
+      ],
+      "supersededBy": null,
+      "taskOverrides": []
+    },
+    {
+      "name": "repair-fileops-safety-and-explorer-dragdrop",
+      "state": "active",
+      "evidence": [
+        {
+          "kind": "repository-path",
+          "path": "openspec/changes/repair-fileops-safety-and-explorer-dragdrop/proposal.md"
+        },
+        {
+          "kind": "repository-path",
+          "path": "openspec/changes/repair-fileops-safety-and-explorer-dragdrop/tasks.md"
+        }
+      ],
+      "supersededBy": null,
+      "taskOverrides": []
+    },
+    {
+      "name": "harden-engine-memory-concurrency-and-search-correctness",
+      "state": "active",
+      "evidence": [
+        {
+          "kind": "repository-path",
+          "path": "openspec/changes/harden-engine-memory-concurrency-and-search-correctness/proposal.md"
+        },
+        {
+          "kind": "repository-path",
+          "path": "openspec/changes/harden-engine-memory-concurrency-and-search-correctness/tasks.md"
+        }
+      ],
+      "supersededBy": null,
+      "taskOverrides": []
+    },
+    {
+      "name": "stabilize-native-ui-resources-dpi-and-accessibility",
+      "state": "active",
+      "evidence": [
+        {
+          "kind": "repository-path",
+          "path": "openspec/changes/stabilize-native-ui-resources-dpi-and-accessibility/proposal.md"
+        },
+        {
+          "kind": "repository-path",
+          "path": "openspec/changes/stabilize-native-ui-resources-dpi-and-accessibility/tasks.md"
+        }
+      ],
+      "supersededBy": null,
+      "taskOverrides": []
+    },
+    {
+      "name": "accelerate-startup-and-indexed-search-workloads",
+      "state": "active",
+      "evidence": [
+        {
+          "kind": "repository-path",
+          "path": "openspec/changes/accelerate-startup-and-indexed-search-workloads/proposal.md"
+        },
+        {
+          "kind": "repository-path",
+          "path": "openspec/changes/accelerate-startup-and-indexed-search-workloads/tasks.md"
+        }
+      ],
+      "supersededBy": null,
+      "taskOverrides": []
+    },
+    {
+      "name": "converge-distribution-crt-asan-and-release-qualification",
+      "state": "active",
+      "evidence": [
+        {
+          "kind": "repository-path",
+          "path": "openspec/changes/converge-distribution-crt-asan-and-release-qualification/proposal.md"
+        },
+        {
+          "kind": "repository-path",
+          "path": "openspec/changes/converge-distribution-crt-asan-and-release-qualification/tasks.md"
+        }
+      ],
+      "supersededBy": null,
+      "taskOverrides": []
     }
   ]
 }
