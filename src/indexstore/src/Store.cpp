@@ -115,7 +115,8 @@ constexpr char kSchemaV3Sql[] =
     "CREATE TABLE IF NOT EXISTS entry_name_index_meta ("
     "  volume_id INTEGER PRIMARY KEY,"
     "  state INTEGER NOT NULL DEFAULT 0,"
-    "  fold_signature INTEGER NOT NULL DEFAULT 0"
+    "  fold_signature INTEGER NOT NULL DEFAULT 0,"
+    "  os_build TEXT NOT NULL DEFAULT ''"
     ");"
 
 ;
@@ -443,6 +444,26 @@ Store::IntegrityVerdict Store::RunIntegrityCheckDetailed() {
     return ClassifyIntegrityStep(step);
 }
 
+Store::IntegrityVerdict Store::RunQuickCheckDetailed() {
+    if (db_ == nullptr) {
+        return IntegrityVerdict::Inconclusive;
+    }
+    Statement stmt(db_, "PRAGMA quick_check;");
+    if (!stmt.Valid()) {
+        return ClassifyIntegrityStep(sqlite3_extended_errcode(db_));
+    }
+    const int step = sqlite3_step(stmt);
+    if (step == SQLITE_ROW) {
+        const unsigned char* text = sqlite3_column_text(stmt, 0);
+        if (text == nullptr) {
+            return IntegrityVerdict::Inconclusive;
+        }
+        return std::strcmp(reinterpret_cast<const char*>(text), "ok") == 0 ? IntegrityVerdict::Ok
+                                                                           : IntegrityVerdict::Corrupt;
+    }
+    return ClassifyIntegrityStep(step);
+}
+
 bool Store::RunIntegrityCheck() {
     return RunIntegrityCheckDetailed() == IntegrityVerdict::Ok;
 }
@@ -456,6 +477,36 @@ namespace {
 inline double ElapsedMs(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start).count();
+}
+
+// Returns the exact Windows OS build fingerprint ("major.minor.build.UBR")
+// used to key the cached HostFoldSignature in entry_name_index_meta.
+// Returns empty string on any query failure so callers fail closed and
+// recompute HostFoldSignature().
+std::string CurrentWindowsOsBuild() {
+    using RtlGetVersionFn = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto getVersion = ntdll == nullptr
+        ? nullptr
+        : reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"));
+    if (getVersion == nullptr) return {};
+    RTL_OSVERSIONINFOW version{};
+    version.dwOSVersionInfoSize = sizeof(version);
+    if (getVersion(&version) != 0) return {};
+    DWORD ubr = 0;
+    DWORD ubrSize = sizeof(ubr);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE,
+                     L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                     L"UBR", RRF_RT_REG_DWORD, nullptr, &ubr, &ubrSize) != ERROR_SUCCESS) {
+        return {};
+    }
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "%lu.%lu.%lu.%lu",
+                  static_cast<unsigned long>(version.dwMajorVersion),
+                  static_cast<unsigned long>(version.dwMinorVersion),
+                  static_cast<unsigned long>(version.dwBuildNumber),
+                  static_cast<unsigned long>(ubr));
+    return std::string(buffer);
 }
 
 // Testing seam state (see Store.h). Production never arms these.
@@ -770,11 +821,13 @@ bool RebuildCandidateIndex(sqlite3* db, Store::OpenPhaseTimings* timings = nullp
             timings->hostFoldSignatureMs += ElapsedMs(foldStart);
             timings->hostFoldSignature = hostFoldSignature;
         }
-        Statement mark(db, "UPDATE entry_name_index_meta SET state=1, fold_signature=? WHERE volume_id=1;");
+        const std::string osBuild = CurrentWindowsOsBuild();
+        Statement mark(db, "UPDATE entry_name_index_meta SET state=1, fold_signature=?, os_build=? WHERE volume_id=1;");
         finalOk = mark.Valid();
         if (finalOk) {
             sqlite3_bind_int64(mark, 1, static_cast<sqlite3_int64>(
                 static_cast<int64_t>(hostFoldSignature)));
+            sqlite3_bind_text(mark, 2, osBuild.data(), static_cast<int>(osBuild.size()), SQLITE_TRANSIENT);
             finalOk = sqlite3_step(mark) == SQLITE_DONE;
         }
     }
@@ -828,8 +881,12 @@ bool Store::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed,
     // verdict licenses the caller's delete-and-rescan fallback; an
     // Inconclusive verdict fails the open with outIntegrityFailed left
     // false so a transient lock/IO condition can never destroy the index.
+    // Routine startup open uses PRAGMA quick_check (avoids full FTS5 shadow
+    // B-tree scans while preserving Corrupt vs Inconclusive fail-closed
+    // semantics). Explicit diagnostics/repair paths retain full
+    // RunIntegrityCheckDetailed() (PRAGMA integrity_check).
     const auto integrityStart = std::chrono::steady_clock::now();
-    const IntegrityVerdict verdict = RunIntegrityCheckDetailed();
+    const IntegrityVerdict verdict = RunQuickCheckDetailed();
     if (outTimings != nullptr) {
         outTimings->integrityCheckMs = ElapsedMs(integrityStart);
     }
@@ -896,6 +953,28 @@ bool Store::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed,
     if (!schemaOk) {
         Close();
         return false;
+    }
+
+    // Ensure any pre-existing entry_name_index_meta table (whether user_version
+    // is 3 or < 3 from an interrupted migration) has the os_build column BEFORE
+    // any branch below can invoke timedRebuild() / RebuildCandidateIndex().
+    {
+        bool osBuildColumnExists = false;
+        Statement colStmt(db_, "PRAGMA table_info(entry_name_index_meta);");
+        if (colStmt.Valid()) {
+            while (sqlite3_step(colStmt) == SQLITE_ROW) {
+                const char* colName = reinterpret_cast<const char*>(sqlite3_column_text(colStmt, 1));
+                if (colName != nullptr && std::strcmp(colName, "os_build") == 0) {
+                    osBuildColumnExists = true;
+                    break;
+                }
+            }
+        }
+        if (!osBuildColumnExists &&
+            !ExecSql(db_, "ALTER TABLE entry_name_index_meta ADD COLUMN os_build TEXT NOT NULL DEFAULT '';")) {
+            Close();
+            return false;
+        }
     }
 
     const auto versionStart = std::chrono::steady_clock::now();
@@ -1011,30 +1090,56 @@ bool Store::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed,
         double foldSignatureMs = 0.0;
         double signatureCompareMs = 0.0;
         Statement metaStmt(db_,
-            "SELECT state, fold_signature, (SELECT COUNT(*) FROM entry_name_index_map), "
+            "SELECT state, fold_signature, os_build, (SELECT COUNT(*) FROM entry_name_index_map), "
             "(SELECT COUNT(*) FROM entries) "
             "FROM entry_name_index_meta WHERE volume_id=1;");
         bool rebuildNeeded = true;
         if (metaStmt.Valid() && sqlite3_step(metaStmt) == SQLITE_ROW) {
             const int state = sqlite3_column_int(metaStmt, 0);
             const sqlite3_int64 foldSignature = sqlite3_column_int64(metaStmt, 1);
-            const sqlite3_int64 mapped = sqlite3_column_int64(metaStmt, 2);
-            const sqlite3_int64 entries = sqlite3_column_int64(metaStmt, 3);
-            // The signature check is what makes the host-bound side-set
-            // safe across machines: a database written where a unit was
-            // ordinary cannot serve candidates on a host that folds it.
-            const auto foldStart = std::chrono::steady_clock::now();
-            const uint64_t hostFoldSignature =
-                ffindexstore::foldclassification::HostFoldSignature();
-            foldSignatureMs = ElapsedMs(foldStart);
-            const auto compareStart = std::chrono::steady_clock::now();
-            const sqlite3_int64 hostSignature =
-                static_cast<sqlite3_int64>(static_cast<int64_t>(hostFoldSignature));
-            rebuildNeeded = !candidateStructuresExisted || (state != 1) ||
-                            (mapped != entries) || (foldSignature != hostSignature);
-            signatureCompareMs = ElapsedMs(compareStart);
-            if (outTimings != nullptr) {
-                outTimings->hostFoldSignature = hostFoldSignature;
+            const unsigned char* osBuildRaw = sqlite3_column_text(metaStmt, 2);
+            const std::string storedOsBuild = osBuildRaw != nullptr
+                ? reinterpret_cast<const char*>(osBuildRaw) : std::string();
+            const sqlite3_int64 mapped = sqlite3_column_int64(metaStmt, 3);
+            const sqlite3_int64 entries = sqlite3_column_int64(metaStmt, 4);
+            const std::string currentOsBuild = CurrentWindowsOsBuild();
+
+            // accelerate-startup-and-indexed-search-workloads D2: when the
+            // database was already verified on this exact Windows OS build
+            // (major.minor.build.UBR) and the candidate index is ready and
+            // row-count-consistent, skip the 8.1M CompareStringOrdinal sweep.
+            if (candidateStructuresExisted && state == 1 && mapped == entries &&
+                foldSignature != 0 && !currentOsBuild.empty() && storedOsBuild == currentOsBuild) {
+                rebuildNeeded = false;
+                if (outTimings != nullptr) {
+                    outTimings->hostFoldSignature = static_cast<uint64_t>(foldSignature);
+                    outTimings->hostFoldSignatureCached = true;
+                }
+            } else {
+                // OS build changed, metadata lacked os_build, or index state
+                // is suspect: recompute and verify HostFoldSignature().
+                const auto foldStart = std::chrono::steady_clock::now();
+                const uint64_t hostFoldSignature =
+                    ffindexstore::foldclassification::HostFoldSignature();
+                foldSignatureMs = ElapsedMs(foldStart);
+                const auto compareStart = std::chrono::steady_clock::now();
+                const sqlite3_int64 hostSignature =
+                    static_cast<sqlite3_int64>(static_cast<int64_t>(hostFoldSignature));
+                rebuildNeeded = !candidateStructuresExisted || (state != 1) ||
+                                (mapped != entries) || (foldSignature != hostSignature);
+                signatureCompareMs = ElapsedMs(compareStart);
+                if (outTimings != nullptr) {
+                    outTimings->hostFoldSignature = hostFoldSignature;
+                }
+                if (!rebuildNeeded && !currentOsBuild.empty()) {
+                    sqlite3_reset(metaStmt);
+                    Statement updateOs(db_, "UPDATE entry_name_index_meta SET os_build=? WHERE volume_id=1;");
+                    if (updateOs.Valid()) {
+                        sqlite3_bind_text(updateOs, 1, currentOsBuild.data(),
+                                          static_cast<int>(currentOsBuild.size()), SQLITE_TRANSIENT);
+                        (void)sqlite3_step(updateOs);
+                    }
+                }
             }
         }
         if (outTimings != nullptr) {

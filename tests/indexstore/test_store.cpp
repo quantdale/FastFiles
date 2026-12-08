@@ -1438,6 +1438,114 @@ void TestSchemaV1MigrationIsIdempotentAfterPartialRun() {
     Check(reopened.CountEntries(1) == 1, "v1-partial: entries preserved across reopen");
 }
 
+// accelerate-startup-and-indexed-search-workloads 2.1/2.2: routine Store::Open
+// uses PRAGMA quick_check and caches HostFoldSignature keyed by exact Windows
+// OS build (major.minor.build.UBR). Unchanged OS builds take the cached fast
+// path; altered OS builds automatically recompute and verify HostFoldSignature
+// (rebuilding if the signature disagrees), while full RunIntegrityCheckDetailed
+// remains available for explicit diagnostics/repair.
+void TestOsBuildCachedFoldSignatureAndQuickCheck() {
+    const std::string dbPath = FreshDbPath("ffindexstore_test_os_build_cache.db");
+    {
+        Store store;
+        Check(store.Open(dbPath), "os-build-cache: initial open succeeds");
+        const auto vol = store.GetOrCreateVolume(TestVolumeKey(77));
+        Check(vol.has_value(), "os-build-cache: volume created");
+        Check(store.ApplyBatch(*vol, {
+            {EntryChangeKind::Upsert, MakeEntry(10, 5, u"alpha_report.txt")},
+            {EntryChangeKind::Upsert, MakeEntry(11, 5, u"beta_report.txt")},
+        }), "os-build-cache: entries committed");
+        Check(store.RunIntegrityCheckDetailed() == Store::IntegrityVerdict::Ok,
+              "os-build-cache: full integrity_check still returns Ok");
+        Check(store.RunQuickCheckDetailed() == Store::IntegrityVerdict::Ok,
+              "os-build-cache: quick_check returns Ok");
+    }
+
+    // 1) Unchanged OS build -> fast path skips recomputation.
+    {
+        Store store;
+        Store::OpenPhaseTimings timings;
+        Check(store.Open(dbPath, nullptr, &timings), "os-build-cache: reopen on same OS build succeeds");
+        Check(timings.hostFoldSignatureCached, "os-build-cache: unchanged OS build takes cached fast path");
+        Check(!timings.candidateIndexRebuilt, "os-build-cache: unchanged OS build does not rebuild");
+        Check(timings.hostFoldSignature != 0, "os-build-cache: cached signature is non-zero");
+    }
+
+    // 2) Altered OS build with matching fold_signature -> recomputes & verifies, updates os_build, no rebuild.
+    {
+        sqlite3* raw = nullptr;
+        Check(sqlite3_open(dbPath.c_str(), &raw) == SQLITE_OK, "os-build-cache: raw sqlite opens");
+        Check(sqlite3_exec(raw, "UPDATE entry_name_index_meta SET os_build='10.0.19041.0';",
+                           nullptr, nullptr, nullptr) == SQLITE_OK,
+              "os-build-cache: os_build altered");
+        sqlite3_close(raw);
+    }
+    {
+        Store store;
+        Store::OpenPhaseTimings timings;
+        Check(store.Open(dbPath, nullptr, &timings), "os-build-cache: open after OS build change succeeds");
+        Check(!timings.hostFoldSignatureCached, "os-build-cache: altered OS build forces recomputation");
+        Check(!timings.candidateIndexRebuilt, "os-build-cache: matching fold signature avoids rebuild");
+    }
+    // Reopening again now hits the refreshed os_build cache.
+    {
+        Store store;
+        Store::OpenPhaseTimings timings;
+        Check(store.Open(dbPath, nullptr, &timings), "os-build-cache: reopen after refresh succeeds");
+        Check(timings.hostFoldSignatureCached, "os-build-cache: refreshed os_build takes fast path again");
+    }
+
+    // 3) Altered OS build + mismatched fold_signature -> recomputes & triggers candidate rebuild.
+    {
+        sqlite3* raw = nullptr;
+        Check(sqlite3_open(dbPath.c_str(), &raw) == SQLITE_OK, "os-build-cache: raw sqlite opens for mismatch");
+        Check(sqlite3_exec(raw,
+                           "UPDATE entry_name_index_meta SET os_build='10.0.19041.0', fold_signature=fold_signature+1;",
+                           nullptr, nullptr, nullptr) == SQLITE_OK,
+              "os-build-cache: os_build + fold_signature altered");
+        sqlite3_close(raw);
+    }
+    {
+        Store store;
+        Store::OpenPhaseTimings timings;
+        Check(store.Open(dbPath, nullptr, &timings), "os-build-cache: open after fold mismatch succeeds");
+        Check(!timings.hostFoldSignatureCached, "os-build-cache: fold mismatch recomputes");
+        Check(timings.candidateIndexRebuilt, "os-build-cache: fold mismatch rebuilds candidate index");
+    }
+
+    // 4) Pre-os_build DB with user_version < 3 and existing entry_name_index_meta
+    //    WITHOUT os_build column -> migration adds os_build BEFORE timedRebuild().
+    {
+        sqlite3* raw = nullptr;
+        Check(sqlite3_open(dbPath.c_str(), &raw) == SQLITE_OK, "os-build-cache: raw sqlite opens for pre-os_build v2");
+        Check(sqlite3_exec(raw,
+                           "DROP TABLE entry_name_index_meta;"
+                           "CREATE TABLE entry_name_index_meta ("
+                           "  volume_id INTEGER PRIMARY KEY,"
+                           "  state INTEGER NOT NULL DEFAULT 0,"
+                           "  fold_signature INTEGER NOT NULL DEFAULT 0"
+                           ");"
+                           "INSERT INTO entry_name_index_meta(volume_id, state, fold_signature) VALUES(1, 0, 0);"
+                           "PRAGMA user_version=2;",
+                           nullptr, nullptr, nullptr) == SQLITE_OK,
+              "os-build-cache: simulated pre-os_build meta table with user_version=2");
+        sqlite3_close(raw);
+    }
+    {
+        Store store;
+        Store::OpenPhaseTimings timings;
+        Check(store.Open(dbPath, nullptr, &timings),
+              "os-build-cache: open migrates pre-os_build meta table before v2->v3 rebuild");
+        Check(timings.candidateIndexRebuilt, "os-build-cache: v2->v3 rebuild ran cleanly");
+    }
+    {
+        Store store;
+        Store::OpenPhaseTimings timings;
+        Check(store.Open(dbPath, nullptr, &timings), "os-build-cache: reopen after v2->v3 migration succeeds");
+        Check(timings.hostFoldSignatureCached, "os-build-cache: post-migration reopen takes cached fast path");
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc >= 3 && std::strcmp(argv[1], "--hard-exit-child") == 0) {
         return RunHardExitChild(argv[2]);
@@ -1510,6 +1618,8 @@ int main(int argc, char** argv) {
                   !ovfAgg.complete && ovfAgg.truncatedOrOverflowed,
               "Store::GetFolderAggregate saturates uint64_t overflow and marks incomplete");
     }
+
+    TestOsBuildCachedFoldSignatureAndQuickCheck();
 
     if (fftest::FailureCount() > 0) {
         std::fprintf(stderr, "%d test(s) failed\n", fftest::FailureCount());

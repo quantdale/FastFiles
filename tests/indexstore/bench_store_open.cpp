@@ -47,6 +47,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -322,7 +323,7 @@ bool ApplyCasePreState(const std::wstring& dbPath, const std::string& testCase) 
             return false;
         }
         const char* sql = (testCase == "fold-mismatch")
-            ? "UPDATE entry_name_index_meta SET fold_signature = fold_signature + 1;"
+            ? "UPDATE entry_name_index_meta SET fold_signature = fold_signature + 1, os_build = '';"
             : "UPDATE entry_name_index_meta SET state = 0;";
         const bool ok = ExecDirect(db, sql);
         sqlite3_close_v2(db);
@@ -576,9 +577,24 @@ SpawnResult SpawnChild(const std::wstring& exePath, const std::wstring& dbPath,
 double Percentile(std::vector<double> values, double fraction) {
     if (values.empty()) return 0.0;
     std::sort(values.begin(), values.end());
-    size_t index = static_cast<size_t>(fraction * static_cast<double>(values.size()));
-    if (index >= values.size()) index = values.size() - 1;
+    if (fraction <= 0.0) return values.front();
+    if (fraction >= 1.0) return values.back();
+    const size_t rank = static_cast<size_t>(std::ceil(fraction * static_cast<double>(values.size())));
+    const size_t index = rank == 0 ? 0 : (std::min)(values.size() - 1, rank - 1);
     return values[index];
+}
+
+double StdDev(const std::vector<double>& values) {
+    if (values.size() <= 1) return 0.0;
+    double mean = 0.0;
+    for (const double v : values) mean += v;
+    mean /= static_cast<double>(values.size());
+    double sumSq = 0.0;
+    for (const double v : values) {
+        const double diff = v - mean;
+        sumSq += diff * diff;
+    }
+    return std::sqrt(sumSq / static_cast<double>(values.size()));
 }
 
 void WriteAggregate(std::FILE* out, const std::vector<OpenRunRecord>& runs) {
@@ -605,28 +621,39 @@ void WriteAggregate(std::FILE* out, const std::vector<OpenRunRecord>& runs) {
     for (size_t field = 0; field < sizeof(kTimingFields) / sizeof(kTimingFields[0]); ++field) {
         std::vector<double> values;
         for (const auto& run : runs) values.push_back(run.timings.*kTimingFields[field].member);
-        std::fprintf(out, "%s\"%s\":{\"p50\":%.4f,\"p90\":%.4f,\"max\":%.4f,\"n\":%zu}",
+        std::fprintf(out, "%s\"%s\":{\"n\":%zu,\"min\":%.4f,\"p50\":%.4f,\"p90\":%.4f,\"p95\":%.4f,\"p99\":%.4f,\"max\":%.4f,\"stddev\":%.4f}",
                      field == 0 ? "" : ",", kTimingFields[field].name,
+                     values.size(),
+                     *std::min_element(values.begin(), values.end()),
                      Percentile(values, 0.50), Percentile(values, 0.90),
-                     *std::max_element(values.begin(), values.end()), values.size());
+                     Percentile(values, 0.95), Percentile(values, 0.99),
+                     *std::max_element(values.begin(), values.end()),
+                     StdDev(values));
     }
     std::fprintf(out, "},");
-    std::vector<double> cpuUser, cpuKernel, readBytes;
+    std::vector<double> cpuUser, cpuKernel, readBytes, workingSet, privateMem, peakWs;
     for (const auto& run : runs) {
         cpuUser.push_back(run.cpuIoDelta.userMs);
         cpuKernel.push_back(run.cpuIoDelta.kernelMs);
         readBytes.push_back(static_cast<double>(run.cpuIoDelta.readBytes));
+        workingSet.push_back(static_cast<double>(run.workingSetAfter));
+        privateMem.push_back(static_cast<double>(run.privateAfter));
+        peakWs.push_back(static_cast<double>(run.peakWorkingSet));
     }
     std::fprintf(out,
         "\"aggregate_cpu_ms\":{\"user_p50\":%.3f,\"user_max\":%.3f,"
         "\"kernel_p50\":%.3f,\"kernel_max\":%.3f},"
-        "\"aggregate_io_read_bytes\":{\"p50\":%.0f,\"max\":%.0f}",
+        "\"aggregate_io_read_bytes\":{\"p50\":%.0f,\"max\":%.0f},"
+        "\"aggregate_memory_bytes\":{\"working_set_p50\":%.0f,\"private_p50\":%.0f,\"peak_working_set_max\":%.0f}",
         Percentile(cpuUser, 0.50),
         *std::max_element(cpuUser.begin(), cpuUser.end()),
         Percentile(cpuKernel, 0.50),
         *std::max_element(cpuKernel.begin(), cpuKernel.end()),
         Percentile(readBytes, 0.50),
-        *std::max_element(readBytes.begin(), readBytes.end()));
+        *std::max_element(readBytes.begin(), readBytes.end()),
+        Percentile(workingSet, 0.50),
+        Percentile(privateMem, 0.50),
+        *std::max_element(peakWs.begin(), peakWs.end()));
 }
 
 int RunParent(const std::wstring& dbPath, const std::string& testCase, size_t processCount,

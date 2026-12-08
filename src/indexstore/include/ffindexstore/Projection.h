@@ -344,6 +344,8 @@ public:
     // valid only while the caller holds the projection's synchronization.
     std::optional<std::vector<uint32_t>> FilenameCandidateIndices(
         std::u16string_view foldedNeedle, size_t maximumCandidates = 0) const;
+    std::optional<std::vector<uint32_t>> FilenameCandidateIndices(
+        std::span<const std::u16string> foldedNeedles, size_t maximumCandidates = 0) const;
 
     // task 2.3: parent->children lookup for directory-listing/Column-View
     // style access. Returns empty span if the parent has no known children
@@ -482,6 +484,8 @@ private:
     std::optional<EntryKey> LeastRecentlyUsedEntry() const;
     void EvictSubtree(const EntryKey& rootKey);
     void CompactStorage();
+    void EvictVolumeWithoutIndexRebuild(VolumeRowId volumeRowId);
+    void TryRebuildFilenameIndexAfterEviction();
     void TouchIndex(uint32_t index) const noexcept;
     void CompactEntriesForIterationOrder();
     void RemoveFromChildrenList(const EntryKey& parentKey, uint32_t index);

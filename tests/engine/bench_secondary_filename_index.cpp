@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cwchar>
 #include <cstdio>
@@ -30,7 +31,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using EntryId = uint32_t;
 
-constexpr size_t kWarmRuns = 5;
+constexpr size_t kWarmRunsDefault = 20;
 struct MemorySample {
     uint64_t privateBytes = 0;
     uint64_t workingSetBytes = 0;
@@ -473,8 +474,14 @@ struct QueryMeasurement {
     size_t falseNegatives = 0;
     bool exactSet = false;
     double reductionPercent = 0.0;
+    size_t n = 0;
+    double minMs = 0.0;
     double medianMs = 0.0;
     double p90Ms = 0.0;
+    double p95Ms = 0.0;
+    double p99Ms = 0.0;
+    double maxMs = 0.0;
+    double stddevMs = 0.0;
     size_t prefixOnlyCandidateCount = 0;
     size_t prefixOnlyFalseNegatives = 0;
 };
@@ -484,8 +491,30 @@ std::vector<double> SortedTimes(std::vector<double> values) {
     return values;
 }
 
+double PercentileSorted(const std::vector<double>& sorted, double fraction) {
+    if (sorted.empty()) return 0.0;
+    if (fraction <= 0.0) return sorted.front();
+    if (fraction >= 1.0) return sorted.back();
+    const size_t rank = static_cast<size_t>(std::ceil(fraction * static_cast<double>(sorted.size())));
+    const size_t index = rank == 0 ? 0 : (std::min)(sorted.size() - 1, rank - 1);
+    return sorted[index];
+}
+
+double StdDev(const std::vector<double>& values) {
+    if (values.size() <= 1) return 0.0;
+    double mean = 0.0;
+    for (const double v : values) mean += v;
+    mean /= static_cast<double>(values.size());
+    double sumSq = 0.0;
+    for (const double v : values) {
+        const double diff = v - mean;
+        sumSq += diff * diff;
+    }
+    return std::sqrt(sumSq / static_cast<double>(values.size()));
+}
+
 QueryMeasurement MeasureQuery(const std::vector<Entry>& entries, const QuerySpec& spec, const ffsearch::Query& query,
-                              auto& index, const bool prefixArchitecture) {
+                              auto& index, const bool prefixArchitecture, const size_t warmRuns) {
     QueryMeasurement measurement;
     measurement.name = spec.name;
     measurement.query = ToUtf8(spec.text);
@@ -500,9 +529,16 @@ QueryMeasurement MeasureQuery(const std::vector<Entry>& entries, const QuerySpec
 
     const std::vector<EntryId> canonical = CanonicalMatches(entries, query);
     std::vector<double> times;
-    times.reserve(kWarmRuns);
+    times.reserve(warmRuns);
     std::vector<EntryId> candidates;
-    for (size_t run = 0; run < kWarmRuns; ++run) {
+    // Explicit warmup runs before measured repetitions.
+    for (size_t warmup = 0; warmup < 2; ++warmup) {
+        candidates = index.Candidates(query, entries, false);
+        for (const EntryId id : candidates) {
+            if (entries[id].active) (void)query.MatchesView(MakeView(entries[id]));
+        }
+    }
+    for (size_t run = 0; run < warmRuns; ++run) {
         const auto start = Clock::now();
         candidates = index.Candidates(query, entries, false);
         std::vector<EntryId> verified;
@@ -511,7 +547,7 @@ QueryMeasurement MeasureQuery(const std::vector<Entry>& entries, const QuerySpec
             if (entries[id].active && query.MatchesView(MakeView(entries[id]))) verified.push_back(id);
         }
         times.push_back(ElapsedMs(start));
-        if (run + 1 == kWarmRuns) {
+        if (run + 1 == warmRuns) {
             measurement.candidateCount = candidates.size();
             measurement.canonicalCount = canonical.size();
             measurement.falseNegatives = CountFalseNegatives(candidates, canonical);
@@ -520,8 +556,14 @@ QueryMeasurement MeasureQuery(const std::vector<Entry>& entries, const QuerySpec
         }
     }
     const std::vector<double> sorted = SortedTimes(times);
-    measurement.medianMs = sorted[sorted.size() / 2];
-    measurement.p90Ms = sorted[(sorted.size() * 9) / 10 >= sorted.size() ? sorted.size() - 1 : (sorted.size() * 9) / 10];
+    measurement.n = sorted.size();
+    measurement.minMs = sorted.empty() ? 0.0 : sorted.front();
+    measurement.medianMs = PercentileSorted(sorted, 0.50);
+    measurement.p90Ms = PercentileSorted(sorted, 0.90);
+    measurement.p95Ms = PercentileSorted(sorted, 0.95);
+    measurement.p99Ms = PercentileSorted(sorted, 0.99);
+    measurement.maxMs = sorted.empty() ? 0.0 : sorted.back();
+    measurement.stddevMs = StdDev(sorted);
     measurement.reductionPercent = allIds.empty()
         ? 0.0
         : (100.0 * static_cast<double>(allIds.size() - measurement.candidateCount) /
@@ -609,7 +651,8 @@ struct ArchitectureMeasurement {
 
 template <typename Index>
 ArchitectureMeasurement MeasureArchitecture(const char* name, const std::vector<Entry>& entries, const size_t scale,
-                                             const std::vector<std::pair<QuerySpec, ffsearch::Query>>& queries) {
+                                             const std::vector<std::pair<QuerySpec, ffsearch::Query>>& queries,
+                                             const size_t warmRuns) {
     ArchitectureMeasurement result;
     result.name = name;
     Index index;
@@ -621,7 +664,7 @@ ArchitectureMeasurement MeasureArchitecture(const char* name, const std::vector<
     result.stats = index.Stats();
     const bool prefixArchitecture = std::is_same_v<Index, PrefixIndex>;
     for (const auto& [spec, query] : queries) {
-        result.queries.push_back(MeasureQuery(entries, spec, query, index, prefixArchitecture));
+        result.queries.push_back(MeasureQuery(entries, spec, query, index, prefixArchitecture, warmRuns));
     }
     result.mutations = MeasureMutations<Index>(entries, scale);
     return result;
@@ -678,6 +721,7 @@ FtsCapability MeasureFtsCapability() {
 struct Options {
     std::vector<size_t> scales{100'000, 500'000, 1'000'000, 2'000'000};
     std::string outputPath = "docs/benchmarks/secondary-filename-index.json";
+    size_t warmRuns = kWarmRunsDefault;
 };
 
 std::vector<size_t> ParseScales(const std::wstring& text) {
@@ -705,8 +749,12 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options) {
             if (options.scales.empty()) return false;
         } else if (argument == L"--output" && index + 1 < argc) {
             options.outputPath = ToUtf8(argv[++index]);
+        } else if (argument == L"--warm-runs" && index + 1 < argc) {
+            const long parsed = _wtol(argv[++index]);
+            if (parsed < 1 || parsed > 1000) return false;
+            options.warmRuns = static_cast<size_t>(parsed);
         } else if (argument == L"--help") {
-            std::wprintf(L"Usage: %s [--scales 100000,1000000] [--output path]\n", argv[0]);
+            std::wprintf(L"Usage: %s [--scales 100000,1000000] [--warm-runs 20] [--output path]\n", argv[0]);
             return false;
         } else {
             return false;
@@ -733,10 +781,23 @@ void WriteQuery(std::ostream& output, const QueryMeasurement& measurement) {
            << ",\"exact_set\":" << (measurement.exactSet ? "true" : "false")
            << ",\"reduction_percent\":";
     WriteJsonDouble(output, measurement.reductionPercent);
+    output << ",\"n\":" << measurement.n
+           << ",\"min_ms\":";
+    WriteJsonDouble(output, measurement.minMs);
+    output << ",\"p50_ms\":";
+    WriteJsonDouble(output, measurement.medianMs);
     output << ",\"median_ms\":";
     WriteJsonDouble(output, measurement.medianMs);
     output << ",\"p90_ms\":";
     WriteJsonDouble(output, measurement.p90Ms);
+    output << ",\"p95_ms\":";
+    WriteJsonDouble(output, measurement.p95Ms);
+    output << ",\"p99_ms\":";
+    WriteJsonDouble(output, measurement.p99Ms);
+    output << ",\"max_ms\":";
+    WriteJsonDouble(output, measurement.maxMs);
+    output << ",\"stddev_ms\":";
+    WriteJsonDouble(output, measurement.stddevMs);
     if (measurement.prefixOnlyCandidateCount != 0 || measurement.prefixOnlyFalseNegatives != 0) {
         output << ",\"prefix_only_candidate_count\":" << measurement.prefixOnlyCandidateCount
                << ",\"prefix_only_false_negatives\":" << measurement.prefixOnlyFalseNegatives;
@@ -812,9 +873,9 @@ int wmain(int argc, wchar_t** argv) {
             queries.emplace_back(spec, ffsearch::ParseQuery(spec.text, registry));
         }
         std::vector<ArchitectureMeasurement> measurements;
-        measurements.push_back(MeasureArchitecture<LinearIndex>("linear_canonical_scan", entries, scale, queries));
-        measurements.push_back(MeasureArchitecture<TrigramIndex>("utf16_trigram_postings", entries, scale, queries));
-        measurements.push_back(MeasureArchitecture<PrefixIndex>("sorted_normalized_names", entries, scale, queries));
+        measurements.push_back(MeasureArchitecture<LinearIndex>("linear_canonical_scan", entries, scale, queries, options.warmRuns));
+        measurements.push_back(MeasureArchitecture<TrigramIndex>("utf16_trigram_postings", entries, scale, queries, options.warmRuns));
+        measurements.push_back(MeasureArchitecture<PrefixIndex>("sorted_normalized_names", entries, scale, queries, options.warmRuns));
         allScales.push_back(std::move(measurements));
     }
 
