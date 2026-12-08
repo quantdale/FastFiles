@@ -1,18 +1,32 @@
 # Fast Files — Agent Workstate
 
-## Current frontier — FastFiles Master Plan v2.0 Phase B Autonomous Implementation (2026-12-08)
+## Current frontier — FastFiles Master Plan v2.0 Phase B COMPLETE (Waves 1–3 Implemented, Remotely Integrated & Locally Qualified at `10cf6c24`)
 
-- **Authorization & Scope:** Gate A explicitly approved by owner on **FastFiles Master Plan v2.0** (base `c103dae0bce5d1658c46160247fabdd10b47c6fd`, Waves 1–3, OpenSpec Changes C1–C6). Wave 4 (Changes 7–8) remains deferred. All six binding Owner Decisions (`OD-1..OD-6`) and Phase B Authorizations (`A1` Codex Quota Waiver, `A2` Detached-HEAD `ProjectStatus.psm1` Fix) remain in force.
-- **Host Safety (Preserved):** Live `FastFilesIndexSvc` (`Running`/`Automatic`), root `build/debug/` (Scheduled Task `FastFilesEngine`), `%LOCALAPPDATA%\FastFiles`, and Windows certificate stores remain completely untouched. All builds/tests run in isolated out-of-tree worktrees (`_ff_wt_c1..c6`).
-- **Completed & Active PRs (derive live CI/merge state externally via `gh pr list` / `gh pr checks`):**
-  - **PRs #39–#43 (Gate A + Changes 1–4):** MERGED to `main` (`7d1ddf4`). Covers Master Plan v2.0 + detached-HEAD fix (`#39`), Change 1 privilege/installer hardening (`#40`), Change 2 fileops safety & Explorer drag-drop (`#41`, interactive SendInput E2E deferred), Change 3 engine memory/concurrency/search (`#42`), and Change 4 native UI resources/DPI/accessibility (`#43`).
-  - **Change 5 (`accelerate-startup-and-indexed-search-workloads`, PR #44):** Open PR (`e76a673` after adversarial review fixes).
-  - **Change 6 (`converge-distribution-crt-asan-and-release-qualification`, `_ff_wt_c6`):** Implemented on `feat/converge-distribution-crt-asan-and-release-qualification`:
-    - **OD-2 Static MSVC CRT (`/MT`):** `CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:DebugDLL>"` + `/DEPENDENTLOADFLAG:0x800` + SQLite `/guard:cf`, `SQLITE_DQS=0`, `SQLITE_TRUSTED_SCHEMA=0`. Verified via `dumpbin /DEPENDENTS` that all 4 `release-test` executables have 0 dynamic CRT DLL imports and `sqlite3.c.obj` emits `.gfids$y`.
-    - **Desktop Packaging:** `FastFilesEngine` switched to `WIN32` (`Windows GUI`) + `CREATE_NO_WINDOW`; multi-resolution `FastFiles.ico` (6 sizes, 16–256px) embedded in `FastFiles.exe` and `FastFilesSetup.exe` + bound in `WindowShell`; Start Menu `.lnk` and Uninstall metadata (`DisplayIcon`/`NoModify`/`NoRepair`/`EstimatedSize`) in `InstallSteps.cpp`; `<compatibility>` + `asInvoker` + `longPathAware` manifests across all 4 executables; `FastFilesVersion.rc.in` updated.
-    - **Fail-Closed Tooling, Expanded ASan & `FF-P1-34`:** `privileged-release.ps1` fails closed on `REQUIRED-BUT-UNAVAILABLE` and checks real `usn-journal-opened` diagnostics; shared 14-target ASan suite + C `sqlite3.c` ASan across `ci.yml`, `Invoke-CiParity.ps1`, `ReleaseReadinessCompose.psm1`; `ffverify_process_reaper_ps_tests` fixed via `QueryFullProcessImageNameW` (`CapabilityRunner.psm1`) and verified 30/30 consecutive PASS; headless certification & rollup tests registered in CTest/CI; `external-frontier.json` synchronized with `openspec/lifecycle.json` (zero mojibake); `legacy-protocol-correctness-and-raw-volume-cancellation-closure` transitioned to `external-evidence-only` (retaining task `5.4` per OD-5); stale helper scripts fixed/retired (`build_and_deploy.ps1`, `phase8env.ps1`, `Invoke-ExternalCertification.ps1`, `Toolchain.psm1`, `check_diagnostic_policy.ps1`).
-    - **Honest Deferrals:** `original-vision-journey-recovery` tasks `4.11`/`4.1`/`4.2`/`4.3` (interactive desktop E2E) and signed/elevated/clean-host external gates remain honestly unchecked (`state: "active"` for Change 6).
-- **NEXT EXACT ACTION:** Complete independent adversarial review and PR for Change 6 after PR #44 merges, then perform final Wave 1–3 campaign reconciliation.
+- **Authorization & Scope:** Gate A approved Waves 1–3 (OpenSpec Changes C1–C6) under all six binding Owner Decisions (`OD-1..OD-6`). **Wave 4 (Changes 7–8)** remains deferred to separate future owner approval. Live `FastFilesIndexSvc`, root `build/debug/` (Scheduled Task `FastFilesEngine`), `%LOCALAPPDATA%\FastFiles`, and Windows certificate stores remain completely untouched.
+- **Immutable Integrated Implementation Baseline:** **`10cf6c2440eafdb216d80f2d94ad9d8cbea68035`** (`10cf6c24`). *(Non-self-referential: derive live branch, HEAD, `origin/main`, and latest hosted CI externally at resume.)*
+- **Merged PRs #39–#47 (all green hosted CI, ordinary non-force merges to `main`):**
+  - **PR #39 (`34a67c8`):** Master Plan v2.0 Gate A + detached-HEAD `ProjectStatus.psm1` fix (6/6 CI PASS).
+  - **PR #40 (`a507757`):** **C1** `harden-privilege-and-installer-lifecycle` (12/12 CI PASS; `lifecycle.json`: `completed`, 18/18 tasks).
+  - **PR #41 (`0e8d2ca`):** **C2** `repair-fileops-safety-and-explorer-dragdrop` (12/12 CI PASS; `active`, 13/15 — interactive `SendInput` E2E `3.4`/`5.1` deferred).
+  - **PR #42 (`957ccd0`):** **C3** `harden-engine-memory-concurrency-and-search-correctness` (12/12 CI PASS; `completed`, 15/15 tasks).
+  - **PR #43 (`7d1ddf4`):** **C4** `stabilize-native-ui-resources-dpi-and-accessibility` (12/12 CI PASS; `active`, 15/16 — interactive desktop/multi-monitor `5.1` deferred).
+  - **PR #44 (`fd2bd4a`):** **C5** `accelerate-startup-and-indexed-search-workloads` (12/12 CI PASS, Codex `+1`; `active`, 6/7 — interactive UI / elevated `FastFilesIndexSvc` `4.1` deferred; benchmark report in `docs/benchmarks/accelerate-startup-and-indexed-search.md`).
+  - **PR #46 (`50069f0`):** PR #42 Codex P1 remediation (`#discussion_r4839918654` reconciliation OOM cold-fallback coverage, 12/12 CI PASS, Codex `+1`, thread resolved).
+  - **PR #47 (`6b5b7b7`):** PR #43 Codex P1/P2 remediation (`#discussion_r4840463639` sidebar UIA fragment root, `#discussion_r4840463653` Settings DPI relayout, `#discussion_r4840463664` WindowShell versioned async file-attribute cache, 12/12 CI PASS, all 3 threads resolved).
+  - **PR #45 (`10cf6c2`):** **C6** `converge-distribution-crt-asan-and-release-qualification` (12/12 CI PASS, clean Codex review on `7dabe72e` + `b941d1c` `Invoke-CleanHostCertification.ps1` `executionProof` fix, thread `4841451168` resolved; `active`, 11/13 — external/interactive `4.3`/`5.1` deferred).
+- **Integrated Local Qualification on Exact `10cf6c24` (isolated out-of-tree worktree):**
+  - **Debug:** `531/531` targets (0 warnings), **`153/153` CTests PASS** (`710.25 s`).
+  - **`release-test`:** `531/531` targets (0 warnings, `313.01 s`), **`153/153` CTests PASS** (`754.14 s`).
+  - **PE / Static CRT (`/MT`):** `dumpbin /DEPENDENTS` confirmed **0 dynamic MSVC CRT DLLs** across all 4 `release-test` EXEs (`FastFiles.exe`, `FastFilesEngine.exe`, `FastFilesIndexSvc.exe`, `FastFilesSetup.exe`).
+  - **Expanded ASan (14 CI targets incl. `sqlite3.c`):** `79/79` targets (`29.53 s`), **`14/14` CTests PASS** (`189.29 s`, 0 ASan errors).
+  - **MSVC `/analyze`:** **`531/531` targets PASS** (`437.35 s`, 0 warnings, 0 errors).
+  - **OpenSpec & Hygiene:** 6/6 approved changes valid, **`114/114` `--all --strict` PASS**, `pwsh ./verify/verify.ps1 status` (`OpenSpec lifecycle model: PASS`), post-edit `ffdoc_drift_tests` PASS, `git diff --check` 0 issues.
+- **Honest 6-Tier Qualification Verdict:** (1) Implementation complete: **YES (Waves 1–3, C1–C6 + Codex #46–#47)**; (2) Remotely integrated: **YES** (`10cf6c24`); (3) Locally qualified: **PARTIAL (Headless COMPLETE; interactive `SendInput` E2E & visual captures deferred)**; (4) Privileged functionality qualified: **NO (`BLOCKED_EXTERNAL`)**; (5) Comprehensively product qualified (Level 3): **NO (`PARTIAL / BLOCKED_EXTERNAL`)**; (6) Release qualified (Level 4): **NO (`BLOCKED_EXTERNAL`)**.
+- **DEFERRED / BACKLOG (Honest External & Wave 4 Boundaries):**
+  - Interactive foreground desktop `SendInput` E2E & visual captures (`C2 3.4/5.1`, `C4 5.1`, `C5 4.1`, `C6 4.3/5.1`, `original-vision-journey-recovery 4.1/4.2/4.3/4.11`).
+  - Elevated/signed privileged gates (`FastFilesIndexSvc` live NTFS MFT/USN parity, elevated install/upgrade/rollback/uninstall, OD-5 `legacy-protocol-correctness-and-raw-volume-cancellation-closure` task `5.4`, production EV/OV signing + RFC3161 TSA + pins, clean-host matrix) and physical multi-monitor/DPI/High-Contrast/OneDrive matrix.
+  - **Wave 4 (Changes 7–8)** competitive features (`W4-C7`, `W4-C8`, OD-6 List/Grid) awaiting separate future owner approval.
+- **NEXT EXACT ACTION:** None required in this campaign — Phase B Waves 1–3 reconciliation is **COMPLETE**. Next recommended slice (upon explicit owner authorization): either interactive-desktop E2E/visual sign-off on `10cf6c24` or Wave 4 planning/approval.
 
 ---
 
