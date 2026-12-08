@@ -80,6 +80,17 @@ if (-not $isAdmin) {
     Write-Host "    PASS (Host is elevated; verified in Test 1)" -ForegroundColor Green
 }
 
+# Shared production-observer seam: reports genuine OBSERVED semantics.
+$observerObservedSeam = {
+    param([string[]] $ObserverArgs)
+    [pscustomobject]@{
+        status = 'OBSERVED'; parsedRecords = 2; parsedName = 'fixture-01.bin'
+        journalQueried = $true; journalId = '0x12345'; journalRead = $true
+        nextUsn = '0x5000'; mutationOperations = 0; requestedAccess = @('GENERIC_READ')
+        volumeOpened = $true; filesystem = 'NTFS'; reason = ''
+    }
+}
+
 # Test 3: Raw-open alone MUST NOT qualify for MFT/USN certification (fail-closed BLOCKED).
 Write-Host "  Test 3: Raw-open alone cannot PASS without fixture comparison..."
 $tempJson3 = [IO.Path]::GetTempFileName()
@@ -87,7 +98,8 @@ try {
     & $runner -VolumeRoot 'C:' -OutputPath $tempJson3 -RepoRoot $RepoRoot `
         -PrivilegeProbe { $true } `
         -FilesystemProbe { 'NTFS' } `
-        -VolumeOpenProbe { param($p) $true } | Out-Null
+        -VolumeOpenProbe { param($p) $true } `
+        -NtfsObserverCommand { $null } | Out-Null
 
     Assert-ResultSchema -JsonPath $tempJson3
     $json3 = Get-Content -LiteralPath $tempJson3 -Raw | ConvertFrom-Json
@@ -139,6 +151,7 @@ try {
         -PrivilegeProbe { $true } `
         -FilesystemProbe { 'NTFS' } `
         -VolumeOpenProbe { param($p) $true } `
+        -NtfsObserverCommand $observerObservedSeam `
         -FixtureTruthProvider $truthSeam -MftReader $mftBadSeam -UsnReader $usnGoodSeam | Out-Null
 
     Assert-ResultSchema -JsonPath $tempJson4
@@ -160,17 +173,6 @@ try {
 } finally {
     if (Test-Path -LiteralPath $tempJson4) { Remove-Item -LiteralPath $tempJson4 -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath "$tempJson4.sha256") { Remove-Item -LiteralPath "$tempJson4.sha256" -Force -ErrorAction SilentlyContinue }
-}
-
-# Shared production-observer seam: reports genuine OBSERVED semantics.
-$observerObservedSeam = {
-    param([string[]] $ObserverArgs)
-    [pscustomobject]@{
-        status = 'OBSERVED'; parsedRecords = 2; parsedName = 'fixture-01.bin'
-        journalQueried = $true; journalId = '0x12345'; journalRead = $true
-        nextUsn = '0x5000'; mutationOperations = 0; requestedAccess = @('GENERIC_READ')
-        volumeOpened = $true; filesystem = 'NTFS'; reason = ''
-    }
 }
 
 # Test 5: Matching fixtures via seams yield PASS deterministically (repeat twice).
@@ -238,6 +240,7 @@ try {
         -PrivilegeProbe { $true } `
         -FilesystemProbe { 'NTFS' } `
         -VolumeOpenProbe { param($p) $true } `
+        -NtfsObserverCommand $observerObservedSeam `
         -MftReader $faithfulReaderSeam -UsnReader $faithfulReaderSeam | Out-Null
 
     $json6 = Get-Content -LiteralPath $tempJson6 -Raw | ConvertFrom-Json
