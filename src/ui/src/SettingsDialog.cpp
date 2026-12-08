@@ -110,8 +110,88 @@ void SettingsDialog::RebuildFonts() {
     }
 }
 
+void SettingsDialog::LayoutControls() {
+    if (dialog_ == nullptr) return;
+    const float scale = ffui::UiDpiScaleForWindow(dialog_ ? dialog_ : owner_);
+    const SettingsDialogLayout layout = ComputeSettingsLayout(scale);
+    const auto place = [](HWND control, const RECT& r) {
+        if (control == nullptr) return;
+        SetWindowPos(control, nullptr, r.left, r.top,
+                     (std::max)(0L, r.right - r.left),
+                     (std::max)(0L, r.bottom - r.top),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    };
+
+    place(tabControl_, layout.tabControl);
+    place(okButton_, layout.okButton);
+    place(cancelButton_, layout.cancelButton);
+
+    // General page
+    place(appearanceHeader_, layout.appearanceHeader);
+    place(themeLabel_, layout.themeLabel);
+    place(themeCombo_, layout.themeCombo);
+    place(densityLabel_, layout.densityLabel);
+    place(densityCombo_, layout.densityCombo);
+    place(appearanceHint_, layout.appearanceHint);
+    place(previewHeader_, layout.previewHeader);
+    place(previewCheck_, layout.previewCheck);
+    place(previewSizeLabel_, layout.previewSizeLabel);
+    place(previewSizeEdit_, layout.previewSizeEdit);
+    place(previewSizeHint_, layout.previewSizeHint);
+
+    // Search page
+    place(searchScopeCombo_, layout.searchScopeCombo);
+    place(retainHistoryCheck_, layout.retainHistoryCheck);
+
+    // Navigation page
+    place(startupLabel_, layout.startupLabel);
+    place(startupPathEdit_, layout.startupPathEdit);
+    place(restoreSessionCheck_, layout.restoreSessionCheck);
+
+    // Indexing page
+    place(volumeList_, layout.volumeList);
+    if (volumeList_ != nullptr) {
+        ListView_SetColumnWidth(volumeList_, 0, layout.volumeColWidth);
+        ListView_SetColumnWidth(volumeList_, 1, layout.statusColWidth);
+    }
+    place(statusDetail_, layout.statusDetail);
+    place(pauseAllCheck_, layout.pauseAllCheck);
+    place(ruleList_, layout.ruleList);
+    if (ruleList_ != nullptr) {
+        ListView_SetColumnWidth(ruleList_, 0, layout.ruleColWidth);
+        ListView_SetColumnWidth(ruleList_, 1, layout.pathColWidth);
+    }
+    place(addRuleButton_, layout.addRuleButton);
+    place(removeRuleButton_, layout.removeRuleButton);
+    place(moveUpButton_, layout.moveUpButton);
+    place(moveDownButton_, layout.moveDownButton);
+    place(pauseResumeButton_, layout.pauseResumeButton);
+    place(addToIndexingButton_, layout.addToIndexingButton);
+    place(excludeRuleCheck_, layout.excludeRuleCheck);
+
+    // Storage page
+    place(categoryList_, layout.categoryList);
+    if (categoryList_ != nullptr) {
+        ListView_SetColumnWidth(categoryList_, 0, layout.categoryColWidth);
+        ListView_SetColumnWidth(categoryList_, 1, layout.extensionsColWidth);
+    }
+    place(addCategoryButton_, layout.addCategoryButton);
+    place(removeCategoryButton_, layout.removeCategoryButton);
+
+    // Shortcuts page
+    place(shortcutList_, layout.shortcutList);
+    if (shortcutList_ != nullptr) {
+        ListView_SetColumnWidth(shortcutList_, 0, layout.commandColWidth);
+        ListView_SetColumnWidth(shortcutList_, 1, layout.shortcutColWidth);
+    }
+    place(resetShortcutsButton_, layout.resetShortcutsButton);
+}
+
 void SettingsDialog::OnDpiChanged() {
+    FinishShortcutEdit(false);
+    FinishCategoryEdit(false);
     RebuildFonts();
+    LayoutControls();
     if (dialog_ != nullptr) {
         RedrawWindow(dialog_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
@@ -188,6 +268,7 @@ bool SettingsDialog::Initialize(HWND owner, ffprotocol::Settings* settings,
     PopulateShortcutsPage();
 
     RebuildFonts();
+    LayoutControls();
 
     SwitchPage(0);
     ApplyNativeControlThemes();
@@ -546,14 +627,14 @@ LRESULT SettingsDialog::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LP
 void SettingsDialog::CreateControls(HWND hwnd) {
     (void)hwnd;
     // OK/Cancel buttons
-    CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
-                    Scaled(kDialogWidth) - Scaled(180), Scaled(kDialogHeight) - Scaled(kControlHeight + 12),
-                    Scaled(80), Scaled(kControlHeight),
-                    dialog_, reinterpret_cast<HMENU>(IDOK), GetModuleHandleW(nullptr), nullptr);
-    CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                    Scaled(kDialogWidth) - Scaled(90), Scaled(kDialogHeight) - Scaled(kControlHeight + 12),
-                    Scaled(80), Scaled(kControlHeight),
-                    dialog_, reinterpret_cast<HMENU>(IDCANCEL), GetModuleHandleW(nullptr), nullptr);
+    okButton_ = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
+                                Scaled(kDialogWidth) - Scaled(180), Scaled(kDialogHeight) - Scaled(kControlHeight + 12),
+                                Scaled(80), Scaled(kControlHeight),
+                                dialog_, reinterpret_cast<HMENU>(IDOK), GetModuleHandleW(nullptr), nullptr);
+    cancelButton_ = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                                    Scaled(kDialogWidth) - Scaled(90), Scaled(kDialogHeight) - Scaled(kControlHeight + 12),
+                                    Scaled(80), Scaled(kControlHeight),
+                                    dialog_, reinterpret_cast<HMENU>(IDCANCEL), GetModuleHandleW(nullptr), nullptr);
 }
 
 void SettingsDialog::PopulateGeneralPage() {

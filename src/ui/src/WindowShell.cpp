@@ -1814,7 +1814,7 @@ void WindowShell::RefreshSelectionPresentation() {
     // selection (even when preview is skipped or disabled) so RenderDetails
     // never blocks WM_PAINT with synchronous GetFileAttributesExW (FF-P1-26).
     if (selection && !selection->path.empty()) {
-        RequestFileType(selection->path);
+        RequestFileType(selection->path, /*forceAttributeRefresh=*/true);
     }
     const bool isCloudPlaceholder = selection && !selection->isDirectory &&
                                     ffui::IsCloudPlaceholderAttributes(selection->attributes);
@@ -1862,42 +1862,51 @@ void WindowShell::RefreshSelectionPresentation() {
     previewController_.Request(descriptor);
 }
 
-void WindowShell::RequestFileType(const std::wstring& path) {
-    if (!AdmitAsyncWork(fileTypeWork_, kMaxInFlightFileTypeLookups)) return;
+void WindowShell::RequestFileType(const std::wstring& path, bool forceAttributeRefresh) {
+    bool needType = false;
     {
         std::lock_guard<std::mutex> lock(fileTypeMutex_);
-        const auto attrIt = fileAttributes_.find(path);
-        if (fileTypes_.contains(path) && attrIt != fileAttributes_.end() && attrIt->second.attempted) return;
+        needType = !fileTypes_.contains(path);
+    }
+    if (!AdmitAsyncWork(fileTypeWork_, kMaxInFlightFileTypeLookups)) return;
+    const auto attrRequest = fileAttributes_.BeginLookup(path, forceAttributeRefresh);
+    if (!needType && !attrRequest.shouldDispatch) return;
+    if (needType) {
+        std::lock_guard<std::mutex> lock(fileTypeMutex_);
         if (fileTypes_.size() >= kMaxFileTypeCacheEntries) {
             fileTypes_.clear();
-            fileAttributes_.clear();
         }
         fileTypes_.emplace(path, L"");
-        auto& attrEntry = fileAttributes_[path];
-        attrEntry.attempted = true;
     }
-    fileTypeWork_.push_back(std::async(std::launch::async, [this, path] {
-        // Use SHGFI_USEFILEATTRIBUTES so cloud-only placeholders are never
-        // opened/hydrated just to query their type description (FF-P1-27).
-        SHFILEINFOW info{};
-        std::wstring description;
-        if (SHGetFileInfoW(path.c_str(), FILE_ATTRIBUTE_NORMAL, &info, sizeof(info),
-                           SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) != 0 &&
-            info.szTypeName[0] != L'\0') {
-            description = info.szTypeName;
-        }
-        WIN32_FILE_ATTRIBUTE_DATA attrData{};
-        const bool attrOk = GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attrData) != FALSE;
-        {
+    const uint64_t requestGeneration = attrRequest.generation;
+    const bool fetchAttributes = attrRequest.shouldDispatch;
+    fileTypeWork_.push_back(std::async(std::launch::async, [this, path, needType, fetchAttributes, requestGeneration] {
+        bool updated = false;
+        if (needType) {
+            // Use SHGFI_USEFILEATTRIBUTES so cloud-only placeholders are never
+            // opened/hydrated just to query their type description (FF-P1-27).
+            SHFILEINFOW info{};
+            std::wstring description;
+            if (SHGetFileInfoW(path.c_str(), FILE_ATTRIBUTE_NORMAL, &info, sizeof(info),
+                               SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) != 0 &&
+                info.szTypeName[0] != L'\0') {
+                description = info.szTypeName;
+            }
             std::lock_guard<std::mutex> lock(fileTypeMutex_);
             fileTypes_[path] = std::move(description);
-            auto& entry = fileAttributes_[path];
-            entry.data = attrData;
-            entry.valid = attrOk;
-            entry.attempted = true;
+            updated = true;
         }
-        const HWND target = hwnd_.load();
-        if (target != nullptr) PostMessageW(target, WM_APP_REPAINT, 0, 0);
+        if (fetchAttributes) {
+            WIN32_FILE_ATTRIBUTE_DATA attrData{};
+            const bool attrOk = GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attrData) != FALSE;
+            if (fileAttributes_.CompleteLookup(path, requestGeneration, attrOk, attrData)) {
+                updated = true;
+            }
+        }
+        if (updated) {
+            const HWND target = hwnd_.load();
+            if (target != nullptr) PostMessageW(target, WM_APP_REPAINT, 0, 0);
+        }
     }).share());
 }
 
@@ -2151,16 +2160,8 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
 
             // Attributes are resolved asynchronously by RequestFileType; never
             // invoke blocking GetFileAttributesExW inside WM_PAINT (FF-P1-26).
-            bool haveAttributes = false;
             WIN32_FILE_ATTRIBUTE_DATA attrData{};
-            {
-                std::lock_guard<std::mutex> lock(fileTypeMutex_);
-                const auto found = fileAttributes_.find(selection->path);
-                if (found != fileAttributes_.end() && found->second.valid) {
-                    attrData = found->second.data;
-                    haveAttributes = true;
-                }
-            }
+            const bool haveAttributes = fileAttributes_.TryGet(selection->path, attrData);
             attributesCache_ = attrData;
             attributesCacheValid_ = haveAttributes;
 

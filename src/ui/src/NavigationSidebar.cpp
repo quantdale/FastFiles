@@ -1,6 +1,7 @@
 #include "NavigationSidebar.h"
 #include "UiComponents.h"
 #include "UiaHostQuery.h"
+#include "UiaRuntimeIds.h"
 #include "QuickActions.h"
 #include "ffui/DisplayPath.h"
 #include "ffui/SidebarDestinations.h"
@@ -8,7 +9,11 @@
 #include <algorithm>
 #include <commctrl.h>
 #include <cwchar>
+#include <cwctype>
+#include <iomanip>
+#include <sstream>
 #include <windowsx.h>
+#include <wrl/client.h>
 
 namespace ffui {
 namespace {
@@ -189,64 +194,169 @@ RailLayout ComputeRailLayout(const RECT& client, float dpiScale) {
     rail.expand = RECT{x, y, x + side, y + side};
     return rail;
 }
-class NavigationSidebarUiaProvider final : public UiaProviderBase {
-public:
-    NavigationSidebarUiaProvider(UiaOwnerStatePtr state, HWND hwnd)
-        : UiaProviderBase(std::move(state)), hwnd_(hwnd) {}
 
-    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override {
-        if (ppv == nullptr) return E_POINTER;
-        *ppv = nullptr;
-        if (riid == IID_IUnknown || riid == IID_IRawElementProviderSimple) {
-            *ppv = static_cast<IRawElementProviderSimple*>(this);
-            AddRef();
-            return S_OK;
-        }
-        return E_NOINTERFACE;
+constexpr int kSidebarItemKindHome = 1;
+constexpr int kSidebarItemKindSearch = 2;
+constexpr int kSidebarItemKindStorage = 3;
+constexpr int kSidebarItemKindDrive = 4;
+constexpr int kSidebarItemKindKnownFolder = 5;
+constexpr int kSidebarItemKindBookmark = 6;
+
+SAFEARRAY* MakeSidebarIntArray(const std::vector<int>& values) {
+    if (values.empty()) return nullptr;
+    SAFEARRAYBOUND bound{static_cast<ULONG>(values.size()), 0};
+    SAFEARRAY* array = SafeArrayCreate(VT_I4, 1, &bound);
+    if (array == nullptr) return nullptr;
+    for (LONG i = 0; i < static_cast<LONG>(values.size()); ++i) {
+        int val = values[static_cast<size_t>(i)];
+        (void)SafeArrayPutElement(array, &i, &val);
     }
+    return array;
+}
+
+SAFEARRAY* MakeSidebarUnknownArray(const std::vector<IRawElementProviderSimple*>& items) {
+    SAFEARRAYBOUND bound{static_cast<ULONG>(items.size()), 0};
+    SAFEARRAY* array = SafeArrayCreate(VT_UNKNOWN, 1, &bound);
+    if (array == nullptr) return nullptr;
+    for (LONG i = 0; i < static_cast<LONG>(items.size()); ++i) {
+        if (items[static_cast<size_t>(i)] != nullptr) {
+            items[static_cast<size_t>(i)]->AddRef();
+            (void)SafeArrayPutElement(array, &i, items[static_cast<size_t>(i)]);
+        }
+    }
+    return array;
+}
+
+std::wstring NormalizeSidebarIdentityKey(const std::wstring& value) {
+    std::wstring result = value;
+    std::replace(result.begin(), result.end(), L'/', L'\\');
+    while (result.size() > 1 && result.back() == L'\\') result.pop_back();
+    for (wchar_t& ch : result) {
+        ch = static_cast<wchar_t>(towlower(ch));
+    }
+    return result;
+}
+
+std::wstring FormatSidebarRowAutomationId(int itemKind, uint64_t identityHash) {
+    if (itemKind == kSidebarItemKindHome) return L"NavigationSidebar.Item.Home";
+    if (itemKind == kSidebarItemKindSearch) return L"NavigationSidebar.Item.Search";
+    if (itemKind == kSidebarItemKindStorage) return L"NavigationSidebar.Item.Storage";
+    std::wostringstream stream;
+    stream << L"NavigationSidebar.Item." << itemKind << L"."
+           << std::hex << std::setw(16) << std::setfill(L'0') << identityHash;
+    return stream.str();
+}
+
+UiaRect ClientRectToScreenUiaRect(HWND hwnd, RECT clientRect) {
+    if (hwnd != nullptr && IsWindow(hwnd)) {
+        MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&clientRect), 2);
+    }
+    UiaRect out{};
+    out.left = static_cast<double>(clientRect.left);
+    out.top = static_cast<double>(clientRect.top);
+    out.width = static_cast<double>((std::max)(0L, clientRect.right - clientRect.left));
+    out.height = static_cast<double>((std::max)(0L, clientRect.bottom - clientRect.top));
+    return out;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// NavigationSidebar UI Automation Fragment Root + Child Providers
+// ---------------------------------------------------------------------------
+
+class NavigationSidebarUiaProvider final : public UiaProviderBase,
+                                           public IRawElementProviderFragment,
+                                           public IRawElementProviderFragmentRoot,
+                                           public ISelectionProvider {
+public:
+    using RailHit = NavigationSidebar::RailHit;
+    using RowSnapshot = NavigationSidebar::UiaRowSnapshot;
+
+    NavigationSidebarUiaProvider(UiaOwnerStatePtr state, NavigationSidebar* sidebar, HWND hwnd)
+        : UiaProviderBase(std::move(state)), sidebar_(sidebar), hwnd_(hwnd) {}
+
+    FFUIA_QI_BEGIN()
+        FFUIA_QI_ENTRY(IID_IRawElementProviderFragment, IRawElementProviderFragment)
+        FFUIA_QI_ENTRY(IID_IRawElementProviderFragmentRoot, IRawElementProviderFragmentRoot)
+        FFUIA_QI_ENTRY(IID_ISelectionProvider, ISelectionProvider)
+    FFUIA_QI_END()
     FFUIA_REFCOUNT()
 
+    NavigationSidebar* Sidebar() const noexcept { return sidebar_; }
+    HWND Hwnd() const noexcept { return hwnd_; }
+    bool SidebarAlive() const noexcept {
+        return Alive() && sidebar_ != nullptr && hwnd_ != nullptr && IsWindow(hwnd_) != FALSE;
+    }
+
+    RECT CollapseButtonRect() const noexcept { return sidebar_->collapseButtonRect_; }
+    void ToggleCollapsed() { sidebar_->ToggleCollapsed(); }
+    void ActivateRail(NavigationSidebar::RailHit hit) { sidebar_->ActivateRail(hit, false); }
+    RECT RailButtonClientRect(NavigationSidebar::RailHit hit) const { return sidebar_->RailButtonClientRect(hit); }
+    std::vector<NavigationSidebar::UiaRowSnapshot> ActionableRows() const { return sidebar_->BuildUiaActionableRows(); }
+    bool FindRowByIdentity(int itemKind, uint64_t identityHash, NavigationSidebar::UiaRowSnapshot& out) const {
+        return sidebar_->FindUiaRowByIdentity(itemKind, identityHash, out);
+    }
+    void FocusRowByIdentity(int itemKind, uint64_t identityHash) {
+        sidebar_->FocusRowByIdentity(itemKind, identityHash);
+    }
+    void ActivateRowByIdentity(int itemKind, uint64_t identityHash) {
+        sidebar_->ActivateRowByIdentity(itemKind, identityHash);
+    }
+
+    Microsoft::WRL::ComPtr<IRawElementProviderFragment> CreateToggleElement();
+    Microsoft::WRL::ComPtr<IRawElementProviderFragment> CreateRailElement(NavigationSidebar::RailHit hit);
+    Microsoft::WRL::ComPtr<IRawElementProviderFragment> CreateRowElement(int itemKind, uint64_t identityHash);
+
+    // IRawElementProviderSimple
     STDMETHODIMP get_ProviderOptions(ProviderOptions* retVal) noexcept override {
         if (retVal == nullptr) return E_POINTER;
         *retVal = static_cast<ProviderOptions>(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading);
         return S_OK;
     }
 
-    STDMETHODIMP GetPatternProvider(PATTERNID, IUnknown** retVal) noexcept override {
+    STDMETHODIMP GetPatternProvider(PATTERNID patternId, IUnknown** retVal) noexcept override {
         if (retVal == nullptr) return E_POINTER;
         *retVal = nullptr;
+        if (!SidebarAlive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (patternId == UIA_SelectionPatternId) {
+            return QueryInterface(IID_ISelectionProvider, reinterpret_cast<void**>(retVal));
+        }
         return S_OK;
     }
 
     STDMETHODIMP GetPropertyValue(PROPERTYID propertyId, VARIANT* retVal) noexcept override {
         if (retVal == nullptr) return E_POINTER;
         VariantInit(retVal);
-        if (!Alive() || hwnd_ == nullptr || !IsWindow(hwnd_)) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (!SidebarAlive()) return UIA_E_ELEMENTNOTAVAILABLE;
         switch (propertyId) {
             case UIA_ControlTypePropertyId:
-                retVal->vt = VT_I4;
-                retVal->lVal = UIA_ListControlTypeId;
+                SetVariantInt(retVal, UIA_ListControlTypeId);
                 return S_OK;
             case UIA_NamePropertyId:
-                retVal->vt = VT_BSTR;
-                retVal->bstrVal = SysAllocString(L"Navigation");
+                SetVariantString(retVal, L"Navigation");
                 return S_OK;
             case UIA_AutomationIdPropertyId:
-                retVal->vt = VT_BSTR;
-                retVal->bstrVal = SysAllocString(L"NavigationSidebar");
+                SetVariantString(retVal, L"NavigationSidebar");
+                return S_OK;
+            case UIA_IsEnabledPropertyId:
+                SetVariantBool(retVal, true);
                 return S_OK;
             case UIA_IsKeyboardFocusablePropertyId:
-                retVal->vt = VT_BOOL;
-                retVal->boolVal = VARIANT_TRUE;
+                SetVariantBool(retVal, true);
                 return S_OK;
-            case UIA_HasKeyboardFocusPropertyId:
-                retVal->vt = VT_BOOL;
-                retVal->boolVal = GetFocus() == hwnd_ ? VARIANT_TRUE : VARIANT_FALSE;
+            case UIA_HasKeyboardFocusPropertyId: {
+                NavigationSidebar::UiaRowSnapshot focused{};
+                const bool hasFocusedRow = !sidebar_->IsCollapsed() && sidebar_->FindFocusedUiaRow(focused);
+                SetVariantBool(retVal, HostHasKeyboardFocus(hwnd_) && !hasFocusedRow);
                 return S_OK;
+            }
             case UIA_IsControlElementPropertyId:
             case UIA_IsContentElementPropertyId:
-                retVal->vt = VT_BOOL;
-                retVal->boolVal = VARIANT_TRUE;
+                SetVariantBool(retVal, true);
+                return S_OK;
+            case UIA_ProviderDescriptionPropertyId:
+                SetVariantString(retVal, L"FastFiles Navigation Sidebar provider");
                 return S_OK;
             default:
                 return S_OK;
@@ -256,16 +366,693 @@ public:
     STDMETHODIMP get_HostRawElementProvider(IRawElementProviderSimple** retVal) noexcept override {
         if (retVal == nullptr) return E_POINTER;
         *retVal = nullptr;
-        if (!Alive() || hwnd_ == nullptr || !IsWindow(hwnd_)) return S_OK;
+        if (!SidebarAlive()) return S_OK;
         UiaHostQueryGuard guard(hwnd_);
         return UiaHostProviderFromHwnd(hwnd_, retVal);
     }
 
+    // IRawElementProviderFragment
+    STDMETHODIMP Navigate(NavigateDirection direction, IRawElementProviderFragment** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        if (!SidebarAlive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        switch (direction) {
+            case NavigateDirection_FirstChild: {
+                if (sidebar_->IsCollapsed()) {
+                    *retVal = CreateRailElement(NavigationSidebar::RailHit::Home).Detach();
+                } else {
+                    *retVal = CreateToggleElement().Detach();
+                }
+                return S_OK;
+            }
+            case NavigateDirection_LastChild: {
+                if (sidebar_->IsCollapsed()) {
+                    *retVal = CreateRailElement(NavigationSidebar::RailHit::Expand).Detach();
+                } else {
+                    const auto rows = sidebar_->BuildUiaActionableRows();
+                    if (!rows.empty()) {
+                        *retVal = CreateRowElement(rows.back().itemKind, rows.back().identityHash).Detach();
+                    } else {
+                        *retVal = CreateToggleElement().Detach();
+                    }
+                }
+                return S_OK;
+            }
+            case NavigateDirection_Parent:
+            case NavigateDirection_NextSibling:
+            case NavigateDirection_PreviousSibling:
+            default:
+                return S_OK;
+        }
+    }
+
+    STDMETHODIMP GetRuntimeId(SAFEARRAY** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        if (!SidebarAlive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        return S_OK; // HWND-backed fragment root uses the host window runtime ID
+    }
+
+    STDMETHODIMP get_BoundingRectangle(UiaRect* retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        if (!SidebarAlive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        RECT rc{};
+        if (!GetWindowRect(hwnd_, &rc)) return UIA_E_ELEMENTNOTAVAILABLE;
+        retVal->left = static_cast<double>(rc.left);
+        retVal->top = static_cast<double>(rc.top);
+        retVal->width = static_cast<double>((std::max)(0L, rc.right - rc.left));
+        retVal->height = static_cast<double>((std::max)(0L, rc.bottom - rc.top));
+        return S_OK;
+    }
+
+    STDMETHODIMP GetEmbeddedFragmentRoots(SAFEARRAY** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        return S_OK;
+    }
+
+    STDMETHODIMP SetFocus() noexcept override {
+        if (!SidebarAlive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        ::SetFocus(hwnd_);
+        return S_OK;
+    }
+
+    STDMETHODIMP get_FragmentRoot(IRawElementProviderFragmentRoot** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        if (!SidebarAlive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        return QueryInterface(IID_IRawElementProviderFragmentRoot, reinterpret_cast<void**>(retVal));
+    }
+
+    // IRawElementProviderFragmentRoot
+    STDMETHODIMP ElementProviderFromPoint(double x, double y,
+                                          IRawElementProviderFragment** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        if (!SidebarAlive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        sidebar_->UpdateLayout();
+        RECT winRect{};
+        if (!GetWindowRect(hwnd_, &winRect)) return S_OK;
+        POINT screenPt{static_cast<LONG>(x), static_cast<LONG>(y)};
+        if (!PtInRect(&winRect, screenPt)) return S_OK;
+        POINT clientPt = screenPt;
+        ScreenToClient(hwnd_, &clientPt);
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        if (sidebar_->IsCollapsed()) {
+            const NavigationSidebar::RailHit hit = sidebar_->HitTestRail(clientPt, client);
+            if (hit != NavigationSidebar::RailHit::None) {
+                *retVal = CreateRailElement(hit).Detach();
+                return S_OK;
+            }
+            return QueryInterface(IID_IRawElementProviderFragment, reinterpret_cast<void**>(retVal));
+        }
+        if (PtInRect(&sidebar_->collapseButtonRect_, clientPt)) {
+            *retVal = CreateToggleElement().Detach();
+            return S_OK;
+        }
+        NavigationSidebar::UiaRowSnapshot row{};
+        if (sidebar_->FindUiaRowAtClientPoint(clientPt, row)) {
+            *retVal = CreateRowElement(row.itemKind, row.identityHash).Detach();
+            return S_OK;
+        }
+        return QueryInterface(IID_IRawElementProviderFragment, reinterpret_cast<void**>(retVal));
+    }
+
+    STDMETHODIMP GetFocus(IRawElementProviderFragment** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        if (!SidebarAlive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (!sidebar_->IsCollapsed()) {
+            NavigationSidebar::UiaRowSnapshot focused{};
+            if (sidebar_->FindFocusedUiaRow(focused)) {
+                *retVal = CreateRowElement(focused.itemKind, focused.identityHash).Detach();
+                return S_OK;
+            }
+        }
+        return S_OK;
+    }
+
+    // ISelectionProvider
+    STDMETHODIMP GetSelection(SAFEARRAY** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        if (!SidebarAlive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        std::vector<IRawElementProviderSimple*> selected;
+        Microsoft::WRL::ComPtr<IRawElementProviderFragment> item;
+        if (!sidebar_->IsCollapsed()) {
+            NavigationSidebar::UiaRowSnapshot current{};
+            if (sidebar_->FindSelectedUiaRow(current)) {
+                item = CreateRowElement(current.itemKind, current.identityHash);
+            }
+        }
+        Microsoft::WRL::ComPtr<IRawElementProviderSimple> simple;
+        if (item && SUCCEEDED(item.As(&simple)) && simple) {
+            selected.push_back(simple.Get());
+        }
+        *retVal = MakeSidebarUnknownArray(selected);
+        return S_OK;
+    }
+
+    STDMETHODIMP get_CanSelectMultiple(BOOL* retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = FALSE;
+        return S_OK;
+    }
+
+    STDMETHODIMP get_IsSelectionRequired(BOOL* retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = FALSE;
+        return S_OK;
+    }
+
 private:
+    NavigationSidebar* sidebar_ = nullptr;
     HWND hwnd_ = nullptr;
 };
 
+namespace {
+
+class NavigationSidebarToggleUiaProvider final : public UiaProviderBase,
+                                                 public IRawElementProviderFragment,
+                                                 public IInvokeProvider {
+public:
+    explicit NavigationSidebarToggleUiaProvider(NavigationSidebarUiaProvider* owner)
+        : UiaProviderBase(owner != nullptr ? owner->State() : nullptr), owner_(owner) {}
+
+    FFUIA_QI_BEGIN()
+        FFUIA_QI_ENTRY(IID_IRawElementProviderFragment, IRawElementProviderFragment)
+        FFUIA_QI_ENTRY(IID_IInvokeProvider, IInvokeProvider)
+    FFUIA_QI_END()
+    FFUIA_REFCOUNT()
+
+    bool IsLive() const noexcept {
+        return Alive() && owner_ != nullptr && owner_->SidebarAlive() && !owner_->Sidebar()->IsCollapsed();
+    }
+
+    STDMETHODIMP get_ProviderOptions(ProviderOptions* retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = static_cast<ProviderOptions>(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading);
+        return S_OK;
+    }
+
+    STDMETHODIMP GetPatternProvider(PATTERNID patternId, IUnknown** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (patternId == UIA_InvokePatternId) {
+            return QueryInterface(IID_IInvokeProvider, reinterpret_cast<void**>(retVal));
+        }
+        return S_OK;
+    }
+
+    STDMETHODIMP GetPropertyValue(PROPERTYID propertyId, VARIANT* retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        VariantInit(retVal);
+        if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        switch (propertyId) {
+            case UIA_ControlTypePropertyId:
+                SetVariantInt(retVal, UIA_ButtonControlTypeId);
+                return S_OK;
+            case UIA_NamePropertyId:
+                SetVariantString(retVal, L"Collapse navigation");
+                return S_OK;
+            case UIA_AutomationIdPropertyId:
+                SetVariantString(retVal, L"NavigationSidebar.CollapseToggle");
+                return S_OK;
+            case UIA_IsEnabledPropertyId:
+                SetVariantBool(retVal, true);
+                return S_OK;
+            case UIA_IsKeyboardFocusablePropertyId:
+            case UIA_HasKeyboardFocusPropertyId:
+                SetVariantBool(retVal, false);
+                return S_OK;
+            case UIA_IsControlElementPropertyId:
+            case UIA_IsContentElementPropertyId:
+                SetVariantBool(retVal, true);
+                return S_OK;
+            default:
+                return S_OK;
+        }
+    }
+
+    STDMETHODIMP Navigate(NavigateDirection direction, IRawElementProviderFragment** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        switch (direction) {
+            case NavigateDirection_Parent:
+                return owner_->QueryInterface(IID_IRawElementProviderFragment, reinterpret_cast<void**>(retVal));
+            case NavigateDirection_NextSibling: {
+                const auto rows = owner_->ActionableRows();
+                if (!rows.empty()) {
+                    *retVal = owner_->CreateRowElement(rows.front().itemKind, rows.front().identityHash).Detach();
+                }
+                return S_OK;
+            }
+            default:
+                return S_OK;
+        }
+    }
+
+    STDMETHODIMP GetRuntimeId(SAFEARRAY** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        *retVal = MakeSidebarIntArray(UiaSidebarToggleRuntimeId());
+        return S_OK;
+    }
+
+    STDMETHODIMP get_BoundingRectangle(UiaRect* retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        owner_->Sidebar()->UpdateLayout();
+        *retVal = ClientRectToScreenUiaRect(owner_->Hwnd(), owner_->CollapseButtonRect());
+        return S_OK;
+    }
+
+    STDMETHODIMP GetEmbeddedFragmentRoots(SAFEARRAY** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        return S_OK;
+    }
+
+    STDMETHODIMP SetFocus() noexcept override {
+        if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        ::SetFocus(owner_->Hwnd());
+        return S_OK;
+    }
+
+    STDMETHODIMP get_FragmentRoot(IRawElementProviderFragmentRoot** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        return owner_->QueryInterface(IID_IRawElementProviderFragmentRoot, reinterpret_cast<void**>(retVal));
+    }
+
+    STDMETHODIMP Invoke() noexcept override {
+        if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        owner_->ToggleCollapsed();
+        return S_OK;
+    }
+
+private:
+    Microsoft::WRL::ComPtr<NavigationSidebarUiaProvider> owner_;
+};
+
+class NavigationSidebarRailUiaProvider final : public UiaProviderBase,
+                                               public IRawElementProviderFragment,
+                                               public IInvokeProvider {
+public:
+    using RailHit = NavigationSidebarUiaProvider::RailHit;
+
+    NavigationSidebarRailUiaProvider(NavigationSidebarUiaProvider* owner, RailHit hit)
+        : UiaProviderBase(owner != nullptr ? owner->State() : nullptr), owner_(owner), hit_(hit) {}
+
+    FFUIA_QI_BEGIN()
+        FFUIA_QI_ENTRY(IID_IRawElementProviderFragment, IRawElementProviderFragment)
+        FFUIA_QI_ENTRY(IID_IInvokeProvider, IInvokeProvider)
+    FFUIA_QI_END()
+    FFUIA_REFCOUNT()
+
+    bool IsLive() const noexcept {
+        return Alive() && owner_ != nullptr && owner_->SidebarAlive() && owner_->Sidebar()->IsCollapsed() &&
+               hit_ != RailHit::None;
+    }
+
+    const wchar_t* Name() const noexcept {
+        switch (hit_) {
+            case RailHit::Home: return L"Home";
+            case RailHit::Search: return L"Fast Search";
+            case RailHit::Storage: return L"Storage Analysis";
+            case RailHit::Expand: return L"Expand navigation";
+            default: return L"";
+        }
+    }
+
+    const wchar_t* AutomationId() const noexcept {
+        switch (hit_) {
+            case RailHit::Home: return L"NavigationSidebar.Rail.Home";
+            case RailHit::Search: return L"NavigationSidebar.Rail.Search";
+            case RailHit::Storage: return L"NavigationSidebar.Rail.Storage";
+            case RailHit::Expand: return L"NavigationSidebar.Rail.Expand";
+            default: return L"";
+        }
+    }
+
+    STDMETHODIMP get_ProviderOptions(ProviderOptions* retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = static_cast<ProviderOptions>(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading);
+        return S_OK;
+    }
+
+    STDMETHODIMP GetPatternProvider(PATTERNID patternId, IUnknown** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (patternId == UIA_InvokePatternId) {
+            return QueryInterface(IID_IInvokeProvider, reinterpret_cast<void**>(retVal));
+        }
+        return S_OK;
+    }
+
+    STDMETHODIMP GetPropertyValue(PROPERTYID propertyId, VARIANT* retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        VariantInit(retVal);
+        if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        switch (propertyId) {
+            case UIA_ControlTypePropertyId:
+                SetVariantInt(retVal, UIA_ButtonControlTypeId);
+                return S_OK;
+            case UIA_NamePropertyId:
+                SetVariantString(retVal, Name());
+                return S_OK;
+            case UIA_AutomationIdPropertyId:
+                SetVariantString(retVal, AutomationId());
+                return S_OK;
+            case UIA_IsEnabledPropertyId:
+                SetVariantBool(retVal, true);
+                return S_OK;
+            case UIA_IsKeyboardFocusablePropertyId:
+            case UIA_HasKeyboardFocusPropertyId:
+                SetVariantBool(retVal, false);
+                return S_OK;
+            case UIA_IsControlElementPropertyId:
+            case UIA_IsContentElementPropertyId:
+                SetVariantBool(retVal, true);
+                return S_OK;
+            default:
+                return S_OK;
+        }
+    }
+
+    STDMETHODIMP Navigate(NavigateDirection direction, IRawElementProviderFragment** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        static constexpr RailHit kOrder[4] = {
+            RailHit::Home,
+            RailHit::Search,
+            RailHit::Storage,
+            RailHit::Expand,
+        };
+        int pos = -1;
+        for (int i = 0; i < 4; ++i) {
+            if (kOrder[i] == hit_) {
+                pos = i;
+                break;
+            }
+        }
+        if (pos < 0) return UIA_E_ELEMENTNOTAVAILABLE;
+        switch (direction) {
+            case NavigateDirection_Parent:
+                return owner_->QueryInterface(IID_IRawElementProviderFragment, reinterpret_cast<void**>(retVal));
+            case NavigateDirection_PreviousSibling:
+                if (pos > 0) *retVal = owner_->CreateRailElement(kOrder[pos - 1]).Detach();
+                return S_OK;
+            case NavigateDirection_NextSibling:
+                if (pos + 1 < 4) *retVal = owner_->CreateRailElement(kOrder[pos + 1]).Detach();
+                return S_OK;
+            default:
+                return S_OK;
+        }
+    }
+
+    STDMETHODIMP GetRuntimeId(SAFEARRAY** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        *retVal = MakeSidebarIntArray(UiaSidebarRailRuntimeId(static_cast<int>(hit_)));
+        return S_OK;
+    }
+
+    STDMETHODIMP get_BoundingRectangle(UiaRect* retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        *retVal = ClientRectToScreenUiaRect(owner_->Hwnd(), owner_->RailButtonClientRect(hit_));
+        return S_OK;
+    }
+
+    STDMETHODIMP GetEmbeddedFragmentRoots(SAFEARRAY** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        return S_OK;
+    }
+
+    STDMETHODIMP SetFocus() noexcept override {
+        if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        ::SetFocus(owner_->Hwnd());
+        return S_OK;
+    }
+
+    STDMETHODIMP get_FragmentRoot(IRawElementProviderFragmentRoot** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        return owner_->QueryInterface(IID_IRawElementProviderFragmentRoot, reinterpret_cast<void**>(retVal));
+    }
+
+    STDMETHODIMP Invoke() noexcept override {
+        if (!IsLive()) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (hit_ == RailHit::Expand) {
+            owner_->ToggleCollapsed();
+        } else {
+            owner_->ActivateRail(hit_);
+        }
+        return S_OK;
+    }
+
+private:
+    Microsoft::WRL::ComPtr<NavigationSidebarUiaProvider> owner_;
+    RailHit hit_ = RailHit::None;
+};
+
+class NavigationSidebarRowUiaProvider final : public UiaProviderBase,
+                                              public IRawElementProviderFragment,
+                                              public IInvokeProvider,
+                                              public ISelectionItemProvider {
+public:
+    using RowSnapshot = NavigationSidebarUiaProvider::RowSnapshot;
+
+    NavigationSidebarRowUiaProvider(NavigationSidebarUiaProvider* owner, int itemKind, uint64_t identityHash)
+        : UiaProviderBase(owner != nullptr ? owner->State() : nullptr),
+          owner_(owner),
+          itemKind_(itemKind),
+          identityHash_(identityHash) {}
+
+    FFUIA_QI_BEGIN()
+        FFUIA_QI_ENTRY(IID_IRawElementProviderFragment, IRawElementProviderFragment)
+        FFUIA_QI_ENTRY(IID_IInvokeProvider, IInvokeProvider)
+        FFUIA_QI_ENTRY(IID_ISelectionItemProvider, ISelectionItemProvider)
+    FFUIA_QI_END()
+    FFUIA_REFCOUNT()
+
+    bool Resolve(RowSnapshot& out) const noexcept {
+        if (!Alive() || owner_ == nullptr || !owner_->SidebarAlive()) return false;
+        return owner_->FindRowByIdentity(itemKind_, identityHash_, out);
+    }
+
+    STDMETHODIMP get_ProviderOptions(ProviderOptions* retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = static_cast<ProviderOptions>(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading);
+        return S_OK;
+    }
+
+    STDMETHODIMP GetPatternProvider(PATTERNID patternId, IUnknown** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        RowSnapshot row{};
+        if (!Resolve(row)) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (patternId == UIA_InvokePatternId) {
+            return QueryInterface(IID_IInvokeProvider, reinterpret_cast<void**>(retVal));
+        }
+        if (patternId == UIA_SelectionItemPatternId) {
+            return QueryInterface(IID_ISelectionItemProvider, reinterpret_cast<void**>(retVal));
+        }
+        return S_OK;
+    }
+
+    STDMETHODIMP GetPropertyValue(PROPERTYID propertyId, VARIANT* retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        VariantInit(retVal);
+        RowSnapshot row{};
+        if (!Resolve(row)) return UIA_E_ELEMENTNOTAVAILABLE;
+        switch (propertyId) {
+            case UIA_ControlTypePropertyId:
+                SetVariantInt(retVal, UIA_ListItemControlTypeId);
+                return S_OK;
+            case UIA_NamePropertyId:
+                SetVariantString(retVal, row.name);
+                return S_OK;
+            case UIA_AutomationIdPropertyId:
+                SetVariantString(retVal, row.automationId);
+                return S_OK;
+            case UIA_IsEnabledPropertyId:
+                SetVariantBool(retVal, row.enabled);
+                return S_OK;
+            case UIA_IsKeyboardFocusablePropertyId:
+                SetVariantBool(retVal, true);
+                return S_OK;
+            case UIA_HasKeyboardFocusPropertyId:
+                SetVariantBool(retVal, HostHasKeyboardFocus(owner_->Hwnd()) && row.focused);
+                return S_OK;
+            case UIA_IsOffscreenPropertyId:
+                SetVariantBool(retVal, row.offscreen);
+                return S_OK;
+            case UIA_IsControlElementPropertyId:
+            case UIA_IsContentElementPropertyId:
+                SetVariantBool(retVal, true);
+                return S_OK;
+            default:
+                return S_OK;
+        }
+    }
+
+    STDMETHODIMP Navigate(NavigateDirection direction, IRawElementProviderFragment** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        RowSnapshot current{};
+        if (!Resolve(current)) return UIA_E_ELEMENTNOTAVAILABLE;
+        switch (direction) {
+            case NavigateDirection_Parent:
+                return owner_->QueryInterface(IID_IRawElementProviderFragment, reinterpret_cast<void**>(retVal));
+            case NavigateDirection_PreviousSibling:
+            case NavigateDirection_NextSibling: {
+                const auto rows = owner_->ActionableRows();
+                size_t pos = rows.size();
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    if (rows[i].itemKind == itemKind_ && rows[i].identityHash == identityHash_) {
+                        pos = i;
+                        break;
+                    }
+                }
+                if (pos == rows.size()) return UIA_E_ELEMENTNOTAVAILABLE;
+                if (direction == NavigateDirection_PreviousSibling) {
+                    if (pos == 0) {
+                        *retVal = owner_->CreateToggleElement().Detach();
+                    } else {
+                        *retVal = owner_->CreateRowElement(rows[pos - 1].itemKind, rows[pos - 1].identityHash).Detach();
+                    }
+                } else if (pos + 1 < rows.size()) {
+                    *retVal = owner_->CreateRowElement(rows[pos + 1].itemKind, rows[pos + 1].identityHash).Detach();
+                }
+                return S_OK;
+            }
+            default:
+                return S_OK;
+        }
+    }
+
+    STDMETHODIMP GetRuntimeId(SAFEARRAY** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        RowSnapshot row{};
+        if (!Resolve(row)) return UIA_E_ELEMENTNOTAVAILABLE;
+        *retVal = MakeSidebarIntArray(UiaSidebarRowRuntimeId(itemKind_, identityHash_));
+        return S_OK;
+    }
+
+    STDMETHODIMP get_BoundingRectangle(UiaRect* retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        RowSnapshot row{};
+        if (!Resolve(row)) return UIA_E_ELEMENTNOTAVAILABLE;
+        *retVal = ClientRectToScreenUiaRect(owner_->Hwnd(), row.clientRect);
+        return S_OK;
+    }
+
+    STDMETHODIMP GetEmbeddedFragmentRoots(SAFEARRAY** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        return S_OK;
+    }
+
+    STDMETHODIMP SetFocus() noexcept override {
+        RowSnapshot row{};
+        if (!Resolve(row)) return UIA_E_ELEMENTNOTAVAILABLE;
+        owner_->FocusRowByIdentity(itemKind_, identityHash_);
+        return S_OK;
+    }
+
+    STDMETHODIMP get_FragmentRoot(IRawElementProviderFragmentRoot** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        RowSnapshot row{};
+        if (!Resolve(row)) return UIA_E_ELEMENTNOTAVAILABLE;
+        return owner_->QueryInterface(IID_IRawElementProviderFragmentRoot, reinterpret_cast<void**>(retVal));
+    }
+
+    STDMETHODIMP Invoke() noexcept override {
+        RowSnapshot row{};
+        if (!Resolve(row)) return UIA_E_ELEMENTNOTAVAILABLE;
+        owner_->ActivateRowByIdentity(itemKind_, identityHash_);
+        return S_OK;
+    }
+
+    STDMETHODIMP Select() noexcept override {
+        RowSnapshot row{};
+        if (!Resolve(row)) return UIA_E_ELEMENTNOTAVAILABLE;
+        owner_->ActivateRowByIdentity(itemKind_, identityHash_);
+        return S_OK;
+    }
+
+    STDMETHODIMP AddToSelection() noexcept override {
+        RowSnapshot row{};
+        if (!Resolve(row)) return UIA_E_ELEMENTNOTAVAILABLE;
+        return UIA_E_INVALIDOPERATION;
+    }
+
+    STDMETHODIMP RemoveFromSelection() noexcept override {
+        RowSnapshot row{};
+        if (!Resolve(row)) return UIA_E_ELEMENTNOTAVAILABLE;
+        return UIA_E_INVALIDOPERATION;
+    }
+
+    STDMETHODIMP get_IsSelected(BOOL* retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        RowSnapshot row{};
+        if (!Resolve(row)) return UIA_E_ELEMENTNOTAVAILABLE;
+        *retVal = row.selected ? TRUE : FALSE;
+        return S_OK;
+    }
+
+    STDMETHODIMP get_SelectionContainer(IRawElementProviderSimple** retVal) noexcept override {
+        if (retVal == nullptr) return E_POINTER;
+        *retVal = nullptr;
+        RowSnapshot row{};
+        if (!Resolve(row)) return UIA_E_ELEMENTNOTAVAILABLE;
+        return owner_->QueryInterface(IID_IRawElementProviderSimple, reinterpret_cast<void**>(retVal));
+    }
+
+private:
+    Microsoft::WRL::ComPtr<NavigationSidebarUiaProvider> owner_;
+    int itemKind_ = 0;
+    uint64_t identityHash_ = 0;
+};
+
 } // namespace
+
+Microsoft::WRL::ComPtr<IRawElementProviderFragment> NavigationSidebarUiaProvider::CreateToggleElement() {
+    Microsoft::WRL::ComPtr<IRawElementProviderFragment> out;
+    auto* raw = new NavigationSidebarToggleUiaProvider(this);
+    out.Attach(static_cast<IRawElementProviderFragment*>(raw));
+    return out;
+}
+
+Microsoft::WRL::ComPtr<IRawElementProviderFragment>
+NavigationSidebarUiaProvider::CreateRailElement(NavigationSidebar::RailHit hit) {
+    Microsoft::WRL::ComPtr<IRawElementProviderFragment> out;
+    auto* raw = new NavigationSidebarRailUiaProvider(this, hit);
+    out.Attach(static_cast<IRawElementProviderFragment*>(raw));
+    return out;
+}
+
+Microsoft::WRL::ComPtr<IRawElementProviderFragment>
+NavigationSidebarUiaProvider::CreateRowElement(int itemKind, uint64_t identityHash) {
+    Microsoft::WRL::ComPtr<IRawElementProviderFragment> out;
+    auto* raw = new NavigationSidebarRowUiaProvider(this, itemKind, identityHash);
+    out.Attach(static_cast<IRawElementProviderFragment*>(raw));
+    return out;
+}
 
 NavigationSidebar::~NavigationSidebar() {
     if (uiaState_) uiaState_->alive.store(false, std::memory_order_release);
@@ -273,6 +1060,13 @@ NavigationSidebar::~NavigationSidebar() {
         UiaDisconnectProvider(uiaProvider_);
         uiaProvider_->Release();
         uiaProvider_ = nullptr;
+    }
+    if (window_ != nullptr) {
+        if (IsWindow(window_)) {
+            SetWindowLongPtrW(window_, GWLP_USERDATA, 0);
+            DestroyWindow(window_);
+        }
+        window_ = nullptr;
     }
     ReleaseFonts();
 }
@@ -355,6 +1149,7 @@ void NavigationSidebar::Reposition() {
     GetClientRect(owner_, &client);
     const int height = (std::max)(0L, client.bottom - Scaled(UiMetrics::kChromeHeight));
     SetWindowPos(window_, HWND_TOP, 0, Scaled(UiMetrics::kChromeHeight), Scaled(Width()), height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    UpdateLayout();
     InvalidateRect(window_, nullptr, FALSE);
 }
 
@@ -363,6 +1158,51 @@ void NavigationSidebar::Refresh() {
     RebuildRows();
     Reposition();
     InvalidateRect(window_, nullptr, FALSE);
+}
+
+bool NavigationSidebar::IsCollapsed() const {
+    return workspace_ != nullptr && workspace_->State().sidebarCollapsed;
+}
+
+void NavigationSidebar::UpdateLayout() {
+    if (!window_) return;
+    RECT client{};
+    GetClientRect(window_, &client);
+    LayoutRows(client);
+}
+
+void NavigationSidebar::LayoutRows(const RECT& client) {
+    if (!workspace_ || workspace_->State().sidebarCollapsed) {
+        collapseButtonRect_ = {};
+        contentHeight_ = 0;
+        return;
+    }
+    const int headerH = Scaled(UiMetrics::kControlHeight);
+    const int btnSide = Scaled(UiMetrics::kTargetMinSize);
+    collapseButtonRect_ = {client.right - btnSide - Scaled(UiMetrics::kSpaceXs),
+                           (headerH - btnSide) / 2,
+                           client.right - Scaled(UiMetrics::kSpaceXs),
+                           (headerH - btnSide) / 2 + btnSide};
+
+    int y = headerH - scrollY_;
+    for (size_t index = 0; index < rows_.size(); ++index) {
+        Row& row = rows_[index];
+        const bool isSection = row.kind == RowKind::Section;
+        if (isSection && index != 0) y += Scaled(UiMetrics::kSpaceS);
+        const int h = isSection ? SectionHeightPx() : ItemHeightPx();
+        row.bounds = {0, y, client.right, y + h};
+        y += h;
+    }
+    contentHeight_ = y + scrollY_ + Scaled(UiMetrics::kSpaceS);
+}
+
+IRawElementProviderFragmentRoot* NavigationSidebar::EnsureUiaProvider() {
+    if (!window_ || !IsWindow(window_)) return nullptr;
+    if (!uiaState_) uiaState_ = std::make_shared<UiaOwnerState>();
+    if (uiaProvider_ == nullptr) {
+        uiaProvider_ = new NavigationSidebarUiaProvider(uiaState_, this, window_);
+    }
+    return static_cast<NavigationSidebarUiaProvider*>(uiaProvider_);
 }
 
 void NavigationSidebar::SetDarkTheme(bool dark) {
@@ -460,6 +1300,164 @@ void NavigationSidebar::ActivateRow(int index, bool openInNewTab) {
     if (row.kind != RowKind::Item || !navigate_) return;
     navigate_({row.path, row.label, openInNewTab, row.home, row.search, row.storage});
     InvalidateRect(window_, nullptr, FALSE);
+}
+
+void NavigationSidebar::ActivateRail(RailHit hit, bool openInNewTab) {
+    if (hit == RailHit::Expand) {
+        ToggleCollapsed();
+        return;
+    }
+    if (hit != RailHit::Home && hit != RailHit::Search && hit != RailHit::Storage) return;
+    if (navigate_) {
+        NavigationTarget target;
+        target.openInNewTab = openInNewTab;
+        if (hit == RailHit::Home) {
+            target.displayName = L"Home";
+            target.isHome = true;
+        } else if (hit == RailHit::Search) {
+            target.displayName = L"Fast Search";
+            target.isSearch = true;
+        } else {
+            target.displayName = L"Storage Analysis";
+            target.isStorage = true;
+        }
+        navigate_(target);
+    }
+    if (window_) InvalidateRect(window_, nullptr, FALSE);
+}
+
+bool NavigationSidebar::IsRailSelected(RailHit hit) const {
+    return (hit == RailHit::Search && activeWorkspace_ == ActiveWorkspace::Search) ||
+           (hit == RailHit::Storage && activeWorkspace_ == ActiveWorkspace::Storage) ||
+           (hit == RailHit::Home && activeWorkspace_ != ActiveWorkspace::Search &&
+            activeWorkspace_ != ActiveWorkspace::Storage && workspace_ != nullptr &&
+            workspace_->ActiveContext().isHomeLocation);
+}
+
+RECT NavigationSidebar::RailButtonClientRect(RailHit hit) const {
+    if (!window_) return {};
+    RECT client{};
+    GetClientRect(window_, &client);
+    const RailLayout rail = ComputeRailLayout(client, UiDpiScaleForWindow(owner_ ? owner_ : window_));
+    switch (hit) {
+        case RailHit::Home: return rail.home;
+        case RailHit::Search: return rail.search;
+        case RailHit::Storage: return rail.storage;
+        case RailHit::Expand: return rail.expand;
+        default: return {};
+    }
+}
+
+std::vector<NavigationSidebar::UiaRowSnapshot> NavigationSidebar::BuildUiaActionableRows() const {
+    std::vector<UiaRowSnapshot> out;
+    if (!workspace_ || workspace_->State().sidebarCollapsed) return out;
+    RECT client{};
+    if (window_) GetClientRect(window_, &client);
+    const int headerH = Scaled(UiMetrics::kControlHeight);
+    const int activeRowIndex = CurrentRowIndex();
+    out.reserve(rows_.size());
+    for (size_t i = 0; i < rows_.size(); ++i) {
+        const Row& row = rows_[i];
+        if (row.kind != RowKind::Item) continue;
+        UiaRowSnapshot snap{};
+        snap.rowIndex = static_cast<int>(i);
+        if (row.home) {
+            snap.itemKind = kSidebarItemKindHome;
+            snap.identityHash = UiaHashWide(L"home");
+        } else if (row.search) {
+            snap.itemKind = kSidebarItemKindSearch;
+            snap.identityHash = UiaHashWide(L"search");
+        } else if (row.storage) {
+            snap.itemKind = kSidebarItemKindStorage;
+            snap.identityHash = UiaHashWide(L"storage");
+        } else {
+            snap.itemKind = row.section == 0 ? kSidebarItemKindDrive
+                          : row.section == 1 ? kSidebarItemKindKnownFolder
+                                             : kSidebarItemKindBookmark;
+            const std::wstring key = !row.path.empty()
+                ? NormalizeSidebarIdentityKey(row.path)
+                : NormalizeSidebarIdentityKey(row.label);
+            snap.identityHash = UiaHashWide(key);
+        }
+        snap.name = row.path.empty() ? row.label
+                                     : ffui::NormalizePathDerivedDisplayLabel(row.label, row.path);
+        snap.automationId = FormatSidebarRowAutomationId(snap.itemKind, snap.identityHash);
+        snap.clientRect = row.bounds;
+        snap.enabled = !(row.path.empty() && !row.home && !row.search && !row.storage);
+        snap.selected = static_cast<int>(i) == activeRowIndex;
+        snap.focused = static_cast<int>(i) == focusedRow_;
+        snap.offscreen = row.bounds.bottom <= headerH || row.bounds.top >= client.bottom;
+        out.push_back(std::move(snap));
+    }
+    return out;
+}
+
+bool NavigationSidebar::FindUiaRowByIdentity(int itemKind, uint64_t identityHash,
+                                             UiaRowSnapshot& out) const {
+    if (!workspace_ || workspace_->State().sidebarCollapsed) return false;
+    const auto rows = BuildUiaActionableRows();
+    for (const auto& row : rows) {
+        if (row.itemKind == itemKind && row.identityHash == identityHash) {
+            out = row;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool NavigationSidebar::FindUiaRowAtClientPoint(POINT clientPt, UiaRowSnapshot& out) const {
+    if (!workspace_ || workspace_->State().sidebarCollapsed) return false;
+    if (clientPt.y < Scaled(UiMetrics::kControlHeight)) return false;
+    const auto rows = BuildUiaActionableRows();
+    for (const auto& row : rows) {
+        if (PtInRect(&row.clientRect, clientPt)) {
+            out = row;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool NavigationSidebar::FindFocusedUiaRow(UiaRowSnapshot& out) const {
+    if (!workspace_ || workspace_->State().sidebarCollapsed || focusedRow_ < 0) return false;
+    const auto rows = BuildUiaActionableRows();
+    for (const auto& row : rows) {
+        if (row.rowIndex == focusedRow_) {
+            out = row;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool NavigationSidebar::FindSelectedUiaRow(UiaRowSnapshot& out) const {
+    if (!workspace_ || workspace_->State().sidebarCollapsed) return false;
+    const int activeRowIndex = CurrentRowIndex();
+    if (activeRowIndex < 0) return false;
+    const auto rows = BuildUiaActionableRows();
+    for (const auto& row : rows) {
+        if (row.rowIndex == activeRowIndex) {
+            out = row;
+            return true;
+        }
+    }
+    return false;
+}
+
+void NavigationSidebar::ActivateRowByIdentity(int itemKind, uint64_t identityHash) {
+    UiaRowSnapshot row{};
+    if (!FindUiaRowByIdentity(itemKind, identityHash, row)) return;
+    ActivateRow(row.rowIndex, false);
+}
+
+void NavigationSidebar::FocusRowByIdentity(int itemKind, uint64_t identityHash) {
+    UiaRowSnapshot row{};
+    if (!FindUiaRowByIdentity(itemKind, identityHash, row)) return;
+    SetFocusedRow(row.rowIndex);
+    EnsureRowVisible(row.rowIndex);
+    if (window_ != nullptr && IsWindow(window_)) {
+        ::SetFocus(window_);
+    }
 }
 
 int NavigationSidebar::NextItemRow(int current, int direction) const {
@@ -676,11 +1674,7 @@ void NavigationSidebar::DrawRail(HDC dc, const RECT& client, const UiTheme& them
         UiVisualState state = UiVisualState::Rest;
         if (pressedRail_ == hits[button]) state = UiVisualState::Pressed;
         else if (hoveredRail_ == hits[button]) state = UiVisualState::Hover;
-        else if ((hits[button] == RailHit::Search && activeWorkspace_ == ActiveWorkspace::Search) ||
-                 (hits[button] == RailHit::Storage && activeWorkspace_ == ActiveWorkspace::Storage) ||
-                 (hits[button] == RailHit::Home && activeWorkspace_ != ActiveWorkspace::Search &&
-                  activeWorkspace_ != ActiveWorkspace::Storage && workspace_ &&
-                  workspace_->ActiveContext().isHomeLocation)) {
+        else if (IsRailSelected(hits[button])) {
             state = UiVisualState::SelectedUnfocused;
         }
         const NavPaint paint = ResolveNavPaint(theme, state, highContrast, background);
@@ -728,23 +1722,13 @@ void NavigationSidebar::Draw(HDC dc, const RECT& client) {
     const int iconSlot = Scaled(UiMetrics::kIconSizeLg);
 
     const int headerH = Scaled(UiMetrics::kControlHeight);
-    const int btnSide = Scaled(UiMetrics::kTargetMinSize);
-    collapseButtonRect_ = {client.right - btnSide - Scaled(UiMetrics::kSpaceXs),
-                           (headerH - btnSide) / 2,
-                           client.right - Scaled(UiMetrics::kSpaceXs),
-                           (headerH - btnSide) / 2 + btnSide};
+    LayoutRows(client);
 
-    int y = headerH - scrollY_;
     const int activeRowIndex = CurrentRowIndex();
     for (size_t index = 0; index < rows_.size(); ++index) {
         Row& row = rows_[index];
         const bool isSection = row.kind == RowKind::Section;
-        // ui-v3 sidebar: sections group through spacing + typography, not
-        // painted bands -- one small gap above each header separates groups.
-        if (isSection && index != 0) y += Scaled(UiMetrics::kSpaceS);
-        row.bounds = {0, y, client.right, y + (isSection ? SectionHeightPx() : ItemHeightPx())};
         if (row.bounds.bottom <= headerH || row.bounds.top >= client.bottom) {
-            y += isSection ? SectionHeightPx() : ItemHeightPx();
             continue;
         }
         RECT pill = row.bounds;
@@ -838,9 +1822,7 @@ void NavigationSidebar::Draw(HDC dc, const RECT& client) {
                 if (focus.hasRing) DrawFocusRing(dc, pill, pillRadius, focus.ring);
             }
         }
-        y += isSection ? SectionHeightPx() : ItemHeightPx();
     }
-    contentHeight_ = y + scrollY_ + Scaled(UiMetrics::kSpaceS);
 
     // Header band with collapse toggle (painted last so scrolled rows clip cleanly beneath it).
     {
@@ -955,22 +1937,7 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
                 GetClientRect(hwnd, &client);
                 const RailHit hit = HitTestRail(point, client);
                 if (hit == RailHit::Home || hit == RailHit::Search || hit == RailHit::Storage) {
-                    if (navigate_) {
-                        NavigationTarget target;
-                        target.openInNewTab = message == WM_MBUTTONDOWN;
-                        if (hit == RailHit::Home) {
-                            target.displayName = L"Home";
-                            target.isHome = true;
-                        } else if (hit == RailHit::Search) {
-                            target.displayName = L"Fast Search";
-                            target.isSearch = true;
-                        } else {
-                            target.displayName = L"Storage Analysis";
-                            target.isStorage = true;
-                        }
-                        navigate_(target);
-                    }
-                    InvalidateRect(window_, nullptr, FALSE);
+                    ActivateRail(hit, message == WM_MBUTTONDOWN);
                     return 0;
                 }
                 if (message == WM_MBUTTONDOWN) {
@@ -1055,6 +2022,10 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
             InvalidateRect(window_, nullptr, FALSE);
             return 0;
         }
+        case WM_SIZE: {
+            UpdateLayout();
+            return 0;
+        }
         case WM_MOUSEWHEEL: {
             if (workspace_ && !workspace_->State().sidebarCollapsed) {
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
@@ -1062,6 +2033,7 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
                 GetClientRect(hwnd, &client);
                 scrollY_ -= (delta / WHEEL_DELTA) * ItemHeightPx();
                 ClampScroll(client.bottom);
+                LayoutRows(client);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -1079,10 +2051,7 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
         }
         case WM_GETOBJECT: {
             if (static_cast<LONG>(lParam) == UiaRootObjectId && !UiaHostQueryGuard::Active(hwnd)) {
-                if (!uiaState_) uiaState_ = std::make_shared<UiaOwnerState>();
-                if (uiaProvider_ == nullptr) {
-                    uiaProvider_ = new NavigationSidebarUiaProvider(uiaState_, hwnd);
-                }
+                EnsureUiaProvider();
                 return UiaReturnRawElementProvider(hwnd, wParam, lParam, uiaProvider_);
             }
             break;
@@ -1247,6 +2216,8 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
                 uiaProvider_->Release();
                 uiaProvider_ = nullptr;
             }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            window_ = nullptr;
             ReleaseFonts();
             tooltip_ = nullptr;  // owned popup dies with its owner window
             break;

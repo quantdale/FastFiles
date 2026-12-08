@@ -32,6 +32,90 @@
 
 namespace ffui {
 
+// Thread-safe, generation-versioned async file-attribute cache used by
+// WindowShell so WM_PAINT / RenderDetails never calls synchronous
+// GetFileAttributesExW while selection refreshes still pick up external file
+// modifications, replacements, and unavailable->available retries without
+// out-of-order completions overwriting newer metadata.
+class AsyncFileAttributeCache {
+public:
+    struct Entry {
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        uint64_t generation = 0;
+        bool valid = false;
+        bool inFlight = false;
+    };
+
+    struct LookupRequest {
+        bool shouldDispatch = false;
+        uint64_t generation = 0;
+    };
+
+    explicit AsyncFileAttributeCache(size_t maxEntries = 4096)
+        : maxEntries_(maxEntries) {}
+
+    LookupRequest BeginLookup(const std::wstring& path, bool forceRefresh) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (entries_.size() >= maxEntries_ && !entries_.contains(path)) {
+            entries_.clear();
+        }
+        auto& entry = entries_[path];
+        if (!forceRefresh && (entry.valid || entry.inFlight)) {
+            return {false, entry.generation};
+        }
+        entry.generation = ++nextGeneration_;
+        entry.inFlight = true;
+        return {true, entry.generation};
+    }
+
+    bool CompleteLookup(const std::wstring& path, uint64_t requestGeneration,
+                        bool attrOk, const WIN32_FILE_ATTRIBUTE_DATA& attrData) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = entries_.find(path);
+        if (it == entries_.end() || it->second.generation != requestGeneration) {
+            return false;
+        }
+        it->second.inFlight = false;
+        if (attrOk) {
+            it->second.data = attrData;
+            it->second.valid = true;
+        } else {
+            it->second.data = {};
+            it->second.valid = false;
+        }
+        return true;
+    }
+
+    void CancelLookup(const std::wstring& path, uint64_t requestGeneration) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = entries_.find(path);
+        if (it != entries_.end() && it->second.generation == requestGeneration) {
+            it->second.inFlight = false;
+        }
+    }
+
+    bool TryGet(const std::wstring& path, WIN32_FILE_ATTRIBUTE_DATA& outData) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = entries_.find(path);
+        if (it == entries_.end() || !it->second.valid) {
+            return false;
+        }
+        outData = it->second.data;
+        return true;
+    }
+
+    void Clear() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        entries_.clear();
+    }
+
+private:
+    size_t maxEntries_ = 4096;
+    mutable std::mutex mutex_;
+    uint64_t nextGeneration_ = 0;
+    std::map<std::wstring, Entry> entries_;
+};
+
 // Task 5.1: the window shell -- HWND creation, resize handling, and the
 // basic message loop -- plus wiring mouse/keyboard input and repaint
 // requests to ColumnView and the engine connection.
@@ -67,7 +151,7 @@ private:
     void ShowStatusNotice(const std::wstring& message);
     void UpdatePreviewLimitMenuChecks();
     void RenderDetails(ID2D1DeviceContext* context, const ffui::DetailsLayout& layout);
-    void RequestFileType(const std::wstring& path);
+    void RequestFileType(const std::wstring& path, bool forceAttributeRefresh = false);
     std::wstring FileTypeFor(const std::wstring& path) const;
     bool InitializeCommands();
     CommandContext CurrentCommandContext() const;
@@ -172,12 +256,7 @@ private:
     PreviewController previewController_;
     mutable std::mutex fileTypeMutex_;
     std::map<std::wstring, std::wstring> fileTypes_;
-    struct CachedFileAttributes {
-        WIN32_FILE_ATTRIBUTE_DATA data{};
-        bool valid = false;
-        bool attempted = false;
-    };
-    std::map<std::wstring, CachedFileAttributes> fileAttributes_;
+    AsyncFileAttributeCache fileAttributes_;
     // original-vision-journey-recovery 4.8: retain unfinished async states;
     // final destruction joins before fileTypes_ and fileTypeMutex_ die.
     std::vector<std::shared_future<void>> fileTypeWork_;

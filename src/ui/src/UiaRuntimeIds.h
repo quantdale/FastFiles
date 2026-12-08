@@ -26,6 +26,7 @@ inline constexpr int kUiaNsHome = 1;
 inline constexpr int kUiaNsSearch = 2;
 inline constexpr int kUiaNsTreemap = 3;
 inline constexpr int kUiaNsStorageList = 4;
+inline constexpr int kUiaNsSidebar = 5;
 
 // Builders. Each returns the deterministic runtime-ID array for the element.
 
@@ -91,6 +92,25 @@ inline std::vector<int> UiaTreemapGroupRuntimeId(uint64_t scopeHash) {
 inline std::vector<int> UiaTreemapTileRuntimeId(uint64_t scopeHash, uint64_t idHash) {
     return {kUiaNsTreemap, 1, UiaHashLow(scopeHash), UiaHashHigh(scopeHash),
             UiaHashLow(idHash), UiaHashHigh(idHash)};
+}
+
+// Navigation sidebar surface elements: {5, elementKind, ...}.
+// Row elements are keyed by stable item kind + target identity hash (never
+// bare row index alone) so stale elements fail cleanly instead of retargeting.
+inline std::vector<int> UiaSidebarRootRuntimeId() {
+    return {kUiaNsSidebar, 0, 0, 0};
+}
+
+inline std::vector<int> UiaSidebarToggleRuntimeId() {
+    return {kUiaNsSidebar, 1, 0, 0};
+}
+
+inline std::vector<int> UiaSidebarRailRuntimeId(int railKind) {
+    return {kUiaNsSidebar, 2, railKind, 0};
+}
+
+inline std::vector<int> UiaSidebarRowRuntimeId(int itemKind, uint64_t identityHash) {
+    return {kUiaNsSidebar, 3, itemKind, UiaHashLow(identityHash), UiaHashHigh(identityHash)};
 }
 
 // Combine cache-key components into one 64-bit key.
