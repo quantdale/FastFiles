@@ -534,6 +534,18 @@ void Projection::CompactStorage() {
     namePool_ = std::move(compactedNames);
     denseIterationOrderValid_ = true;
     ++structuralMutationCounter_;
+    // accelerate-startup-and-indexed-search-workloads D3: restore trigram
+    // acceleration for surviving resident volumes after compaction (e.g. when
+    // another volume was evicted), provided the rebuilt accelerator fits
+    // within the configured memory budget.
+    if (entries_.empty()) {
+        filenameIndexValid_ = true;
+    } else if (!enforcingMemoryLimit_ || EstimatedMemoryBytes() < maximumMemoryBytes_) {
+        RebuildFilenameIndex();
+        if (enforcingMemoryLimit_ && EstimatedMemoryBytes() > maximumMemoryBytes_) {
+            InvalidateFilenameIndex();
+        }
+    }
 }
 
 bool Projection::EnforceMemoryLimit() {
@@ -1059,9 +1071,29 @@ std::optional<std::vector<uint32_t>> Projection::FilenameCandidateIndices(
     if (!filenameIndexValid_ || foldedNeedle.size() < 3 || !IsAscii(foldedNeedle)) {
         return std::nullopt;
     }
+    const std::u16string single(foldedNeedle);
+    return FilenameCandidateIndices(std::span<const std::u16string>(&single, 1), maximumCandidates);
+}
+
+std::optional<std::vector<uint32_t>> Projection::FilenameCandidateIndices(
+    const std::span<const std::u16string> foldedNeedles, const size_t maximumCandidates) const {
+    if (!filenameIndexValid_ || foldedNeedles.empty()) {
+        return std::nullopt;
+    }
     try {
+        std::vector<uint64_t> trigrams;
+        for (const auto& needle : foldedNeedles) {
+            if (needle.size() < 3 || !IsAscii(needle)) continue;
+            const std::vector<uint64_t> termTrigrams = UniqueTrigrams(needle);
+            trigrams.insert(trigrams.end(), termTrigrams.begin(), termTrigrams.end());
+        }
+        if (trigrams.empty()) {
+            return std::nullopt;
+        }
+        std::sort(trigrams.begin(), trigrams.end());
+        trigrams.erase(std::unique(trigrams.begin(), trigrams.end()), trigrams.end());
+
         std::vector<uint32_t> result;
-        const std::vector<uint64_t> trigrams = UniqueTrigrams(foldedNeedle);
         std::vector<const std::vector<uint32_t>*> postings;
         postings.reserve(trigrams.size());
         bool anyTrigramMissing = false;

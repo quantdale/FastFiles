@@ -817,6 +817,9 @@ Query ParseQuery(std::wstring_view text, const FilterRegistry& registry) {
                     if (kind == PredicateKind::LiteralName) {
                         simpleLiteralTerm = std::get<std::wstring>(*parsed);
                         if (query.primaryTerm.empty()) query.primaryTerm = simpleLiteralTerm;
+                        if (simpleLiteralTerm.size() >= 3 && IsAscii(simpleLiteralTerm)) {
+                            query.foldedAsciiLiteralTerms.push_back(FoldAscii16(simpleLiteralTerm));
+                        }
                     }
                     const ViewPredicate viewPredicate = definition->makeViewPredicate
                         ? definition->makeViewPredicate(*parsed) : ViewPredicate{};
@@ -835,6 +838,9 @@ Query ParseQuery(std::wstring_view text, const FilterRegistry& registry) {
             if (query.primaryTerm.empty()) query.primaryTerm = token;
             simpleLiteralTerm = token;
             const auto foldedToken = IsAscii(token) ? FoldAscii16(token) : std::u16string{};
+            if (foldedToken.size() >= 3) {
+                query.foldedAsciiLiteralTerms.push_back(foldedToken);
+            }
             const auto foldedTokenShifts = BuildAsciiShifts(foldedToken);
             const size_t foldedAnchorIndex = ChooseAsciiAnchor(foldedToken);
             const char16_t foldedAnchor = foldedToken.empty() ? 0 : foldedToken[foldedAnchorIndex];

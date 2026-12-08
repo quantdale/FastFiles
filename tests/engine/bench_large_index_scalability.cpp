@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -45,8 +46,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 constexpr size_t kBatchSize = 8192;
-constexpr size_t kWarmRunsNormal = 10;
-constexpr size_t kWarmRunsLarge = 5;
+constexpr size_t kWarmRunsDefault = 20;
 constexpr size_t kLargeSearchThreshold = 500'000;
 constexpr size_t kCapacitySearchUpperBound = 3'000'000;
 
@@ -167,6 +167,7 @@ struct Options {
     bool memoryReport = false;
     size_t rebuildCycles = 4;
     size_t exportBoundDirectories = 4096;
+    size_t warmRuns = kWarmRunsDefault;
     // Provenance recorded into the memory report so the artifact identifies
     // its own build and command instead of relying on an ignored file name.
     std::string commandLine;
@@ -263,6 +264,15 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options) {
             options.exportBoundDirectories = static_cast<size_t>(parsed);
             continue;
         }
+        if (argument == L"--warm-runs" && index + 1 < argc) {
+            const long parsed = _wtol(argv[++index]);
+            if (parsed < 1 || parsed > 1000) {
+                std::fwprintf(stderr, L"Invalid --warm-runs value\n");
+                return false;
+            }
+            options.warmRuns = static_cast<size_t>(parsed);
+            continue;
+        }
         std::fwprintf(stderr, L"Unknown or incomplete argument: %s\n", argument.c_str());
         return false;
     }
@@ -329,6 +339,8 @@ struct DatasetResult {
     double generationMs = 0.0;
     double rebuildMs = 0.0;
     double snapshotExportMs = 0.0;
+    double boundedSnapshotExportMs = 0.0;
+    size_t boundedSnapshotDirectoryCount = 0;
     double actualSnapshotSerializationMs = 0.0;
     double actualSnapshotPublishCopyAndCommitMs = 0.0;
     double actualSnapshotUiMappingAndParsingMs = 0.0;
@@ -455,10 +467,14 @@ struct SearchSummary {
     size_t scale = 0;
     std::string queryClass;
     size_t resultCount = 0;
+    size_t n = 0;
     double minMs = 0.0;
     double medianMs = 0.0;
     double p90Ms = 0.0;
+    double p95Ms = 0.0;
+    double p99Ms = 0.0;
     double maxMs = 0.0;
+    double stddevMs = 0.0;
 };
 
 struct IncrementalRow {
@@ -801,8 +817,24 @@ SearchOutcome RunSearch(ffengine::IndexPipeline& pipeline, size_t scale, const Q
 double Percentile(std::vector<double> values, double fraction) {
     if (values.empty()) return 0.0;
     std::sort(values.begin(), values.end());
-    const size_t index = static_cast<size_t>((values.size() - 1) * fraction);
+    if (fraction <= 0.0) return values.front();
+    if (fraction >= 1.0) return values.back();
+    const size_t rank = static_cast<size_t>(std::ceil(fraction * static_cast<double>(values.size())));
+    const size_t index = rank == 0 ? 0 : (std::min)(values.size() - 1, rank - 1);
     return values[index];
+}
+
+double StdDev(const std::vector<double>& values) {
+    if (values.size() <= 1) return 0.0;
+    double mean = 0.0;
+    for (const double v : values) mean += v;
+    mean /= static_cast<double>(values.size());
+    double sumSq = 0.0;
+    for (const double v : values) {
+        const double diff = v - mean;
+        sumSq += diff * diff;
+    }
+    return std::sqrt(sumSq / static_cast<double>(values.size()));
 }
 
 void AddSearchSummary(std::vector<SearchSummary>& summaries, size_t scale, const QueryCase& queryCase,
@@ -817,8 +849,10 @@ void AddSearchSummary(std::vector<SearchSummary>& summaries, size_t scale, const
     }
     if (values.empty()) return;
     std::sort(values.begin(), values.end());
-    summaries.push_back({scale, queryCase.name, resultCount, values.front(),
-                         Percentile(values, 0.50), Percentile(values, 0.90), values.back()});
+    summaries.push_back({scale, queryCase.name, resultCount, values.size(), values.front(),
+                         Percentile(values, 0.50), Percentile(values, 0.90),
+                         Percentile(values, 0.95), Percentile(values, 0.99),
+                         values.back(), StdDev(values)});
 }
 
 class ContentionBarrier {
@@ -1294,6 +1328,8 @@ void WriteDataset(std::ostream& output, const DatasetResult& dataset) {
     WriteJsonDouble(output, dataset.generationMs);
     output << ",\"rebuild_ms\":"; WriteJsonDouble(output, dataset.rebuildMs);
     output << ",\"snapshot_export_ms\":"; WriteJsonDouble(output, dataset.snapshotExportMs);
+    output << ",\"bounded_snapshot_export_ms\":"; WriteJsonDouble(output, dataset.boundedSnapshotExportMs);
+    output << ",\"bounded_snapshot_dir_count\":" << dataset.boundedSnapshotDirectoryCount;
     output << ",\"actual_snapshot_directory_count\":" << dataset.actualSnapshotDirectoryCount
            << ",\"actual_snapshot_entry_count\":" << dataset.actualSnapshotEntryCount
            << ",\"actual_snapshot_bytes\":" << dataset.actualSnapshotBytes
@@ -1409,11 +1445,15 @@ void WriteSearchRun(std::ostream& output, const SearchRun& run) {
 void WriteSummary(std::ostream& output, const SearchSummary& summary) {
     output << "{\"dataset_size\":" << summary.scale << ",\"query_class\":";
     WriteJsonString(output, summary.queryClass);
-    output << ",\"result_count\":" << summary.resultCount << ",\"min_ms\":";
+    output << ",\"result_count\":" << summary.resultCount << ",\"n\":" << summary.n << ",\"min_ms\":";
     WriteJsonDouble(output, summary.minMs);
+    output << ",\"p50_ms\":"; WriteJsonDouble(output, summary.medianMs);
     output << ",\"median_ms\":"; WriteJsonDouble(output, summary.medianMs);
     output << ",\"p90_ms\":"; WriteJsonDouble(output, summary.p90Ms);
+    output << ",\"p95_ms\":"; WriteJsonDouble(output, summary.p95Ms);
+    output << ",\"p99_ms\":"; WriteJsonDouble(output, summary.p99Ms);
     output << ",\"max_ms\":"; WriteJsonDouble(output, summary.maxMs);
+    output << ",\"stddev_ms\":"; WriteJsonDouble(output, summary.stddevMs);
     output << '}';
 }
 
@@ -2170,6 +2210,11 @@ int wmain(int argc, wchar_t** argv) {
         {"mixed_case", L"CoMmOn_CoMpOnEnT", 0},
         {"unicode", L"\u0441\u043f\u0438\u0441\u043e\u043a", 0},
         {"high_limit_broad", L"common", 0, 50000},
+        // accelerate-startup-and-indexed-search-workloads additions:
+        {"multi_term", L"common component", 0},
+        {"multi_term_sel", L"unique_component_7391 txt", 0},
+        {"literal_ext", L"report ext:txt", 0},
+        {"literal_size", L"report size:>10mb", 0},
     };
 
     ffengine::SnapshotPublisher publisher;
@@ -2219,6 +2264,14 @@ int wmain(int argc, wchar_t** argv) {
                 std::printf("  [%zu] snapshot export/publication start\n", scale);
                 std::fflush(stdout);
             }
+            const auto boundedExportStart = Clock::now();
+            const auto boundedSnapshot = pipeline.ExportDirectorySnapshotBoundedPooled(
+                volumeId, L"C:", options.exportBoundDirectories);
+            dataset.boundedSnapshotExportMs = ElapsedMs(boundedExportStart);
+            dataset.boundedSnapshotDirectoryCount = boundedSnapshot.size();
+            std::printf("  bounded_export     %.2f ms, dirs %zu\n",
+                        dataset.boundedSnapshotExportMs, dataset.boundedSnapshotDirectoryCount);
+            std::fflush(stdout);
             const auto exportStart = Clock::now();
             const auto actualSnapshot = pipeline.ExportDirectorySnapshot(volumeId, L"C:");
             dataset.snapshotExportMs = ElapsedMs(exportStart);
@@ -2263,8 +2316,7 @@ int wmain(int argc, wchar_t** argv) {
             const bool keyCell = std::string_view(queryCase.name) == "selective" ||
                 std::string_view(queryCase.name) == "exact_name" ||
                 std::string_view(queryCase.name) == "no_match";
-            const size_t warmRuns = options.searchAcceptanceOnly && !keyCell ? 1 :
-                (scale >= kLargeSearchThreshold ? kWarmRunsLarge : kWarmRunsNormal);
+            const size_t warmRuns = options.searchAcceptanceOnly && !keyCell ? 1 : options.warmRuns;
             if (caseIndex == 0) {
                 const SearchOutcome first = RunSearch(pipeline, scale, queryCase, 0,
                                                       "cold-ish-first-after-rebuild", options.detailedDiagnostics);
@@ -2279,8 +2331,11 @@ int wmain(int argc, wchar_t** argv) {
                 searchRuns.push_back(measured.run);
             }
             AddSearchSummary(searchSummaries, scale, queryCase, searchRuns);
-            std::printf("  %-18s median %.2f ms, results %zu\n", queryCase.name,
-                        searchSummaries.back().medianMs, searchSummaries.back().resultCount);
+            std::printf("  %-18s n=%zu p50=%.2f p95=%.2f p99=%.2f max=%.2f ms, results %zu\n",
+                        queryCase.name, searchSummaries.back().n,
+                        searchSummaries.back().medianMs, searchSummaries.back().p95Ms,
+                        searchSummaries.back().p99Ms, searchSummaries.back().maxMs,
+                        searchSummaries.back().resultCount);
             std::fflush(stdout);
             if (std::string_view(queryCase.name) == "broad") dataset.afterBroadQuery = ReadMemory();
         }

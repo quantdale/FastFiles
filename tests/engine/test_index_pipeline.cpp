@@ -1571,8 +1571,13 @@ void TestForcedEvictionSearchEquivalence() {
             Check(timings.coldRowsExamined > 0, "cold stream examines durable rows");
         }
         if (!cases[index].trigramExpectedHot) continue;
-        Check(!timings.filenameIndexUsed,
-              "an evicted searchable set disables the trigram accelerator (no false negatives)");
+        // accelerate-startup-and-indexed-search-workloads D3: resident volumes
+        // retain trigram acceleration even when another volume is cold; only a
+        // query whose entire searchable set is cold disables it.
+        const bool allCold = cases[index].request.scope != 3 &&
+                             cases[index].request.scopePath.rfind(L"D:", 0) == 0;
+        Check(timings.filenameIndexUsed == !allCold,
+              "hybrid hot+cold accelerates resident volumes while cold-only queries disable projection trigram");
     }
     Check(sawColdAttribution, "at least one query exercised the cold-store attribution path");
 }
@@ -2853,6 +2858,149 @@ void TestEnforcementEvictionAdvancesQueryVisibleEpochs() {
     pipeline.Close();
 }
 
+// accelerate-startup-and-indexed-search-workloads 3.1: differential canonical
+// parity across multi-term, literal+filter, hybrid hot+cold residency, and
+// capped cold AdmitView queries. Every accelerated mode (all-hot and hybrid
+// hot+cold) must produce bit-for-bit, order-for-order identical results to
+// the canonical unaccelerated scan.
+void TestMultiTermFilterAndHybridTrigramCanonicalParity() {
+    const std::string dbPath = FreshDbPath("ffengine_test_multiterm_hybrid_parity.db");
+    IndexPipeline pipeline;
+    Check(pipeline.Open(dbPath), "hybrid-parity: pipeline opens");
+
+    VolumeKey key1{};
+    key1.serialNumber = 41001;
+    key1.volumeGuid[0] = 41;
+    VolumeKey key2{};
+    key2.serialNumber = 42002;
+    key2.volumeGuid[0] = 42;
+    const auto vol1 = pipeline.ResolveVolume(key1);
+    const auto vol2 = pipeline.ResolveVolume(key2);
+    Check(vol1 != 0 && vol2 != 0 && vol1 != vol2, "hybrid-parity: two distinct volumes created");
+    ffprotocol::VolumeSetting s1;
+    s1.key = L"C:";
+    s1.enabled = true;
+    ffprotocol::VolumeSetting s2;
+    s2.key = L"D:";
+    s2.enabled = true;
+    pipeline.SetVolumeRules(vol1, s1);
+    pipeline.SetVolumeRules(vol2, s2);
+
+    auto toU16 = [](uint64_t value) {
+        std::u16string out;
+        if (value == 0) return std::u16string(u"0");
+        while (value > 0) {
+            out.insert(out.begin(), static_cast<char16_t>(u'0' + (value % 10)));
+            value /= 10;
+        }
+        return out;
+    };
+    auto buildVolumeBatch = [&toU16](uint64_t idBase, const std::u16string& tag) {
+        std::vector<ffprotocol::MftRecordV1> batch;
+        batch.push_back(MakeMftRecord(5, 5, u"", 0x10, 0));
+        batch.push_back(MakeMftRecord(10, 5, u"sub", 0x10, 0));
+        batch.push_back(MakeMftRecord(11, 5, u"archive", 0x10, 0));
+        batch.push_back(MakeMftRecord(idBase + 1, 10, u"quarterly_report_" + tag + u".pdf", 0, 12 * 1024 * 1024));
+        batch.push_back(MakeMftRecord(idBase + 2, 11, u"quarterly_report_" + tag + u".txt", 0, 2 * 1024 * 1024));
+        batch.push_back(MakeMftRecord(idBase + 3, 10, u"foo_alpha_bar_" + tag + u".txt", 0, 8 * 1024 * 1024));
+        batch.push_back(MakeMftRecord(idBase + 4, 11, u"FOO_BETA_BAR_" + tag + u".pdf", 0, 16 * 1024 * 1024));
+        batch.push_back(MakeMftRecord(idBase + 5, 10, u"unique_marker_" + tag + u".txt", 0, 4096));
+        batch.push_back(MakeMftRecord(idBase + 6, 11, u"\u0441\u043f\u0438\u0441\u043e\u043a_report_" + tag + u".txt", 0, 6 * 1024 * 1024));
+        for (uint64_t i = 0; i < 60; ++i) {
+            const uint64_t parent = (i % 2 == 0) ? 10 : 11;
+            const uint64_t sz = (i + 1) * 256 * 1024;
+            const std::u16string ext = (i % 3 == 0) ? u".pdf" : u".txt";
+            batch.push_back(MakeMftRecord(idBase + 100 + i, parent,
+                                          u"common_report_" + tag + u"_" + toU16(i) + ext, 0, sz));
+        }
+        return batch;
+    };
+
+    Check(pipeline.ApplyMftBatch(vol1, buildVolumeBatch(1000, u"v1")), "hybrid-parity: vol1 batch applied");
+    Check(pipeline.ApplyMftBatch(vol2, buildVolumeBatch(2000, u"v2")), "hybrid-parity: vol2 batch applied");
+
+    struct ParityCase {
+        const char* label;
+        const wchar_t* query;
+        uint8_t sortField;
+        uint32_t maxResults;
+        bool expectTrigram;
+    };
+    const std::vector<ParityCase> cases{
+        {"literal_ext_pdf", L"report ext:pdf", 0, 200, true},
+        {"literal_ext_txt", L"report ext:txt", 0, 200, true},
+        {"literal_size", L"report size:>5mb", 0, 200, true},
+        {"multi_term", L"foo bar", 0, 200, true},
+        {"multi_term_sel", L"unique_marker txt", 0, 200, true},
+        {"literal_folder", L"report folder:sub", 0, 200, true},
+        {"capped_broad_rel", L"common", 0, 12, true},
+        {"capped_ext_size", L"ext:txt", 3, 12, false},
+        {"unicode_term", L"\u0441\u043f\u0438\u0441\u043e\u043a", 0, 200, false},
+        {"glob_pattern", L"foo*bar*", 0, 200, false},
+    };
+
+    auto runAll = [&](bool checkTrigram) {
+        std::vector<ffprotocol::IndexedSearchResponse> responses;
+        uint64_t reqId = 5000;
+        for (const auto& tc : cases) {
+            ffprotocol::IndexedSearchRequest req;
+            req.requestId = ++reqId;
+            req.scope = 3; // AllIndexedLocations
+            req.sortField = tc.sortField;
+            req.maxResults = tc.maxResults;
+            req.query = tc.query;
+            IndexPipeline::SearchTimings timings;
+            auto resp = pipeline.SearchIndexed(req, &timings);
+            Check(resp.status == ffprotocol::IndexedSearchStatus::Completed, tc.label);
+            if (checkTrigram && tc.expectTrigram) {
+                Check(timings.filenameIndexUsed,
+                      (std::string("hybrid-parity trigram used: ") + tc.label).c_str());
+            }
+            responses.push_back(std::move(resp));
+        }
+        return responses;
+    };
+
+    auto sameResponse = [](const ffprotocol::IndexedSearchResponse& a,
+                           const ffprotocol::IndexedSearchResponse& b) {
+        if (a.truncated != b.truncated || a.candidates.size() != b.candidates.size()) return false;
+        for (size_t i = 0; i < a.candidates.size(); ++i) {
+            const auto& ca = a.candidates[i];
+            const auto& cb = b.candidates[i];
+            if (ca.name != cb.name || ca.folder != cb.folder || ca.sizeBytes != cb.sizeBytes ||
+                ca.volumeId != cb.volumeId || ca.id != cb.id) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Mode 1: both volumes hot (trigram accelerated).
+    const auto allHot = runAll(true);
+
+    // Mode 2: hybrid (vol1 hot + vol2 cold/evicted; vol1 still trigram accelerated!).
+    pipeline.UnloadVolumeFromProjection(vol2);
+    const auto hybrid = runAll(true);
+
+    // Mode 3: both volumes cold + forceCanonicalColdScan (canonical oracle).
+    pipeline.UnloadVolumeFromProjection(vol1);
+    IndexPipeline::SearchTestHooks hooks;
+    hooks.forceCanonicalColdScan = true;
+    pipeline.SetSearchTestHooks(hooks);
+    const auto canonical = runAll(false);
+    pipeline.SetSearchTestHooks({});
+
+    for (size_t i = 0; i < cases.size(); ++i) {
+        Check(!canonical[i].candidates.empty(),
+              (std::string("hybrid-parity non-empty oracle: ") + cases[i].label).c_str());
+        Check(sameResponse(allHot[i], canonical[i]),
+              (std::string("hybrid-parity all-hot == canonical: ") + cases[i].label).c_str());
+        Check(sameResponse(hybrid[i], canonical[i]),
+              (std::string("hybrid-parity hybrid == canonical: ") + cases[i].label).c_str());
+    }
+    pipeline.Close();
+}
+
 int main() {
 
     TestBulkIngestionDefersAnalyzeToMaintenance();
@@ -2894,6 +3042,7 @@ int main() {
     TestUsnUpsertDuringReconciliationPassSurvivesFinish();
     TestRuleExcludedUsnUpsertStaysOutOfSeenSet();
     TestAbortReconciliationPassDropsWithoutRemovals();
+    TestMultiTermFilterAndHybridTrigramCanonicalParity();
 
     if (fftest::FailureCount() > 0) {
         return 1;

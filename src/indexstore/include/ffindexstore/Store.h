@@ -161,6 +161,7 @@ public:
         uint64_t hostFoldSignature = 0;
         int priorSchemaVersion = 0;
         bool candidateIndexRebuilt = false;
+        bool hostFoldSignatureCached = false;
     };
     bool Open(const std::string& dbPathUtf8, bool* outIntegrityFailed = nullptr,
               OpenPhaseTimings* outTimings = nullptr);
@@ -186,6 +187,7 @@ public:
     // is ever grounds for destroying a database.
     enum class IntegrityVerdict { Ok, Corrupt, Inconclusive };
     IntegrityVerdict RunIntegrityCheckDetailed();
+    IntegrityVerdict RunQuickCheckDetailed();
 
     // Classification of a non-row sqlite3_step result code from the
     // integrity_check statement. Exposed (and unit-testable) so the
