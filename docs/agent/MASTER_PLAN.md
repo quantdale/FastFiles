@@ -1,10 +1,10 @@
 # FastFiles Canonical Master Engineering Roadmap
 
-- **Plan Revision:** `FastFiles Master Plan v2.0 (Gate A Qualified, base c103dae0bce5d1658c46160247fabdd10b47c6fd)`
+- **Plan Revision:** `FastFiles Master Plan v2.0 (Phase B Waves 1–3 Implemented, Remotely Integrated & Locally Qualified at 10cf6c24)`
 - **Date:** 2026-12-08
-- **Repository:** `quantdale/FastFiles` (`main` == `origin/main` == `c103dae0bce5d1658c46160247fabdd10b47c6fd`, freshness: `CURRENT`, 0 open PRs, 0 submodules)
-- **Hosted CI Baseline (exact `c103dae`):** GitHub Actions run `44352708488` — **6/6 jobs SUCCESS** (`debug`, `release-test`, `analyze`, `asan-protocol-ipc-lifecycle`, `repository-hygiene-and-contracts`, `unsigned-release-candidate-qualification`)
-- **Lifecycle Status:** **PHASE A COMPLETE — PENDING GATE A OWNER APPROVAL (ZERO PRODUCT IMPLEMENTATION STARTED)**
+- **Repository:** `quantdale/FastFiles` (Phase A baseline `c103dae0bce5d1658c46160247fabdd10b47c6fd` → integrated Phase B implementation baseline **`10cf6c2440eafdb216d80f2d94ad9d8cbea68035`**; derive live branch/HEAD/`origin/main` externally at resume)
+- **Hosted CI Baselines:** Phase A `c103dae` run `44352708488` (6/6 SUCCESS); Phase B PRs #39–#47 all merged to `main` with green required CI (`6/6` on #39; `12/12` on #40–#47)
+- **Lifecycle Status:** **PHASE B COMPLETE (WAVES 1–3 IMPLEMENTED, REMOTELY INTEGRATED & LOCALLY QUALIFIED AT `10cf6c24`; INTERACTIVE DESKTOP / PRIVILEGED / RELEASE GATES HONESTLY DEFERRED; WAVE 4 DEFERRED)**
 - **Authoritative Companion Artifacts:**
   - Complete 79-Finding Register: `docs/agent/FINDINGS_REGISTER_2026-12-08.md`
   - Repository-Native ExecPlan: `.agent/execplans/fastfiles-product-evolution-2026-12.md`
@@ -292,10 +292,10 @@ Per Gate A Amendment §7, FastFiles explicitly separates **local/unprivileged qu
 
 | Maturity Tier | Scope & Required Evidence | Target After Waves 1–3 | Current / Residual Status |
 |---|---|---|---|
-| **Tier 1: Local / Unprivileged Functional Qualification** | Full isolated `debug`/`release-test`/`analyze`/expanded-`asan` builds & CTests; degraded + seeded indexed search; native interactive 120-DPI E2E, `apply-all`, single-pane `drag-in-from-explorer`, idle-CPU/COM-ref check, direct visual inspection, `>= 20`-rep `p50`/`p95`/`p99` Release benchmarks | **ACHIEVABLE** (requires interactive foreground desktop session for E2E/visual) | Pending Gate A approval & implementation |
-| **Tier 2: Privileged Functionality Qualification** | Signed `LocalSystem` `FastFilesIndexSvc` runtime, live NTFS MFT + USN journal parity against filesystem ground truth, elevated service install/upgrade/rollback/uninstall, synchronous raw-volume `DeviceIoControl` cancellation evidence (`5.4`) | **`BLOCKED_EXTERNAL`** | Requires elevated test host + authorized signing |
-| **Tier 3: Comprehensive Product Qualification (Full Level 3)** | **Both Tier 1 AND Tier 2** + physical 100%/150%/200% multi-monitor DPI, live Windows High Contrast, live reduced-motion, and real cloud-placeholder (OneDrive) non-hydration verification | **`PARTIAL / BLOCKED_EXTERNAL`** | Blocked on Tier 2 + physical display/accessibility matrix |
-| **Tier 4: Release Qualification (Level 4 — Ultimate Target)** | **Full Level 3** + production EV/OV Authenticode signing + RFC3161 TSA + pinned leaf thumbprints + clean-host Windows 11 install/upgrade/rollback/uninstall matrix + zero open P0/P1 + `@codex review` + 6/6 required CI | **`BLOCKED_EXTERNAL`** | Ultimate release objective; preserved fail-closed |
+| **Tier 1: Local / Unprivileged Functional Qualification** | Full isolated `debug`/`release-test`/`analyze`/expanded-`asan` builds & CTests; degraded + seeded indexed search; native interactive 120-DPI E2E, `apply-all`, single-pane `drag-in-from-explorer`, idle-CPU/COM-ref check, direct visual inspection, `>= 20`-rep `p50`/`p95`/`p99` Release benchmarks | **ACHIEVABLE** (requires interactive foreground desktop session for E2E/visual) | **HEADLESS COMPLETE AT `10cf6c24`** (`153/153` Debug & `release-test`, `14/14` ASan, `531/531` `/analyze`, `/MT` PE proof, `>= 20`-rep C5 benchmarks); **interactive `SendInput` E2E & visual captures deferred** (non-interactive desktop session) |
+| **Tier 2: Privileged Functionality Qualification** | Signed `LocalSystem` `FastFilesIndexSvc` runtime, live NTFS MFT + USN journal parity against filesystem ground truth, elevated service install/upgrade/rollback/uninstall, synchronous raw-volume `DeviceIoControl` cancellation evidence (`5.4`) | **`BLOCKED_EXTERNAL`** | **`BLOCKED_EXTERNAL`** — requires elevated test host + authorized signing |
+| **Tier 3: Comprehensive Product Qualification (Full Level 3)** | **Both Tier 1 AND Tier 2** + physical 100%/150%/200% multi-monitor DPI, live Windows High Contrast, live reduced-motion, and real cloud-placeholder (OneDrive) non-hydration verification | **`PARTIAL / BLOCKED_EXTERNAL`** | **`PARTIAL / BLOCKED_EXTERNAL`** — blocked on Tier 2 + interactive/physical display & accessibility matrix |
+| **Tier 4: Release Qualification (Level 4 — Ultimate Target)** | **Full Level 3** + production EV/OV Authenticode signing + RFC3161 TSA + pinned leaf thumbprints + clean-host Windows 11 install/upgrade/rollback/uninstall matrix + zero open P0/P1 + `@codex review` + 6/6 required CI | **`BLOCKED_EXTERNAL`** | **`BLOCKED_EXTERNAL`** — ultimate release objective; preserved fail-closed |
 
 ### 10-Domain Release Qualification Matrix
 1. **Security & Privilege Boundary** (C1 + Tier 2 signed service)
@@ -326,3 +326,60 @@ Per Gate A Amendment §7, FastFiles explicitly separates **local/unprivileged qu
 | Non-interactive desktop session continues blocking `SendInput` E2E | High (in headless session) | High | Explicitly require interactive foreground desktop session for Phase B/C E2E; never fake or weaken UIA assertions. |
 | `PRAGMA quick_check` vs `integrity_check` misses rare index corruption | Low | Medium | Retain full `PRAGMA integrity_check` for explicit diagnostics/repair and corrupt-vs-inconclusive tests (Change 5 `2.1`). |
 | Multi-term/filter trigram expansion introduces canonical-parity mismatch | Medium | High | Differential canonical-parity test suite comparing accelerated vs brute-force canonical evaluation across all query classes (Change 5 `3.1`). |
+
+---
+
+## 11. Phase B Execution & Final Integrated Qualification Outcome (`10cf6c24`)
+
+All six approved OpenSpec changes (Waves 1–3, Changes C1–C6) plus both post-merge Codex remediation PRs landed cleanly on `main` through ordinary non-force merges, culminating in immutable integrated implementation baseline **`10cf6c2440eafdb216d80f2d94ad9d8cbea68035`** (`10cf6c24`). Live `FastFilesIndexSvc`, root `build/debug/`, `%LOCALAPPDATA%\FastFiles`, and Windows certificate stores remained untouched throughout.
+
+### 11.1 Merged Pull Request Ledger (PRs #39–#47)
+
+| PR | Merge SHA | Scope / OpenSpec Change | Hosted CI & Review | Lifecycle State (`openspec/lifecycle.json`) |
+|---|---|---|---|---|
+| **#39** | `34a67c8` | Master Plan v2.0 Gate A planning + detached-HEAD `ProjectStatus.psm1` fix | 6/6 CI PASS | N/A (planning + status harness) |
+| **#40** | `a507757` | **C1** `harden-privilege-and-installer-lifecycle` | 12/12 CI PASS | **`completed`** (18/18 tasks) |
+| **#41** | `0e8d2ca` | **C2** `repair-fileops-safety-and-explorer-dragdrop` | 12/12 CI PASS | **`active`** (13/15; interactive `SendInput` E2E `3.4`/`5.1` deferred) |
+| **#42** | `957ccd0` | **C3** `harden-engine-memory-concurrency-and-search-correctness` | 12/12 CI PASS | **`completed`** (15/15 tasks) |
+| **#43** | `7d1ddf4` | **C4** `stabilize-native-ui-resources-dpi-and-accessibility` | 12/12 CI PASS | **`active`** (15/16; interactive desktop/multi-monitor `5.1` deferred) |
+| **#44** | `fd2bd4a` | **C5** `accelerate-startup-and-indexed-search-workloads` | 12/12 CI PASS, Codex `+1` | **`active`** (6/7; interactive UI / elevated service `4.1` deferred) |
+| **#46** | `50069f0` | PR #42 Codex P1 remediation (`#discussion_r4839918654`: reconciliation OOM cold-fallback coverage) | 12/12 CI PASS, Codex `+1`, thread resolved | Covered under C3 (`completed`) |
+| **#47** | `6b5b7b7` | PR #43 Codex P1/P2 remediation (`#discussion_r4840463639` sidebar UIA fragment root, `#discussion_r4840463653` Settings DPI relayout, `#discussion_r4840463664` WindowShell versioned async file-attribute cache) | 12/12 CI PASS, all 3 threads resolved | Covered under C4 (`active`) |
+| **#45** | `10cf6c2` | **C6** `converge-distribution-crt-asan-and-release-qualification` (incl. `7dabe72e` clean Codex review + `b941d1c` `Invoke-CleanHostCertification.ps1` `executionProof` fix, thread `4841451168` resolved) | 12/12 CI PASS, thread resolved | **`active`** (11/13; external/interactive `4.3`/`5.1` deferred) |
+
+*Prior active changes reconciled:* `legacy-protocol-correctness-and-raw-volume-cancellation-closure` transitioned to **`external-evidence-only`** (37/38 tasks; `5.4` retained per OD-5); `original-vision-journey-recovery` remains **`active`** (24/28 tasks; `4.1`/`4.2`/`4.3`/`4.11` deferred to interactive foreground desktop E2E).
+
+### 11.2 Change 5 Benchmark Highlights & Change 6 Static `/MT` Proof
+- **Change 5 (`docs/benchmarks/accelerate-startup-and-indexed-search.md`, `release-test`, `i5-13500HX`, `n = 20` warm / `n = 40` open):**
+  - `Store::Open` (100K): `515.99 → 398.59 ms` p50 (**-22.8%**), cold `host_fold_signature` `62.90/66.98 → 0.00 ms` (**-100%**), 1M `after_database_open` `12,909.5 → 3,334.2 ms` (**3.87x faster**).
+  - 1M indexed search: `multi_term_sel` hot `232.78 → 1.59 ms` (**146.4x faster**), cold `912.44 → 5.71 ms` (**159.8x faster**); cold `broad` **7.55x**, `extension` **7.90x**, `short_prefix` **9.44x**, `high_limit_broad` **8.24x**, `multi_term` **6.23x**, `literal_size` **4.66x**, `unicode` **3.77x** faster — with bit-for-bit differential canonical parity verified.
+  - 1M projection memory & teardown: `private_bytes` `469.9 → 311.2 MiB` (**-33.8%**), live C++ heap allocations `2,003,058 → 3,057` (**655x fewer**), `RebuildAll` `8,544.7 → 3,650.3 ms` (**2.34x faster**), `Close()` `887.0 → 18.9 ms` (**46.9x faster**), bounded 4,096-dir export `967.4 → 302.7 ms` (**3.20x faster**, identical FNV-1a64 payload digest).
+- **Change 6 OD-2 Static MSVC CRT (`/MT`) PE Proof (verified on `10cf6c24` via `dumpbin /DEPENDENTS`):**
+  - `FastFiles.exe` (16 OS DLLs), `FastFilesEngine.exe` (8 OS DLLs), `FastFilesIndexSvc.exe` (9 OS DLLs), and `FastFilesSetup.exe` (13 OS DLLs) import **zero dynamic MSVC CRT DLLs** (`VCRUNTIME140*`, `MSVCP140*`, `CONCRT140*`, `UCRTBASE*`).
+
+### 11.3 Full Integrated Verification Results on Exact `10cf6c24` (Isolated Out-of-Tree Worktree)
+
+| Verification Gate | Result | Exact Metrics |
+|---|---|---|
+| **Debug** (`cmake --preset debug` + build + `ctest --preset debug`) | **PASS** | `531/531` targets (0 warnings); **`153/153` CTests PASS** (`710.25 s` real) |
+| **`release-test`** (`cmake --preset release-test` + build + `ctest --preset release-test`) | **PASS** | `531/531` targets (0 warnings, `313.01 s`); **`153/153` CTests PASS** (`754.14 s` real) |
+| **PE / Static CRT (`/MT`)** (`dumpbin /DEPENDENTS` on all 4 `release-test` EXEs) | **PASS** | **0 dynamic MSVC CRT DLLs** across all 4 executables |
+| **Expanded ASan** (`cmake --preset asan` + 14 CI targets incl. `sqlite3.c`) | **PASS** | `79/79` targets (`29.53 s`); **`14/14` CTests PASS** (`189.29 s`, 0 ASan errors) |
+| **MSVC `/analyze`** (`cmake --preset analyze` + full build) | **PASS** | **`531/531` targets PASS** (`437.35 s`, 0 warnings, 0 errors) |
+| **OpenSpec Strict & Lifecycle** (`openspec validate` + `verify.ps1 status`) | **PASS** | 6/6 approved changes valid; **`114/114` `--all --strict` PASS**; `OpenSpec lifecycle model: PASS` |
+| **Doc-Drift & Hygiene** (`ffdoc_drift_tests` + `git diff --check`) | **PASS** | Post-edit `ffdoc_drift_tests` PASS, `verify.ps1 status` PASS, `git diff --check` 0 issues |
+
+### 11.4 Explicit 6-Tier Final Qualification Verdict (Baseline `10cf6c24`)
+
+| Qualification Tier | Verdict | Honest Basis & Residual Boundary |
+|---|---|---|
+| **1. Implementation complete** | **YES (Waves 1–3, C1–C6 + Codex #46–#47)** | All 79 Phase A findings + 5 PR Codex findings + `executionProof` defect addressed in merged PRs #39–#47 (Wave 4 deferred per OD-1; OD-5 `5.4` retained as external-evidence-only). |
+| **2. Remotely integrated** | **YES** | PRs #39–#47 merged cleanly to `main` (`10cf6c24`) with green hosted CI (`6/6` on #39; `12/12` on #40–#47) and resolved Codex review threads. |
+| **3. Locally qualified** | **PARTIAL (Headless COMPLETE; Interactive Desktop Deferred)** | Complete headless qualification on `10cf6c24` (`153/153` Debug & `release-test`, `14/14` ASan, `531/531` `/analyze`, `/MT` PE proof, `114/114` OpenSpec, `>= 20`-rep C5 benchmarks). Interactive foreground desktop `SendInput` E2E (`Run-FastFilesE2E.ps1`, `Test-FileConflictActions.ps1 -Filter apply-all`, live `drag-in-from-explorer`, cursor-hovered Release idle-CPU & 120-DPI screenshot captures) remains deferred to an interactive desktop session. |
+| **4. Privileged functionality qualified** | **NO (`BLOCKED_EXTERNAL`)** | Requires elevated Windows test host + authorized signing for live `LocalSystem` `FastFilesIndexSvc`, NTFS MFT/USN ground-truth parity, elevated install/upgrade/rollback/uninstall, and OD-5 task `5.4`. |
+| **5. Comprehensively product qualified (Level 3)** | **NO (`PARTIAL / BLOCKED_EXTERNAL`)** | Requires both full Tier 3 (interactive desktop + physical 100%/150%/200% multi-monitor DPI, live High Contrast, reduced-motion, real OneDrive cloud placeholder) and Tier 4 privileged qualification. |
+| **6. Release qualified (Level 4)** | **NO (`BLOCKED_EXTERNAL`)** | Requires full Level 3 + production EV/OV Authenticode signing, RFC3161 TSA, authorized leaf thumbprint pins, and clean-host Windows 11 install/upgrade/rollback/uninstall matrix (preserved fail-closed). |
+
+### 11.5 Deferred Wave 4 & External Boundaries
+- **Wave 4 (Changes 7–8, deferred per OD-1):** Quick Look spacebar modal, `IShellItemImageFactory` thumbnails, out-of-process `IPreviewHandler`, `IContextMenu3`, `IDropTargetHelper`, opt-in folder shell verb (`W4-C7`); per-column scroll, configurable sort, resizable columns, tab drag-reorder, `OR`/`-negation`/saved searches/Search multi-select, nested Treemap, Batch Rename, Duplicate Finder (`W4-C8`); List/Grid views (OD-6).
+- **External Gates:** Interactive foreground Windows desktop session; production EV/OV signing + RFC3161 TSA + pins; elevated clean-host Windows 11 environment for live MFT/USN & install matrix; physical multi-monitor/multi-DPI/High-Contrast/OneDrive test matrix.

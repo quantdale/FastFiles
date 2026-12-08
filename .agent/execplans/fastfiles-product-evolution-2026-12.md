@@ -1,8 +1,8 @@
 # FastFiles Product Evolution & Hardening ExecPlan (2026-12)
 
-- **Plan Revision:** `FastFiles Master Plan v2.0 (Gate A Qualified)`
-- **Authoritative Baseline:** `c103dae0bce5d1658c46160247fabdd10b47c6fd` (`main` == `origin/main`)
-- **Status:** **PHASE A COMPLETE — AWAITING GATE A OWNER APPROVAL (NO IMPLEMENTATION STARTED)**
+- **Plan Revision:** `FastFiles Master Plan v2.0 (Phase B Waves 1–3 Complete & Locally Qualified at 10cf6c24)`
+- **Authoritative Baselines:** Phase A `c103dae0bce5d1658c46160247fabdd10b47c6fd` → Integrated Phase B Implementation **`10cf6c2440eafdb216d80f2d94ad9d8cbea68035`** (derive live branch/HEAD/`origin/main` externally)
+- **Status:** **PHASE B COMPLETE (WAVES 1–3 IMPLEMENTED, REMOTELY INTEGRATED & HEADLESS-QUALIFIED AT `10cf6c24`; INTERACTIVE / PRIVILEGED / RELEASE GATES DEFERRED; WAVE 4 DEFERRED)**
 - **Canonical Cross-Links:**
   - Master Roadmap: `docs/agent/MASTER_PLAN.md`
   - Complete Findings Register: `docs/agent/FINDINGS_REGISTER_2026-12-08.md`
@@ -72,3 +72,27 @@ Execute the owner-approved Waves 1–3 stabilization, security hardening, file-o
 - All 6 approved OpenSpec changes (`Changes 1–6`) implemented, strictly validated, synced, and reconciled in `openspec/lifecycle.json`.
 - All 7 P0s, 34 P1s, 31 P2s, and 7 P3s (79 findings total) resolved with regression tests (or explicitly documented with owner-approved fallback).
 - Local/Unprivileged Product Qualification achieved on exact integrated `main` SHA; Privileged and Level 4 Release Qualification gates remain transparently documented as `BLOCKED_EXTERNAL` until authorized external environments/signing are supplied.
+
+## Progress, Integrated Validation & Outcomes (`10cf6c24`)
+
+- **Merged PRs #39–#47 (all green hosted CI, non-force merges to `main`):**
+  - PR #39 (`34a67c8`): Gate A Master Plan v2.0 + detached-HEAD `ProjectStatus.psm1` fix (6/6 CI PASS).
+  - PR #40 (`a507757`): Slice 1A / **C1** `harden-privilege-and-installer-lifecycle` (12/12 CI PASS; `completed`, 18/18 tasks).
+  - PR #41 (`0e8d2ca`): Slice 1B / **C2** `repair-fileops-safety-and-explorer-dragdrop` (12/12 CI PASS; `active`, 13/15 — interactive `SendInput` E2E `3.4`/`5.1` deferred).
+  - PR #42 (`957ccd0`): Slice 1C / **C3** `harden-engine-memory-concurrency-and-search-correctness` (12/12 CI PASS; `completed`, 15/15 tasks).
+  - PR #43 (`7d1ddf4`): Slice 2 / **C4** `stabilize-native-ui-resources-dpi-and-accessibility` (12/12 CI PASS; `active`, 15/16 — interactive desktop/multi-monitor `5.1` deferred).
+  - PR #44 (`fd2bd4a`): Slice 3A / **C5** `accelerate-startup-and-indexed-search-workloads` (12/12 CI PASS, Codex `+1`; `active`, 6/7 — interactive UI / elevated service `4.1` deferred; full `>= 20`-rep report in `docs/benchmarks/accelerate-startup-and-indexed-search.md`).
+  - PR #46 (`50069f0`): PR #42 Codex P1 remediation (`#discussion_r4839918654` reconciliation OOM cold-fallback coverage, 12/12 CI PASS, Codex `+1`, thread resolved).
+  - PR #47 (`6b5b7b7`): PR #43 Codex P1/P2 remediation (`#discussion_r4840463639` sidebar UIA fragment root, `#discussion_r4840463653` Settings DPI relayout, `#discussion_r4840463664` WindowShell versioned async file-attribute cache, 12/12 CI PASS, all 3 threads resolved).
+  - PR #45 (`10cf6c2`): Slice 3B / **C6** `converge-distribution-crt-asan-and-release-qualification` (12/12 CI PASS, Codex clean review on `7dabe72e` + `b941d1c` `Invoke-CleanHostCertification.ps1` `executionProof` fix, thread `4841451168` resolved; `active`, 11/13 — external/interactive `4.3`/`5.1` deferred).
+- **Integrated Verification on Exact `10cf6c24` (isolated out-of-tree worktree):**
+  - Debug: `531/531` targets (0 warnings), **`153/153` CTests PASS** (`710.25 s`).
+  - `release-test`: `531/531` targets (0 warnings), **`153/153` CTests PASS** (`754.14 s`).
+  - PE / Static CRT (`/MT`): `dumpbin /DEPENDENTS` confirmed **0 dynamic MSVC CRT DLLs** on `FastFiles.exe`, `FastFilesEngine.exe`, `FastFilesIndexSvc.exe`, and `FastFilesSetup.exe`.
+  - Expanded ASan (14 CI targets incl. `sqlite3.c`): `79/79` targets, **`14/14` CTests PASS** (`189.29 s`, 0 ASan errors).
+  - MSVC `/analyze`: **`531/531` targets PASS** (`437.35 s`, 0 warnings, 0 errors).
+  - OpenSpec & Lifecycle: 6/6 approved changes valid, **`114/114` `--all --strict` PASS**, `pwsh ./verify/verify.ps1 status` (`OpenSpec lifecycle model: PASS`), post-edit `ffdoc_drift_tests` PASS, `git diff --check` 0 issues.
+- **Honest Residual Deferrals & Wave 4:**
+  - Interactive foreground desktop `SendInput` E2E (`C2 3.4/5.1`, `C4 5.1`, `C5 4.1`, `C6 4.3/5.1`, `original-vision-journey-recovery 4.1/4.2/4.3/4.11`) remains honestly unchecked until an interactive desktop session is available.
+  - Privileged (`FastFilesIndexSvc` live MFT/USN, elevated install/rollback, OD-5 `legacy-protocol-correctness-and-raw-volume-cancellation-closure` task `5.4`), physical multi-monitor/DPI/High-Contrast/OneDrive matrix, and Level 4 signed Release gates remain `BLOCKED_EXTERNAL`.
+  - **Wave 4 (Changes 7–8)** remains deferred to separate future owner approval per OD-1.
