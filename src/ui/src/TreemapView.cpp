@@ -394,6 +394,9 @@ void TreemapView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFact
     // user's system colors are never layered over (see UITheme.h).
     const bool highContrast = ffui::UiSystemHighContrast();
     const bool hoverLiftEnabled = hoveredNode_ != nullptr && !highContrast;
+    static const CategoryEngine kDefaultCategories;
+    const CategoryEngine* catEngine = categoryEngine_ != nullptr ? categoryEngine_ : &kDefaultCategories;
+    const TreemapRect* hoveredRect = nullptr;
 
     for (size_t idx = 0; idx < layout_.size(); ++idx) {
         const auto& rect = layout_[idx];
@@ -405,24 +408,56 @@ void TreemapView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFact
         if (rx + rw < 0 || ry + rh < 0 || rx > viewportSize.width || ry > viewportSize.height) {
             continue;
         }
+        if (rect.node != nullptr && rect.node == hoveredNode_) {
+            hoveredRect = &rect;
+        }
 
-        // Draw each tile inset by ~1 DIP per side, leaving a ~2 DIP gutter
-        // between adjacent tiles. Layout computation is untouched; only the
-        // drawing rect is inset, shrinking on tiny tiles so it never inverts.
-        const float inset = std::min(1.0f, std::min(rw, rh) * 0.25f);
+        const float inset = (std::min)(1.5f, (std::min)(rw, rh) * 0.22f);
         D2D1_RECT_F drawRect = D2D1::RectF(rx + inset, ry + inset, rx + rw - inset, ry + rh - inset);
-        ffui::UiFillRoundedRect(context, drawRect, rect.node->calculating ? calculatingBrush_.Get() : tileBrush_.Get(), tileRadius);
+
+        // Colorful category-coded tile fill (folders get distinct slate-blue tint).
+        if (highContrast || rect.node->calculating) {
+            ffui::UiFillRoundedRect(context, drawRect, rect.node->calculating ? calculatingBrush_.Get() : tileBrush_.Get(), tileRadius);
+        } else {
+            D2D1_COLOR_F tileColor = theme.surfaceElevated;
+            if (rect.node->synthetic) {
+                tileColor = theme.surfaceSubtle;
+            } else if (rect.node->isDirectory) {
+                tileColor = darkTheme_ ? D2D1::ColorF(0.15f, 0.24f, 0.36f, 1.0f)
+                                       : D2D1::ColorF(0.80f, 0.88f, 0.96f, 1.0f);
+            } else {
+                CategoryMatch m = catEngine->Match(rect.node->name);
+                if (!m.matched && catEngine != &kDefaultCategories) {
+                    m = kDefaultCategories.Match(rect.node->name);
+                }
+                tileColor = ffui::UiCategoryTileColor(m.matched ? m.categoryId.c_str() : L"other", darkTheme_);
+            }
+            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> fillB;
+            if (SUCCEEDED(context->CreateSolidColorBrush(tileColor, &fillB)) && fillB) {
+                ffui::UiFillRoundedRect(context, drawRect, fillB.Get(), tileRadius);
+            } else {
+                ffui::UiFillRoundedRect(context, drawRect, tileBrush_.Get(), tileRadius);
+            }
+            // Folder tiles get a crisp subtle top header band for visual hierarchy.
+            if (rect.node->isDirectory && rh > 28.0f && rw > 32.0f) {
+                D2D1_COLOR_F hdrCol = darkTheme_ ? D2D1::ColorF(0.20f, 0.32f, 0.48f, 0.85f)
+                                                 : D2D1::ColorF(0.68f, 0.80f, 0.93f, 0.85f);
+                Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hdrB;
+                if (SUCCEEDED(context->CreateSolidColorBrush(hdrCol, &hdrB)) && hdrB) {
+                    const float hdrH = (std::min)(22.0f, rh * 0.35f);
+                    ffui::UiFillRoundedRect(context, D2D1::RectF(drawRect.left, drawRect.top, drawRect.right, drawRect.top + hdrH),
+                                            hdrB.Get(), tileRadius);
+                }
+            }
+        }
         ffui::UiDrawRoundedRect(context, drawRect, borderBrush_.Get(), tileRadius, kBorderWidth);
 
         if (hoverLiftEnabled && rect.node == hoveredNode_) {
-            // Token-coherent hover lift: elevated fill on top of the base tile,
-            // plus a subtle accent ring at reduced alpha (replaces the old 2px
-            // accent outline).
             ffui::UiFillHoverOverlay(context, drawRect, tileRadius, theme.hoverOverlay, &hoverOverlayBrush_);
             D2D1_COLOR_F hoverRing = theme.accent;
-            hoverRing.a *= kHoverRingAlpha;
+            hoverRing.a = 0.85f;
             if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, hoverRing, &hoverBrush_))) {
-                ffui::UiDrawRoundedRect(context, drawRect, hoverBrush_.Get(), tileRadius, kBorderWidth);
+                ffui::UiDrawRoundedRect(context, drawRect, hoverBrush_.Get(), tileRadius, 1.5f);
             }
         }
         if (static_cast<int>(idx) == focusedIndex_) {
@@ -437,37 +472,45 @@ void TreemapView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFact
             if (rect.node->isDirectory && !label.empty() && label.back() != L'\\') {
                 label += L'\\';
             }
-            D2D1_RECT_F textRect = D2D1::RectF(rx + 4, ry + 2, rx + rw - 4, ry + rh - 2);
+            D2D1_RECT_F textRect = D2D1::RectF(rx + 6, ry + 3, rx + rw - 6, ry + rh - 3);
             context->DrawText(label.c_str(), static_cast<UINT32>(label.size()), textFormat_.Get(), textRect, textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            if (rw > 120.0f && rh > 44.0f) {
+            if (rw > 96.0f && rh > 42.0f) {
                 const std::wstring size = TreemapLogicalSizeText(*rect.node);
-                const auto sizeRect = D2D1::RectF(rx + 4, ry + 20, rx + rw - 4, ry + 38);
+                const auto sizeRect = D2D1::RectF(rx + 6, ry + 22, rx + rw - 6, ry + 40);
                 context->DrawText(size.c_str(), static_cast<UINT32>(size.size()), textFormat_.Get(), sizeRect, textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
         }
+    }
 
-        // semantic-treemap-uia 7.x: hover metadata comes from the same pure
-        // BuildTreemapItemMetadata helper the UIA projection uses, so the
-        // rendered text and the accessible description can never drift. Full
-        // path, logical size, allocated size (with honest unknown/partial
-        // state), and both percentages are the canonical facts (spec
-        // storage-drilldown-and-treemap). The tile must be large enough to
-        // draw the lines; the FullDescription always carries everything.
-        if (rect.node != nullptr && rect.node == hoveredNode_ && rw > 160.0f) {
-            const TreemapUiaItemInfo hoverInfo = BuildTileInfoLocked(*rect.node, rect);
-            const bool full = rh > 112.0f;    // room below persistent name/size
-            const bool compact = rh > 80.0f;
-            if (full || compact) {
-                const int lineCount = full ? 4 : 2;
-                float lineY = ry + rh - (full ? 68.0f : 36.0f);
-                for (int i = 0; i < lineCount && static_cast<size_t>(i) < hoverInfo.hoverLines.size(); ++i) {
-                    const std::wstring& line = hoverInfo.hoverLines[static_cast<size_t>(i)];
-                    D2D1_RECT_F lineRect = D2D1::RectF(rx + 4, lineY, rx + rw - 4, lineY + 16.0f);
-                    context->DrawText(line.c_str(), static_cast<UINT32>(line.size()), textFormat_.Get(),
-                                      lineRect, textBrush_.Get());
-                    lineY += 17.0f;
-                }
-            }
+    // Floating hover tooltip card — works for EVERY tile size (even small tiles!).
+    if (hoveredRect != nullptr && hoveredRect->node != nullptr && textFormat_) {
+        const TreemapUiaItemInfo hoverInfo = BuildTileInfoLocked(*hoveredRect->node, *hoveredRect);
+        const float tipW = (std::min)(340.0f, (std::max)(180.0f, viewportSize.width - 24.0f));
+        const int lineCount = static_cast<int>((std::min<size_t>)(4, hoverInfo.hoverLines.size()));
+        const float tipH = 26.0f + lineCount * 16.0f + 10.0f;
+        const float anchorX = hoveredRect->x * scaleX + hoveredRect->width * scaleX * 0.5f;
+        const float anchorY = hoveredRect->y * scaleY + hoveredRect->height * scaleY * 0.5f;
+        float tx = anchorX + 14.0f;
+        float ty = anchorY + 14.0f;
+        if (tx + tipW > viewportSize.width - 8.0f) tx = (std::max)(8.0f, anchorX - tipW - 14.0f);
+        if (ty + tipH > viewportSize.height - 8.0f) ty = (std::max)(8.0f, anchorY - tipH - 14.0f);
+        const D2D1_RECT_F tipRect = D2D1::RectF(tx, ty, tx + tipW, ty + tipH);
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> tipBg;
+        if (SUCCEEDED(context->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_INFOBK)) : theme.surfaceElevated, &tipBg)) && tipBg) {
+            ffui::UiFillRoundedRect(context, tipRect, tipBg.Get(), 6.0f);
+        }
+        ffui::UiDrawRoundedRect(context, tipRect, borderBrush_.Get(), 6.0f, 1.0f);
+        const std::wstring& title = hoveredRect->node->name;
+        context->DrawText(title.c_str(), static_cast<UINT32>(title.size()), textFormat_.Get(),
+                          D2D1::RectF(tx + 10.0f, ty + 6.0f, tx + tipW - 10.0f, ty + 24.0f),
+                          textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        float ly = ty + 24.0f;
+        for (int i = 0; i < lineCount; ++i) {
+            const std::wstring& line = hoverInfo.hoverLines[static_cast<size_t>(i)];
+            context->DrawText(line.c_str(), static_cast<UINT32>(line.size()), textFormat_.Get(),
+                              D2D1::RectF(tx + 10.0f, ly, tx + tipW - 10.0f, ly + 16.0f),
+                              textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            ly += 16.0f;
         }
     }
 }

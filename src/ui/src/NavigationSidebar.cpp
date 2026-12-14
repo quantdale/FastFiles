@@ -26,17 +26,48 @@ constexpr UINT kBookmarkMoveUp = 3;
 constexpr UINT kBookmarkMoveDown = 4;
 // ui-v3 sidebar: recovery command for an unavailable known-folder row.
 constexpr UINT kKnownFolderRetry = 5;
+constexpr UINT kSidebarOpenNewTab = 6;
+constexpr UINT kSidebarCopyPath = 7;
+constexpr UINT kSidebarOpenTerminal = 8;
+constexpr UINT kSidebarAnalyzeStorage = 9;
 // ui-v3 sidebar: collapsed-rail tooltip ids live outside the row-id space.
 constexpr UINT_PTR kToolRailHome = 0x10000;
 constexpr UINT_PTR kToolRailSearch = 0x10002;
 constexpr UINT_PTR kToolRailStorage = 0x10003;
 constexpr UINT_PTR kToolRailExpand = 0x10001;
-// ui-v3 sidebar: Segoe MDL2 Assets glyphs -- the same family NavigationChrome
-// and ColumnView already standardize on for command/navigation icons.
+// ui-v3 sidebar: Segoe MDL2 Assets glyphs -- semantic per-destination icons.
 constexpr wchar_t kGlyphHome = L'\uE80F';
 constexpr wchar_t kGlyphFolder = L'\uE8B7';
 constexpr wchar_t kGlyphSearch = L'\uE721';
 constexpr wchar_t kGlyphStorage = L'\uE9D2';
+constexpr wchar_t kGlyphDriveFixed = L'\uEDA2';
+constexpr wchar_t kGlyphDriveRemovable = L'\uE88E';
+constexpr wchar_t kGlyphDriveNetwork = L'\uE8CE';
+constexpr wchar_t kGlyphDriveOptical = L'\uE958';
+constexpr wchar_t kGlyphDesktop = L'\uE8FC';
+constexpr wchar_t kGlyphDocuments = L'\uE8A5';
+constexpr wchar_t kGlyphDownloads = L'\uE896';
+constexpr wchar_t kGlyphPictures = L'\uEB9F';
+constexpr wchar_t kGlyphVideos = L'\uE714';
+constexpr wchar_t kGlyphMusic = L'\uE8D6';
+constexpr wchar_t kGlyphBookmark = L'\uE728';
+
+wchar_t SemanticSidebarGlyph(const std::wstring& label, int section, UINT driveType) {
+    if (section == 0) {
+        if (driveType == DRIVE_REMOVABLE) return kGlyphDriveRemovable;
+        if (driveType == DRIVE_REMOTE) return kGlyphDriveNetwork;
+        if (driveType == DRIVE_CDROM) return kGlyphDriveOptical;
+        return kGlyphDriveFixed;
+    }
+    if (section == 2) return kGlyphBookmark;
+    if (_wcsicmp(label.c_str(), L"Desktop") == 0) return kGlyphDesktop;
+    if (_wcsicmp(label.c_str(), L"Documents") == 0) return kGlyphDocuments;
+    if (_wcsicmp(label.c_str(), L"Downloads") == 0) return kGlyphDownloads;
+    if (_wcsicmp(label.c_str(), L"Pictures") == 0) return kGlyphPictures;
+    if (_wcsicmp(label.c_str(), L"Videos") == 0) return kGlyphVideos;
+    if (_wcsicmp(label.c_str(), L"Music") == 0) return kGlyphMusic;
+    return kGlyphFolder;
+}
 
 // Scale a DIP metric to physical pixels for Win32 control layout. Exact
 // int/float overloads so theme-token floats and literal ints never convert
@@ -1485,6 +1516,11 @@ int NavigationSidebar::NextItemRow(int current, int direction) const {
     return -1;
 }
 
+void NavigationSidebar::SetDriveMetadata(std::vector<DriveMetadata> drives) {
+    driveMetadata_ = std::move(drives);
+    if (window_) InvalidateRect(window_, nullptr, FALSE);
+}
+
 void NavigationSidebar::RebuildRows() {
     rows_.clear();
     hoveredRow_ = -1;
@@ -1797,20 +1833,25 @@ void NavigationSidebar::Draw(HDC dc, const RECT& client) {
             if (unavailable) {
                 DrawUnavailableBadge(dc, slot, paint.text);
             } else {
-                // ui-v3 hardening: per-glyph coverage guard — draw only glyphs
-                // this font actually maps; never tofu.
-                const wchar_t glyph = row.home      ? kGlyphHome
-                                      : row.search  ? kGlyphSearch
-                                      : row.storage ? kGlyphStorage
-                                                    : kGlyphFolder;
-                const bool mapped = row.home      ? glyphsHome_
-                                    : row.search  ? glyphsSearch_
-                                    : row.storage ? glyphsStorage_
-                                                  : glyphsFolder_;
+                const DriveMetadata* driveMeta =
+                    row.section == 0 ? FindDriveMetadataForPath(driveMetadata_, row.path) : nullptr;
+                wchar_t glyph = row.home ? kGlyphHome
+                                : row.search ? kGlyphSearch
+                                : row.storage ? kGlyphStorage
+                                : SemanticSidebarGlyph(row.label, row.section,
+                                                       driveMeta ? driveMeta->driveType : DRIVE_FIXED);
+                bool mapped = row.home ? glyphsHome_
+                              : row.search ? glyphsSearch_
+                              : row.storage ? glyphsStorage_
+                              : (glyphsAvailable_ && GlyphMapped(glyph));
+                if (!mapped && glyphsFolder_) {
+                    glyph = kGlyphFolder;
+                    mapped = true;
+                }
                 HFONT previous =
                     mapped ? static_cast<HFONT>(SelectObject(dc, glyphFont_)) : nullptr;
                 if (previous != nullptr) {
-                    const COLORREF glyphColor = selected ? paint.text : textSecondary;
+                    const COLORREF glyphColor = selected ? ToColorRef(theme.accent) : textSecondary;
                     SetBkMode(dc, TRANSPARENT);
                     SetTextColor(dc, glyphColor);
                     RECT glyphRect = slot;
@@ -1821,13 +1862,33 @@ void NavigationSidebar::Draw(HDC dc, const RECT& client) {
                 }
             }
             const int labelLeft = slot.right + Scaled(UiMetrics::kSpaceXs);
-            const std::wstring displayLabel =
-                row.path.empty() ? row.label
-                                 : ffui::NormalizePathDerivedDisplayLabel(row.label, row.path);
-            DrawNavText(dc, displayLabel,
-                        {labelLeft, row.bounds.top, row.bounds.right - Scaled(UiMetrics::kSpaceS),
-                         row.bounds.bottom},
-                        bodyFont_, paint.text);
+            const DriveMetadata* driveInfo =
+                row.section == 0 ? FindDriveMetadataForPath(driveMetadata_, row.path) : nullptr;
+            std::wstring displayLabel =
+                driveInfo != nullptr ? driveInfo->DisplayName()
+                : (row.path.empty() ? row.label
+                                    : ffui::NormalizePathDerivedDisplayLabel(row.label, row.path));
+            const bool showDriveBar = driveInfo != nullptr && driveInfo->spaceKnown && !highContrast;
+            RECT labelRect{labelLeft, row.bounds.top, row.bounds.right - Scaled(UiMetrics::kSpaceS),
+                           showDriveBar ? row.bounds.bottom - Scaled(6) : row.bounds.bottom};
+            DrawNavText(dc, displayLabel, labelRect, bodyFont_, paint.text);
+            if (showDriveBar) {
+                const int barLeft = labelLeft;
+                const int barRight = row.bounds.right - Scaled(UiMetrics::kSpaceSm);
+                const int barTop = row.bounds.bottom - Scaled(6);
+                const int barHeight = (std::max)(2, Scaled(3));
+                if (barRight > barLeft + 8) {
+                    RECT track{barLeft, barTop, barRight, barTop + barHeight};
+                    UiGdiRoundedRect(dc, track, ToColorRef(theme.border), 1);
+                    const double ratio = driveInfo->UsedRatio();
+                    const int fillW = (std::max)(2, static_cast<int>((barRight - barLeft) * ratio + 0.5));
+                    RECT fill{barLeft, barTop, (std::min)(barRight, barLeft + fillW), barTop + barHeight};
+                    const COLORREF barColor = ratio >= 0.90 ? ToColorRef(theme.error)
+                        : ratio >= 0.80 ? ToColorRef(theme.warning)
+                        : ToColorRef(theme.accent);
+                    UiGdiRoundedRect(dc, fill, barColor, 1);
+                }
+            }
             // Keyboard-focus ring is independent of hover and selection.
             if (static_cast<int>(index) == focusedRow_) {
                 const NavPaint focus = ResolveNavPaint(theme, UiVisualState::Focused, highContrast, background);
@@ -1861,6 +1922,28 @@ void NavigationSidebar::Draw(HDC dc, const RECT& client) {
             LineTo(dc, center.x + r / 2, center.y + r);
             SelectObject(dc, oldPen);
             DeleteObject(pen);
+        }
+    }
+
+    // Subtle scrollbar thumb when sidebar overflows vertically.
+    const int viewportH = (std::max)(1, static_cast<int>(client.bottom) - headerH);
+    if (contentHeight_ > viewportH && !highContrast) {
+        const float ratio = static_cast<float>(viewportH) / static_cast<float>(contentHeight_);
+        const int thumbH = (std::max)(Scaled(24), static_cast<int>(viewportH * ratio));
+        const int maxScroll = (std::max)(1, contentHeight_ - viewportH);
+        const int thumbTop = headerH + static_cast<int>((viewportH - thumbH) * (static_cast<float>(scrollY_) / maxScroll));
+        RECT thumb{client.right - Scaled(5), thumbTop, client.right - Scaled(2), thumbTop + thumbH};
+        UiGdiRoundedRect(dc, thumb, ToColorRef(theme.border), Scaled(2));
+    }
+
+    // Crisp 1px structural divider on right edge separating sidebar from canvas.
+    {
+        RECT rightDivider{client.right - 1, 0, client.right, client.bottom};
+        HBRUSH divBrush = CreateSolidBrush(highContrast ? GetSysColor(COLOR_WINDOWTEXT)
+                                                        : ToColorRef(theme.border));
+        if (divBrush) {
+            FillRect(dc, &rightDivider, divBrush);
+            DeleteObject(divBrush);
         }
     }
 }
@@ -1897,7 +1980,24 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
             HDC dc = BeginPaint(hwnd, &paint);
             RECT client{};
             GetClientRect(hwnd, &client);
-            Draw(dc, client);
+            const int w = client.right - client.left;
+            const int h = client.bottom - client.top;
+            if (w > 0 && h > 0) {
+                HDC memDc = CreateCompatibleDC(dc);
+                HBITMAP bmp = memDc ? CreateCompatibleBitmap(dc, w, h) : nullptr;
+                if (memDc && bmp) {
+                    HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(memDc, bmp));
+                    Draw(memDc, client);
+                    BitBlt(dc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+                    SelectObject(memDc, oldBmp);
+                    DeleteObject(bmp);
+                    DeleteDC(memDc);
+                } else {
+                    if (bmp) DeleteObject(bmp);
+                    if (memDc) DeleteDC(memDc);
+                    Draw(dc, client);
+                }
+            }
             EndPaint(hwnd, &paint);
             // Tool rects are only known after a layout pass; refresh lazily.
             if (toolsDirty_) {
@@ -2017,11 +2117,17 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
                 return 0;
             }
             if (pressedRow_ != -1 || railPressed) {
+                const RailHit releasedRail = pressedRail_;
                 pressedRow_ = -1;
                 pressedRail_ = RailHit::None;
-                if (workspace_ != nullptr && workspace_->State().sidebarCollapsed) {
-                    ToggleCollapsed();
-                    return 0;
+                if (workspace_ != nullptr && workspace_->State().sidebarCollapsed && releasedRail == RailHit::Expand) {
+                    RECT client{};
+                    GetClientRect(hwnd, &client);
+                    const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    if (HitTestRail(point, client) == RailHit::Expand) {
+                        ToggleCollapsed();
+                        return 0;
+                    }
                 }
                 InvalidateRect(window_, nullptr, FALSE);
             }
@@ -2099,6 +2205,7 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
                     }
                     if (target != focusedRow_) {
                         focusedRow_ = target;
+                        EnsureRowVisible(focusedRow_);
                         InvalidateRect(window_, nullptr, FALSE);
                     }
                     return 0;
@@ -2143,24 +2250,53 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
             const bool bookmarkRow = itemRow->section == 2 &&
                                      itemRow->item < workspace_->State().bookmarks.size();
             const bool unavailableFolder = itemRow->section == 1 && itemRow->path.empty() && !itemRow->home;
-            if (!bookmarkRow && !unavailableFolder) return 0;
+            const bool hasPath = !itemRow->path.empty();
+            if (!bookmarkRow && !unavailableFolder && !hasPath) return 0;
 
             HMENU menu = CreatePopupMenu();
             if (menu == nullptr) return 0;
             const size_t index = itemRow->item;
-            if (bookmarkRow) {
-                AppendMenuW(menu, MF_STRING, kBookmarkRename, L"Rename");
-                AppendMenuW(menu, MF_STRING, kBookmarkRemove, L"Remove");
-                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(menu, index == 0 ? MF_GRAYED : MF_STRING, kBookmarkMoveUp, L"Move Up");
-                AppendMenuW(menu, index + 1 >= workspace_->State().bookmarks.size() ? MF_GRAYED : MF_STRING,
-                            kBookmarkMoveDown, L"Move Down");
-            } else {
+            const std::wstring targetPath = itemRow->path;
+            const std::wstring targetLabel = itemRow->label;
+            if (unavailableFolder) {
                 AppendMenuW(menu, MF_STRING, kKnownFolderRetry, L"Try Again");
+            } else {
+                if (hasPath) {
+                    AppendMenuW(menu, MF_STRING, kSidebarOpenNewTab, L"Open in New Tab");
+                    AppendMenuW(menu, MF_STRING, kSidebarAnalyzeStorage, L"Analyze Storage");
+                    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                    AppendMenuW(menu, MF_STRING, kSidebarCopyPath, L"Copy Path");
+                    AppendMenuW(menu, MF_STRING, kSidebarOpenTerminal, L"Open Terminal Here");
+                }
+                if (bookmarkRow) {
+                    if (hasPath) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                    AppendMenuW(menu, MF_STRING, kBookmarkRename, L"Rename");
+                    AppendMenuW(menu, MF_STRING, kBookmarkRemove, L"Remove");
+                    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                    AppendMenuW(menu, index == 0 ? MF_GRAYED : MF_STRING, kBookmarkMoveUp, L"Move Up");
+                    AppendMenuW(menu, index + 1 >= workspace_->State().bookmarks.size() ? MF_GRAYED : MF_STRING,
+                                kBookmarkMoveDown, L"Move Down");
+                }
             }
             const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                                  screenPoint.x, screenPoint.y, 0, hwnd, nullptr);
             DestroyMenu(menu);
+            if (command == kSidebarOpenNewTab && hasPath) {
+                if (navigate_) navigate_({targetPath, targetLabel, true, false, false, false});
+                return 0;
+            }
+            if (command == kSidebarAnalyzeStorage && hasPath) {
+                if (actionCallback_) actionCallback_(L"storage", targetPath);
+                return 0;
+            }
+            if (command == kSidebarCopyPath && hasPath) {
+                CopyTextToClipboard(owner_, targetPath);
+                return 0;
+            }
+            if (command == kSidebarOpenTerminal && hasPath) {
+                LaunchTerminalHere(owner_, targetPath);
+                return 0;
+            }
             if (command == kKnownFolderRetry) {
                 workspace_->ReResolveKnownFolders();
                 Refresh();

@@ -97,6 +97,7 @@ private:
     void WorkerMain();
     void WorkerLoop();
     static HICON ResolveIcon(const std::wstring& key);
+    static std::wstring NormalizeCacheKey(const std::wstring& key);
     HRESULT EnsureWicFactory();
     bool ConvertPendingIcon(ID2D1DeviceContext* context, const std::wstring& key, HICON icon);
 
@@ -114,6 +115,7 @@ private:
     IconLru lru_;
     Microsoft::WRL::ComPtr<IWICImagingFactory> wicFactory_;  // UI thread only
     float dpiScale_ = 1.0f;                               // last-seen DPI scale
+    float iconSizeDip_ = 16.0f;                           // last-seen density icon size
 };
 
 }  // namespace ffui

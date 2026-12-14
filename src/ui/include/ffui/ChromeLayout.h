@@ -72,6 +72,15 @@ struct ChromeLayout {
     ChromeRect back;
     ChromeRect forward;
     ChromeRect up;
+    ChromeRect refresh;
+    ChromeRect viewColumns;
+    ChromeRect viewDetails;
+    ChromeRect viewGrid;
+    ChromeRect sortMenu;
+    ChromeRect newFolder;
+    ChromeRect dualPane;
+    ChromeRect detailsPane;
+    bool showToolbarActions = false;
     float addressLeft = 0.0f;
     float addressRight = 0.0f;
     bool searchCollapsed = false;
@@ -177,8 +186,8 @@ inline ChromeLayout ComputeChromeLayout(float clientWidthDip, int tabCount, int 
         }
     }
 
-    // Toolbar row: Back / Forward / Up command squares, then the location
-    // region, then the search affordance at the trailing edge.
+    // Toolbar row: Back / Forward / Up / Refresh, framed location bar, quick
+    // action tools (when roomy), and Fast Search at the trailing edge.
     layout.back = {kEdge, kToolbarTop, kCommandSize};
     layout.forward = {layout.back.right() + kCommandGap, kToolbarTop, kCommandSize};
     layout.up = {layout.forward.right() + kCommandGap, kToolbarTop, kCommandSize};
@@ -188,11 +197,35 @@ inline ChromeLayout ComputeChromeLayout(float clientWidthDip, int tabCount, int 
     const float searchWidth = collapsed ? kCommandSize
                                         : (layout.widthClass == ChromeWidthClass::Wide ? 240.0f : 200.0f);
     layout.search = {trailing - searchWidth, kToolbarTop, searchWidth, kRowHeight};
-    layout.addressLeft = layout.up.right() + kAddressGap;
-    // The location region yields to the search affordance rather than
-    // overlapping it; degenerate widths produce an empty (not double-painted)
-    // address band.
-    layout.addressRight = (std::max)(layout.addressLeft, layout.search.left - kAddressGap);
+
+    // Place compact 28-DIP action buttons when Normal/Wide has enough space to
+    // keep the address bar >= 200 DIP wide.
+    constexpr float kToolSize = 28.0f;
+    constexpr float kToolTop = kToolbarTop + 2.0f;
+    constexpr float kToolGap = 2.0f;
+    constexpr float kGroupGap = 6.0f;
+    // 7 trailing actions: Columns, Details, Grid | Sort, NewFolder | DualPane, DetailsPane
+    const float trailingActionsWidth = 7.0f * kToolSize + 4.0f * kToolGap + 2.0f * kGroupGap;
+    const float addressWithRefreshLeft = layout.up.right() + kCommandGap + kToolSize + kAddressGap;
+    const float addressWithActionsRight = layout.search.left - kAddressGap - trailingActionsWidth - kAddressGap;
+    if (!collapsed && (addressWithActionsRight - addressWithRefreshLeft) >= 200.0f) {
+        layout.showToolbarActions = true;
+        layout.refresh = {layout.up.right() + kCommandGap, kToolTop, kToolSize};
+        layout.addressLeft = layout.refresh.right() + kAddressGap;
+        float x = layout.search.left - kAddressGap - trailingActionsWidth;
+        layout.viewColumns = {x, kToolTop, kToolSize}; x += kToolSize + kToolGap;
+        layout.viewDetails = {x, kToolTop, kToolSize}; x += kToolSize + kToolGap;
+        layout.viewGrid    = {x, kToolTop, kToolSize}; x += kToolSize + kGroupGap;
+        layout.sortMenu    = {x, kToolTop, kToolSize}; x += kToolSize + kToolGap;
+        layout.newFolder   = {x, kToolTop, kToolSize}; x += kToolSize + kGroupGap;
+        layout.dualPane    = {x, kToolTop, kToolSize}; x += kToolSize + kToolGap;
+        layout.detailsPane = {x, kToolTop, kToolSize};
+        layout.addressRight = (std::max)(layout.addressLeft, layout.viewColumns.left - kAddressGap);
+    } else {
+        layout.showToolbarActions = false;
+        layout.addressLeft = layout.up.right() + kAddressGap;
+        layout.addressRight = (std::max)(layout.addressLeft, layout.search.left - kAddressGap);
+    }
     return layout;
 }
 

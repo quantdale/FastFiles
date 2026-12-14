@@ -6,6 +6,8 @@
 #include "UiComponents.h"
 #include "UiStyle.h"
 #include "IconCache.h"
+#include "ThumbnailCache.h"
+#include "Util.h"
 #include "ffui/SelectionIdentity.h"
 #include "ffui/SnapshotPathLookup.h"
 #include "ffui/DisplayPath.h"
@@ -22,16 +24,6 @@ namespace ffui {
 
 namespace {
 
-std::wstring JoinPath(const std::wstring& base, const std::wstring& name) {
-    if (base.empty()) {
-        return name;
-    }
-    if (base.back() == L'\\' || base.back() == L'/') {
-        return base + name;
-    }
-    return base + L'\\' + name;
-}
-
 // Task 3.2: extension of a display name (L"report.pdf" -> L"pdf"), used to
 // key the shared type-icon cache; IconKeyForExtension normalizes the leading
 // dot. Dotfiles, extensionless names, and the "C:\" drive rows all yield the
@@ -45,6 +37,109 @@ std::wstring FileExtensionOf(const std::wstring& fileName) {
     }
     return fileName.substr(dot + 1);
 }
+
+// Natural case-insensitive comparator ("file2.txt" < "file10.txt").
+int NaturalCompareWide(const std::wstring& a, const std::wstring& b) {
+    size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size()) {
+        if (std::iswdigit(a[i]) && std::iswdigit(b[j])) {
+            size_t iStart = i;
+            while (i < a.size() && a[i] == L'0') ++i;
+            size_t jStart = j;
+            while (j < b.size() && b[j] == L'0') ++j;
+            size_t iNumStart = i;
+            while (i < a.size() && std::iswdigit(a[i])) ++i;
+            size_t jNumStart = j;
+            while (j < b.size() && std::iswdigit(b[j])) ++j;
+            const size_t iLen = i - iNumStart;
+            const size_t jLen = j - jNumStart;
+            if (iLen != jLen) return iLen < jLen ? -1 : 1;
+            for (size_t k = 0; k < iLen; ++k) {
+                if (a[iNumStart + k] != b[jNumStart + k]) {
+                    return a[iNumStart + k] < b[jNumStart + k] ? -1 : 1;
+                }
+            }
+            const size_t iZeros = iNumStart - iStart;
+            const size_t jZeros = jNumStart - jStart;
+            if (iZeros != jZeros) return iZeros < jZeros ? -1 : 1;
+        } else {
+            const wchar_t ca = static_cast<wchar_t>(std::towlower(a[i]));
+            const wchar_t cb = static_cast<wchar_t>(std::towlower(b[j]));
+            if (ca != cb) return ca < cb ? -1 : 1;
+            ++i;
+            ++j;
+        }
+    }
+    if (i == a.size() && j == b.size()) return 0;
+    return i == a.size() ? -1 : 1;
+}
+
+bool ContainsInsensitive(const std::wstring& haystack, const std::wstring& needle) {
+    if (needle.empty()) return true;
+    if (needle.size() > haystack.size()) return false;
+    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        bool match = true;
+        for (size_t k = 0; k < needle.size(); ++k) {
+            if (std::towlower(haystack[i + k]) != std::towlower(needle[k])) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+bool StartsWithInsensitive(const std::wstring& value, const std::wstring& prefix) {
+    if (prefix.size() > value.size()) return false;
+    for (size_t k = 0; k < prefix.size(); ++k) {
+        if (std::towlower(value[k]) != std::towlower(prefix[k])) return false;
+    }
+    return true;
+}
+
+std::wstring FriendlyTypeLabel(const ColumnItem& item) {
+    if (item.isDirectory) return L"Folder";
+    std::wstring ext = FileExtensionOf(item.name);
+    if (ext.empty()) return L"File";
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](wchar_t c) { return static_cast<wchar_t>(std::towupper(c)); });
+    if (ext == L"CPP" || ext == L"CC" || ext == L"CXX") return L"C++ Source";
+    if (ext == L"H" || ext == L"HPP") return L"C/C++ Header";
+    if (ext == L"PY") return L"Python Script";
+    if (ext == L"JS" || ext == L"TS") return ext + L" Source";
+    if (ext == L"PS1") return L"PowerShell";
+    if (ext == L"MD") return L"Markdown";
+    if (ext == L"TXT") return L"Text Document";
+    if (ext == L"PDF") return L"PDF Document";
+    if (ext == L"PNG" || ext == L"JPG" || ext == L"JPEG" || ext == L"WEBP" || ext == L"GIF" || ext == L"BMP") {
+        return ext + L" Image";
+    }
+    if (ext == L"MP4" || ext == L"MKV" || ext == L"MOV" || ext == L"WEBM") return ext + L" Video";
+    if (ext == L"MP3" || ext == L"WAV" || ext == L"FLAC" || ext == L"OGG") return ext + L" Audio";
+    if (ext == L"ZIP" || ext == L"7Z" || ext == L"RAR" || ext == L"TAR") return ext + L" Archive";
+    if (ext == L"EXE") return L"Application";
+    return ext + L" File";
+}
+
+std::wstring FormatModifiedShort(uint64_t ticks) {
+    if (ticks == 0) return L"\u2014";
+    FILETIME ft{static_cast<DWORD>(ticks & 0xFFFFFFFFULL), static_cast<DWORD>(ticks >> 32)};
+    FILETIME local{};
+    SYSTEMTIME st{};
+    if (!FileTimeToLocalFileTime(&ft, &local) || !FileTimeToSystemTime(&local, &st)) return L"\u2014";
+    wchar_t buf[32]{};
+    swprintf_s(buf, L"%04u-%02u-%02u %02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    return buf;
+}
+
+constexpr float kGridTileW = 128.0f;
+constexpr float kGridTileH = 136.0f;
+constexpr float kGridGap = 10.0f;
+constexpr float kGridPad = 12.0f;
+constexpr float kMinColumnWidthDip = 140.0f;
+constexpr float kMaxColumnWidthDip = 520.0f;
+constexpr float kColumnResizeGrabDip = 5.0f;
 
 void ClearUnavailableColumn(Column& column) {
     column.items.clear();
@@ -304,6 +399,7 @@ Column ColumnView::MakeComputerRootColumn() {
         ColumnItem item;
         item.name = rootPath;
         item.isDirectory = true;
+        root.allItems.push_back(item);
         root.items.push_back(std::move(item));
     }
     return root;
@@ -476,19 +572,55 @@ void ColumnView::OnKeyDown(int virtualKey) {
         switch (virtualKey) {
             case VK_UP:
                 if (!focused.items.empty()) {
-                    SelectSingle(focused, std::max(0, focused.focusIndex - 1));
+                    const int step = viewMode_ == ffprotocol::BrowseViewMode::Grid
+                        ? -GridColumnsForWidth(dualPane_ ? lastViewportWidth_ * 0.5f : lastViewportWidth_)
+                        : -1;
+                    ApplyKeyboardFocusMove(focused.selectedIndices, focused.selectionAnchor, focused.focusIndex,
+                                           ListFocusTarget(focused.focusIndex,
+                                                           static_cast<int>(focused.items.size()), step),
+                                           controlHeld, shiftHeld);
                 }
                 break;
             case VK_DOWN:
                 if (!focused.items.empty()) {
-                    SelectSingle(focused, std::min(static_cast<int>(focused.items.size()) - 1, focused.focusIndex + 1));
+                    const int step = viewMode_ == ffprotocol::BrowseViewMode::Grid
+                        ? GridColumnsForWidth(dualPane_ ? lastViewportWidth_ * 0.5f : lastViewportWidth_)
+                        : 1;
+                    ApplyKeyboardFocusMove(focused.selectedIndices, focused.selectionAnchor, focused.focusIndex,
+                                           ListFocusTarget(focused.focusIndex,
+                                                           static_cast<int>(focused.items.size()), step),
+                                           controlHeld, shiftHeld);
                 }
                 break;
             case VK_LEFT:
-                focusedIndex = std::max(0, focusedIndex - 1);
+                if (viewMode_ == ffprotocol::BrowseViewMode::Grid && !focused.items.empty()) {
+                    ApplyKeyboardFocusMove(focused.selectedIndices, focused.selectionAnchor, focused.focusIndex,
+                                           ListFocusTarget(focused.focusIndex,
+                                                           static_cast<int>(focused.items.size()), -1),
+                                           controlHeld, shiftHeld);
+                } else {
+                    focusedIndex = std::max(0, focusedIndex - 1);
+                    if (pane == 0) verticalScrollOffset_ = columns[focusedIndex].verticalScrollOffset;
+                    else verticalScrollOffset2_ = columns[focusedIndex].verticalScrollOffset;
+                }
                 break;
             case VK_RIGHT:
-                focusedIndex = std::min(static_cast<int>(columns.size()) - 1, focusedIndex + 1);
+                if (viewMode_ == ffprotocol::BrowseViewMode::Grid && !focused.items.empty()) {
+                    ApplyKeyboardFocusMove(focused.selectedIndices, focused.selectionAnchor, focused.focusIndex,
+                                           ListFocusTarget(focused.focusIndex,
+                                                           static_cast<int>(focused.items.size()), 1),
+                                           controlHeld, shiftHeld);
+                } else {
+                    focusedIndex = std::min(static_cast<int>(columns.size()) - 1, focusedIndex + 1);
+                    if (pane == 0) verticalScrollOffset_ = columns[focusedIndex].verticalScrollOffset;
+                    else verticalScrollOffset2_ = columns[focusedIndex].verticalScrollOffset;
+                }
+                break;
+            case VK_SPACE:
+                if (controlHeld && focused.focusIndex >= 0 &&
+                    focused.focusIndex < static_cast<int>(focused.items.size())) {
+                    ToggleSelection(focused, focused.focusIndex);
+                }
                 break;
             case VK_PRIOR:
                 // selection-input-hardening: standard list semantics -- focus
@@ -556,16 +688,31 @@ void ColumnView::OnKeyDown(int virtualKey) {
 
 void ColumnView::OnMouseDown(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth, bool control, bool shift) {
     if (clientPoint.y < kBadgeHeight) {
-        // recovery-degraded-browsing D3: the top status chip is the retry
-        // affordance for the Engine unavailable state only (modernize-ui-
-        // appearance 3.6 kept the chip non-interactive; the Unavailable
-        // state now genuinely offers an action). ui-overhaul phase 3: the hit
-        // area matches the content-sized chip, not the whole band.
-        const float chipRight = 8.0f + (std::min)((std::max)(0.0f, viewportWidth - 16.0f),
-                                                  badgeTextWidth_ + 28.0f);
-        if (clientPoint.x <= chipRight && engineState_.load() == EngineConnectionState::Unavailable &&
-            retryEngineCallback_) {
+        // Check right-aligned Engine Offline retry hit target first.
+        if (engineState_.load() == EngineConnectionState::Unavailable && retryEngineCallback_ &&
+            clientPoint.x >= viewportWidth - 180.0f) {
             retryEngineCallback_();
+            return;
+        }
+        // In Details View, clicking the top 28-DIP header bar sorts by column!
+        if (!homePane_[activePane_] && viewMode_ == ffprotocol::BrowseViewMode::Details) {
+            const float paneWidth = dualPane_ ? viewportWidth / 2.0f : viewportWidth;
+            const int clickedPane = dualPane_ && clientPoint.x >= paneWidth ? 1 : 0;
+            if (dualPane_ && clickedPane != activePane_) ActivatePane(clickedPane);
+            const float localX = dualPane_ && clickedPane == 1 ? clientPoint.x - paneWidth : clientPoint.x;
+            const float rightGutter = paneWidth >= 460.0f ? 88.0f : 12.0f;
+            const float sizeLeft = (std::max)(120.0f, paneWidth - detailsSizeColW_ - rightGutter);
+            const float typeLeft = (std::max)(100.0f, sizeLeft - detailsTypeColW_);
+            const float modLeft = (std::max)(80.0f, typeLeft - detailsModifiedColW_);
+            BrowseSortField clickedField = BrowseSortField::Name;
+            if (localX >= sizeLeft) clickedField = BrowseSortField::Size;
+            else if (localX >= typeLeft) clickedField = BrowseSortField::Type;
+            else if (localX >= modLeft) clickedField = BrowseSortField::Modified;
+            if (clickedField == sortField_) {
+                SetSort(sortField_, !sortDescending_);
+            } else {
+                SetSort(clickedField, clickedField == BrowseSortField::Modified || clickedField == BrowseSortField::Size);
+            }
         }
         return;
     }
@@ -621,28 +768,95 @@ void ColumnView::OnMouseDown(D2D1_POINT_2F clientPoint, float scrollOffset, floa
             // activation always routes through the callback.
             ActivateHomeItem(pane, hit, control);
         } else {
+            // Check interactive Drive Capacity Cards rendered below layout.contentHeight.
+            if (!driveMetadata_.empty() && homeActivateCallback_) {
+                const float contentW = layout.sections.empty()
+                    ? (std::max)(0.0f, paneWidth - 2.0f * kHomeMargin)
+                    : layout.sections.front().headerWidth;
+                const float contentX = layout.sections.empty()
+                    ? kHomeMargin
+                    : layout.sections.front().headerX;
+                const int cols = (contentW >= 540.0f) ? 2 : 1;
+                const float cardGap = 12.0f;
+                const float cardW = cols == 2 ? (contentW - cardGap) * 0.5f : contentW;
+                const float cardH = 68.0f;
+                const float cardsTop = kBadgeHeight + layout.contentHeight + 48.0f - vso;
+                for (size_t di = 0; di < driveMetadata_.size(); ++di) {
+                    const int r = static_cast<int>(di) / cols;
+                    const int c = static_cast<int>(di) % cols;
+                    const float cx = contentX + c * (cardW + cardGap);
+                    const float cy = cardsTop + r * (cardH + cardGap);
+                    if (localPoint.x >= cx && localPoint.x < cx + cardW &&
+                        localPoint.y >= cy && localPoint.y < cy + cardH) {
+                        HomeActivation act;
+                        act.kind = HomeActionKind::Folder;
+                        act.value = driveMetadata_[di].rootPath;
+                        act.openInNewTab = control;
+                        homeActivateCallback_(act);
+                        return;
+                    }
+                }
+            }
             focus = {};
         }
         return;
     }
 
     const float effectiveScrollOffset = activePane_ == 0 ? scrollOffset : scrollOffset2_;
-    const float verticalScrollOffset = activePane_ == 0 ? verticalScrollOffset_ : verticalScrollOffset2_;
-    // selection-input-hardening: the row lookup must subtract the same status-
-    // banner inset the render path applies for the hit column, or every click
-    // lands one row low while "Refreshing…" / stale banners are visible.
-    float contentTopInset = 0.0f;
+    ColumnHitTestResult hit{-1, -1};
+    const float paneWidth = dualPane_ ? viewportWidth / 2.0f : viewportWidth;
+    const float localX = (dualPane_ && activePane_ == 1) ? clientPoint.x - paneWidth : clientPoint.x;
     {
         std::lock_guard<std::mutex> lock(columnsMutex_);
-        const int columnIndex = ComputeColumnIndexAtX(clientPoint, effectiveScrollOffset,
-                                                      viewportWidth, dualPane_, activePane_);
         const auto& columns = ActiveColumns();
-        if (columnIndex >= 0 && columnIndex < static_cast<int>(columns.size())) {
-            contentTopInset = ColumnContentTopInset(columns[static_cast<size_t>(columnIndex)].freshness.state);
+        if (viewMode_ == ffprotocol::BrowseViewMode::Details) {
+            const int fc = ActiveFocusedColumnIndex();
+            if (fc >= 0 && fc < static_cast<int>(columns.size())) {
+                hit.columnIndex = fc;
+                const auto& col = columns[static_cast<size_t>(fc)];
+                const float topInset = ColumnContentTopInset(col.freshness.state);
+                const float relY = clientPoint.y - kBadgeHeight - topInset + col.verticalScrollOffset;
+                if (relY >= 0.0f) {
+                    const int row = static_cast<int>(relY / BrowseRowHeight());
+                    if (row >= 0 && row < static_cast<int>(col.items.size())) hit.itemIndex = row;
+                }
+            }
+        } else if (viewMode_ == ffprotocol::BrowseViewMode::Grid) {
+            const int fc = ActiveFocusedColumnIndex();
+            if (fc >= 0 && fc < static_cast<int>(columns.size())) {
+                hit.columnIndex = fc;
+                const auto& col = columns[static_cast<size_t>(fc)];
+                const float topInset = ColumnContentTopInset(col.freshness.state);
+                const int cols = GridColumnsForWidth(paneWidth);
+                const float gx = localX - kGridPad;
+                const float gy = clientPoint.y - kBadgeHeight - topInset - kGridPad + col.verticalScrollOffset;
+                if (gx >= 0.0f && gy >= 0.0f) {
+                    const float stepX = kGridTileW + kGridGap;
+                    const float stepY = kGridTileH + kGridGap;
+                    const int c = static_cast<int>(gx / stepX);
+                    const int r = static_cast<int>(gy / stepY);
+                    const float inX = gx - c * stepX;
+                    const float inY = gy - r * stepY;
+                    if (c >= 0 && c < cols && inX <= kGridTileW && inY <= kGridTileH) {
+                        const int idx = r * cols + c;
+                        if (idx >= 0 && idx < static_cast<int>(col.items.size())) hit.itemIndex = idx;
+                    }
+                }
+            }
+        } else {
+            const int colIdx = ColumnIndexAtLocalXLocked(columns, localX + effectiveScrollOffset);
+            if (colIdx >= 0 && colIdx < static_cast<int>(columns.size())) {
+                hit.columnIndex = colIdx;
+                const auto& col = columns[static_cast<size_t>(colIdx)];
+                const float topInset = ColumnContentTopInset(col.freshness.state);
+                const float relY = clientPoint.y - kBadgeHeight - topInset + col.verticalScrollOffset;
+                if (relY >= 0.0f) {
+                    const int row = static_cast<int>(relY / BrowseRowHeight());
+                    if (row >= 0 && row < static_cast<int>(col.items.size())) hit.itemIndex = row;
+                }
+            }
         }
     }
-    const auto hit = ComputeColumnHitTest(clientPoint, effectiveScrollOffset, verticalScrollOffset,
-                                          contentTopInset, viewportWidth, dualPane_, activePane_);
     pendingCollapsePane_ = -1;
     pendingCollapseColumn_ = -1;
     pendingCollapseItem_ = -1;
@@ -659,6 +873,34 @@ void ColumnView::OnMouseDown(D2D1_POINT_2F clientPoint, float scrollOffset, floa
                 return;
             }
         }
+    }
+    // In Details & Grid views, single-click selects a folder without opening it
+    // immediately (Explorer/Finder convention); double-click or Enter opens it!
+    if (viewMode_ != ffprotocol::BrowseViewMode::Columns && hit.columnIndex >= 0) {
+        UiaSelectionSnapshot before;
+        {
+            std::lock_guard<std::mutex> lock(columnsMutex_);
+            before = CaptureUiaSelectionLocked(activePane_, hit.columnIndex);
+            auto& columns = ActiveColumns();
+            if (hit.columnIndex < static_cast<int>(columns.size())) {
+                auto& col = columns[static_cast<size_t>(hit.columnIndex)];
+                if (hit.itemIndex < 0 || hit.itemIndex >= static_cast<int>(col.items.size())) {
+                    if (!control && !shift) {
+                        col.selectedIndices.clear();
+                        col.selectionAnchor = -1;
+                        col.focusIndex = -1;
+                    }
+                } else if (shift) {
+                    SelectRange(col, hit.itemIndex);
+                } else if (control) {
+                    ToggleSelection(col, hit.itemIndex);
+                } else {
+                    SelectSingle(col, hit.itemIndex);
+                }
+            }
+        }
+        NotifyUiaSelectionTransition(before, activePane_);
+        return;
     }
     ActivateItem(hit.columnIndex, hit.itemIndex, control, shift);
 }
@@ -695,19 +937,55 @@ void ColumnView::OnRightMouseDown(D2D1_POINT_2F clientPoint, float scrollOffset,
         return;
     }
     const float effectiveScrollOffset = activePane_ == 0 ? scrollOffset : scrollOffset2_;
-    const float verticalScrollOffset = activePane_ == 0 ? verticalScrollOffset_ : verticalScrollOffset2_;
-    float contentTopInset = 0.0f;
+    const float paneWidth = dualPane_ ? viewportWidth / 2.0f : viewportWidth;
+    const float localX = (dualPane_ && activePane_ == 1) ? clientPoint.x - paneWidth : clientPoint.x;
+    ColumnHitTestResult hit{-1, -1};
     {
         std::lock_guard<std::mutex> lock(columnsMutex_);
-        const int columnIndex = ComputeColumnIndexAtX(clientPoint, effectiveScrollOffset,
-                                                      viewportWidth, dualPane_, activePane_);
         const auto& columns = ActiveColumns();
-        if (columnIndex >= 0 && columnIndex < static_cast<int>(columns.size())) {
-            contentTopInset = ColumnContentTopInset(columns[static_cast<size_t>(columnIndex)].freshness.state);
+        if (viewMode_ == ffprotocol::BrowseViewMode::Details) {
+            const int fc = ActiveFocusedColumnIndex();
+            if (fc >= 0 && fc < static_cast<int>(columns.size())) {
+                hit.columnIndex = fc;
+                const auto& col = columns[static_cast<size_t>(fc)];
+                const float relY = clientPoint.y - kBadgeHeight - ColumnContentTopInset(col.freshness.state) + col.verticalScrollOffset;
+                if (relY >= 0.0f) {
+                    const int row = static_cast<int>(relY / BrowseRowHeight());
+                    if (row >= 0 && row < static_cast<int>(col.items.size())) hit.itemIndex = row;
+                }
+            }
+        } else if (viewMode_ == ffprotocol::BrowseViewMode::Grid) {
+            const int fc = ActiveFocusedColumnIndex();
+            if (fc >= 0 && fc < static_cast<int>(columns.size())) {
+                hit.columnIndex = fc;
+                const auto& col = columns[static_cast<size_t>(fc)];
+                const int cols = GridColumnsForWidth(paneWidth);
+                const float gx = localX - kGridPad;
+                const float gy = clientPoint.y - kBadgeHeight - ColumnContentTopInset(col.freshness.state) - kGridPad + col.verticalScrollOffset;
+                if (gx >= 0.0f && gy >= 0.0f) {
+                    const float stepX = kGridTileW + kGridGap;
+                    const float stepY = kGridTileH + kGridGap;
+                    const int c = static_cast<int>(gx / stepX);
+                    const int r = static_cast<int>(gy / stepY);
+                    if (c >= 0 && c < cols && (gx - c * stepX) <= kGridTileW && (gy - r * stepY) <= kGridTileH) {
+                        const int idx = r * cols + c;
+                        if (idx >= 0 && idx < static_cast<int>(col.items.size())) hit.itemIndex = idx;
+                    }
+                }
+            }
+        } else {
+            const int colIdx = ColumnIndexAtLocalXLocked(columns, localX + effectiveScrollOffset);
+            if (colIdx >= 0 && colIdx < static_cast<int>(columns.size())) {
+                hit.columnIndex = colIdx;
+                const auto& col = columns[static_cast<size_t>(colIdx)];
+                const float relY = clientPoint.y - kBadgeHeight - ColumnContentTopInset(col.freshness.state) + col.verticalScrollOffset;
+                if (relY >= 0.0f) {
+                    const int row = static_cast<int>(relY / BrowseRowHeight());
+                    if (row >= 0 && row < static_cast<int>(col.items.size())) hit.itemIndex = row;
+                }
+            }
         }
     }
-    const auto hit = ComputeColumnHitTest(clientPoint, effectiveScrollOffset, verticalScrollOffset,
-                                          contentTopInset, viewportWidth, dualPane_, activePane_);
     UiaSelectionSnapshot before;
     {
         std::lock_guard<std::mutex> lock(columnsMutex_);
@@ -811,6 +1089,30 @@ void ColumnView::OnMouseMove(D2D1_POINT_2F clientPoint, float scrollOffset, floa
                    HomeItemFocusable(homeData_, *FindHomeItem(layout, rawHit)))
                       ? rawHit : -1;
         }
+        if (hit == -1 && !driveMetadata_.empty()) {
+            const float contentW = layout.sections.empty()
+                ? (std::max)(0.0f, paneWidth - 2.0f * kHomeMargin)
+                : layout.sections.front().headerWidth;
+            const float contentX = layout.sections.empty()
+                ? kHomeMargin
+                : layout.sections.front().headerX;
+            const int cols = (contentW >= 540.0f) ? 2 : 1;
+            const float cardGap = 12.0f;
+            const float cardW = cols == 2 ? (contentW - cardGap) * 0.5f : contentW;
+            const float cardH = 68.0f;
+            const float cardsTop = kBadgeHeight + layout.contentHeight + 48.0f - vso;
+            for (size_t di = 0; di < driveMetadata_.size(); ++di) {
+                const int r = static_cast<int>(di) / cols;
+                const int c = static_cast<int>(di) % cols;
+                const float cx = contentX + c * (cardW + cardGap);
+                const float cy = cardsTop + r * (cardH + cardGap);
+                if (localPoint.x >= cx && localPoint.x < cx + cardW &&
+                    localPoint.y >= cy && localPoint.y < cy + cardH) {
+                    hit = -100 - static_cast<int>(di);
+                    break;
+                }
+            }
+        }
         if (hit != hoverItem_ || hoverColumn_ != -1 || !hoverActive_) {
             hoverItem_ = hit;
             hoverColumn_ = -1;
@@ -825,21 +1127,55 @@ void ColumnView::OnMouseMove(D2D1_POINT_2F clientPoint, float scrollOffset, floa
     }
 
     const float effectiveScrollOffset = activePane_ == 0 ? scrollOffset : scrollOffset2_;
-    const float verticalScrollOffset = activePane_ == 0 ? verticalScrollOffset_ : verticalScrollOffset2_;
-    // selection-input-hardening: same banner inset as the mouse-down path so
-    // the hover pill tracks the row the user actually points at.
-    float contentTopInset = 0.0f;
+    const float paneWidth = dualPane_ ? viewportWidth / 2.0f : viewportWidth;
+    const float localX = (dualPane_ && activePane_ == 1) ? clientPoint.x - paneWidth : clientPoint.x;
+    ColumnHitTestResult hit{-1, -1};
     {
         std::lock_guard<std::mutex> lock(columnsMutex_);
-        const int columnIndex = ComputeColumnIndexAtX(clientPoint, effectiveScrollOffset,
-                                                      viewportWidth, dualPane_, activePane_);
         const auto& columns = ActiveColumns();
-        if (columnIndex >= 0 && columnIndex < static_cast<int>(columns.size())) {
-            contentTopInset = ColumnContentTopInset(columns[static_cast<size_t>(columnIndex)].freshness.state);
+        if (viewMode_ == ffprotocol::BrowseViewMode::Details) {
+            const int fc = ActiveFocusedColumnIndex();
+            if (fc >= 0 && fc < static_cast<int>(columns.size())) {
+                hit.columnIndex = fc;
+                const auto& col = columns[static_cast<size_t>(fc)];
+                const float relY = clientPoint.y - kBadgeHeight - ColumnContentTopInset(col.freshness.state) + col.verticalScrollOffset;
+                if (relY >= 0.0f) {
+                    const int row = static_cast<int>(relY / BrowseRowHeight());
+                    if (row >= 0 && row < static_cast<int>(col.items.size())) hit.itemIndex = row;
+                }
+            }
+        } else if (viewMode_ == ffprotocol::BrowseViewMode::Grid) {
+            const int fc = ActiveFocusedColumnIndex();
+            if (fc >= 0 && fc < static_cast<int>(columns.size())) {
+                hit.columnIndex = fc;
+                const auto& col = columns[static_cast<size_t>(fc)];
+                const int cols = GridColumnsForWidth(paneWidth);
+                const float gx = localX - kGridPad;
+                const float gy = clientPoint.y - kBadgeHeight - ColumnContentTopInset(col.freshness.state) - kGridPad + col.verticalScrollOffset;
+                if (gx >= 0.0f && gy >= 0.0f) {
+                    const float stepX = kGridTileW + kGridGap;
+                    const float stepY = kGridTileH + kGridGap;
+                    const int c = static_cast<int>(gx / stepX);
+                    const int r = static_cast<int>(gy / stepY);
+                    if (c >= 0 && c < cols && (gx - c * stepX) <= kGridTileW && (gy - r * stepY) <= kGridTileH) {
+                        const int idx = r * cols + c;
+                        if (idx >= 0 && idx < static_cast<int>(col.items.size())) hit.itemIndex = idx;
+                    }
+                }
+            }
+        } else {
+            const int colIdx = ColumnIndexAtLocalXLocked(columns, localX + effectiveScrollOffset);
+            if (colIdx >= 0 && colIdx < static_cast<int>(columns.size())) {
+                hit.columnIndex = colIdx;
+                const auto& col = columns[static_cast<size_t>(colIdx)];
+                const float relY = clientPoint.y - kBadgeHeight - ColumnContentTopInset(col.freshness.state) + col.verticalScrollOffset;
+                if (relY >= 0.0f) {
+                    const int row = static_cast<int>(relY / BrowseRowHeight());
+                    if (row >= 0 && row < static_cast<int>(col.items.size())) hit.itemIndex = row;
+                }
+            }
         }
     }
-    const auto hit = ComputeColumnHitTest(clientPoint, effectiveScrollOffset, verticalScrollOffset,
-                                          contentTopInset, viewportWidth, dualPane_, activePane_);
     if (hit.columnIndex != hoverColumn_ || hit.itemIndex != hoverItem_ || !hoverActive_) {
         hoverColumn_ = hit.columnIndex;
         hoverItem_ = hit.itemIndex;
@@ -952,25 +1288,91 @@ void ColumnView::ClampVerticalScrollForPane(int pane, float delta, float viewpor
     if (pane != 0 && pane != 1) return;
     if (homePane_[pane]) {
         const HomeLayoutResult layout = ComputeHomeLayoutForPane(pane);
+        float extraDrivesH = 0.0f;
+        if (!driveMetadata_.empty()) {
+            const float contentW = layout.sections.empty()
+                ? (std::max)(0.0f, (dualPane_ ? lastViewportWidth_ * 0.5f : lastViewportWidth_) - 2.0f * kHomeMargin)
+                : layout.sections.front().headerWidth;
+            const int cols = (contentW >= 540.0f) ? 2 : 1;
+            const int rows = (static_cast<int>(driveMetadata_.size()) + cols - 1) / cols;
+            extraDrivesH = 48.0f + rows * (68.0f + 12.0f) + 16.0f;
+        }
         const float visibleHeight = (std::max)(0.0f, viewportHeight - kBadgeHeight);
-        const float maximum = (std::max)(0.0f, layout.contentHeight - visibleHeight);
+        const float maximum = (std::max)(0.0f, layout.contentHeight + extraDrivesH - visibleHeight);
         float& offset = pane == 0 ? verticalScrollOffset_ : verticalScrollOffset2_;
         offset = std::clamp(offset + delta, 0.0f, maximum);
         return;
     }
     auto& columns = pane == 0 ? columns_ : columns2_;
     const int focusedIndex = pane == 0 ? focusedColumnIndex_ : focusedColumnIndex2_;
-    size_t itemCount = 0;
-    float contentTopInset = 0.0f;
-    if (focusedIndex >= 0 && focusedIndex < static_cast<int>(columns.size())) {
-        itemCount = columns[static_cast<size_t>(focusedIndex)].items.size();
-        // selection-input-hardening: same banner inset as render/hit-test.
-        contentTopInset = ColumnContentTopInset(columns[static_cast<size_t>(focusedIndex)].freshness.state);
-    }
+    if (focusedIndex < 0 || focusedIndex >= static_cast<int>(columns.size())) return;
+    auto& col = columns[static_cast<size_t>(focusedIndex)];
+    const float contentTopInset = ColumnContentTopInset(col.freshness.state);
     const float visibleHeight = (std::max)(0.0f, viewportHeight - kBadgeHeight - contentTopInset);
-    const float maximum = (std::max)(0.0f, static_cast<float>(itemCount) * BrowseRowHeight() - visibleHeight);
-    float& offset = pane == 0 ? verticalScrollOffset_ : verticalScrollOffset2_;
-    offset = std::clamp(offset + delta, 0.0f, maximum);
+    float totalH = 0.0f;
+    if (viewMode_ == ffprotocol::BrowseViewMode::Grid) {
+        const float paneW = dualPane_ ? lastViewportWidth_ * 0.5f : lastViewportWidth_;
+        const int cols = GridColumnsForWidth(paneW);
+        const int rows = (static_cast<int>(col.items.size()) + cols - 1) / cols;
+        totalH = kGridPad * 2.0f + rows * (kGridTileH + kGridGap);
+    } else {
+        totalH = static_cast<float>(col.items.size()) * BrowseRowHeight();
+    }
+    const float maximum = (std::max)(0.0f, totalH - visibleHeight);
+    col.verticalScrollOffset = std::clamp(col.verticalScrollOffset + delta, 0.0f, maximum);
+    if (pane == 0) verticalScrollOffset_ = col.verticalScrollOffset;
+    else verticalScrollOffset2_ = col.verticalScrollOffset;
+}
+
+void ColumnView::ScrollVerticalAtPoint(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth,
+                                       float delta, float viewportHeight) {
+    std::lock_guard<std::mutex> lock(columnsMutex_);
+    const int pane = (dualPane_ && clientPoint.x >= viewportWidth * 0.5f) ? 1 : 0;
+    if (homePane_[pane]) {
+        const HomeLayoutResult layout = ComputeHomeLayoutForPane(pane);
+        float extraDrivesH = 0.0f;
+        if (!driveMetadata_.empty()) {
+            const float contentW = layout.sections.empty()
+                ? (std::max)(0.0f, (dualPane_ ? viewportWidth * 0.5f : viewportWidth) - 2.0f * kHomeMargin)
+                : layout.sections.front().headerWidth;
+            const int cols = (contentW >= 540.0f) ? 2 : 1;
+            const int rows = (static_cast<int>(driveMetadata_.size()) + cols - 1) / cols;
+            extraDrivesH = 48.0f + rows * (68.0f + 12.0f) + 16.0f;
+        }
+        const float visibleHeight = (std::max)(0.0f, viewportHeight - kBadgeHeight);
+        const float maximum = (std::max)(0.0f, layout.contentHeight + extraDrivesH - visibleHeight);
+        float& offset = pane == 0 ? verticalScrollOffset_ : verticalScrollOffset2_;
+        offset = std::clamp(offset + delta, 0.0f, maximum);
+        return;
+    }
+    auto& columns = pane == 0 ? columns_ : columns2_;
+    if (columns.empty()) return;
+    const float paneW = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
+    const float localX = (dualPane_ && pane == 1) ? clientPoint.x - paneW : clientPoint.x;
+    const float effScroll = pane == 0 ? scrollOffset : scrollOffset2_;
+    int colIdx = pane == 0 ? focusedColumnIndex_ : focusedColumnIndex2_;
+    if (viewMode_ == ffprotocol::BrowseViewMode::Columns) {
+        const int hitCol = ColumnIndexAtLocalXLocked(columns, localX + effScroll);
+        if (hitCol >= 0 && hitCol < static_cast<int>(columns.size())) colIdx = hitCol;
+    }
+    if (colIdx < 0 || colIdx >= static_cast<int>(columns.size())) return;
+    auto& col = columns[static_cast<size_t>(colIdx)];
+    const float contentTopInset = ColumnContentTopInset(col.freshness.state);
+    const float visibleHeight = (std::max)(0.0f, viewportHeight - kBadgeHeight - contentTopInset);
+    float totalH = 0.0f;
+    if (viewMode_ == ffprotocol::BrowseViewMode::Grid) {
+        const int cols = GridColumnsForWidth(paneW);
+        const int rows = (static_cast<int>(col.items.size()) + cols - 1) / cols;
+        totalH = kGridPad * 2.0f + rows * (kGridTileH + kGridGap);
+    } else {
+        totalH = static_cast<float>(col.items.size()) * BrowseRowHeight();
+    }
+    const float maximum = (std::max)(0.0f, totalH - visibleHeight);
+    col.verticalScrollOffset = std::clamp(col.verticalScrollOffset + delta, 0.0f, maximum);
+    if (colIdx == (pane == 0 ? focusedColumnIndex_ : focusedColumnIndex2_)) {
+        if (pane == 0) verticalScrollOffset_ = col.verticalScrollOffset;
+        else verticalScrollOffset2_ = col.verticalScrollOffset;
+    }
 }
 
 void ColumnView::ScrollVertical(float delta, float viewportHeight) {
@@ -1021,19 +1423,34 @@ void ColumnView::EnsureFocusedItemVisible(float viewportHeight) {
     auto& columns = ActiveColumns();
     const int focusedIndex = ActiveFocusedColumnIndex();
     if (focusedIndex < 0 || focusedIndex >= static_cast<int>(columns.size())) return;
-    const Column& column = columns[focusedIndex];
+    Column& column = columns[focusedIndex];
     const int itemIndex = column.focusIndex;
     if (itemIndex < 0) return;
-    // selection-input-hardening: same banner inset as render/hit-test.
     const float visibleHeight =
         (std::max)(0.0f, viewportHeight - kBadgeHeight - ColumnContentTopInset(column.freshness.state));
-    const float top = static_cast<float>(itemIndex) * BrowseRowHeight();
-    const float bottom = top + BrowseRowHeight();
-    float& offset = activePane_ == 0 ? verticalScrollOffset_ : verticalScrollOffset2_;
+    float top = 0.0f;
+    float bottom = 0.0f;
+    float totalH = 0.0f;
+    if (viewMode_ == ffprotocol::BrowseViewMode::Grid) {
+        const float paneW = dualPane_ ? lastViewportWidth_ * 0.5f : lastViewportWidth_;
+        const int cols = GridColumnsForWidth(paneW);
+        const int r = itemIndex / cols;
+        const int totalRows = (static_cast<int>(column.items.size()) + cols - 1) / cols;
+        top = kGridPad + r * (kGridTileH + kGridGap);
+        bottom = top + kGridTileH;
+        totalH = kGridPad * 2.0f + totalRows * (kGridTileH + kGridGap);
+    } else {
+        top = static_cast<float>(itemIndex) * BrowseRowHeight();
+        bottom = top + BrowseRowHeight();
+        totalH = static_cast<float>(column.items.size()) * BrowseRowHeight();
+    }
+    float& offset = column.verticalScrollOffset;
     if (top < offset) offset = top;
     else if (bottom > offset + visibleHeight) offset = bottom - visibleHeight;
-    const float maximum = (std::max)(0.0f, static_cast<float>(column.items.size()) * BrowseRowHeight() - visibleHeight);
+    const float maximum = (std::max)(0.0f, totalH - visibleHeight);
     offset = std::clamp(offset, 0.0f, maximum);
+    if (activePane_ == 0) verticalScrollOffset_ = offset;
+    else verticalScrollOffset2_ = offset;
 }
 
 void ColumnView::NavigateToPath(const std::wstring& path, const std::wstring& selectName) {
@@ -1330,6 +1747,45 @@ void ColumnView::ActivateHomeItem(int paneIndex, int globalIndex, bool openInNew
     homeActivateCallback_(*activation);
 }
 
+std::optional<HomeActivation> ColumnView::HitTestHomeItem(D2D1_POINT_2F clientPoint, float viewportWidth) const {
+    const int pane = (dualPane_ && clientPoint.x >= viewportWidth * 0.5f) ? 1 : 0;
+    if (!homePane_[pane]) return std::nullopt;
+    const float paneWidth = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
+    const float paneX = (dualPane_ && pane == 1) ? paneWidth : 0.0f;
+    const D2D1_POINT_2F localPoint = D2D1::Point2F(clientPoint.x - paneX, clientPoint.y);
+    const HomeLayoutResult layout = ComputeHomeLayoutForPane(pane);
+    const float vso = pane == 0 ? verticalScrollOffset_ : verticalScrollOffset2_;
+    const int hit = ComputeHomeItemHitTest(layout, localPoint, kBadgeHeight - vso);
+    if (hit >= 0) {
+        return ComputeHomeActivation(homeData_, layout, hit, false);
+    }
+    if (!driveMetadata_.empty()) {
+        const float contentW = layout.sections.empty()
+            ? (std::max)(0.0f, paneWidth - 2.0f * kHomeMargin)
+            : layout.sections.front().headerWidth;
+        const float contentX = layout.sections.empty() ? kHomeMargin : layout.sections.front().headerX;
+        const int cols = (contentW >= 540.0f) ? 2 : 1;
+        const float cardGap = 12.0f;
+        const float cardW = cols == 2 ? (contentW - cardGap) * 0.5f : contentW;
+        const float cardH = 68.0f;
+        const float cardsTop = kBadgeHeight + layout.contentHeight + 48.0f - vso;
+        for (size_t di = 0; di < driveMetadata_.size(); ++di) {
+            const int r = static_cast<int>(di) / cols;
+            const int c = static_cast<int>(di) % cols;
+            const float cx = contentX + c * (cardW + cardGap);
+            const float cy = cardsTop + r * (cardH + cardGap);
+            if (localPoint.x >= cx && localPoint.x < cx + cardW &&
+                localPoint.y >= cy && localPoint.y < cy + cardH) {
+                HomeActivation act;
+                act.kind = HomeActionKind::Folder;
+                act.value = driveMetadata_[di].rootPath;
+                return act;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 // quick-access-home 4.5: keyboard model for the Home pane. Up/Down move across
 // the deterministic focus list (grid-aware inside a section; a section-boundary
 // move lands on the section's Clear stop), Left/Right between the two columns
@@ -1432,21 +1888,24 @@ void ColumnView::RefreshColumnFromSnapshot(Column& column,
     const std::wstring pendingName = pendingSelectionName_;
     const std::wstring pendingPath = pendingSelectionPath_;
     bool pendingApplied = false;
-    column.items.clear();
-    column.items.reserve(directory->entries.size());
+    column.allItems.clear();
+    column.allItems.reserve(directory->entries.size());
     for (const auto& entry : directory->entries) {
-        column.items.push_back({entry.name, entry.isDirectory, entry.sizeBytes,
-                                entry.allocatedSizeBytes, entry.allocatedSizeKnown,
-                                entry.attributes,
-                                static_cast<uint64_t>(entry.fileIdLow), static_cast<uint64_t>(entry.fileIdHigh),
-                                entry.volumeRowId});
+        ColumnItem ci{};
+        ci.name = entry.name;
+        ci.isDirectory = entry.isDirectory;
+        ci.sizeBytes = entry.sizeBytes;
+        ci.allocatedSizeBytes = entry.allocatedSizeBytes;
+        ci.allocatedSizeKnown = entry.allocatedSizeKnown;
+        ci.attributes = entry.attributes;
+        ci.fileIdLow = static_cast<uint64_t>(entry.fileIdLow);
+        ci.fileIdHigh = static_cast<uint64_t>(entry.fileIdHigh);
+        ci.volumeRowId = entry.volumeRowId;
+        ci.creationTime = entry.creationTime;
+        ci.lastModifiedTime = entry.lastModifiedTime;
+        column.allItems.push_back(std::move(ci));
     }
-    std::sort(column.items.begin(), column.items.end(), [](const ColumnItem& a, const ColumnItem& b) {
-        if (a.isDirectory != b.isDirectory) {
-            return a.isDirectory > b.isDirectory; // folders first
-        }
-        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
-    });
+    ApplyFilterAndSortLocked(column);
     std::vector<SelectionIdentity> refreshedIdentities;
     refreshedIdentities.reserve(column.items.size());
     for (const auto& item : column.items) {
@@ -1669,29 +2128,553 @@ void ColumnView::SetDarkTheme(bool dark) {
     }
 }
 
+float ColumnView::ColumnLeftOffsetLocked(const std::vector<Column>& columns, int columnIndex) const {
+    float x = 0.0f;
+    const int limit = (std::min)(columnIndex, static_cast<int>(columns.size()));
+    for (int i = 0; i < limit; ++i) x += columns[static_cast<size_t>(i)].widthDip;
+    return x;
+}
+
+int ColumnView::ColumnIndexAtLocalXLocked(const std::vector<Column>& columns, float localX) const {
+    if (localX < 0.0f) return -1;
+    float x = 0.0f;
+    for (int i = 0; i < static_cast<int>(columns.size()); ++i) {
+        const float nextX = x + columns[static_cast<size_t>(i)].widthDip;
+        if (localX < nextX) return i;
+        x = nextX;
+    }
+    return -1;
+}
+
+int ColumnView::GridColumnsForWidth(float paneWidth) const {
+    const float usable = (std::max)(kGridTileW, paneWidth - kGridPad * 2.0f);
+    return (std::max)(1, static_cast<int>((usable + kGridGap) / (kGridTileW + kGridGap)));
+}
+
+void ColumnView::ApplyFilterAndSortLocked(Column& column) {
+    // Keep synthetic This PC drive list intact if allItems wasn't populated.
+    if (column.allItems.empty() && !column.items.empty()) {
+        column.allItems = column.items;
+    }
+    column.items.clear();
+    column.items.reserve(column.allItems.size());
+    for (const auto& item : column.allItems) {
+        if (!showHidden_ && !column.path.empty() && (item.attributes & FILE_ATTRIBUTE_HIDDEN) != 0) {
+            continue;
+        }
+        if (!quickFilter_.empty() && !ContainsInsensitive(item.name, quickFilter_)) {
+            continue;
+        }
+        column.items.push_back(item);
+    }
+    const BrowseSortField field = sortField_;
+    const bool desc = sortDescending_;
+    const bool dirsFirst = foldersFirst_;
+    const bool natural = naturalSort_;
+    std::sort(column.items.begin(), column.items.end(), [&](const ColumnItem& a, const ColumnItem& b) {
+        if (dirsFirst && a.isDirectory != b.isDirectory) {
+            return a.isDirectory > b.isDirectory;
+        }
+        int cmp = 0;
+        switch (field) {
+            case BrowseSortField::Modified:
+                if (a.lastModifiedTime != b.lastModifiedTime) {
+                    cmp = a.lastModifiedTime < b.lastModifiedTime ? -1 : 1;
+                }
+                break;
+            case BrowseSortField::Size:
+                if (a.sizeBytes != b.sizeBytes) {
+                    cmp = a.sizeBytes < b.sizeBytes ? -1 : 1;
+                }
+                break;
+            case BrowseSortField::Type: {
+                const std::wstring ta = FriendlyTypeLabel(a);
+                const std::wstring tb = FriendlyTypeLabel(b);
+                cmp = _wcsicmp(ta.c_str(), tb.c_str());
+                break;
+            }
+            case BrowseSortField::Name:
+            default:
+                break;
+        }
+        if (cmp == 0) {
+            cmp = natural ? NaturalCompareWide(a.name, b.name) : _wcsicmp(a.name.c_str(), b.name.c_str());
+        }
+        return desc ? (cmp > 0) : (cmp < 0);
+    });
+}
+
+void ColumnView::ReapplyFilterAndSortAll() {
+    {
+        std::lock_guard<std::mutex> lock(columnsMutex_);
+        auto resortPane = [this](std::vector<Column>& cols) {
+            for (auto& col : cols) {
+                std::vector<SelectionIdentity> prevIds;
+                prevIds.reserve(col.items.size());
+                for (const auto& it : col.items) {
+                    prevIds.push_back(MakeSelectionIdentity(col.path, it.name, it.volumeRowId, it.fileIdLow, it.fileIdHigh));
+                }
+                const SelectionIdentityState prevSel = CaptureSelectionIdentityState(
+                    prevIds, {col.selectedIndices, col.selectionAnchor, col.focusIndex});
+                ApplyFilterAndSortLocked(col);
+                std::vector<SelectionIdentity> nextIds;
+                nextIds.reserve(col.items.size());
+                for (const auto& it : col.items) {
+                    nextIds.push_back(MakeSelectionIdentity(col.path, it.name, it.volumeRowId, it.fileIdLow, it.fileIdHigh));
+                }
+                const auto restored = RestoreSelectionIndexState(nextIds, prevSel);
+                col.selectedIndices = restored.selectedIndices;
+                col.selectionAnchor = restored.selectionAnchor;
+                col.focusIndex = restored.focusIndex;
+            }
+        };
+        resortPane(columns_);
+        resortPane(columns2_);
+    }
+    if (repaint_) repaint_();
+}
+
+void ColumnView::SetDriveMetadata(std::vector<DriveMetadata> drives) {
+    {
+        std::lock_guard<std::mutex> lock(columnsMutex_);
+        driveMetadata_ = std::move(drives);
+    }
+    if (repaint_) repaint_();
+}
+
+void ColumnView::SetViewMode(ffprotocol::BrowseViewMode mode) {
+    if (viewMode_ == mode) return;
+    viewMode_ = mode;
+    if (repaint_) repaint_();
+}
+
+void ColumnView::SetSort(BrowseSortField field, bool descending) {
+    if (sortField_ == field && sortDescending_ == descending) return;
+    sortField_ = field;
+    sortDescending_ = descending;
+    ReapplyFilterAndSortAll();
+}
+
+void ColumnView::SetFoldersFirst(bool foldersFirst) {
+    if (foldersFirst_ == foldersFirst) return;
+    foldersFirst_ = foldersFirst;
+    ReapplyFilterAndSortAll();
+}
+
+void ColumnView::SetNaturalSort(bool naturalSort) {
+    if (naturalSort_ == naturalSort) return;
+    naturalSort_ = naturalSort;
+    ReapplyFilterAndSortAll();
+}
+
+void ColumnView::SetShowHiddenFiles(bool showHidden) {
+    if (showHidden_ == showHidden) return;
+    showHidden_ = showHidden;
+    ReapplyFilterAndSortAll();
+}
+
+void ColumnView::SetQuickFilter(const std::wstring& filter) {
+    {
+        std::lock_guard<std::mutex> lock(columnsMutex_);
+        if (quickFilter_ == filter) return;
+        quickFilter_ = filter;
+    }
+    ReapplyFilterAndSortAll();
+}
+
+std::wstring ColumnView::QuickFilter() const {
+    std::lock_guard<std::mutex> lock(columnsMutex_);
+    return quickFilter_;
+}
+
+void ColumnView::OnChar(wchar_t ch) {
+    if (homePane_[activePane_]) return;
+    if (ch < 0x20 || ch == 0x7F) return;
+    const uint64_t now = GetTickCount64();
+    if (now - typeAheadLastMs_ > 1100) {
+        typeAheadBuffer_.clear();
+    }
+    typeAheadLastMs_ = now;
+    typeAheadBuffer_.push_back(ch);
+    UiaSelectionSnapshot before;
+    bool jumped = false;
+    {
+        std::lock_guard<std::mutex> lock(columnsMutex_);
+        auto& columns = ActiveColumns();
+        const int fc = ActiveFocusedColumnIndex();
+        if (fc >= 0 && fc < static_cast<int>(columns.size())) {
+            before = CaptureUiaSelectionLocked(activePane_, fc);
+            auto& col = columns[static_cast<size_t>(fc)];
+            for (int i = 0; i < static_cast<int>(col.items.size()); ++i) {
+                if (StartsWithInsensitive(col.items[static_cast<size_t>(i)].name, typeAheadBuffer_)) {
+                    SelectSingle(col, i);
+                    jumped = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (jumped) {
+        EnsureFocusedItemVisible(lastViewportHeight_);
+        NotifyUiaSelectionTransition(before, activePane_);
+    }
+    if (repaint_) repaint_();
+}
+
+void ColumnView::OnDoubleClick(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth) {
+    if (homePane_[activePane_]) return;
+    if (IsOverColumnResizeEdge(clientPoint, scrollOffset, viewportWidth)) {
+        AutoFitColumnAtEdge(clientPoint, scrollOffset, viewportWidth);
+        return;
+    }
+    if (clientPoint.y < kBadgeHeight) return;
+    std::wstring folderToOpen;
+    bool openFile = false;
+    {
+        std::lock_guard<std::mutex> lock(columnsMutex_);
+        const auto& columns = ActiveColumns();
+        const int fc = ActiveFocusedColumnIndex();
+        if (fc >= 0 && fc < static_cast<int>(columns.size())) {
+            const auto& col = columns[static_cast<size_t>(fc)];
+            if (col.focusIndex >= 0 && col.focusIndex < static_cast<int>(col.items.size())) {
+                const auto& item = col.items[static_cast<size_t>(col.focusIndex)];
+                if (item.isDirectory) {
+                    folderToOpen = JoinPath(col.path, item.name);
+                } else {
+                    openFile = true;
+                }
+            }
+        }
+    }
+    if (!folderToOpen.empty() && viewMode_ != ffprotocol::BrowseViewMode::Columns) {
+        if (navigateFolderCallback_) {
+            navigateFolderCallback_(folderToOpen);
+        } else {
+            NavigateToPath(folderToOpen);
+        }
+    } else if (openFile && openFocusedItemCallback_) {
+        openFocusedItemCallback_();
+    }
+}
+
+std::wstring ColumnView::FolderPathAtPoint(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth) const {
+    if (clientPoint.y < kBadgeHeight || clientPoint.x < 0.0f || clientPoint.x >= viewportWidth) return {};
+    const int pane = (dualPane_ && clientPoint.x >= viewportWidth * 0.5f) ? 1 : 0;
+    if (homePane_[pane]) return {};
+    const float paneW = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
+    const float localX = (dualPane_ && pane == 1) ? clientPoint.x - paneW : clientPoint.x;
+    const float effScroll = pane == 0 ? scrollOffset : scrollOffset2_;
+    std::lock_guard<std::mutex> lock(columnsMutex_);
+    const auto& columns = pane == 0 ? columns_ : columns2_;
+    if (columns.empty()) return {};
+    int colIdx = pane == 0 ? focusedColumnIndex_ : focusedColumnIndex2_;
+    int itemIdx = -1;
+    if (viewMode_ == ffprotocol::BrowseViewMode::Details) {
+        if (colIdx >= 0 && colIdx < static_cast<int>(columns.size())) {
+            const auto& col = columns[static_cast<size_t>(colIdx)];
+            const float relY = clientPoint.y - kBadgeHeight - ColumnContentTopInset(col.freshness.state) + col.verticalScrollOffset;
+            if (relY >= 0.0f) itemIdx = static_cast<int>(relY / BrowseRowHeight());
+        }
+    } else if (viewMode_ == ffprotocol::BrowseViewMode::Grid) {
+        if (colIdx >= 0 && colIdx < static_cast<int>(columns.size())) {
+            const auto& col = columns[static_cast<size_t>(colIdx)];
+            const int cols = GridColumnsForWidth(paneW);
+            const float gx = localX - kGridPad;
+            const float gy = clientPoint.y - kBadgeHeight - ColumnContentTopInset(col.freshness.state) - kGridPad + col.verticalScrollOffset;
+            if (gx >= 0.0f && gy >= 0.0f) {
+                const float stepX = kGridTileW + kGridGap;
+                const float stepY = kGridTileH + kGridGap;
+                const int c = static_cast<int>(gx / stepX);
+                const int r = static_cast<int>(gy / stepY);
+                if (c >= 0 && c < cols && (gx - c * stepX) <= kGridTileW && (gy - r * stepY) <= kGridTileH) {
+                    itemIdx = r * cols + c;
+                }
+            }
+        }
+    } else {
+        colIdx = ColumnIndexAtLocalXLocked(columns, localX + effScroll);
+        if (colIdx >= 0 && colIdx < static_cast<int>(columns.size())) {
+            const auto& col = columns[static_cast<size_t>(colIdx)];
+            const float relY = clientPoint.y - kBadgeHeight - ColumnContentTopInset(col.freshness.state) + col.verticalScrollOffset;
+            if (relY >= 0.0f) itemIdx = static_cast<int>(relY / BrowseRowHeight());
+        }
+    }
+    if (colIdx >= 0 && colIdx < static_cast<int>(columns.size())) {
+        const auto& col = columns[static_cast<size_t>(colIdx)];
+        if (itemIdx >= 0 && itemIdx < static_cast<int>(col.items.size()) && col.items[static_cast<size_t>(itemIdx)].isDirectory) {
+            return JoinPath(col.path, col.items[static_cast<size_t>(itemIdx)].name);
+        }
+    }
+    return {};
+}
+
+void ColumnView::SetDropHoverPath(const std::wstring& path) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(columnsMutex_);
+        if (dropHoverPath_ != path) {
+            dropHoverPath_ = path;
+            changed = true;
+        }
+    }
+    if (changed && repaint_) repaint_();
+}
+
+bool ColumnView::IsOverColumnResizeEdge(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth) const {
+    if (viewMode_ != ffprotocol::BrowseViewMode::Columns || clientPoint.y < kBadgeHeight) return false;
+    const int pane = (dualPane_ && clientPoint.x >= viewportWidth * 0.5f) ? 1 : 0;
+    if (homePane_[pane]) return false;
+    const float paneW = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
+    const float localX = (dualPane_ && pane == 1) ? clientPoint.x - paneW : clientPoint.x;
+    const float effScroll = pane == 0 ? scrollOffset : scrollOffset2_;
+    std::lock_guard<std::mutex> lock(columnsMutex_);
+    const auto& columns = pane == 0 ? columns_ : columns2_;
+    float x = -effScroll;
+    for (size_t i = 0; i < columns.size(); ++i) {
+        x += columns[i].widthDip;
+        if (std::abs(localX - x) <= kColumnResizeGrabDip) return true;
+    }
+    return false;
+}
+
+bool ColumnView::BeginColumnResize(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth) {
+    if (viewMode_ != ffprotocol::BrowseViewMode::Columns || clientPoint.y < kBadgeHeight) return false;
+    const int pane = (dualPane_ && clientPoint.x >= viewportWidth * 0.5f) ? 1 : 0;
+    if (homePane_[pane]) return false;
+    const float paneW = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
+    const float localX = (dualPane_ && pane == 1) ? clientPoint.x - paneW : clientPoint.x;
+    const float effScroll = pane == 0 ? scrollOffset : scrollOffset2_;
+    std::lock_guard<std::mutex> lock(columnsMutex_);
+    const auto& columns = pane == 0 ? columns_ : columns2_;
+    float x = -effScroll;
+    for (size_t i = 0; i < columns.size(); ++i) {
+        x += columns[i].widthDip;
+        if (std::abs(localX - x) <= kColumnResizeGrabDip) {
+            resizingColumnIndex_ = static_cast<int>(i);
+            resizingPane_ = pane;
+            resizeStartX_ = clientPoint.x;
+            resizeStartWidth_ = columns[i].widthDip;
+            return true;
+        }
+    }
+    return false;
+}
+
+void ColumnView::UpdateColumnResize(D2D1_POINT_2F clientPoint) {
+    if (resizingColumnIndex_ < 0) return;
+    {
+        std::lock_guard<std::mutex> lock(columnsMutex_);
+        auto& columns = resizingPane_ == 0 ? columns_ : columns2_;
+        if (resizingColumnIndex_ < static_cast<int>(columns.size())) {
+            columns[static_cast<size_t>(resizingColumnIndex_)].widthDip =
+                std::clamp(resizeStartWidth_ + (clientPoint.x - resizeStartX_),
+                           kMinColumnWidthDip, kMaxColumnWidthDip);
+        }
+    }
+    if (repaint_) repaint_();
+}
+
+void ColumnView::EndColumnResize() {
+    resizingColumnIndex_ = -1;
+}
+
+void ColumnView::AutoFitColumnAtEdge(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth) {
+    if (viewMode_ != ffprotocol::BrowseViewMode::Columns) return;
+    const int pane = (dualPane_ && clientPoint.x >= viewportWidth * 0.5f) ? 1 : 0;
+    if (homePane_[pane]) return;
+    const float paneW = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
+    const float localX = (dualPane_ && pane == 1) ? clientPoint.x - paneW : clientPoint.x;
+    const float effScroll = pane == 0 ? scrollOffset : scrollOffset2_;
+    {
+        std::lock_guard<std::mutex> lock(columnsMutex_);
+        auto& columns = pane == 0 ? columns_ : columns2_;
+        float x = -effScroll;
+        for (size_t i = 0; i < columns.size(); ++i) {
+            x += columns[i].widthDip;
+            if (std::abs(localX - x) <= kColumnResizeGrabDip) {
+                size_t maxChars = 12;
+                for (const auto& item : columns[i].items) {
+                    maxChars = (std::max)(maxChars, item.name.size());
+                }
+                columns[i].widthDip = std::clamp(64.0f + static_cast<float>(maxChars) * 7.8f,
+                                                 kMinColumnWidthDip, kMaxColumnWidthDip);
+                break;
+            }
+        }
+    }
+    if (repaint_) repaint_();
+}
+
+bool ColumnView::BeginMarquee(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth) {
+    if (clientPoint.y < kBadgeHeight || homePane_[activePane_]) return false;
+    const float paneW = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
+    const int pane = (dualPane_ && clientPoint.x >= paneW) ? 1 : 0;
+    if (homePane_[pane]) return false;
+    const float localX = (dualPane_ && pane == 1) ? clientPoint.x - paneW : clientPoint.x;
+    const float effScroll = pane == 0 ? scrollOffset : scrollOffset2_;
+    std::lock_guard<std::mutex> lock(columnsMutex_);
+    const auto& columns = pane == 0 ? columns_ : columns2_;
+    if (columns.empty()) return false;
+    int colIdx = pane == 0 ? focusedColumnIndex_ : focusedColumnIndex2_;
+    if (viewMode_ == ffprotocol::BrowseViewMode::Columns) {
+        const int hitCol = ColumnIndexAtLocalXLocked(columns, localX + effScroll);
+        if (hitCol >= 0) colIdx = hitCol;
+    }
+    if (colIdx < 0 || colIdx >= static_cast<int>(columns.size())) return false;
+    marqueeActive_ = true;
+    marqueePane_ = pane;
+    marqueeColumn_ = colIdx;
+    marqueeStart_ = clientPoint;
+    marqueeCurrent_ = clientPoint;
+    return true;
+}
+
+void ColumnView::UpdateMarquee(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth) {
+    if (!marqueeActive_) return;
+    marqueeCurrent_ = clientPoint;
+    const float left = (std::min)(marqueeStart_.x, marqueeCurrent_.x);
+    const float right = (std::max)(marqueeStart_.x, marqueeCurrent_.x);
+    const float top = (std::min)(marqueeStart_.y, marqueeCurrent_.y);
+    const float bottom = (std::max)(marqueeStart_.y, marqueeCurrent_.y);
+    const float paneW = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
+    const float paneX = (dualPane_ && marqueePane_ == 1) ? paneW : 0.0f;
+    const float effScroll = marqueePane_ == 0 ? scrollOffset : scrollOffset2_;
+    {
+        std::lock_guard<std::mutex> lock(columnsMutex_);
+        auto& columns = marqueePane_ == 0 ? columns_ : columns2_;
+        if (marqueeColumn_ >= 0 && marqueeColumn_ < static_cast<int>(columns.size())) {
+            auto& col = columns[static_cast<size_t>(marqueeColumn_)];
+            col.selectedIndices.clear();
+            const float topInset = ColumnContentTopInset(col.freshness.state);
+            const float rowH = BrowseRowHeight();
+            if (viewMode_ == ffprotocol::BrowseViewMode::Grid) {
+                const int gridCols = GridColumnsForWidth(paneW);
+                for (int i = 0; i < static_cast<int>(col.items.size()); ++i) {
+                    const int r = i / gridCols;
+                    const int c = i % gridCols;
+                    const float tx = paneX + kGridPad + c * (kGridTileW + kGridGap);
+                    const float ty = kBadgeHeight + topInset + kGridPad + r * (kGridTileH + kGridGap) - col.verticalScrollOffset;
+                    if (tx + kGridTileW >= left && tx <= right && ty + kGridTileH >= top && ty <= bottom) {
+                        col.selectedIndices.insert(i);
+                        col.focusIndex = i;
+                    }
+                }
+            } else {
+                const float colX = viewMode_ == ffprotocol::BrowseViewMode::Columns
+                    ? paneX + ColumnLeftOffsetLocked(columns, marqueeColumn_) - effScroll
+                    : paneX;
+                const float colW = viewMode_ == ffprotocol::BrowseViewMode::Columns
+                    ? col.widthDip : paneW;
+                if (colX + colW >= left && colX <= right) {
+                    for (int i = 0; i < static_cast<int>(col.items.size()); ++i) {
+                        const float ry = kBadgeHeight + topInset + i * rowH - col.verticalScrollOffset;
+                        if (ry + rowH >= top && ry <= bottom) {
+                            col.selectedIndices.insert(i);
+                            col.focusIndex = i;
+                        }
+                    }
+                }
+            }
+            if (!col.selectedIndices.empty()) col.selectionAnchor = *col.selectedIndices.begin();
+        }
+    }
+    if (repaint_) repaint_();
+}
+
+void ColumnView::EndMarquee() {
+    if (!marqueeActive_) return;
+    marqueeActive_ = false;
+    if (repaint_) repaint_();
+}
+
+bool ColumnView::FocusedItemEditRect(float scrollOffset, float viewportWidth, D2D1_RECT_F& outRect) const {
+    std::lock_guard<std::mutex> lock(columnsMutex_);
+    if (homePane_[activePane_]) return false;
+    const auto& columns = ActiveColumns();
+    const int fc = const_cast<ColumnView*>(this)->ActiveFocusedColumnIndex();
+    if (fc < 0 || fc >= static_cast<int>(columns.size())) return false;
+    const auto& col = columns[static_cast<size_t>(fc)];
+    if (col.focusIndex < 0 || col.focusIndex >= static_cast<int>(col.items.size())) return false;
+    const float paneW = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
+    const float paneX = (dualPane_ && activePane_ == 1) ? paneW : 0.0f;
+    const float topInset = ColumnContentTopInset(col.freshness.state);
+    if (viewMode_ == ffprotocol::BrowseViewMode::Grid) {
+        const int gridCols = GridColumnsForWidth(paneW);
+        const int r = col.focusIndex / gridCols;
+        const int c = col.focusIndex % gridCols;
+        const float tx = paneX + kGridPad + c * (kGridTileW + kGridGap);
+        const float ty = kBadgeHeight + topInset + kGridPad + r * (kGridTileH + kGridGap) - col.verticalScrollOffset;
+        outRect = D2D1::RectF(tx + 4.0f, ty + kGridTileH - 36.0f, tx + kGridTileW - 4.0f, ty + kGridTileH - 6.0f);
+        return true;
+    }
+    const float rowH = BrowseRowHeight();
+    const float ry = kBadgeHeight + topInset + col.focusIndex * rowH - col.verticalScrollOffset;
+    if (viewMode_ == ffprotocol::BrowseViewMode::Details) {
+        const float rightGutter = paneW >= 460.0f ? 88.0f : 12.0f;
+        const float nameRight = (std::max)(paneX + 120.0f, paneX + paneW - detailsSizeColW_ - detailsTypeColW_ - detailsModifiedColW_ - rightGutter - 8.0f);
+        outRect = D2D1::RectF(paneX + 34.0f, ry + 3.0f, nameRight, ry + rowH - 3.0f);
+        return true;
+    }
+    const float effScroll = activePane_ == 0 ? scrollOffset : scrollOffset2_;
+    const float colX = paneX + ColumnLeftOffsetLocked(columns, fc) - effScroll;
+    outRect = D2D1::RectF(colX + 28.0f, ry + 3.0f, colX + col.widthDip - 8.0f, ry + rowH - 3.0f);
+    return true;
+}
+
+size_t ColumnView::ActiveItemCount() const {
+    std::lock_guard<std::mutex> lock(columnsMutex_);
+    if (homePane_[activePane_]) return 0;
+    const auto& columns = ActiveColumns();
+    const int fc = const_cast<ColumnView*>(this)->ActiveFocusedColumnIndex();
+    if (fc < 0 || fc >= static_cast<int>(columns.size())) return 0;
+    return columns[static_cast<size_t>(fc)].items.size();
+}
+
+std::wstring ColumnView::ActiveStatusSummary() const {
+    std::lock_guard<std::mutex> lock(columnsMutex_);
+    if (homePane_[activePane_]) return L"Quick Access";
+    const auto& columns = ActiveColumns();
+    const int fc = const_cast<ColumnView*>(this)->ActiveFocusedColumnIndex();
+    const size_t shown = (fc >= 0 && fc < static_cast<int>(columns.size()))
+        ? columns[static_cast<size_t>(fc)].items.size() : 0;
+    std::wstring summary = std::to_wstring(shown) + (shown == 1 ? L" item" : L" items");
+    const wchar_t* sortLabel = sortField_ == BrowseSortField::Modified ? L"Modified"
+        : sortField_ == BrowseSortField::Size ? L"Size"
+        : sortField_ == BrowseSortField::Type ? L"Type" : L"Name";
+    summary += L"  \u2022  ";
+    summary += sortLabel;
+    summary += sortDescending_ ? L" \u25BE" : L" \u25B4";
+    if (!quickFilter_.empty()) {
+        summary += L"  \u2022  Filter: \"" + quickFilter_ + L"\"";
+    }
+    return summary;
+}
+
 float ColumnView::ContentWidth() const {
     std::lock_guard<std::mutex> lock(columnsMutex_);
-    // quick-access-home 4.x: a Home pane's content fills the pane, not columns.
-    if (homePane_[activePane_]) {
+    if (homePane_[activePane_] || viewMode_ != ffprotocol::BrowseViewMode::Columns) {
         return lastViewportWidth_ > 0.0f
             ? (dualPane_ ? lastViewportWidth_ / 2.0f : lastViewportWidth_)
             : 0.0f;
     }
     const auto& columns = const_cast<ColumnView*>(this)->ActiveColumns();
-    return kColumnWidth * static_cast<float>(columns.size());
+    float sum = 0.0f;
+    for (const auto& c : columns) sum += c.widthDip;
+    return sum;
 }
 
 float ColumnView::PaneContentWidth(int paneIndex) const {
     std::lock_guard<std::mutex> lock(columnsMutex_);
     if (paneIndex < 0 || paneIndex > 1) return 0.0f;
-    // quick-access-home 4.x: a Home pane's content fills the pane, not columns.
-    if (homePane_[paneIndex]) {
+    if (homePane_[paneIndex] || viewMode_ != ffprotocol::BrowseViewMode::Columns) {
         return lastViewportWidth_ > 0.0f
             ? (dualPane_ ? lastViewportWidth_ / 2.0f : lastViewportWidth_)
             : 0.0f;
     }
     const auto& columns = paneIndex == 0 ? columns_ : columns2_;
-    return kColumnWidth * static_cast<float>(columns.size());
+    float sum = 0.0f;
+    for (const auto& c : columns) sum += c.widthDip;
+    return sum;
 }
 
 int ColumnView::FocusedColumnIndex() const {
@@ -1819,6 +2802,356 @@ void ColumnView::EnsureCreated(ID2D1DeviceContext* context, IDWriteFactory* dwri
     resourcesCreated_ = true;
 }
 
+void ColumnView::DrawThinScrollbar(ID2D1DeviceContext* context, float trackRight, float trackTop,
+                                   float trackHeight, float contentHeight, float scrollOffset,
+                                   const ffui::UiTheme& theme, bool highContrast) {
+    if (highContrast || contentHeight <= trackHeight + 1.0f || trackHeight < 24.0f) return;
+    const float ratio = trackHeight / contentHeight;
+    const float thumbH = (std::max)(24.0f, trackHeight * ratio);
+    const float maxScroll = (std::max)(1.0f, contentHeight - trackHeight);
+    const float thumbY = trackTop + (trackHeight - thumbH) * std::clamp(scrollOffset / maxScroll, 0.0f, 1.0f);
+    D2D1_RECT_F thumb = D2D1::RectF(trackRight - 6.0f, thumbY + 2.0f, trackRight - 2.0f, thumbY + thumbH - 2.0f);
+    D2D1_COLOR_F thumbCol = theme.textTertiary;
+    thumbCol.a = 0.45f;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
+    if (SUCCEEDED(context->CreateSolidColorBrush(thumbCol, &brush)) && brush) {
+        ffui::UiFillRoundedRect(context, thumb, brush.Get(), 2.0f);
+    }
+}
+
+void ColumnView::RenderDetailsPane(ID2D1DeviceContext* context, IDWriteFactory* dwriteFactory,
+                                   const std::vector<Column>& columns, int focusedColumnIndex,
+                                   float paneX, float paneWidth, float viewportHeight, bool isActivePane,
+                                   const ffui::UiTheme& theme, bool highContrast, bool lingerFade) {
+    context->PushAxisAlignedClip(D2D1::RectF(paneX, kBadgeHeight,
+        paneX + (std::max)(0.0f, paneWidth), (std::max)(kBadgeHeight, viewportHeight)),
+        D2D1_ANTIALIAS_MODE_ALIASED);
+    if (focusedColumnIndex < 0 || focusedColumnIndex >= static_cast<int>(columns.size())) {
+        context->PopAxisAlignedClip();
+        return;
+    }
+    const Column& column = columns[static_cast<size_t>(focusedColumnIndex)];
+    const float rowHeight = BrowseRowHeight();
+    const float iconSize = ffui::GetUiDensity(ffui::gUiDensityProfile).iconSize;
+    EnsureHomeFormats(dwriteFactory);
+    IDWriteTextFormat* captionFmt = HomeFormats().caption ? HomeFormats().caption.Get() : textFormat_.Get();
+
+    if (column.freshness.state == SnapshotViewState::Unavailable) {
+        D2D1_RECT_F panelRect = D2D1::RectF(paneX + 16.0f, kBadgeHeight + 16.0f,
+                                            paneX + paneWidth - 16.0f, viewportHeight - 16.0f);
+        ffui::DrawUiStatePanel(context, panelRect, badgeTextFormat_.Get(),
+                               UnavailableTitle(column.freshness.failure),
+                               textFormat_.Get(), UnavailableMessage(column).c_str(),
+                               theme, highContrast, &stateBrushes_, dwriteFactory);
+        context->PopAxisAlignedClip();
+        return;
+    }
+
+    float contentTop = kBadgeHeight;
+    if (column.freshness.state == SnapshotViewState::Loading ||
+        column.freshness.state == SnapshotViewState::StaleWithError) {
+        const std::wstring msg = StatusMessage(column);
+        context->DrawText(msg.c_str(), static_cast<UINT32>(msg.size()), textFormat_.Get(),
+                          D2D1::RectF(paneX + 12.0f, kBadgeHeight + 4.0f, paneX + paneWidth - 12.0f, kBadgeHeight + 24.0f),
+                          column.freshness.state == SnapshotViewState::StaleWithError ? errorBrush_.Get() : textSecondaryBrush_.Get());
+        contentTop += ColumnContentTopInset(column.freshness.state);
+    }
+
+    if (column.items.empty()) {
+        const wchar_t* title = column.freshness.state == SnapshotViewState::Loading ? L"Loading\u2026"
+            : (!quickFilter_.empty() ? L"No matching items" : L"Empty folder");
+        const wchar_t* body = !quickFilter_.empty()
+            ? L"No items in this folder match the current filter."
+            : L"This location contains no items.";
+        ffui::DrawUiStatePanel(context,
+                               D2D1::RectF(paneX + 16.0f, contentTop + 16.0f, paneX + paneWidth - 16.0f, viewportHeight - 16.0f),
+                               badgeTextFormat_.Get(), title, textFormat_.Get(), body,
+                               theme, highContrast, &stateBrushes_, dwriteFactory);
+        context->PopAxisAlignedClip();
+        return;
+    }
+
+    const float rightGutter = paneWidth >= 460.0f ? 88.0f : 12.0f;
+    const float sizeLeft = (std::max)(paneX + 160.0f, paneX + paneWidth - detailsSizeColW_ - rightGutter);
+    const float typeLeft = (std::max)(paneX + 120.0f, sizeLeft - detailsTypeColW_);
+    const float modLeft  = (std::max)(paneX + 100.0f, typeLeft - detailsModifiedColW_);
+    const bool showSize = paneWidth >= 340.0f;
+    const bool showType = paneWidth >= 480.0f;
+    const bool showMod  = paneWidth >= 620.0f;
+    const float nameRight = showMod ? (modLeft - 8.0f) : (showType ? (typeLeft - 8.0f) : (showSize ? (sizeLeft - 8.0f) : (paneX + paneWidth - 12.0f)));
+
+    std::wstring cutPathBuffer;
+    const float vso = column.verticalScrollOffset;
+    const bool isComputerRoot = column.path.empty();
+    for (int r = 0; r < static_cast<int>(column.items.size()); ++r) {
+        const float y = contentTop + r * rowHeight - vso;
+        if (y + rowHeight < contentTop || y > viewportHeight) continue;
+        const ColumnItem& item = column.items[static_cast<size_t>(r)];
+        const bool isHidden = !isComputerRoot && (item.attributes & FILE_ATTRIBUTE_HIDDEN) != 0;
+        bool cutRow = false;
+        bool isDropHover = false;
+        if (!column.path.empty()) {
+            AppendColumnItemPath(cutPathBuffer, column.path, item.name);
+            if (!cutPathSet_.empty()) cutRow = PathIsInCutSet(cutPathSet_, cutPathBuffer);
+            if (!dropHoverPath_.empty() && item.isDirectory &&
+                _wcsicmp(dropHoverPath_.c_str(), cutPathBuffer.c_str()) == 0) {
+                isDropHover = true;
+            }
+        }
+        const bool isSelected = column.selectedIndices.contains(r);
+        const ffui::UiVisualState rowState =
+            !isSelected ? ffui::UiVisualState::Rest
+                        : (isActivePane ? ffui::UiVisualState::SelectedFocused
+                                        : ffui::UiVisualState::SelectedUnfocused);
+        const ffui::UiRowPalette palette = ffui::ResolveUiRowPalette(theme, rowState, highContrast);
+        const D2D1_RECT_F rowRect = D2D1::RectF(paneX + 6.0f, y + 1.0f, paneX + paneWidth - 10.0f, y + rowHeight - 1.0f);
+
+        if (rowState != ffui::UiVisualState::Rest) {
+            ffui::DrawUiStateFill(context, rowRect, palette, ffui::UiMetrics::kRadiusSmall, &rowBrushes_);
+        } else if ((r % 2) == 1 && !highContrast) {
+            D2D1_COLOR_F stripe = theme.surfaceSubtle;
+            stripe.a = 0.40f;
+            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> stripeBrush;
+            if (SUCCEEDED(context->CreateSolidColorBrush(stripe, &stripeBrush)) && stripeBrush) {
+                context->FillRectangle(rowRect, stripeBrush.Get());
+            }
+        }
+        const bool hoverRow = isActivePane && hoverColumn_ == focusedColumnIndex && hoverItem_ == r &&
+                              !isSelected && (hoverActive_ || lingerFade);
+        if (hoverRow && !highContrast) {
+            const float alpha = hoverOpacity_.Value();
+            if (alpha > 0.001f) {
+                D2D1_COLOR_F transparentOverlay = theme.hoverOverlay;
+                transparentOverlay.a = 0.0f;
+                ffui::UiFillHoverOverlay(context, rowRect, ffui::UiMetrics::kRadiusSmall,
+                                         ffui::UiLerpColor(transparentOverlay, theme.hoverOverlay, alpha),
+                                         &hoverOverlayBrush_);
+            }
+        }
+        if (isDropHover && !highContrast && focusStrokeBrush_) {
+            D2D1_ROUNDED_RECT rr{rowRect, ffui::UiMetrics::kRadiusSmall, ffui::UiMetrics::kRadiusSmall};
+            context->DrawRoundedRectangle(&rr, focusStrokeBrush_.Get(), 2.0f);
+        }
+
+        // Icon
+        const std::wstring iconKey = item.isDirectory ? std::wstring(ffui::FolderKey())
+                                                      : ffui::IconKeyForExtension(FileExtensionOf(item.name));
+        if (iconCache_) iconCache_->Prefetch(iconKey);
+        const float iconX = paneX + 12.0f;
+        const float iconY = y + (rowHeight - iconSize) * 0.5f;
+        const float iconAlpha = (cutRow || isHidden) ? 0.50f : 1.0f;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> icon;
+        if (iconCache_ && iconCache_->Get(context, iconKey, icon.GetAddressOf()) && icon) {
+            context->DrawBitmap(icon.Get(), D2D1::RectF(iconX, iconY, iconX + iconSize, iconY + iconSize),
+                                iconAlpha, D2D1_INTERPOLATION_MODE_LINEAR);
+        } else {
+            context->FillRectangle(D2D1::RectF(iconX + 3.0f, iconY + 3.0f, iconX + iconSize - 3.0f, iconY + iconSize - 3.0f),
+                                   item.isDirectory ? folderGlyphBrush_.Get() : fileGlyphBrush_.Get());
+        }
+
+        const DriveMetadata* driveMeta = isComputerRoot ? FindDriveMetadataForPath(driveMetadata_, item.name) : nullptr;
+        const std::wstring displayName = driveMeta ? driveMeta->DisplayName() : item.name;
+        const D2D1_COLOR_F primaryColor = (cutRow || isHidden) && rowState != ffui::UiVisualState::SelectedFocused
+            ? theme.textDisabled : palette.text;
+        const D2D1_COLOR_F secondaryColor = rowState == ffui::UiVisualState::SelectedFocused
+            ? palette.text : theme.textSecondary;
+
+        if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, primaryColor, &rowBrushes_.text))) {
+            DrawRowLabel(context, dwriteFactory, textFormat_.Get(), displayName.c_str(),
+                         static_cast<UINT32>(displayName.size()),
+                         D2D1::RectF(iconX + iconSize + 8.0f, y, nameRight, y + rowHeight),
+                         rowBrushes_.text.Get());
+        }
+        if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, secondaryColor, &textSecondaryBrush_))) {
+            if (showMod) {
+                const std::wstring modStr = driveMeta && driveMeta->spaceKnown
+                    ? (ffui::FormatSize(driveMeta->freeBytes) + L" free")
+                    : FormatModifiedShort(item.lastModifiedTime);
+                DrawRowLabel(context, dwriteFactory, captionFmt, modStr.c_str(), static_cast<UINT32>(modStr.size()),
+                             D2D1::RectF(modLeft, y, typeLeft - 8.0f, y + rowHeight), textSecondaryBrush_.Get());
+            }
+            if (showType) {
+                const std::wstring typeStr = driveMeta
+                    ? (driveMeta->fileSystem.empty() ? L"Drive" : driveMeta->fileSystem)
+                    : FriendlyTypeLabel(item);
+                DrawRowLabel(context, dwriteFactory, captionFmt, typeStr.c_str(), static_cast<UINT32>(typeStr.size()),
+                             D2D1::RectF(typeLeft, y, sizeLeft - 8.0f, y + rowHeight), textSecondaryBrush_.Get());
+            }
+            if (showSize) {
+                const std::wstring sizeStr = driveMeta && driveMeta->spaceKnown
+                    ? ffui::FormatSize(driveMeta->totalBytes)
+                    : (item.isDirectory ? L"\u2014" : ffui::FormatSize(item.sizeBytes));
+                DrawRowLabel(context, dwriteFactory, captionFmt, sizeStr.c_str(), static_cast<UINT32>(sizeStr.size()),
+                             D2D1::RectF(sizeLeft, y, (std::min)(paneX + paneWidth - 14.0f, sizeLeft + detailsSizeColW_), y + rowHeight),
+                             textSecondaryBrush_.Get());
+            }
+        }
+        if (isActivePane && r == column.focusIndex) {
+            ffui::DrawUiFocusIndicator(context, rowRect, theme, highContrast, ffui::UiMetrics::kRadiusSmall, &rowBrushes_);
+        }
+    }
+
+    DrawThinScrollbar(context, paneX + paneWidth, contentTop, viewportHeight - contentTop,
+                      static_cast<float>(column.items.size()) * rowHeight, vso, theme, highContrast);
+    context->PopAxisAlignedClip();
+}
+
+void ColumnView::RenderGridPane(ID2D1DeviceContext* context, IDWriteFactory* dwriteFactory,
+                                const std::vector<Column>& columns, int focusedColumnIndex,
+                                float paneX, float paneWidth, float viewportHeight, bool isActivePane,
+                                const ffui::UiTheme& theme, bool highContrast, bool lingerFade) {
+    context->PushAxisAlignedClip(D2D1::RectF(paneX, kBadgeHeight,
+        paneX + (std::max)(0.0f, paneWidth), (std::max)(kBadgeHeight, viewportHeight)),
+        D2D1_ANTIALIAS_MODE_ALIASED);
+    if (focusedColumnIndex < 0 || focusedColumnIndex >= static_cast<int>(columns.size())) {
+        context->PopAxisAlignedClip();
+        return;
+    }
+    const Column& column = columns[static_cast<size_t>(focusedColumnIndex)];
+    EnsureHomeFormats(dwriteFactory);
+    IDWriteTextFormat* captionFmt = HomeFormats().caption ? HomeFormats().caption.Get() : textFormat_.Get();
+
+    if (column.freshness.state == SnapshotViewState::Unavailable) {
+        ffui::DrawUiStatePanel(context,
+                               D2D1::RectF(paneX + 16.0f, kBadgeHeight + 16.0f, paneX + paneWidth - 16.0f, viewportHeight - 16.0f),
+                               badgeTextFormat_.Get(), UnavailableTitle(column.freshness.failure),
+                               textFormat_.Get(), UnavailableMessage(column).c_str(),
+                               theme, highContrast, &stateBrushes_, dwriteFactory);
+        context->PopAxisAlignedClip();
+        return;
+    }
+
+    float contentTop = kBadgeHeight + ColumnContentTopInset(column.freshness.state);
+    if (column.items.empty()) {
+        const wchar_t* title = column.freshness.state == SnapshotViewState::Loading ? L"Loading\u2026"
+            : (!quickFilter_.empty() ? L"No matching items" : L"Empty folder");
+        const wchar_t* body = !quickFilter_.empty()
+            ? L"No items in this folder match the current filter."
+            : L"This location contains no items.";
+        ffui::DrawUiStatePanel(context,
+                               D2D1::RectF(paneX + 16.0f, contentTop + 16.0f, paneX + paneWidth - 16.0f, viewportHeight - 16.0f),
+                               badgeTextFormat_.Get(), title, textFormat_.Get(), body,
+                               theme, highContrast, &stateBrushes_, dwriteFactory);
+        context->PopAxisAlignedClip();
+        return;
+    }
+
+    const int cols = GridColumnsForWidth(paneWidth);
+    const float vso = column.verticalScrollOffset;
+    const bool isComputerRoot = column.path.empty();
+    const UINT thumbPx = static_cast<UINT>((std::max)(64.0f, 96.0f * UiDpiScale()));
+    std::wstring fullPathBuf;
+
+    for (int i = 0; i < static_cast<int>(column.items.size()); ++i) {
+        const int r = i / cols;
+        const int c = i % cols;
+        const float tx = paneX + kGridPad + c * (kGridTileW + kGridGap);
+        const float ty = contentTop + kGridPad + r * (kGridTileH + kGridGap) - vso;
+        if (ty + kGridTileH < contentTop || ty > viewportHeight) continue;
+
+        const ColumnItem& item = column.items[static_cast<size_t>(i)];
+        const bool isHidden = !isComputerRoot && (item.attributes & FILE_ATTRIBUTE_HIDDEN) != 0;
+        bool cutRow = false;
+        bool isDropHover = false;
+        fullPathBuf.clear();
+        if (!column.path.empty()) {
+            AppendColumnItemPath(fullPathBuf, column.path, item.name);
+            if (!cutPathSet_.empty()) cutRow = PathIsInCutSet(cutPathSet_, fullPathBuf);
+            if (!dropHoverPath_.empty() && item.isDirectory &&
+                _wcsicmp(dropHoverPath_.c_str(), fullPathBuf.c_str()) == 0) {
+                isDropHover = true;
+            }
+        }
+        const bool isSelected = column.selectedIndices.contains(i);
+        const ffui::UiVisualState tileState =
+            !isSelected ? ffui::UiVisualState::Rest
+                        : (isActivePane ? ffui::UiVisualState::SelectedFocused
+                                        : ffui::UiVisualState::SelectedUnfocused);
+        const ffui::UiRowPalette palette = ffui::ResolveUiRowPalette(theme, tileState, highContrast);
+        const D2D1_RECT_F tileRect = D2D1::RectF(tx, ty, tx + kGridTileW, ty + kGridTileH);
+
+        if (tileState != ffui::UiVisualState::Rest) {
+            ffui::DrawUiStateFill(context, tileRect, palette, ffui::UiMetrics::kRadiusMedium, &rowBrushes_);
+        } else if (!highContrast) {
+            ffui::UiFillRoundedRect(context, tileRect, focusedColumnFillBrush_.Get(), ffui::UiMetrics::kRadiusMedium);
+        }
+        const bool hoverTile = isActivePane && hoverColumn_ == focusedColumnIndex && hoverItem_ == i &&
+                               !isSelected && (hoverActive_ || lingerFade);
+        if (hoverTile && !highContrast) {
+            const float alpha = hoverOpacity_.Value();
+            if (alpha > 0.001f) {
+                D2D1_COLOR_F transparentOverlay = theme.hoverOverlay;
+                transparentOverlay.a = 0.0f;
+                ffui::UiFillHoverOverlay(context, tileRect, ffui::UiMetrics::kRadiusMedium,
+                                         ffui::UiLerpColor(transparentOverlay, theme.hoverOverlay, alpha),
+                                         &hoverOverlayBrush_);
+            }
+        }
+        if (isDropHover && !highContrast && focusStrokeBrush_) {
+            D2D1_ROUNDED_RECT rr{tileRect, ffui::UiMetrics::kRadiusMedium, ffui::UiMetrics::kRadiusMedium};
+            context->DrawRoundedRectangle(&rr, focusStrokeBrush_.Get(), 2.0f);
+        }
+
+        // Thumbnail / Icon frame (top 84 DIP of tile)
+        const D2D1_RECT_F thumbBox = D2D1::RectF(tx + 14.0f, ty + 8.0f, tx + kGridTileW - 14.0f, ty + 88.0f);
+        const float imgAlpha = (cutRow || isHidden) ? 0.50f : 1.0f;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> thumb;
+        if (!item.isDirectory && thumbnailCache_ && !fullPathBuf.empty()) {
+            thumbnailCache_->Prefetch(fullPathBuf, thumbPx, item.attributes);
+            thumbnailCache_->Get(context, fullPathBuf, thumbPx, thumb.GetAddressOf());
+        }
+        if (thumb) {
+            const D2D1_SIZE_F bmpSize = thumb->GetSize();
+            const D2D1_RECT_F fit = ComputeLetterboxRect(thumbBox, bmpSize.width, bmpSize.height);
+            context->DrawBitmap(thumb.Get(), fit, imgAlpha, D2D1_INTERPOLATION_MODE_LINEAR);
+        } else {
+            const std::wstring iconKey = item.isDirectory ? std::wstring(ffui::FolderKey())
+                                                          : ffui::IconKeyForExtension(FileExtensionOf(item.name));
+            if (iconCache_) iconCache_->Prefetch(iconKey);
+            Microsoft::WRL::ComPtr<ID2D1Bitmap1> icon;
+            const float sz = 36.0f;
+            const float cx = (thumbBox.left + thumbBox.right - sz) * 0.5f;
+            const float cy = (thumbBox.top + thumbBox.bottom - sz) * 0.5f;
+            if (iconCache_ && iconCache_->Get(context, iconKey, icon.GetAddressOf()) && icon) {
+                context->DrawBitmap(icon.Get(), D2D1::RectF(cx, cy, cx + sz, cy + sz),
+                                    imgAlpha, D2D1_INTERPOLATION_MODE_LINEAR);
+            } else {
+                ffui::UiFillRoundedRect(context, D2D1::RectF(cx + 4.0f, cy + 4.0f, cx + sz - 4.0f, cy + sz - 4.0f),
+                                        item.isDirectory ? folderGlyphBrush_.Get() : fileGlyphBrush_.Get(), 6.0f);
+            }
+        }
+
+        // Filename & size caption
+        const DriveMetadata* driveMeta = isComputerRoot ? FindDriveMetadataForPath(driveMetadata_, item.name) : nullptr;
+        const std::wstring displayName = driveMeta ? driveMeta->DisplayName() : item.name;
+        const D2D1_COLOR_F labelCol = (cutRow || isHidden) && tileState != ffui::UiVisualState::SelectedFocused
+            ? theme.textDisabled : palette.text;
+        if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, labelCol, &rowBrushes_.text))) {
+            DrawRowLabel(context, dwriteFactory, captionFmt, displayName.c_str(),
+                         static_cast<UINT32>(displayName.size()),
+                         D2D1::RectF(tx + 8.0f, ty + 92.0f, tx + kGridTileW - 8.0f, ty + 112.0f),
+                         rowBrushes_.text.Get());
+        }
+        const std::wstring subText = driveMeta && driveMeta->spaceKnown
+            ? (ffui::FormatSize(driveMeta->freeBytes) + L" free")
+            : (item.isDirectory ? L"Folder" : ffui::FormatSize(item.sizeBytes));
+        const D2D1_COLOR_F subCol = tileState == ffui::UiVisualState::SelectedFocused ? palette.text : theme.textSecondary;
+        if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, subCol, &textSecondaryBrush_))) {
+            DrawRowLabel(context, dwriteFactory, captionFmt, subText.c_str(), static_cast<UINT32>(subText.size()),
+                         D2D1::RectF(tx + 8.0f, ty + 112.0f, tx + kGridTileW - 8.0f, ty + 130.0f),
+                         textSecondaryBrush_.Get());
+        }
+        if (isActivePane && i == column.focusIndex) {
+            ffui::DrawUiFocusIndicator(context, tileRect, theme, highContrast, ffui::UiMetrics::kRadiusMedium, &rowBrushes_);
+        }
+    }
+
+    const int totalRows = (static_cast<int>(column.items.size()) + cols - 1) / cols;
+    const float totalH = kGridPad * 2.0f + totalRows * (kGridTileH + kGridGap);
+    DrawThinScrollbar(context, paneX + paneWidth, contentTop, viewportHeight - contentTop, totalH, vso, theme, highContrast);
+    context->PopAxisAlignedClip();
+}
+
 void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFactory, D2D1_SIZE_F viewportSize, float scrollOffset, float scrollOffset2) {
     if (!BrowseContentActive()) {
         context->Clear(ffui::GetUiTheme(darkTheme_).background);
@@ -1826,133 +3159,134 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
     }
     EnsureCreated(context, dwriteFactory);
 
-    // quick-access-home 4.x: remember the viewport so input handlers (which
-    // receive no geometry) can rebuild the Home layout for hit-testing / focus.
     lastViewportWidth_ = viewportSize.width;
     lastViewportHeight_ = viewportSize.height;
 
     const ffui::UiTheme theme = ffui::GetUiTheme(darkTheme_);
+    const bool highContrast = ffui::UiSystemHighContrast();
     context->Clear(theme.background);
 
-    // recovery-degraded-browsing D3: engine-connection-status text as a
-    // rounded chip. Paint-only except for the Unavailable state, where a
-    // click retries the engine connection (see OnMouseDown).
-    // ui-overhaul phase 3: the chip is sized to its text instead of spanning
-    // the whole workspace -- degraded mode stays first-class without painting a
-    // permanent full-width amber band over the file content.
-    const EngineStatusPresentation statusPresentation =
-        GetEngineStatusPresentation(engineState_.load(), privilegedPathActive_.load());
-    const std::wstring statusText = statusPresentation.compactText;
-    if (badgeMeasureText_ != statusText) {
-        badgeMeasureText_ = statusText;
-        badgeTextWidth_ = 0.0f;
-        badgeLineLayout_.Reset();
-        Microsoft::WRL::ComPtr<IDWriteTextLayout> measureLayout;
-        if (badgeTextFormat_ != nullptr &&
-            SUCCEEDED(dwriteFactory->CreateTextLayout(statusText.c_str(),
-                                                      static_cast<UINT32>(statusText.size()),
-                                                      badgeTextFormat_.Get(), 100000.0f,
-                                                      kBadgeHeight, &measureLayout)) &&
-            measureLayout != nullptr) {
-            DWRITE_TEXT_METRICS metrics{};
-            if (SUCCEEDED(measureLayout->GetMetrics(&metrics))) {
-                badgeTextWidth_ = metrics.width;
-            }
-        }
-    }
-    const float badgeWidth = (std::min)((std::max)(0.0f, viewportSize.width - 16.0f),
-                                       badgeTextWidth_ + 28.0f);
-    D2D1_RECT_F badgeRect = D2D1::RectF(8.0f, 4.0f, 8.0f + badgeWidth, kBadgeHeight - 4.0f);
-    const EngineConnectionState connectionState = engineState_.load();
-    ID2D1SolidColorBrush* badgeBrush = badgeDegradedBrush_.Get();
-    ID2D1SolidColorBrush* badgeTextBrush = badgeDegradedTextBrush_.Get();
-    if (statusPresentation.privilegedPathActive) {
-        badgeBrush = badgeActiveBrush_.Get();
-        badgeTextBrush = badgeActiveTextBrush_.Get();
-    } else if (connectionState == EngineConnectionState::Connected) {
-        badgeBrush = badgeDegradedBrush_.Get();
-        badgeTextBrush = badgeDegradedTextBrush_.Get();
-    }
-    ffui::UiFillRoundedRect(context, badgeRect, badgeBrush, ffui::UiMetrics::kRadiusSmall);
-    D2D1_RECT_F badgeTextRect = D2D1::RectF(badgeRect.left + 10.0f, 4.0f,
-                                            badgeRect.right - 10.0f, kBadgeHeight - 4.0f);
-    const float badgeLineWidth = badgeTextRect.right - badgeTextRect.left;
-    if (badgeLineLayout_ == nullptr || badgeLineWidth_ != badgeLineWidth) {
-        UiCreateSingleLineTextLayout(dwriteFactory, badgeTextFormat_.Get(), statusText.c_str(),
-            static_cast<UINT32>(statusText.size()), badgeLineWidth, badgeTextRect.bottom - badgeTextRect.top,
-            &badgeLineLayout_);
-        badgeLineWidth_ = badgeLineWidth;
-    }
-    if (badgeLineLayout_) {
-        context->DrawTextLayout(D2D1::Point2F(badgeTextRect.left, badgeTextRect.top),
-            badgeLineLayout_.Get(), badgeTextBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    // Sleek 28-DIP workspace sub-header bar: hosts Details sort headers OR
+    // compact sort/item summary on the left, and a quiet engine status dot on
+    // the right (replacing the intrusive yellow degraded warning banner).
+    if (!highContrast) {
+        context->FillRectangle(D2D1::RectF(0.0f, 0.0f, viewportSize.width, kBadgeHeight), focusedColumnFillBrush_.Get());
+        context->DrawLine(D2D1::Point2F(0.0f, kBadgeHeight - 0.5f),
+                          D2D1::Point2F(viewportSize.width, kBadgeHeight - 0.5f), dividerBrush_.Get(), 1.0f);
     }
 
-    // High Contrast: drive every selection through the system highlight
-    // (UiEnsureSolidBrush compares colors and reuses the cached brush) and
-    // suppress the token hover overlay in the row loop below.
-    const bool highContrast = ffui::UiSystemHighContrast();
+    const EngineStatusPresentation statusPresentation =
+        GetEngineStatusPresentation(engineState_.load(), privilegedPathActive_.load());
+    const EngineConnectionState connectionState = engineState_.load();
+    const std::wstring compactEngineLabel = statusPresentation.privilegedPathActive ? L"Indexed"
+        : (connectionState == EngineConnectionState::Unavailable ? L"Engine offline \u2022 Retry" : L"Local");
+    const D2D1_COLOR_F dotColor = statusPresentation.privilegedPathActive ? theme.success
+        : (connectionState == EngineConnectionState::Unavailable ? theme.error : theme.textTertiary);
+    const float statusReserveW = connectionState == EngineConnectionState::Unavailable ? 156.0f : 76.0f;
+
+    // Right-aligned quiet status dot + compact label
+    if (viewportSize.width > statusReserveW + 40.0f) {
+        const float dotX = viewportSize.width - statusReserveW + 8.0f;
+        const float dotY = kBadgeHeight * 0.5f;
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> dotBrush;
+        if (SUCCEEDED(context->CreateSolidColorBrush(dotColor, &dotBrush)) && dotBrush) {
+            context->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, dotY), 3.5f, 3.5f), dotBrush.Get());
+        }
+        ID2D1SolidColorBrush* labelBrush = connectionState == EngineConnectionState::Unavailable
+            ? errorBrush_.Get() : textSecondaryBrush_.Get();
+        if (badgeTextFormat_ && labelBrush) {
+            context->DrawTextW(compactEngineLabel.c_str(), static_cast<UINT32>(compactEngineLabel.size()),
+                               badgeTextFormat_.Get(),
+                               D2D1::RectF(dotX + 9.0f, 5.0f, viewportSize.width - 8.0f, kBadgeHeight - 3.0f),
+                               labelBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+
+    // Left-aligned header content (Details sort headers OR active summary)
+    if (!homePane_[activePane_] && viewMode_ == ffprotocol::BrowseViewMode::Details) {
+        const float paneW = dualPane_ ? viewportSize.width * 0.5f : viewportSize.width;
+        const float hdrRight = (std::min)(paneW, viewportSize.width - statusReserveW - 6.0f);
+        const float rightGutter = paneW >= 460.0f ? 88.0f : 12.0f;
+        const float sizeLeft = (std::max)(160.0f, paneW - detailsSizeColW_ - rightGutter);
+        const float typeLeft = (std::max)(120.0f, sizeLeft - detailsTypeColW_);
+        const float modLeft  = (std::max)(100.0f, typeLeft - detailsModifiedColW_);
+        const wchar_t* arrow = sortDescending_ ? L" \u25BE" : L" \u25B4";
+        auto drawHdr = [&](float left, float right, const wchar_t* title, BrowseSortField field) {
+            if (right <= left + 16.0f || !badgeTextFormat_) return;
+            std::wstring label = title;
+            if (sortField_ == field) label += arrow;
+            ID2D1SolidColorBrush* br = sortField_ == field ? textBrush_.Get() : textSecondaryBrush_.Get();
+            context->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), badgeTextFormat_.Get(),
+                               D2D1::RectF(left, 5.0f, right, kBadgeHeight - 3.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        };
+        drawHdr(14.0f, (std::min)(modLeft - 8.0f, hdrRight), L"Name", BrowseSortField::Name);
+        if (paneW >= 620.0f) drawHdr(modLeft, (std::min)(typeLeft - 8.0f, hdrRight), L"Date Modified", BrowseSortField::Modified);
+        if (paneW >= 480.0f) drawHdr(typeLeft, (std::min)(sizeLeft - 8.0f, hdrRight), L"Type", BrowseSortField::Type);
+        if (paneW >= 340.0f) drawHdr(sizeLeft, hdrRight, L"Size", BrowseSortField::Size);
+    } else if (badgeTextFormat_) {
+        const std::wstring summary = ActiveStatusSummary();
+        context->DrawTextW(summary.c_str(), static_cast<UINT32>(summary.size()), badgeTextFormat_.Get(),
+                           D2D1::RectF(12.0f, 5.0f, (std::max)(12.0f, viewportSize.width - statusReserveW - 8.0f),
+                                       kBadgeHeight - 3.0f),
+                           textSecondaryBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+
     if (highContrast) {
         ffui::UiEnsureSolidBrush(context, ffui::ToD2DColor(GetSysColor(COLOR_HIGHLIGHT)), &selectionBrush_);
     }
 
     const uint64_t nowMs = static_cast<uint64_t>(GetTickCount64());
-    // Task 3.4: there is a single hover target, so the fade advances once per
-    // frame; the shell only repaints while HoverAnimating() holds.
     hoverOpacity_.Tick(nowMs);
-    // quick-access-home 4.3: hoisted to Render scope so both the column and
-    // Home render lambdas can read the lingering fade-out window.
     const bool lingerFade = hoverLeaveMs_ != 0 &&
         (nowMs - hoverLeaveMs_) < static_cast<uint64_t>(kUiAnimationDefaultMs);
 
     std::lock_guard<std::mutex> lock(columnsMutex_);
-
-    // ui-v3 column-view: per-pane scratch reused across rows — capacity-stable
-    // assigns keep the visible-row loop free of steady-state heap traffic.
     std::wstring labelBuffer;
-    // ui-overhaul phase 3: scratch for the cut-ghost path comparison (same
-    // capacity-stable reuse so ghosting adds no per-row allocation).
     std::wstring cutPathBuffer;
 
     auto RenderPane = [&](const std::vector<Column>& columns, float paneX, float paneWidth, float paneScroll,
-                          float verticalScrollOffset, bool isActivePane, int focusedColumnIndex) {
-        // column-uia-identity-dispatch: a partially visible column belongs
-        // only to its own pane, including its background and focus ring.
+                          float /*legacyVso*/, bool isActivePane, int focusedColumnIndex) {
+        if (viewMode_ == ffprotocol::BrowseViewMode::Details) {
+            RenderDetailsPane(context, dwriteFactory, columns, focusedColumnIndex,
+                              paneX, paneWidth, viewportSize.height, isActivePane, theme, highContrast, lingerFade);
+            return;
+        }
+        if (viewMode_ == ffprotocol::BrowseViewMode::Grid) {
+            RenderGridPane(context, dwriteFactory, columns, focusedColumnIndex,
+                           paneX, paneWidth, viewportSize.height, isActivePane, theme, highContrast, lingerFade);
+            return;
+        }
         context->PushAxisAlignedClip(D2D1::RectF(paneX, kBadgeHeight,
             paneX + (std::max)(0.0f, paneWidth), (std::max)(kBadgeHeight, viewportSize.height)),
             D2D1_ANTIALIAS_MODE_ALIASED);
-        // ui-v3 column-view: one density read per pane paint drives row height
-        // and icon size so every column shares identical baselines.
         const float rowHeight = BrowseRowHeight();
         const float iconSize = ffui::GetUiDensity(ffui::gUiDensityProfile).iconSize;
-        for (int i = 0; i < static_cast<int>(columns.size()); ++i) {
-            const float x = paneX + i * kColumnWidth - paneScroll;
-            if (x + kColumnWidth < paneX || x > paneX + paneWidth) {
-                continue; // culled
-            }
-            const Column& column = columns[i];
+        EnsureHomeFormats(dwriteFactory);
+        IDWriteTextFormat* captionFmt = HomeFormats().caption ? HomeFormats().caption.Get() : textFormat_.Get();
 
-            // ui-v3 column-view: active-pane cue without decoration — the
-            // focused column lifts one surface step (surfaceSubtle) and carries
-            // the stronger separator; every other column keeps the quiet
-            // background and the dividerSubtle hairline.
+        float colOffsetX = 0.0f;
+        for (int i = 0; i < static_cast<int>(columns.size()); ++i) {
+            const Column& column = columns[static_cast<size_t>(i)];
+            const float colW = column.widthDip;
+            const float x = paneX + colOffsetX - paneScroll;
+            colOffsetX += colW;
+            if (x + colW < paneX || x > paneX + paneWidth) {
+                continue;
+            }
+            const float colVso = column.verticalScrollOffset;
             const bool focusedColumn = isActivePane && i == focusedColumnIndex;
-            D2D1_RECT_F columnRect = D2D1::RectF(x, kBadgeHeight, x + kColumnWidth, viewportSize.height);
+            D2D1_RECT_F columnRect = D2D1::RectF(x, kBadgeHeight, x + colW, viewportSize.height);
             context->FillRectangle(columnRect,
                                    focusedColumn && !highContrast ? focusedColumnFillBrush_.Get()
                                                                   : backgroundBrush_.Get());
-            // Task 3.6 / ui-v3 column-view: hairline between columns, slightly
-            // stronger only where interaction (keyboard focus) requires more.
-            context->DrawLine(D2D1_POINT_2F{x + kColumnWidth, kBadgeHeight}, D2D1_POINT_2F{x + kColumnWidth, viewportSize.height},
+            context->DrawLine(D2D1_POINT_2F{x + colW, kBadgeHeight}, D2D1_POINT_2F{x + colW, viewportSize.height},
                               focusedColumn ? borderBrush_.Get() : dividerBrush_.Get(), 1.0f);
 
             const std::wstring unavailableMessage = UnavailableMessage(column);
             const std::wstring statusMessage = StatusMessage(column);
             if (column.freshness.state == SnapshotViewState::Unavailable) {
-                // ui-v3 column-view: terminal states explain themselves through
-                // the shared StatePanel grammar instead of a bare corner text.
                 D2D1_RECT_F panelRect = D2D1::RectF(x + ffui::UiMetrics::kSpaceXs, kBadgeHeight + ffui::UiMetrics::kSpaceXs,
-                                                    x + kColumnWidth - ffui::UiMetrics::kSpaceXs,
+                                                    x + colW - ffui::UiMetrics::kSpaceXs,
                                                     viewportSize.height - ffui::UiMetrics::kSpaceXs);
                 ffui::DrawUiStatePanel(context, panelRect, badgeTextFormat_.Get(),
                                        UnavailableTitle(column.freshness.failure),
@@ -1964,77 +3298,59 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
             float contentTop = kBadgeHeight;
             if (column.freshness.state == SnapshotViewState::Loading ||
                 column.freshness.state == SnapshotViewState::StaleWithError) {
-                D2D1_RECT_F statusRect = D2D1::RectF(x + 8, kBadgeHeight + 4, x + kColumnWidth - 8,
+                D2D1_RECT_F statusRect = D2D1::RectF(x + 8, kBadgeHeight + 4, x + colW - 8,
                                                      kBadgeHeight + 24);
                 context->DrawText(statusMessage.c_str(), static_cast<UINT32>(statusMessage.size()),
                                   textFormat_.Get(), statusRect,
                                   column.freshness.state == SnapshotViewState::StaleWithError
                                       ? errorBrush_.Get() : textSecondaryBrush_.Get());
-                // selection-input-hardening: the inset comes from the same
-                // ColumnContentTopInset seam the hit-test/scroll paths use.
                 contentTop += ColumnContentTopInset(column.freshness.state);
             }
 
             if (column.items.empty()) {
-                // ui-v3 column-view: no column is ever a blank rectangle.
-                // Loading, empty, and failed-with-no-rows states center a short
-                // title plus a concise explanation.
-                const wchar_t* stateTitle = nullptr;
-                const wchar_t* stateBody = nullptr;
-                if (column.freshness.state == SnapshotViewState::Loading) {
-                    stateTitle = L"Loading\u2026"; // title alone; the banner already says "Refreshing…"
-                } else if (column.freshness.state == SnapshotViewState::StaleWithError) {
-                    stateTitle = L"Path not available";
-                    stateBody = statusMessage.c_str();
-                } else {
-                    stateTitle = L"Empty folder";
-                    stateBody = L"This location contains no items.";
-                }
+                const wchar_t* stateTitle = column.freshness.state == SnapshotViewState::Loading ? L"Loading\u2026"
+                    : column.freshness.state == SnapshotViewState::StaleWithError ? L"Path not available"
+                    : (!quickFilter_.empty() ? L"No matching items" : L"Empty folder");
+                const wchar_t* stateBody = column.freshness.state == SnapshotViewState::Loading ? nullptr
+                    : column.freshness.state == SnapshotViewState::StaleWithError ? statusMessage.c_str()
+                    : (!quickFilter_.empty() ? L"No items match the current filter." : L"This location contains no items.");
                 D2D1_RECT_F panelRect = D2D1::RectF(x + ffui::UiMetrics::kSpaceXs, contentTop + ffui::UiMetrics::kSpaceXs,
-                                                    x + kColumnWidth - ffui::UiMetrics::kSpaceXs,
+                                                    x + colW - ffui::UiMetrics::kSpaceXs,
                                                     viewportSize.height - ffui::UiMetrics::kSpaceXs);
                 ffui::DrawUiStatePanel(context, panelRect, badgeTextFormat_.Get(), stateTitle,
                                        textFormat_.Get(), stateBody, theme, highContrast, &stateBrushes_, dwriteFactory);
                 continue;
             }
 
+            const bool isComputerRoot = column.path.empty();
+            const bool showInlineSize = colW >= 230.0f;
             for (int r = 0; r < static_cast<int>(column.items.size()); ++r) {
-                const float y = contentTop + r * rowHeight - verticalScrollOffset;
-                if (y + rowHeight < contentTop || y > viewportSize.height) {
-                    continue;
-                }
+                const float y = contentTop + r * rowHeight - colVso;
+                if (y + rowHeight < contentTop || y > viewportSize.height) continue;
 
-                const ColumnItem& item = column.items[r];
-                // ui-overhaul phase 3: a cut item stays ghosted (dimmed) until
-                // the pending move is pasted or the clipboard changes. The
-                // path comparison reuses one scratch buffer per pane.
+                const ColumnItem& item = column.items[static_cast<size_t>(r)];
+                const bool isHidden = !isComputerRoot && (item.attributes & FILE_ATTRIBUTE_HIDDEN) != 0;
                 bool cutRow = false;
-                if (!cutPathSet_.empty() && !column.path.empty()) {
+                bool isDropHover = false;
+                if (!column.path.empty()) {
                     AppendColumnItemPath(cutPathBuffer, column.path, item.name);
-                    cutRow = PathIsInCutSet(cutPathSet_, cutPathBuffer);
+                    if (!cutPathSet_.empty()) cutRow = PathIsInCutSet(cutPathSet_, cutPathBuffer);
+                    if (!dropHoverPath_.empty() && item.isDirectory &&
+                        _wcsicmp(dropHoverPath_.c_str(), cutPathBuffer.c_str()) == 0) {
+                        isDropHover = true;
+                    }
                 }
                 const bool isSelected = column.selectedIndices.contains(r);
-                // ui-v3 column-view: canonical O(1)/allocation-free state
-                // resolution. A selection in the active pane's focused column is
-                // SelectedFocused (accent); every other selection — other
-                // columns or the inactive pane — is SelectedUnfocused (soft).
                 const ffui::UiVisualState rowState =
                     !isSelected ? ffui::UiVisualState::Rest
                                 : (focusedColumn ? ffui::UiVisualState::SelectedFocused
                                                  : ffui::UiVisualState::SelectedUnfocused);
                 const ffui::UiRowPalette palette = ffui::ResolveUiRowPalette(theme, rowState, highContrast);
-                const D2D1_RECT_F rowRect = D2D1::RectF(x + 4.0f, y + 2.0f, x + kColumnWidth - 4.0f,
+                const D2D1_RECT_F rowRect = D2D1::RectF(x + 4.0f, y + 2.0f, x + colW - 8.0f,
                                                         y + rowHeight - 2.0f);
                 if (rowState != ffui::UiVisualState::Rest) {
-                    ffui::DrawUiStateFill(context, rowRect, palette, ffui::UiMetrics::kRadiusSmall,
-                                          &rowBrushes_);
+                    ffui::DrawUiStateFill(context, rowRect, palette, ffui::UiMetrics::kRadiusSmall, &rowBrushes_);
                 }
-
-                // Task 3.4 / ui-v3 column-view: hover stays an animated token
-                // overlay, active pane only, never on a selected row — hover
-                // must not look interchangeable with soft selection. The
-                // lingering fade-out window (150 ms after OnMouseLeave) keeps
-                // the pill visible while it dims; High Contrast suppresses it.
                 const bool hoverRow = isActivePane && hoverColumn_ == i && hoverItem_ == r &&
                                       !isSelected && (hoverActive_ || lingerFade);
                 if (hoverRow && !highContrast) {
@@ -2046,85 +3362,89 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
                         ffui::UiFillHoverOverlay(context, rowRect, ffui::UiMetrics::kRadiusSmall, overlayColor, &hoverOverlayBrush_);
                     }
                 }
+                if (isDropHover && !highContrast && focusStrokeBrush_) {
+                    D2D1_ROUNDED_RECT rr{rowRect, ffui::UiMetrics::kRadiusSmall, ffui::UiMetrics::kRadiusSmall};
+                    context->DrawRoundedRectangle(&rr, focusStrokeBrush_.Get(), 2.0f);
+                }
 
-                // Task 3.2 / ui-v3 column-view: type icon from the shared cache;
-                // the slot geometry (position + size) derives from the density
-                // profile so icon/text baselines are identical across columns.
                 std::wstring iconKey = item.isDirectory ? std::wstring(ffui::FolderKey())
                                                         : ffui::IconKeyForExtension(FileExtensionOf(item.name));
-                if (iconCache_ != nullptr) {
-                    iconCache_->Prefetch(iconKey); // cheap: dedupes against cache/pending/queued
-                }
+                if (iconCache_ != nullptr) iconCache_->Prefetch(iconKey);
                 Microsoft::WRL::ComPtr<ID2D1Bitmap1> icon;
                 const float iconX = x + ffui::UiMetrics::kSpaceS;
                 const float iconY = y + (rowHeight - iconSize) / 2.0f;
+                const float iconAlpha = (cutRow || isHidden) ? 0.45f : 1.0f;
                 if (iconCache_ != nullptr && iconCache_->Get(context, iconKey, icon.GetAddressOf()) && icon != nullptr) {
-                    // ui-overhaul phase 3: a cut item's icon is dimmed so the
-                    // pending move reads before hover/selection takes over.
-                    context->DrawBitmap(icon.Get(),
-                                        D2D1::RectF(iconX, iconY, iconX + iconSize, iconY + iconSize),
-                                        cutRow ? 0.45f : 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
+                    context->DrawBitmap(icon.Get(), D2D1::RectF(iconX, iconY, iconX + iconSize, iconY + iconSize),
+                                        iconAlpha, D2D1_INTERPOLATION_MODE_LINEAR);
                 } else {
                     const float placeholderSide = iconSize * 0.5f;
                     const float centerX = iconX + iconSize * 0.5f;
                     const float centerY = y + rowHeight * 0.5f;
-                    D2D1_RECT_F glyphRect = D2D1::RectF(centerX - placeholderSide * 0.5f, centerY - placeholderSide * 0.5f,
-                                                        centerX + placeholderSide * 0.5f, centerY + placeholderSide * 0.5f);
-                    context->FillRectangle(glyphRect, item.isDirectory ? folderGlyphBrush_.Get() : fileGlyphBrush_.Get());
+                    context->FillRectangle(
+                        D2D1::RectF(centerX - placeholderSide * 0.5f, centerY - placeholderSide * 0.5f,
+                                    centerX + placeholderSide * 0.5f, centerY + placeholderSide * 0.5f),
+                        item.isDirectory ? folderGlyphBrush_.Get() : fileGlyphBrush_.Get());
                 }
 
-                // ui-v3 column-view: file name is primary (palette.text —
-                // textOnAccent on the focused selection, otherwise theme.text).
-                // Directory display names gain the trailing separator via a
-                // reused buffer instead of a per-row allocation.
-                const wchar_t* labelText = nullptr;
-                UINT32 labelLength = 0;
-                if (item.isDirectory) {
-                    labelBuffer.assign(item.name);
-                    if (labelBuffer.empty() || labelBuffer.back() != L'\\') {
-                        labelBuffer.push_back(L'\\');
-                    }
-                    labelText = labelBuffer.c_str();
-                    labelLength = static_cast<UINT32>(labelBuffer.size());
-                } else {
-                    labelText = item.name.c_str();
-                    labelLength = static_cast<UINT32>(item.name.size());
-                }
-                // Directories reserve the chevron gutter; files may use it.
-                const float textRight = item.isDirectory ? x + kColumnWidth - 20.0f
-                                                         : x + kColumnWidth - ffui::UiMetrics::kSpaceS;
+                // Clean folder display names (no ugly trailing backslash) and
+                // friendly drive labels with capacity bar on This PC.
+                const DriveMetadata* driveMeta = isComputerRoot ? FindDriveMetadataForPath(driveMetadata_, item.name) : nullptr;
+                labelBuffer = driveMeta ? driveMeta->DisplayName() : item.name;
+                const bool drawInlineSize = !item.isDirectory && showInlineSize;
+                const float sizeSlotW = drawInlineSize ? 62.0f : 0.0f;
+                const float textRight = item.isDirectory ? (x + colW - 22.0f) : (x + colW - 10.0f - sizeSlotW);
+                const bool showDriveBar = driveMeta != nullptr && driveMeta->spaceKnown && !highContrast;
                 const D2D1_RECT_F textRect = D2D1::RectF(iconX + iconSize + ffui::UiMetrics::kSpaceXs, y,
-                                                         textRight, y + rowHeight);
+                                                         textRight, showDriveBar ? (y + rowHeight - 6.0f) : (y + rowHeight));
                 if (SUCCEEDED(ffui::UiEnsureSolidBrush(context,
-                        cutRow && rowState != ffui::UiVisualState::SelectedFocused
-                            ? (highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_GRAYTEXT))
-                                            : theme.textDisabled)
+                        (cutRow || isHidden) && rowState != ffui::UiVisualState::SelectedFocused
+                            ? (highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_GRAYTEXT)) : theme.textDisabled)
                             : palette.text,
                         &rowBrushes_.text))) {
-                    DrawRowLabel(context, dwriteFactory, textFormat_.Get(), labelText, labelLength,
-                                 textRect, rowBrushes_.text.Get());
+                    DrawRowLabel(context, dwriteFactory, textFormat_.Get(), labelBuffer.c_str(),
+                                 static_cast<UINT32>(labelBuffer.size()), textRect, rowBrushes_.text.Get());
                 }
-                // ui-v3 column-view: continuation affordance — a quiet tertiary
-                // chevron, vertically centered with the label baseline.
-                if (item.isDirectory) {
-                    const D2D1_RECT_F chevronRect = D2D1::RectF(x + kColumnWidth - 16.0f, y,
-                                                                x + kColumnWidth - ffui::UiMetrics::kSpaceXs,
-                                                                y + rowHeight);
-                    if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, theme.textTertiary, &textTertiaryBrush_))) {
-                        ffui::UiDrawTextCentered(context, textFormat_.Get(), L"\u203A", chevronRect,
-                                                 textTertiaryBrush_.Get());
+                if (showDriveBar) {
+                    const float barLeft = textRect.left;
+                    const float barRight = textRight;
+                    const float barY = y + rowHeight - 6.5f;
+                    if (barRight > barLeft + 16.0f) {
+                        ffui::UiFillRoundedRect(context, D2D1::RectF(barLeft, barY, barRight, barY + 3.0f),
+                                                borderBrush_.Get(), 1.5f);
+                        const double ratio = driveMeta->UsedRatio();
+                        const float fillW = (std::max)(2.0f, static_cast<float>((barRight - barLeft) * ratio));
+                        D2D1_COLOR_F fillCol = ratio >= 0.90 ? theme.error : (ratio >= 0.80 ? theme.warning : theme.accent);
+                        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> barBrush;
+                        if (SUCCEEDED(context->CreateSolidColorBrush(fillCol, &barBrush)) && barBrush) {
+                            ffui::UiFillRoundedRect(context, D2D1::RectF(barLeft, barY, (std::min)(barRight, barLeft + fillW), barY + 3.0f),
+                                                    barBrush.Get(), 1.5f);
+                        }
                     }
                 }
-
-                // ui-v3 column-view: keyboard-focus indicator (inset focusStroke
-                // ring), independent of selection and drawn last so it sits
-                // above fills and overlays. High Contrast falls back to the
-                // system window-text color inside DrawUiFocusIndicator.
+                if (drawInlineSize && captionFmt) {
+                    const std::wstring sz = ffui::FormatSize(item.sizeBytes);
+                    const D2D1_COLOR_F szCol = rowState == ffui::UiVisualState::SelectedFocused ? palette.text : theme.textTertiary;
+                    if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, szCol, &textTertiaryBrush_))) {
+                        DrawRowLabel(context, dwriteFactory, captionFmt, sz.c_str(), static_cast<UINT32>(sz.size()),
+                                     D2D1::RectF(textRight + 4.0f, y, x + colW - 10.0f, y + rowHeight),
+                                     textTertiaryBrush_.Get());
+                    }
+                }
+                if (item.isDirectory) {
+                    const D2D1_RECT_F chevronRect = D2D1::RectF(x + colW - 18.0f, y, x + colW - 6.0f, y + rowHeight);
+                    if (SUCCEEDED(ffui::UiEnsureSolidBrush(context,
+                            rowState == ffui::UiVisualState::SelectedFocused ? palette.text : theme.textTertiary,
+                            &textTertiaryBrush_))) {
+                        ffui::UiDrawTextCentered(context, textFormat_.Get(), L"\u203A", chevronRect, textTertiaryBrush_.Get());
+                    }
+                }
                 if (focusedColumn && r == column.focusIndex) {
-                    ffui::DrawUiFocusIndicator(context, rowRect, theme, highContrast,
-                                               ffui::UiMetrics::kRadiusSmall, &rowBrushes_);
+                    ffui::DrawUiFocusIndicator(context, rowRect, theme, highContrast, ffui::UiMetrics::kRadiusSmall, &rowBrushes_);
                 }
             }
+            DrawThinScrollbar(context, x + colW - 1.0f, contentTop, viewportSize.height - contentTop,
+                              static_cast<float>(column.items.size()) * rowHeight, colVso, theme, highContrast);
         }
         context->PopAxisAlignedClip();
     };
@@ -2332,7 +3652,13 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
                     const auto& b = homeData_.knownFolders[item.indexInSection];
                     primary = HomeBookmarkDisplayName(b);
                     secondary = ffui::NormalizeDisplayPath(b.path);
-                    isFolderIcon = true;
+                    if (_wcsicmp(primary.c_str(), L"Desktop") == 0) glyph = L"\uE7F4";
+                    else if (_wcsicmp(primary.c_str(), L"Documents") == 0) glyph = L"\uE8A5";
+                    else if (_wcsicmp(primary.c_str(), L"Downloads") == 0) glyph = L"\uE896";
+                    else if (_wcsicmp(primary.c_str(), L"Pictures") == 0) glyph = L"\uEB9F";
+                    else if (_wcsicmp(primary.c_str(), L"Videos") == 0) glyph = L"\uE714";
+                    else if (_wcsicmp(primary.c_str(), L"Music") == 0) glyph = L"\uEC4F";
+                    else isFolderIcon = true;
                     break;
                 }
                 case HomeSectionKind::QuickActions: {
@@ -2350,6 +3676,19 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
             const bool hoverRow = isActivePane && !itemDisabled &&
                                   hoverItem_ == item.globalIndex && hoverColumn_ == -1 &&
                                   (hoverActive_ || lingerFade) && !highContrast;
+
+            // Subtle elevated card backdrop + hairline border for Home cards.
+            if (!highContrast && !isFocused) {
+                D2D1_RECT_F cardRect = D2D1::RectF(x + 2.0f, y + 2.0f, x + w - 2.0f, y + h - 2.0f);
+                Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> cardBg;
+                if (SUCCEEDED(context->CreateSolidColorBrush(theme.surfaceElevated, &cardBg)) && cardBg) {
+                    ffui::UiFillRoundedRect(context, cardRect, cardBg.Get(), kHomeRadiusMedium);
+                }
+                if (dividerBrush_) {
+                    D2D1_ROUNDED_RECT cr{cardRect, kHomeRadiusMedium, kHomeRadiusMedium};
+                    context->DrawRoundedRectangle(&cr, dividerBrush_.Get(), 1.0f);
+                }
+            }
 
             // Focused fill (selection pill equivalent). High Contrast reuses the
             // system highlight brush set up above; otherwise the soft fill.
@@ -2382,7 +3721,7 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
             // Icon / glyph + text. Folder items use the shared IconCache
             // (Prefetch is cheap); everything else is a best-effort glyph char
             // drawn in the existing font (label remains the source of truth).
-            float textX = x + 8.0f;
+            float textX = x + 10.0f;
             if (isFolderIcon) {
                 if (iconCache_ != nullptr) {
                     iconCache_->Prefetch(ffui::FolderKey());
@@ -2391,34 +3730,132 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
                 if (iconCache_ != nullptr && iconCache_->Get(context, ffui::FolderKey(), icon.GetAddressOf()) && icon != nullptr) {
                     const float iconY = y + (h - ffui::UiMetrics::kIconSize) / 2.0f;
                     context->DrawBitmap(icon.Get(),
-                        D2D1::RectF(x + 8.0f, iconY, x + 8.0f + ffui::UiMetrics::kIconSize, iconY + ffui::UiMetrics::kIconSize),
+                        D2D1::RectF(x + 10.0f, iconY, x + 10.0f + ffui::UiMetrics::kIconSize, iconY + ffui::UiMetrics::kIconSize),
                         1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
                 } else {
-                    D2D1_RECT_F glyphRect = D2D1::RectF(x + 8.0f, y + h / 2.0f - 4.0f, x + 16.0f, y + h / 2.0f + 4.0f);
+                    D2D1_RECT_F glyphRect = D2D1::RectF(x + 10.0f, y + h / 2.0f - 4.0f, x + 18.0f, y + h / 2.0f + 4.0f);
                     context->FillRectangle(glyphRect, folderGlyphBrush_.Get());
                 }
-                textX = x + 32.0f;
+                textX = x + 36.0f;
             } else if (!glyph.empty()) {
-                D2D1_RECT_F glyphRect = D2D1::RectF(x + 8.0f, y, x + 32.0f, y + h);
+                D2D1_RECT_F glyphRect = D2D1::RectF(x + 10.0f, y, x + 34.0f, y + h);
                 IDWriteTextFormat* format = glyphFormat_ ? glyphFormat_.Get() : textFormat_.Get();
-                context->DrawText(glyph.c_str(), 1, format, glyphRect, textSecondaryBrush_.Get());
-                textX = x + 32.0f;
+                ID2D1SolidColorBrush* gBrush =
+                    (!highContrast && (static_cast<HomeSectionKind>(item.sectionIndex) == HomeSectionKind::CommonLocations ||
+                                       static_cast<HomeSectionKind>(item.sectionIndex) == HomeSectionKind::QuickActions))
+                        ? selectionBrush_.Get()
+                        : textSecondaryBrush_.Get();
+                context->DrawText(glyph.c_str(), 1, format, glyphRect, gBrush);
+                textX = x + 36.0f;
             }
 
             if (!primary.empty()) {
                 const float halfH = y + h / 2.0f;
-                D2D1_RECT_F primaryRect = D2D1::RectF(textX, y + 2.0f, x + w - 8.0f,
+                D2D1_RECT_F primaryRect = D2D1::RectF(textX, y + 2.0f, x + w - 10.0f,
                                                       secondary.empty() ? y + h - 2.0f : halfH);
                 DrawHomeText(primary, primaryRect,
                              itemDisabled ? textSecondaryBrush_.Get() : textBrush_.Get(),
                              textFormat_.Get());
             }
             if (!secondary.empty()) {
-                D2D1_RECT_F secondaryRect = D2D1::RectF(textX, y + h / 2.0f, x + w - 8.0f, y + h - 2.0f);
+                D2D1_RECT_F secondaryRect = D2D1::RectF(textX, y + h / 2.0f, x + w - 10.0f, y + h - 2.0f);
                 DrawHomeText(secondary, secondaryRect, textSecondaryBrush_.Get(), captionFormat);
             }
         }
 
+        // Interactive Drive Capacity Cards below layout.contentHeight.
+        float totalHomeH = layout.contentHeight;
+        if (!driveMetadata_.empty()) {
+            const float contentW = layout.sections.empty()
+                ? (std::max)(0.0f, paneWidth - 2.0f * kHomeMargin)
+                : layout.sections.front().headerWidth;
+            const float contentX = paneX + (layout.sections.empty() ? kHomeMargin : layout.sections.front().headerX);
+            const float secHeaderY = kBadgeHeight + layout.contentHeight + 12.0f - vso;
+            const wchar_t* drivesTitle = L"Drives";
+            context->DrawText(drivesTitle, static_cast<UINT32>(wcslen(drivesTitle)), titleFormat,
+                              D2D1::RectF(contentX, secHeaderY, contentX + contentW, secHeaderY + 26.0f),
+                              textBrush_.Get());
+            const int cols = (contentW >= 540.0f) ? 2 : 1;
+            const float cardGap = 12.0f;
+            const float cardW = cols == 2 ? (contentW - cardGap) * 0.5f : contentW;
+            const float cardH = 68.0f;
+            const float cardsTop = kBadgeHeight + layout.contentHeight + 48.0f - vso;
+            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> cardBg;
+            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> trackBg;
+            if (!highContrast) {
+                context->CreateSolidColorBrush(theme.surfaceElevated, &cardBg);
+                context->CreateSolidColorBrush(theme.dividerSubtle, &trackBg);
+            }
+            for (size_t di = 0; di < driveMetadata_.size(); ++di) {
+                const auto& dm = driveMetadata_[di];
+                const int r = static_cast<int>(di) / cols;
+                const int c = static_cast<int>(di) % cols;
+                const float cx = contentX + c * (cardW + cardGap);
+                const float cy = cardsTop + r * (cardH + cardGap);
+                if (cy + cardH < kBadgeHeight || cy > viewportHeight) continue;
+                const D2D1_RECT_F cardRect = D2D1::RectF(cx, cy, cx + cardW, cy + cardH);
+                if (cardBg) {
+                    ffui::UiFillRoundedRect(context, cardRect, cardBg.Get(), kHomeRadiusMedium);
+                }
+                const bool hoveredDrive = isActivePane && hoverColumn_ == -1 &&
+                                          hoverItem_ == (-100 - static_cast<int>(di)) &&
+                                          (hoverActive_ || lingerFade) && !highContrast;
+                if (hoveredDrive) {
+                    const float alpha = hoverOpacity_.Value();
+                    if (alpha > 0.001f) {
+                        D2D1_COLOR_F transparentOverlay = theme.hoverOverlay;
+                        transparentOverlay.a = 0.0f;
+                        ffui::UiFillHoverOverlay(context, cardRect, kHomeRadiusMedium,
+                                                 ffui::UiLerpColor(transparentOverlay, theme.hoverOverlay, alpha),
+                                                 &hoverOverlayBrush_);
+                    }
+                }
+                if (borderBrush_) {
+                    D2D1_ROUNDED_RECT cr{cardRect, kHomeRadiusMedium, kHomeRadiusMedium};
+                    context->DrawRoundedRectangle(&cr, hoveredDrive ? selectionBrush_.Get() : dividerBrush_.Get(), 1.0f);
+                }
+                const wchar_t* driveGlyph = (dm.driveType == DRIVE_REMOVABLE) ? L"\uE88E"
+                    : (dm.driveType == DRIVE_REMOTE) ? L"\uE8CE" : L"\uEDA2";
+                IDWriteTextFormat* gFmt = glyphFormat_ ? glyphFormat_.Get() : textFormat_.Get();
+                context->DrawText(driveGlyph, 1, gFmt, D2D1::RectF(cx + 12.0f, cy + 8.0f, cx + 38.0f, cy + 36.0f),
+                                  highContrast ? textBrush_.Get() : selectionBrush_.Get());
+                const std::wstring dName = dm.DisplayName();
+                const float fsPillW = dm.fileSystem.empty() ? 0.0f : 44.0f;
+                DrawHomeText(dName, D2D1::RectF(cx + 42.0f, cy + 8.0f, cx + cardW - 12.0f - fsPillW, cy + 28.0f),
+                             textBrush_.Get(), textFormat_.Get());
+                if (!dm.fileSystem.empty()) {
+                    DrawHomeText(dm.fileSystem, D2D1::RectF(cx + cardW - 10.0f - fsPillW, cy + 10.0f, cx + cardW - 10.0f, cy + 26.0f),
+                                 textTertiaryBrush_.Get(), captionFormat);
+                }
+                if (dm.spaceKnown && dm.totalBytes > 0) {
+                    const std::wstring capText = ffui::FormatSize(dm.freeBytes) + L" free of " + ffui::FormatSize(dm.totalBytes);
+                    DrawHomeText(capText, D2D1::RectF(cx + 42.0f, cy + 28.0f, cx + cardW - 12.0f, cy + 44.0f),
+                                 textSecondaryBrush_.Get(), captionFormat);
+                    const float barLeft = cx + 42.0f;
+                    const float barRight = cx + cardW - 14.0f;
+                    const float barTop = cy + 50.0f;
+                    const float barBottom = cy + 56.0f;
+                    if (barRight > barLeft + 24.0f) {
+                        if (trackBg) {
+                            ffui::UiFillRoundedRect(context, D2D1::RectF(barLeft, barTop, barRight, barBottom), trackBg.Get(), 3.0f);
+                        }
+                        const double ratio = dm.UsedRatio();
+                        const float fillW = (std::max)(4.0f, static_cast<float>((barRight - barLeft) * ratio));
+                        const D2D1_COLOR_F fillCol = ratio >= 0.90 ? theme.error : (ratio >= 0.80 ? theme.warning : theme.accent);
+                        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> fillB;
+                        if (SUCCEEDED(context->CreateSolidColorBrush(fillCol, &fillB)) && fillB) {
+                            ffui::UiFillRoundedRect(context, D2D1::RectF(barLeft, barTop, (std::min)(barRight, barLeft + fillW), barBottom),
+                                                    fillB.Get(), 3.0f);
+                        }
+                    }
+                }
+            }
+            const int rows = (static_cast<int>(driveMetadata_.size()) + cols - 1) / cols;
+            totalHomeH += 48.0f + rows * (cardH + cardGap) + 16.0f;
+        }
+
+        DrawThinScrollbar(context, paneX + paneWidth, kBadgeHeight, viewportHeight - kBadgeHeight,
+                          totalHomeH, vso, theme, highContrast);
         context->PopAxisAlignedClip();
     };
 
@@ -2427,7 +3864,6 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
         if (homePane_[0]) RenderHomePane(0, 0.0f, paneWidth, viewportSize.height);
         else RenderPane(columns_, 0.0f, paneWidth, scrollOffset, verticalScrollOffset_, activePane_ == 0,
                         focusedColumnIndex_);
-        // Keep the dual-pane divider regardless of which surface each pane shows.
         context->DrawLine(D2D1_POINT_2F{paneWidth, kBadgeHeight}, D2D1_POINT_2F{paneWidth, viewportSize.height},
                            borderBrush_.Get(), 2.0f);
         if (homePane_[1]) RenderHomePane(1, paneWidth, paneWidth, viewportSize.height);
@@ -2437,6 +3873,44 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
         if (homePane_[0]) RenderHomePane(0, 0.0f, viewportSize.width, viewportSize.height);
         else RenderPane(columns_, 0.0f, viewportSize.width, scrollOffset, verticalScrollOffset_, true,
                         focusedColumnIndex_);
+    }
+
+    // Rubber-band marquee selection overlay
+    if (marqueeActive_ && !highContrast) {
+        const D2D1_RECT_F mRect = D2D1::RectF(
+            (std::min)(marqueeStart_.x, marqueeCurrent_.x),
+            (std::min)(marqueeStart_.y, marqueeCurrent_.y),
+            (std::max)(marqueeStart_.x, marqueeCurrent_.x),
+            (std::max)(marqueeStart_.y, marqueeCurrent_.y));
+        D2D1_COLOR_F fillCol = theme.accent;
+        fillCol.a = 0.16f;
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> fillBrush;
+        if (SUCCEEDED(context->CreateSolidColorBrush(fillCol, &fillBrush)) && fillBrush) {
+            context->FillRectangle(mRect, fillBrush.Get());
+        }
+        if (focusStrokeBrush_) {
+            context->DrawRectangle(mRect, focusStrokeBrush_.Get(), 1.0f);
+        }
+    }
+
+    // Type-ahead jump pill (fades out after 1.1s of inactivity)
+    if (!typeAheadBuffer_.empty() && (nowMs - typeAheadLastMs_) <= 1100 && badgeTextFormat_) {
+        const std::wstring pillText = L"Jump: " + typeAheadBuffer_;
+        const float pillW = std::clamp(64.0f + static_cast<float>(pillText.size()) * 7.2f, 96.0f, 240.0f);
+        const D2D1_RECT_F pill = D2D1::RectF(
+            (std::max)(8.0f, viewportSize.width - pillW - 14.0f),
+            (std::max)(kBadgeHeight + 4.0f, viewportSize.height - 62.0f),
+            viewportSize.width - 14.0f,
+            (std::max)(kBadgeHeight + 30.0f, viewportSize.height - 34.0f));
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> bg;
+        if (SUCCEEDED(context->CreateSolidColorBrush(theme.surfaceElevated, &bg)) && bg) {
+            ffui::UiFillRoundedRect(context, pill, bg.Get(), ffui::UiMetrics::kRadiusSmall);
+        }
+        if (borderBrush_) {
+            D2D1_ROUNDED_RECT rr{pill, ffui::UiMetrics::kRadiusSmall, ffui::UiMetrics::kRadiusSmall};
+            context->DrawRoundedRectangle(&rr, borderBrush_.Get(), 1.0f);
+        }
+        ffui::UiDrawTextCentered(context, badgeTextFormat_.Get(), pillText.c_str(), pill, textBrush_.Get());
     }
 }
 

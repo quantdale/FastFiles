@@ -89,7 +89,10 @@ struct PreviewResult {
     std::vector<uint8_t> pixels;
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t sourceWidth = 0;
+    uint32_t sourceHeight = 0;
     bool truncated = false;
+    bool isArchiveListing = false;
 };
 
 // A snapshot refresh may materialize a pending selection without a pointer or
@@ -124,6 +127,8 @@ private:
 
 std::unique_ptr<IPreviewProvider> CreateImagePreviewProvider();
 std::unique_ptr<IPreviewProvider> CreateTextPreviewProvider();
+std::unique_ptr<IPreviewProvider> CreateArchivePreviewProvider();
+std::unique_ptr<IPreviewProvider> CreateShellThumbnailPreviewProvider();
 
 // ui-v3 preview: headless presentation seam for the deliberate states. The
 // Direct2D details pane feeds title/message straight into the shared state

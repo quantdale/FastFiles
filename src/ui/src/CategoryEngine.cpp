@@ -30,13 +30,14 @@ void CategoryEngine::LoadDefaults() {
     };
 
     addCategory(L"video", L"Video", {L"mp4", L"mkv", L"avi", L"mov", L"wmv", L"flv", L"webm", L"m4v", L"mpg", L"mpeg"});
-    addCategory(L"image", L"Image", {L"jpg", L"jpeg", L"png", L"bmp", L"gif", L"tiff", L"tif", L"webp", L"ico", L"svg"});
+    addCategory(L"audio", L"Audio", {L"mp3", L"wav", L"flac", L"aac", L"ogg", L"m4a", L"wma", L"opus", L"aiff"});
+    addCategory(L"image", L"Image", {L"jpg", L"jpeg", L"png", L"bmp", L"gif", L"tiff", L"tif", L"webp", L"ico", L"svg", L"heic", L"avif"});
     addCategory(L"document", L"Document", {L"pdf", L"doc", L"docx", L"xls", L"xlsx", L"ppt", L"pptx", L"odt", L"ods", L"odp", L"rtf", L"txt", L"md"});
-    addCategory(L"archive", L"Archive", {L"zip", L"rar", L"7z", L"tar", L"gz", L"bz2", L"xz", L"iso", L"cab"});
+    addCategory(L"archive", L"Archive", {L"zip", L"rar", L"7z", L"tar", L"gz", L"bz2", L"xz", L"iso", L"cab", L"zst"});
     addCategory(L"executable", L"Executable", {L"exe", L"dll", L"msi", L"bat", L"cmd", L"ps1", L"com", L"scr"});
-    addCategory(L"development", L"Development", {L"cpp", L"c", L"h", L"hpp", L"py", L"js", L"ts", L"java", L"cs", L"go", L"rs", L"rb", L"php", L"swift", L"kt", L"sql", L"json", L"xml", L"yaml", L"yml", L"toml"});
+    addCategory(L"development", L"Development", {L"cpp", L"c", L"h", L"hpp", L"py", L"js", L"ts", L"tsx", L"jsx", L"java", L"cs", L"go", L"rs", L"rb", L"php", L"swift", L"kt", L"sql", L"json", L"xml", L"yaml", L"yml", L"toml"});
     addCategory(L"vm-image", L"VM Image", {L"vhd", L"vhdx", L"vmdk", L"qcow2", L"vdi", L"ova", L"ovf"});
-    addCategory(L"game", L"Game", {L"rom", L"iso", L"bin", L"cue", L"gba", L"nds", L"sfc", L"smc", L"n64", L"z64", L"v64"});
+    addCategory(L"game", L"Game", {L"rom", L"bin", L"cue", L"gba", L"nds", L"sfc", L"smc", L"n64", L"z64", L"v64", L"pak", L"wad"});
 }
 
 bool CategoryEngine::LoadFromSettings(const std::vector<std::pair<std::wstring, std::wstring>>& categories) {

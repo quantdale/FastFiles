@@ -6,6 +6,7 @@
 #include "ffsearch/Path.h"
 #include "ffprotocol/Diagnostics.h"
 #include "IconCache.h"
+#include "OleDragDrop.h"
 #include "UITheme.h"
 #include "UiAnimation.h"
 #include "UiComponents.h" // ui-v3 search: shared chip/pill/focus GDI grammar
@@ -97,6 +98,70 @@ constexpr int kChipNone = -1;
 // scope/sort chips remain filter-bar hit-test regions.
 constexpr int kChipScope = 1;
 constexpr int kChipSort = 2;
+constexpr int kChipQuickBase = 10;
+
+struct QuickFilterChipDef {
+    const wchar_t* label;
+    const wchar_t* token;
+};
+
+constexpr QuickFilterChipDef kQuickFilterChips[8] = {
+    {L"Folders",  L"is:folder"},
+    {L"Images",   L"kind:image"},
+    {L"Docs",     L"kind:document"},
+    {L"Code",     L"kind:code"},
+    {L"Videos",   L"kind:video"},
+    {L"Archives", L"kind:archive"},
+    {L">10 MB",   L"size:>10mb"},
+    {L"Today",    L"modified:today"},
+};
+
+bool QueryContainsTokenInsensitive(const std::wstring& query, const std::wstring& token) {
+    if (token.empty() || query.size() < token.size()) return false;
+    std::wstring lq = query, lt = token;
+    std::transform(lq.begin(), lq.end(), lq.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    std::transform(lt.begin(), lt.end(), lt.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    size_t pos = 0;
+    while ((pos = lq.find(lt, pos)) != std::wstring::npos) {
+        const bool leftOk = (pos == 0 || iswspace(lq[pos - 1]) != 0);
+        const bool rightOk = (pos + lt.size() == lq.size() || iswspace(lq[pos + lt.size()]) != 0);
+        if (leftOk && rightOk) return true;
+        pos += lt.size();
+    }
+    return false;
+}
+
+std::wstring ToggleQueryToken(const std::wstring& query, const std::wstring& token) {
+    std::wstring lq = query, lt = token;
+    std::transform(lq.begin(), lq.end(), lq.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    std::transform(lt.begin(), lt.end(), lt.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    size_t pos = 0;
+    while ((pos = lq.find(lt, pos)) != std::wstring::npos) {
+        const bool leftOk = (pos == 0 || iswspace(lq[pos - 1]) != 0);
+        const bool rightOk = (pos + lt.size() == lq.size() || iswspace(lq[pos + lt.size()]) != 0);
+        if (leftOk && rightOk) {
+            std::wstring out = query.substr(0, pos) + query.substr(pos + lt.size());
+            // Collapse double spaces and trim
+            std::wstring clean;
+            bool prevSpace = true;
+            for (wchar_t c : out) {
+                if (iswspace(c)) {
+                    if (!prevSpace) { clean.push_back(L' '); prevSpace = true; }
+                } else {
+                    clean.push_back(c); prevSpace = false;
+                }
+            }
+            while (!clean.empty() && clean.back() == L' ') clean.pop_back();
+            return clean;
+        }
+        pos += lt.size();
+    }
+    std::wstring out = query;
+    while (!out.empty() && iswspace(out.back())) out.pop_back();
+    if (!out.empty()) out.push_back(L' ');
+    out += token;
+    return out;
+}
 
 // Scale a DIP metric to physical pixels for Win32 control layout. Exact
 // int/float overloads so theme-token floats never narrow implicitly at /W4.
@@ -621,7 +686,7 @@ bool SearchPanel::Initialize(HWND owner, EngineClient* engine,
     sort_ = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS,
                             0, 0, 0, 0, owner, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSortId)), nullptr, nullptr);
     list_ = CreateWindowExW(0, WC_LISTVIEWW, L"",
-                            WS_CHILD | LVS_REPORT | LVS_OWNERDATA | LVS_OWNERDRAWFIXED | LVS_SINGLESEL |
+                            WS_CHILD | LVS_REPORT | LVS_OWNERDATA | LVS_OWNERDRAWFIXED |
                             // ui-v3 hardening V3-02: owner-drawn rows carry name +
                             // location themselves, so the column header strip is
                             // meaningless — and as a native child it rendered
@@ -634,10 +699,10 @@ bool SearchPanel::Initialize(HWND owner, EngineClient* engine,
     // ui-v3 search: one custom-painted bar replaces the old status STATIC —
     // Filters disclosure, active-filter chips, and the live status line share
     // a single quiet row so permanent chrome stays minimal.
-    filterBar_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 0, 0, owner, nullptr, nullptr, nullptr);
+    filterBar_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 0, 0, owner, nullptr, nullptr, nullptr);
     // ui-v3 search: in-field clear affordance; created after query_ so it sits
     // above the combo and receives the clicks inside its small rect.
-    clearQuery_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 0, 0, owner, nullptr, nullptr, nullptr);
+    clearQuery_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 0, 0, owner, nullptr, nullptr, nullptr);
     // BS_OWNERDRAW keeps the button inside the themed token set instead of
     // native light chrome breaking the dark panel.
     clearHistory_ = CreateWindowExW(0, L"BUTTON", L"Clear history", WS_CHILD | BS_OWNERDRAW,
@@ -648,7 +713,7 @@ bool SearchPanel::Initialize(HWND owner, EngineClient* engine,
     sortDirection_ = CreateWindowExW(0, L"BUTTON", L"Ascending", WS_CHILD | BS_OWNERDRAW,
                                      0, 0, 0, 0, owner, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSortDirectionId)), nullptr, nullptr);
     // ui-v3 search a11y: the disclosure pill as a real owner-draw button.
-    filtersToggle_ = CreateWindowExW(0, L"BUTTON", L"Filters", WS_CHILD | BS_OWNERDRAW,
+    filtersToggle_ = CreateWindowExW(0, L"BUTTON", L"Filters", WS_CHILD | WS_CLIPSIBLINGS | BS_OWNERDRAW,
                                      0, 0, 0, 0, owner, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kFiltersToggleId)), nullptr, nullptr);
     if (!query_ || !scope_ || !sort_ || !list_ || !filterBar_ || !clearQuery_ || !clearHistory_ || !sortDirection_ || !filtersToggle_) return false;
     COMBOBOXINFO comboInfo{sizeof(comboInfo)};
@@ -864,6 +929,7 @@ void SearchPanel::Reposition(const ShellLayoutRect& surfaceRect) {
     place(filtersToggle_, {left + kFiltersToggleInsetDip, barTop,
                            left + kFiltersToggleInsetDip + kFiltersToggleWidthDip, barBottom},
           kFilterBarHeightDip, true);
+    if (filtersToggle_ != nullptr) BringWindowToTop(filtersToggle_);
     // The clear affordance floats inside the query field's right edge, clear of
     // the combo's dropdown arrow.
     if (clearQuery_ != nullptr) {
@@ -871,10 +937,10 @@ void SearchPanel::Reposition(const ShellLayoutRect& surfaceRect) {
         const int fieldRight = scaledDip(queryRect.right);
         const int fieldTop = scaledDip(queryRect.top);
         const int fieldBottom = scaledDip(queryRect.bottom);
-        SetWindowPos(clearQuery_, nullptr,
+        SetWindowPos(clearQuery_, HWND_TOP,
                      (std::max)(scaledDip(queryRect.left), fieldRight - buttonPx - Scaled(kSpaceClearArrowMarginDip)),
                      fieldTop + (std::max)(0, (fieldBottom - fieldTop) - buttonPx) / 2,
-                     buttonPx, buttonPx, kNativeWorkspaceLayoutFlags);
+                     buttonPx, buttonPx, SWP_NOACTIVATE);
     }
 
     // Expanded filter row(s). Wide packs one row; the narrow fallback keeps a
@@ -1255,6 +1321,13 @@ bool SearchPanel::HandleNotify(LPARAM lParam) {
         }
         return true;
     }
+    if (header->code == LVN_BEGINDRAG) {
+        const auto paths = SelectionPaths(ActiveSelectionItems());
+        if (!paths.empty()) {
+            BeginFileDrag(paths, MK_LBUTTON);
+        }
+        return true;
+    }
     if (header->code == LVN_ITEMCHANGED) {
         // semantic-uia-core-surfaces 4.3/4.4: native selection/focus changes
         // (mouse + keyboard) become UIA selection/focus events.
@@ -1551,6 +1624,12 @@ void SearchPanel::DrawTextButton(HWND source, const DRAWITEMSTRUCT* item) {
         border = GetSysColor(COLOR_WINDOWTEXT);
     }
 
+    const COLORREF bgErase = highContrast ? GetSysColor(COLOR_WINDOW) : ToColorRef(theme.background);
+    HBRUSH eraseBrush = CreateSolidBrush(bgErase);
+    if (eraseBrush != nullptr) {
+        FillRect(dc, &rect, eraseBrush);
+        DeleteObject(eraseBrush);
+    }
     UiGdiRoundedRect(dc, rect, background, radius);
     HPEN borderPen = CreatePen(PS_SOLID, 1, border);
     if (borderPen != nullptr) {
@@ -1641,6 +1720,12 @@ void SearchPanel::DrawFiltersButton(const DRAWITEMSTRUCT* item) {
                        : filtersHot_ ? GetSysColor(COLOR_BTNFACE) : GetSysColor(COLOR_WINDOW);
     }
     const int radius = Scaled(UiMetrics::kRadiusSmall);
+    const COLORREF bgErase = highContrast ? GetSysColor(COLOR_WINDOW) : ToColorRef(theme.background);
+    HBRUSH eraseBrush = CreateSolidBrush(bgErase);
+    if (eraseBrush != nullptr) {
+        FillRect(dc, &rect, eraseBrush);
+        DeleteObject(eraseBrush);
+    }
     UiGdiRoundedRect(dc, rect, fill, radius);
 
     EnsureResultFonts();
@@ -1716,10 +1801,13 @@ void SearchPanel::PaintSearchEdit(HWND hwnd) {
                 SUCCEEDED(UiCreateTextFormat(searchWriteFactory_.Get(), UiTypeSize(UiTypeRole::Body),
                                              DWRITE_FONT_WEIGHT_NORMAL, L"Segoe UI", &searchFormat_))) {
                 searchTarget_->SetDpi(96.0f * dpi, 96.0f * dpi);
+                searchFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                searchFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 Microsoft::WRL::ComPtr<IDWriteTextFormat> glyphFormat;
                 if (SUCCEEDED(UiCreateTextFormat(searchWriteFactory_.Get(), UiTypeSize(UiTypeRole::Body),
                                                  DWRITE_FONT_WEIGHT_NORMAL, L"Segoe MDL2 Assets",
                                                  &glyphFormat))) {
+                    glyphFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                     searchGlyphFormat_ = std::move(glyphFormat);
                 }
                 searchResourcesReady_ = true;
@@ -1781,7 +1869,9 @@ void SearchPanel::PaintSearchEdit(HWND hwnd) {
     text.resize(static_cast<size_t>(length));
     const bool isPlaceholder = text.empty();
     if (isPlaceholder) {
-        text = persistentCoverage_ ? L"Search indexed locations…" : L"Search browsed folders…";
+        text = persistentCoverage_
+            ? L"Search indexed files\u2026 (try ext:cpp, kind:image, size:>10mb, OR, -exclude)"
+            : L"Search browsed folders\u2026 (try ext:cpp, kind:image, size:>10mb, OR, -exclude)";
         textBrush.Reset();
         searchTarget_->CreateSolidColorBrush(placeholderColor, &textBrush);
     }
@@ -1808,9 +1898,9 @@ void SearchPanel::PaintSearchEdit(HWND hwnd) {
         SendMessageW(hwnd, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, desiredMargins);
     }
 
-    const auto textRect = D2D1::RectF(textLeftDip, 3.0f,
+    const auto textRect = D2D1::RectF(textLeftDip, 0.0f,
                                       (std::max)(textLeftDip + 20.0f, widthDip - rightPadDip),
-                                      (std::max)(6.0f, heightDip - 3.0f));
+                                      (std::max)(6.0f, heightDip));
     if (textBrush) {
         DWORD selStart = 0;
         DWORD selEnd = 0;
@@ -1980,6 +2070,40 @@ void SearchPanel::PaintFilterBar(HWND hwnd) {
                  highContrast ? GetSysColor(COLOR_BTNFACE) : ffui::ToColorRef(theme.badgeDegradedBg),
                  highContrast ? GetSysColor(COLOR_WINDOWTEXT) : ffui::ToColorRef(theme.badgeDegradedText));
         x = degradedRect.right + Scaled(UiMetrics::kSpaceXs);
+    }
+
+    // --- Quick Filter Chips (click toggles query operator) ---------------
+    std::wstring currentQueryText;
+    if (queryEdit_ != nullptr) {
+        const int qLen = GetWindowTextLengthW(queryEdit_);
+        if (qLen > 0) {
+            currentQueryText.resize(static_cast<size_t>(qLen) + 1);
+            GetWindowTextW(queryEdit_, currentQueryText.data(), qLen + 1);
+            currentQueryText.resize(static_cast<size_t>(qLen));
+        }
+    }
+    const int statusReserve = Scaled(170);
+    for (size_t qi = 0; qi < kQuickFilterChipCount; ++qi) {
+        quickChipVisible_[qi] = false;
+        quickChipRects_[qi] = RECT{};
+        const wchar_t* qLabel = kQuickFilterChips[qi].label;
+        SIZE lsz{};
+        SelectObject(dc, captionFont);
+        GetTextExtentPoint32W(dc, qLabel, static_cast<int>(wcslen(qLabel)), &lsz);
+        const int cw = Scaled(UiMetrics::kSpaceS) * 2 + static_cast<int>(lsz.cx);
+        if (x + cw + statusReserve >= client.right) break;
+        const bool active = QueryContainsTokenInsensitive(currentQueryText, kQuickFilterChips[qi].token);
+        const bool hot = hoveredChip_ == (kChipQuickBase + static_cast<int>(qi));
+        const COLORREF qFill = highContrast
+            ? GetSysColor(active ? COLOR_HIGHLIGHT : COLOR_BTNFACE)
+            : (active ? ffui::ToColorRef(theme.accent) : ffui::ToColorRef(theme.surfaceElevated));
+        const COLORREF qFg = highContrast
+            ? GetSysColor(active ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT)
+            : (active ? ffui::ToColorRef(theme.textOnAccent) : ffui::ToColorRef(theme.textSecondary));
+        quickChipRects_[qi] = RECT{x, chipTop, x + cw, chipBottom};
+        quickChipVisible_[qi] = true;
+        drawChip(quickChipRects_[qi], qLabel, false, hot, qFill, qFg);
+        x += cw + Scaled(UiMetrics::kSpaceXxs);
     }
 
     // --- Live status line (right-aligned in the remaining space) ---------
@@ -2157,6 +2281,14 @@ void SearchPanel::HandleFilterBarMouseMove(LPARAM lParam) {
     int chip = kChipNone;
     if (scopeChipActive_ && PtInRect(&scopeChipRect_, point)) chip = kChipScope;
     else if (sortChipActive_ && PtInRect(&sortChipRect_, point)) chip = kChipSort;
+    else {
+        for (size_t qi = 0; qi < kQuickFilterChipCount; ++qi) {
+            if (quickChipVisible_[qi] && PtInRect(&quickChipRects_[qi], point)) {
+                chip = kChipQuickBase + static_cast<int>(qi);
+                break;
+            }
+        }
+    }
     if (chip != hoveredChip_) {
         hoveredChip_ = chip;
         if (filterBar_) InvalidateRect(filterBar_, nullptr, FALSE);
@@ -2193,6 +2325,20 @@ void SearchPanel::HandleFilterBarClick(LPARAM lParam) {
             Dispatch(false);
         }
         return;
+    }
+    for (size_t qi = 0; qi < kQuickFilterChipCount; ++qi) {
+        if (quickChipVisible_[qi] && PtInRect(&quickChipRects_[qi], point)) {
+            if (queryEdit_ != nullptr) {
+                const int qLen = GetWindowTextLengthW(queryEdit_);
+                std::wstring current(static_cast<size_t>((std::max)(0, qLen)) + 1, L'\0');
+                if (qLen > 0) GetWindowTextW(queryEdit_, current.data(), qLen + 1);
+                current.resize(static_cast<size_t>((std::max)(0, qLen)));
+                const std::wstring updated = ToggleQueryToken(current, kQuickFilterChips[qi].token);
+                SetQueryAndDispatch(updated);
+                if (filterBar_) InvalidateRect(filterBar_, nullptr, FALSE);
+            }
+            return;
+        }
     }
 }
 

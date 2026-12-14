@@ -47,7 +47,8 @@ struct ProcessLaunchSpec {
 
 ProcessLaunchSpec BuildTerminalLaunchSpec(const std::wstring& targetDirectory,
                                           const std::wstring& preferredShell = L"powershell.exe");
-bool LaunchTerminalHere(HWND owner, const std::wstring& targetDirectory);
+bool LaunchTerminalHere(HWND owner, const std::wstring& targetDirectory,
+                        const std::wstring& preferredTerminal = L"Auto");
 std::optional<std::wstring> PromptForLeafName(HWND owner, const std::wstring& title,
                                               const std::wstring& initialValue);
 

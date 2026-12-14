@@ -3,11 +3,20 @@
 #include "UITheme.h"
 #include "ShutdownDiagnostics.h"
 
+#include <algorithm>
+#include <cwctype>
 #include <shellapi.h>
 
 namespace ffui {
 
 using Microsoft::WRL::ComPtr;
+
+std::wstring IconCache::NormalizeCacheKey(const std::wstring& key) {
+    std::wstring lowered = key;
+    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                   [](wchar_t ch) { return static_cast<wchar_t>(std::towlower(ch)); });
+    return lowered;
+}
 
 IconCache::IconCache(HWND owner) : owner_(owner) {
     worker_ = std::thread(&IconCache::WorkerMain, this);
@@ -41,7 +50,8 @@ IconCache::~IconCache() {
     pendingIcons_.clear();
 }
 
-void IconCache::Prefetch(const std::wstring& key) {
+void IconCache::Prefetch(const std::wstring& rawKey) {
+    const std::wstring key = NormalizeCacheKey(rawKey);
     std::lock_guard<std::mutex> lock(mutex_);
     if (bitmaps_.find(key) != bitmaps_.end() || pendingIcons_.find(key) != pendingIcons_.end()) {
         return;
@@ -147,7 +157,7 @@ HICON IconCache::ResolveIcon(const std::wstring& key) {
     return nullptr;
 }
 
-bool IconCache::Get(ID2D1DeviceContext* context, const std::wstring& key, ID2D1Bitmap1** outBitmap) {
+bool IconCache::Get(ID2D1DeviceContext* context, const std::wstring& rawKey, ID2D1Bitmap1** outBitmap) {
     if (outBitmap == nullptr) {
         return false;
     }
@@ -155,16 +165,19 @@ bool IconCache::Get(ID2D1DeviceContext* context, const std::wstring& key, ID2D1B
     if (context == nullptr) {
         return false;
     }
+    const std::wstring key = NormalizeCacheKey(rawKey);
 
-    // DPI change: cached pixel sizes no longer match the target; drop the
-    // bitmap layer so the icons re-resolve at the current scale on demand.
+    // DPI or density change: cached pixel sizes no longer match the target; drop
+    // the bitmap layer so the icons re-resolve sharply at the current scale.
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const float scale = UiDpiScaleForWindow(owner_);
-        if (dpiScale_ != scale) {
+        const float targetDip = GetUiDensity(gUiDensityProfile).iconSize;
+        if (dpiScale_ != scale || iconSizeDip_ != targetDip) {
             bitmaps_.clear();
             lru_.Clear();
             dpiScale_ = scale;
+            iconSizeDip_ = targetDip;
         }
     }
 
@@ -223,7 +236,8 @@ HRESULT IconCache::EnsureWicFactory() {
 }
 
 bool IconCache::ConvertPendingIcon(ID2D1DeviceContext* context, const std::wstring& key, HICON icon) {
-    UINT targetPx = static_cast<UINT>(UiMetrics::kIconSize * UiDpiScaleForWindow(owner_) + 0.5f);
+    const float iconDip = GetUiDensity(gUiDensityProfile).iconSize;
+    UINT targetPx = static_cast<UINT>(iconDip * UiDpiScaleForWindow(owner_) + 0.5f);
     if (targetPx == 0) {
         targetPx = 1;
     }

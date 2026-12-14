@@ -29,6 +29,7 @@ struct SettingsDialogLayout {
     int clientHeight = 0;
 
     RECT tabControl{};
+    RECT resetAllButton{};
     RECT okButton{};
     RECT cancelButton{};
 
@@ -38,6 +39,8 @@ struct SettingsDialogLayout {
     RECT themeCombo{};
     RECT densityLabel{};
     RECT densityCombo{};
+    RECT viewModeLabel{};
+    RECT viewModeCombo{};
     RECT appearanceHint{};
     RECT previewHeader{};
     RECT previewCheck{};
@@ -46,13 +49,20 @@ struct SettingsDialogLayout {
     RECT previewSizeHint{};
 
     // Search page
+    RECT searchScopeLabel{};
     RECT searchScopeCombo{};
     RECT retainHistoryCheck{};
 
     // Navigation page
     RECT startupLabel{};
     RECT startupPathEdit{};
+    RECT startupBrowseButton{};
     RECT restoreSessionCheck{};
+    RECT showHiddenCheck{};
+    RECT foldersFirstCheck{};
+    RECT naturalSortCheck{};
+    RECT terminalLabel{};
+    RECT terminalCombo{};
 
     // Indexing page
     RECT volumeList{};
@@ -105,6 +115,7 @@ inline SettingsDialogLayout ComputeSettingsLayout(float dpiScale) {
     out.clientHeight = s(kDialogH);
 
     out.tabControl = rect(kPad, kPad, kDialogW - 2 * kPad, kTabH);
+    out.resetAllButton = rect(kPad, kDialogH - (kCtrlH + kPad), 124, kCtrlH);
     out.okButton = rect(kDialogW - 180, kDialogH - (kCtrlH + kPad), 80, kCtrlH);
     out.cancelButton = rect(kDialogW - 90, kDialogH - (kCtrlH + kPad), 80, kCtrlH);
 
@@ -114,21 +125,30 @@ inline SettingsDialogLayout ComputeSettingsLayout(float dpiScale) {
     out.themeCombo = rect(kPad + 100, 70, 200, 200);
     out.densityLabel = rect(kPad, 108, 90, 20);
     out.densityCombo = rect(kPad + 100, 104, 200, 200);
-    out.appearanceHint = rect(kPad, 142, 460, 18);
-    out.previewHeader = rect(kPad, 170, 200, 18);
-    out.previewCheck = rect(kPad + 100, 194, 220, 22);
-    out.previewSizeLabel = rect(kPad, 224, 240, 20);
-    out.previewSizeEdit = rect(kPad + 100, 248, 200, kCtrlH);
-    out.previewSizeHint = rect(kPad, 286, 460, 18);
+    out.viewModeLabel = rect(kPad, 142, 90, 20);
+    out.viewModeCombo = rect(kPad + 100, 138, 200, 200);
+    out.appearanceHint = rect(kPad, 174, 460, 18);
+    out.previewHeader = rect(kPad, 204, 200, 18);
+    out.previewCheck = rect(kPad + 100, 228, 220, 22);
+    out.previewSizeLabel = rect(kPad, 258, 240, 20);
+    out.previewSizeEdit = rect(kPad + 100, 282, 200, kCtrlH);
+    out.previewSizeHint = rect(kPad, 320, 460, 18);
 
     // Search page
-    out.searchScopeCombo = rect(kPad + 100, 50, 200, 200);
-    out.retainHistoryCheck = rect(kPad + 100, 92, 220, 22);
+    out.searchScopeLabel = rect(kPad, 54, 96, 20);
+    out.searchScopeCombo = rect(kPad + 104, 50, 220, 200);
+    out.retainHistoryCheck = rect(kPad + 104, 92, 220, 22);
 
     // Navigation page
-    out.startupLabel = rect(kPad + 100, 50, 160, 20);
-    out.startupPathEdit = rect(kPad + 100, 75, 300, kCtrlH);
-    out.restoreSessionCheck = rect(kPad + 100, 116, 260, 22);
+    out.startupLabel = rect(kPad, 54, 104, 20);
+    out.startupPathEdit = rect(kPad + 108, 50, 320, kCtrlH);
+    out.startupBrowseButton = rect(kPad + 436, 50, 84, kCtrlH);
+    out.restoreSessionCheck = rect(kPad + 108, 92, 380, 22);
+    out.showHiddenCheck = rect(kPad + 108, 122, 380, 22);
+    out.foldersFirstCheck = rect(kPad + 108, 152, 380, 22);
+    out.naturalSortCheck = rect(kPad + 108, 182, 380, 22);
+    out.terminalLabel = rect(kPad, 220, 104, 20);
+    out.terminalCombo = rect(kPad + 108, 216, 220, 200);
 
     // Indexing page
     constexpr int kIndexLeftW = 472;
@@ -151,19 +171,19 @@ inline SettingsDialogLayout ComputeSettingsLayout(float dpiScale) {
     out.excludeRuleCheck = rect(kIndexRightX, 276, kIndexRightW, 22);
 
     // Storage page
-    constexpr int kListW = 496;
-    constexpr int kActionX = 520;
-    constexpr int kActionW = 88;
+    constexpr int kListW = 476;
+    constexpr int kActionX = 500;
+    constexpr int kActionW = 108;
     out.categoryList = rect(kPad, 50, kListW, 200);
-    out.categoryColWidth = s(150);
-    out.extensionsColWidth = s(336);
+    out.categoryColWidth = s(145);
+    out.extensionsColWidth = s(321);
     out.addCategoryButton = rect(kActionX, 50, kActionW, kCtrlH);
     out.removeCategoryButton = rect(kActionX, 88, kActionW, kCtrlH);
 
     // Shortcuts page
     out.shortcutList = rect(kPad, 50, kListW, 200);
-    out.commandColWidth = s(260);
-    out.shortcutColWidth = s(220);
+    out.commandColWidth = s(248);
+    out.shortcutColWidth = s(216);
     out.resetShortcutsButton = rect(kActionX, 50, kActionW, kCtrlH);
 
     return out;
@@ -258,6 +278,7 @@ private:
     HWND owner_ = nullptr;
     HWND dialog_ = nullptr;
     HWND tabControl_ = nullptr;
+    HWND resetAllButton_ = nullptr;
     HWND okButton_ = nullptr;
     HWND cancelButton_ = nullptr;
     ffprotocol::Settings* settings_ = nullptr;
@@ -284,13 +305,20 @@ private:
     HFONT bodyFont_ = nullptr;
 
     // Search page controls
+    HWND searchScopeLabel_ = nullptr;
     HWND searchScopeCombo_ = nullptr;
     HWND retainHistoryCheck_ = nullptr;
 
     // Navigation page controls
     HWND startupLabel_ = nullptr;
     HWND startupPathEdit_ = nullptr;
+    HWND startupBrowseButton_ = nullptr;
     HWND restoreSessionCheck_ = nullptr;
+    HWND showHiddenCheck_ = nullptr;
+    HWND foldersFirstCheck_ = nullptr;
+    HWND naturalSortCheck_ = nullptr;
+    HWND terminalLabel_ = nullptr;
+    HWND terminalCombo_ = nullptr;
 
     // Indexing page controls
     HWND volumeList_ = nullptr;
@@ -317,6 +345,8 @@ private:
     HWND themeCombo_ = nullptr;
     HWND densityLabel_ = nullptr;
     HWND densityCombo_ = nullptr;
+    HWND viewModeLabel_ = nullptr;
+    HWND viewModeCombo_ = nullptr;
     HWND previewCheck_ = nullptr;
     HWND previewSizeLabel_ = nullptr;
     HWND previewSizeEdit_ = nullptr;
@@ -341,6 +371,7 @@ private:
     HWND shortcutEdit_ = nullptr;
     int shortcutEditRow_ = -1;
     std::wstring shortcutEditCommand_;
+    std::vector<std::wstring> shortcutRowCommandIds_;
     // Shared lifetime token guarding async RequestVolumeStatus callbacks
     // against use-after-free when the dialog is destroyed while in flight.
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);

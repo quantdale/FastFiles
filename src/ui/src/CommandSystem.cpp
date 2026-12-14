@@ -56,6 +56,27 @@ int FuzzyScore(const std::wstring& textValue, const std::wstring& queryValue) {
         return (boundary ? 6500 : 5000) - static_cast<int>(substring);
     }
 
+    if (query.find(L' ') != std::wstring::npos) {
+        // Multi-word out-of-order token matching (e.g. "grid view" or "file zip").
+        int total = 0;
+        size_t pos = 0;
+        int tokens = 0;
+        while (pos < query.size()) {
+            while (pos < query.size() && query[pos] == L' ') ++pos;
+            if (pos >= query.size()) break;
+            size_t end = query.find(L' ', pos);
+            if (end == std::wstring::npos) end = query.size();
+            const std::wstring tok = query.substr(pos, end - pos);
+            const size_t hit = text.find(tok);
+            if (hit == std::wstring::npos) return -1;
+            const bool boundary = hit == 0 || !std::iswalnum(text[hit - 1]);
+            total += (boundary ? 2200 : 1400) - static_cast<int>(hit);
+            ++tokens;
+            pos = end;
+        }
+        return tokens > 0 ? total : 1;
+    }
+
     size_t textIndex = 0;
     int score = 2000;
     int previous = -2;
@@ -254,6 +275,9 @@ bool RegisterFileOperationCommands(CommandRegistry& registry, const BaselineHand
     ok = RegisterOne(registry, handlers, L"file.cut", L"Cut", L"File", kAnyItem, ShortcutScope::ActiveView, KeyChord{'X', ModifierControl}, {}, L"Requires a selection") && ok;
     ok = RegisterOne(registry, handlers, L"file.paste", L"Paste", L"File", kAnySelection, ShortcutScope::ActiveView, KeyChord{'V', ModifierControl}, [](const CommandContext& c) { return c.clipboardCompatible; }, L"No compatible files on the Clipboard") && ok;
     ok = RegisterOne(registry, handlers, L"file.rename", L"Rename", L"File", kSingleItem, ShortcutScope::ActiveView, KeyChord{VK_F2, ModifierNone}, {}, L"Requires a single selected item") && ok;
+    ok = RegisterOne(registry, handlers, L"file.batch-rename", L"Batch Rename", L"File", kMultipleItems, ShortcutScope::ActiveView, KeyChord{'R', static_cast<uint8_t>(ModifierControl | ModifierShift)}, {}, L"Requires multiple selected items") && ok;
+    ok = RegisterOne(registry, handlers, L"file.compress-zip", L"Compress to ZIP", L"File", kAnyItem, ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a selection") && ok;
+    ok = RegisterOne(registry, handlers, L"file.extract-here", L"Extract Archive Here", L"File", AppliesTo(SelectionKind::SingleFile), ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a single selected archive file") && ok;
     ok = RegisterOne(registry, handlers, L"file.delete", L"Delete", L"File", kAnyItem, ShortcutScope::ActiveView, KeyChord{VK_DELETE, ModifierNone}, {}, L"Requires a selection") && ok;
     ok = RegisterOne(registry, handlers, L"file.delete-permanently", L"Delete Permanently", L"File", kAnyItem, ShortcutScope::ActiveView, KeyChord{VK_DELETE, ModifierShift}, {}, L"Requires a selection") && ok;
     ok = RegisterOne(registry, handlers, L"file.cancel-operations", L"Cancel File Operations", L"File", kAnySelection, ShortcutScope::Global, std::nullopt, [](const CommandContext& c) { return c.fileOperationsOutstanding; }, L"No file operations are running or queued") && ok;
@@ -277,13 +301,20 @@ bool RegisterNavigationCommands(CommandRegistry& registry, const BaselineHandler
     ok = RegisterOne(registry, handlers, L"navigation.previous-tab", L"Previous Tab", L"Navigation", kAnySelection, ShortcutScope::Global, KeyChord{VK_TAB, static_cast<uint8_t>(ModifierControl | ModifierShift)}) && ok;
     ok = RegisterOne(registry, handlers, L"navigation.reopen-tab", L"Reopen Closed Tab", L"Navigation", kAnySelection, ShortcutScope::Global, KeyChord{'T', static_cast<uint8_t>(ModifierControl | ModifierShift)}) && ok;
     ok = RegisterOne(registry, handlers, L"navigation.add-bookmark", L"Add to Bookmarks", L"Navigation", kAnySelection, ShortcutScope::Global, KeyChord{'D', ModifierControl}) && ok;
-    // FastFiles' browse surface is always Column View. This id is retained as a
-    // dual-pane alias so persisted shortcut customizations keep working; the
-    // palette lists the canonical id only, so it never shows two identical
-    // 'Toggle Dual Pane' rows.
+    ok = RegisterOne(registry, handlers, L"navigation.duplicate-tab", L"Duplicate Tab", L"Navigation", kAnySelection, ShortcutScope::Global) && ok;
+    ok = RegisterOne(registry, handlers, L"navigation.toggle-sidebar", L"Toggle Sidebar", L"View", kAnySelection, ShortcutScope::Global, KeyChord{'B', ModifierControl}) && ok;
+    // FastFiles' browse surface defaults to Column View with Details & Grid modes.
+    // This legacy id is retained as a dual-pane alias so persisted shortcuts keep working.
     ok = RegisterOne(registry, handlers, L"navigation.toggle-column-view", L"Toggle Dual Pane", L"View", kAnySelection, ShortcutScope::Global, std::nullopt, {}, nullptr, true) && ok;
-    ok = RegisterOne(registry, handlers, L"navigation.toggle-dual-pane", L"Toggle Dual Pane", L"View", kAnySelection, ShortcutScope::Global) && ok;
-    ok = RegisterOne(registry, handlers, L"view.toggle-details-pane", L"Toggle Details Pane", L"View", kAnySelection, ShortcutScope::Global) && ok;
+    ok = RegisterOne(registry, handlers, L"navigation.toggle-dual-pane", L"Toggle Dual Pane", L"View", kAnySelection, ShortcutScope::Global, KeyChord{VK_OEM_5, ModifierControl}) && ok;
+    ok = RegisterOne(registry, handlers, L"view.toggle-details-pane", L"Toggle Details Pane", L"View", kAnySelection, ShortcutScope::Global, KeyChord{'P', ModifierAlt}) && ok;
+    ok = RegisterOne(registry, handlers, L"view.mode.columns", L"Columns View", L"View", kAnySelection, ShortcutScope::Global, KeyChord{'1', static_cast<uint8_t>(ModifierControl | ModifierShift)}) && ok;
+    ok = RegisterOne(registry, handlers, L"view.mode.details", L"Details View", L"View", kAnySelection, ShortcutScope::Global, KeyChord{'2', static_cast<uint8_t>(ModifierControl | ModifierShift)}) && ok;
+    ok = RegisterOne(registry, handlers, L"view.mode.grid", L"Grid View", L"View", kAnySelection, ShortcutScope::Global, KeyChord{'3', static_cast<uint8_t>(ModifierControl | ModifierShift)}) && ok;
+    ok = RegisterOne(registry, handlers, L"view.sort-menu", L"Sort By\u2026", L"View", kAnySelection, ShortcutScope::ActiveView) && ok;
+    ok = RegisterOne(registry, handlers, L"view.toggle-hidden", L"Show/Hide Hidden Files", L"View", kAnySelection, ShortcutScope::Global, KeyChord{'H', ModifierControl}) && ok;
+    ok = RegisterOne(registry, handlers, L"view.quick-filter", L"Filter Current Folder", L"View", kAnySelection, ShortcutScope::ActiveView, KeyChord{'F', static_cast<uint8_t>(ModifierControl | ModifierShift)}) && ok;
+    ok = RegisterOne(registry, handlers, L"view.quick-look", L"Quick Look Preview", L"View", kSingleItem, ShortcutScope::ActiveView, KeyChord{VK_SPACE, ModifierNone}, {}, L"Requires a single selected item") && ok;
     ok = RegisterOne(registry, handlers, L"selection.select-all", L"Select All", L"Selection", kAnySelection, ShortcutScope::ActiveView, KeyChord{'A', ModifierControl}) && ok;
     return ok;
 }
@@ -301,17 +332,18 @@ bool RegisterStorageCommands(CommandRegistry& registry, const BaselineHandlers& 
 
 bool RegisterPropertiesCommands(CommandRegistry& registry, const BaselineHandlers& handlers) {
     return RegisterOne(registry, handlers, L"item.properties", L"Properties", L"Item", kAnyItem,
-                       ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a selection");
+                       ShortcutScope::ActiveView, KeyChord{VK_RETURN, ModifierAlt}, {}, L"Requires a selection");
 }
 
 bool RegisterShellCommands(CommandRegistry& registry, const BaselineHandlers& handlers) {
     bool ok = true;
     ok = RegisterOne(registry, handlers, L"item.open", L"Open", L"Item", kSingleItem, ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a single selected item") && ok;
     ok = RegisterOne(registry, handlers, L"item.open-with", L"Open With", L"Item", AppliesTo(SelectionKind::SingleFile), ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a single selected file") && ok;
-    ok = RegisterOne(registry, handlers, L"item.copy-path", L"Copy Path", L"Item", kAnyItem, ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a selection") && ok;
+    ok = RegisterOne(registry, handlers, L"item.copy-path", L"Copy Path", L"Item", kAnyItem, ShortcutScope::ActiveView, KeyChord{'C', static_cast<uint8_t>(ModifierControl | ModifierShift)}, {}, L"Requires a selection") && ok;
     ok = RegisterOne(registry, handlers, L"item.copy-relative-path", L"Copy Relative Path", L"Item", kAnyItem, ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a selection") && ok;
-    ok = RegisterOne(registry, handlers, L"item.open-containing-folder", L"Open Containing Folder", L"Item", AppliesTo(SelectionKind::SingleFile), ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a single selected file") && ok;
+    ok = RegisterOne(registry, handlers, L"item.open-containing-folder", L"Open Containing Folder", L"Item", kSingleItem, ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a single selected item") && ok;
     ok = RegisterOne(registry, handlers, L"item.open-terminal", L"Open Terminal Here", L"Item", SelectionKind::Empty | SelectionKind::SingleFolder, ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a folder or an empty location") && ok;
+    ok = RegisterOne(registry, handlers, L"app.toggle-theme", L"Toggle Dark / Light Theme", L"Application", kAnySelection, ShortcutScope::Global, KeyChord{VK_F9, ModifierNone}) && ok;
     ok = RegisterOne(registry, handlers, L"app.settings", L"Settings", L"Application", kAnySelection, ShortcutScope::Global, KeyChord{VK_OEM_COMMA, ModifierControl}) && ok;
     ok = RegisterOne(registry, handlers, L"app.export-diagnostics", L"Export Diagnostics Bundle", L"Application", kAnySelection, ShortcutScope::Global) && ok;
     ok = RegisterOne(registry, handlers, L"app.forget-unavailable-drive", L"Forget Unavailable Drive", L"Application", kAnySelection, ShortcutScope::Global) && ok;
@@ -432,8 +464,24 @@ std::optional<KeyChord> ShortcutMap::ParseKeyChord(const std::wstring& text) {
         virtualKey = VK_TAB;
     } else if (key == L"escape" || key == L"esc") {
         virtualKey = VK_ESCAPE;
+    } else if (key == L"home") {
+        virtualKey = VK_HOME;
+    } else if (key == L"end") {
+        virtualKey = VK_END;
+    } else if (key == L"pageup" || key == L"pgup") {
+        virtualKey = VK_PRIOR;
+    } else if (key == L"pagedown" || key == L"pgdn") {
+        virtualKey = VK_NEXT;
+    } else if (key == L"enter" || key == L"return") {
+        virtualKey = VK_RETURN;
+    } else if (key == L"space") {
+        virtualKey = VK_SPACE;
+    } else if (key == L"insert" || key == L"ins") {
+        virtualKey = VK_INSERT;
     } else if (key == L",") {
         virtualKey = VK_OEM_COMMA;
+    } else if (key == L"\\") {
+        virtualKey = VK_OEM_5;
     } else if (key.size() >= 2 && key.front() == L'f') {
         try {
             const unsigned long functionKey = std::stoul(key.substr(1));
@@ -593,7 +641,11 @@ std::vector<PaletteResult> SearchCommands(const CommandRegistry& registry, const
         // Legacy alias ids stay invocable (Find/Invoke/shortcut dispatch) but
         // do not duplicate their canonical command's palette row.
         if (command.paletteHidden) continue;
-        const int score = FuzzyScore(command.displayName, query);
+        int score = FuzzyScore(command.displayName, query);
+        if (score < 0 && !query.empty()) {
+            const int catScore = FuzzyScore(command.category + L" " + command.displayName, query);
+            if (catScore >= 0) score = catScore / 2;
+        }
         if (score < 0) continue;
         const bool applicable = (command.applicability & AppliesTo(context.selectionKind)) != 0;
         const bool enabled = applicable && CommandEnabled(command, context);
@@ -630,17 +682,34 @@ const wchar_t* CommandDisplayGlyph(const std::wstring& commandId) {
         {L"navigation.new-tab", L"\uE8A7"},          // Add
         {L"navigation.close-tab", L"\uE8BB"},        // ChromeClose
         {L"navigation.add-bookmark", L"\uE734"},     // FavoriteStar
+        {L"navigation.duplicate-tab", L"\uE8C8"},    // Copy
+        {L"navigation.toggle-sidebar", L"\uE700"},   // GlobalNavButton
+        {L"navigation.toggle-dual-pane", L"\uE89F"}, // DockLeft
+        {L"view.toggle-details-pane", L"\uE8A0"},    // DockRight
+        {L"view.mode.columns", L"\uE8F1"},           // Columns (Library)
+        {L"view.mode.details", L"\uE8FD"},           // BulletedList
+        {L"view.mode.grid", L"\uE80A"},              // Grid (AllApps)
+        {L"view.sort-menu", L"\uE8CB"},              // Sort
+        {L"view.toggle-hidden", L"\uED1A"},          // Hide/Eye
+        {L"view.quick-filter", L"\uE71C"},           // Filter
+        {L"view.quick-look", L"\uE890"},             // View / Eye
         {L"selection.select-all", L"\uE73E"},        // CheckMark
         {L"search.focus", L"\uE721"},                // Search
         {L"storage.analyze", L"\uE9D2"},             // Diagnostic / storage
+        {L"app.toggle-theme", L"\uE793"},            // Light / Theme
         {L"app.settings", L"\uE713"},                // Setting
         {L"app.export-diagnostics", L"\uE9F5"},      // Diagnostic
         {L"app.forget-unavailable-drive", L"\uE74C"}, // LandDrive
         {L"app.last-operation-errors", L"\uE783"},   // Error
+        {L"file.new-folder", L"\uE8F4"},             // NewFolder
+        {L"file.new-file", L"\uE8A5"},               // Document
         {L"file.copy", L"\uE8C8"},                   // Copy
         {L"file.cut", L"\uE8C6"},                    // Cut
         {L"file.paste", L"\uE77F"},                  // Paste
         {L"file.rename", L"\uE70F"},                 // Edit
+        {L"file.batch-rename", L"\uE70F"},           // Edit
+        {L"file.compress-zip", L"\uE7B8"},           // Package / Archive
+        {L"file.extract-here", L"\uE8B7"},           // FolderOpen
         {L"file.delete", L"\uE74D"},                 // Delete
         {L"file.delete-permanently", L"\uE74D"},     // Delete
         {L"file.undo", L"\uE7A7"},                   // Undo
@@ -681,6 +750,7 @@ std::wstring FormatKeyChord(KeyChord chord) {
     else if (chord.virtualKey == VK_SPACE) result += L"Space";
     else if (chord.virtualKey == VK_INSERT) result += L"Insert";
     else if (chord.virtualKey == VK_OEM_COMMA) result += L",";
+    else if (chord.virtualKey == VK_OEM_5) result += L"\\";
     else result += L"Key " + std::to_wstring(chord.virtualKey);
     return result;
 }

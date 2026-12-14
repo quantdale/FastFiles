@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include "NavigationWorkspace.h"
+#include "DriveInfo.h"
 #include "UITheme.h"
 #include "UiaProviderBase.h"
 
@@ -49,12 +50,17 @@ public:
     void SetFocusedRow(int row);
     int FocusedRow() const { return focusedRow_; }
     bool IsCollapsed() const;
+    void ToggleCollapsed();
     void UpdateLayout();
     IRawElementProviderFragmentRoot* EnsureUiaProvider();
     // final-product-completion-and-production-readiness 2.2: selected-state for
     // Fast Search / Storage Analysis while those workspaces occupy contentRect.
     enum class ActiveWorkspace { Browse, Home, Search, Storage };
     void SetActiveWorkspace(ActiveWorkspace workspace);
+    void SetDriveMetadata(std::vector<DriveMetadata> drives);
+    void SetActionCallback(std::function<void(const std::wstring& action, const std::wstring& path)> cb) {
+        actionCallback_ = std::move(cb);
+    }
 
 private:
     friend class NavigationSidebarUiaProvider;
@@ -103,7 +109,6 @@ private:
     bool IsRowCurrent(const Row& row) const;
     void EnsureRowVisible(int index);
     void ClampScroll(int clientHeight);
-    void ToggleCollapsed();
     void ActivateRow(int index, bool openInNewTab);
     void ActivateRail(RailHit hit, bool openInNewTab);
     bool IsRailSelected(RailHit hit) const;
@@ -163,6 +168,8 @@ private:
     bool toolsDirty_ = true;
     std::vector<UINT_PTR> tooltipIds_;
     std::wstring tooltipText_;
+    std::vector<DriveMetadata> driveMetadata_;
+    std::function<void(const std::wstring& action, const std::wstring& path)> actionCallback_;
 };
 
 } // namespace ffui

@@ -1,4 +1,4 @@
-Set-StrictMode -Version Latest
+﻿Set-StrictMode -Version Latest
 
 $script:E2ERoot = Split-Path -Parent $PSScriptRoot
 $script:DriverModule = Join-Path $script:E2ERoot 'uia-driver\UiaDriver.psm1'
@@ -1299,26 +1299,42 @@ function Invoke-E2EFileOperationsScenario {
     if (-not $renameCommand.Pass) {
         return New-E2EResult -Id 'file-operations' -Status 'FAIL' -Stage 'rename-command' -Detail $renameCommand.Detail -DurationMs $watch.Elapsed.TotalMilliseconds
     }
-    $dialogWait = Wait-E2ECondition -TimeoutMs 5000 -Description 'rename name prompt' -Condition {
-        try { return Find-UiaElement -Driver $Context.Driver -ClassName 'FastFilesNamePrompt' -ProcessId ([int]$Context.Launched.Id) -TimeoutMs 700 } catch { return $false }
+    $inlineRenameWait = Wait-E2ECondition -TimeoutMs 4000 -Description 'rename inline editor or prompt' -Condition {
+        try {
+            $inline = Find-UiaElement -Driver $Context.Driver -ClassName 'Edit' -ProcessId ([int]$Context.Launched.Id) -TimeoutMs 400
+            if ($inline) { return [pscustomobject]@{ Kind = 'inline'; Element = $inline } }
+        } catch { }
+        try {
+            $dlg = Find-UiaElement -Driver $Context.Driver -ClassName 'FastFilesNamePrompt' -ProcessId ([int]$Context.Launched.Id) -TimeoutMs 400
+            if ($dlg) { return [pscustomobject]@{ Kind = 'dialog'; Element = $dlg } }
+        } catch { }
+        return $false
     }
-    if (-not $dialogWait.Pass) {
-        return New-E2EResult -Id 'file-operations' -Status 'FAIL' -Stage 'rename-dialog' -Detail 'Rename command dispatched but FastFilesNamePrompt did not appear' -DurationMs $watch.Elapsed.TotalMilliseconds
+    if (-not $inlineRenameWait.Pass) {
+        return New-E2EResult -Id 'file-operations' -Status 'FAIL' -Stage 'rename-dialog' -Detail 'Rename command dispatched but neither inline rename Edit nor FastFilesNamePrompt appeared' -DurationMs $watch.Elapsed.TotalMilliseconds
     }
-    $dialog = $dialogWait.Value
-    $renameEdit = Find-UiaElement -Driver $Context.Driver -ClassName 'Edit' -FromElement $dialog -TimeoutMs 2000
-    if (-not $renameEdit) {
-        return New-E2EResult -Id 'file-operations' -Status 'FAIL' -Stage 'rename-input' -Detail 'rename dialog did not expose its Edit control' -DurationMs $watch.Elapsed.TotalMilliseconds
-    }
-    if (-not (Set-E2EEditText -Context $Context -Element $renameEdit -Value 'renamed-by-e2e.txt' -Owner $dialog)) {
-        return New-E2EResult -Id 'file-operations' -Status 'FAIL' -Stage 'rename-input' -Detail 'rename dialog edit could not be populated through UIA or real pointer input' -DurationMs $watch.Elapsed.TotalMilliseconds
-    }
-    $okButton = Find-UiaElement -Driver $Context.Driver -Name 'OK' -FromElement $dialog -TimeoutMs 1500
-    if (-not $okButton) {
-        return New-E2EResult -Id 'file-operations' -Status 'FAIL' -Stage 'rename-submit' -Detail 'rename dialog did not expose its OK button' -DurationMs $watch.Elapsed.TotalMilliseconds
-    }
-    if (-not (Invoke-E2EButton -Context $Context -Element $okButton -Owner $dialog)) {
-        return New-E2EResult -Id 'file-operations' -Status 'FAIL' -Stage 'rename-submit' -Detail 'rename dialog OK button could not be activated through UIA Invoke or pointer input' -DurationMs $watch.Elapsed.TotalMilliseconds
+    if ($inlineRenameWait.Value.Kind -eq 'inline') {
+        $renameEdit = $inlineRenameWait.Value.Element
+        if (-not (Set-E2EEditText -Context $Context -Element $renameEdit -Value 'renamed-by-e2e.txt')) {
+            return New-E2EResult -Id 'file-operations' -Status 'FAIL' -Stage 'rename-input' -Detail 'inline rename edit could not be populated through UIA or real pointer input' -DurationMs $watch.Elapsed.TotalMilliseconds
+        }
+        $null = Send-UiaInput -Driver $Context.Driver -Keys '{ENTER}'
+    } else {
+        $dialog = $inlineRenameWait.Value.Element
+        $renameEdit = Find-UiaElement -Driver $Context.Driver -ClassName 'Edit' -FromElement $dialog -TimeoutMs 2000
+        if (-not $renameEdit) {
+            return New-E2EResult -Id 'file-operations' -Status 'FAIL' -Stage 'rename-input' -Detail 'rename dialog did not expose its Edit control' -DurationMs $watch.Elapsed.TotalMilliseconds
+        }
+        if (-not (Set-E2EEditText -Context $Context -Element $renameEdit -Value 'renamed-by-e2e.txt' -Owner $dialog)) {
+            return New-E2EResult -Id 'file-operations' -Status 'FAIL' -Stage 'rename-input' -Detail 'rename dialog edit could not be populated through UIA or real pointer input' -DurationMs $watch.Elapsed.TotalMilliseconds
+        }
+        $okButton = Find-UiaElement -Driver $Context.Driver -Name 'OK' -FromElement $dialog -TimeoutMs 1500
+        if (-not $okButton) {
+            return New-E2EResult -Id 'file-operations' -Status 'FAIL' -Stage 'rename-submit' -Detail 'rename dialog did not expose its OK button' -DurationMs $watch.Elapsed.TotalMilliseconds
+        }
+        if (-not (Invoke-E2EButton -Context $Context -Element $okButton -Owner $dialog)) {
+            return New-E2EResult -Id 'file-operations' -Status 'FAIL' -Stage 'rename-submit' -Detail 'rename dialog OK button could not be activated through UIA Invoke or pointer input' -DurationMs $watch.Elapsed.TotalMilliseconds
+        }
     }
     $renamedPath = Join-Path $Fixture.Operations 'renamed-by-e2e.txt'
     $renameFs = Wait-E2ECondition -TimeoutMs 12000 -Description 'renamed file exists' -Condition {

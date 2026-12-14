@@ -248,6 +248,9 @@ private:
     // itself is a real child button placed by Reposition, not a painted chip.
     RECT scopeChipRect_{};
     RECT sortChipRect_{};
+    static constexpr size_t kQuickFilterChipCount = 8;
+    RECT quickChipRects_[kQuickFilterChipCount]{};
+    bool quickChipVisible_[kQuickFilterChipCount]{};
 
     // ui-v3 search: DPI-aware fonts for the two-line result rows and the
     // filter bar; recreated when the system DPI scale changes.

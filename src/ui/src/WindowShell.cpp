@@ -7,6 +7,9 @@
 #include "UiComponents.h" // ui-v3: shared state-panel presentation for details
 
 #include "ConflictDialog.h"
+#include "ShellContextMenu.h"
+#include "BatchRenameDialog.h"
+#include "ArchiveOperations.h"
 #include "ExtendedPath.h"
 #include "Util.h"
 #include "ffprotocol/Diagnostics.h"
@@ -69,7 +72,10 @@ constexpr UINT WM_APP_UNAVAILABLE_VOLUMES = WM_APP + 4;
 constexpr UINT WM_APP_FORGET_VOLUME_RESULT = WM_APP + 5;
 constexpr UINT WM_APP_FOLDER_AGGREGATE = WM_APP + 9;
 constexpr UINT WM_APP_ENGINE_STATUS = WM_APP + 7;
+constexpr UINT WM_APP_DRIVES_READY = WM_APP + 62;
+constexpr UINT WM_APP_ARCHIVE_DONE = WM_APP + 63;
 constexpr UINT kContextCommandBase = 20000;
+constexpr UINT kMenuMoreWindowsOptions = 40020;
 constexpr UINT_PTR kWorkspaceSaveTimer = 0xF1F1;
 constexpr UINT_PTR kUiScrollAnimTimer = 0xF1F2;
 // Bounds for the per-path type-name cache and its in-flight lookup list.
@@ -273,7 +279,183 @@ void WindowShell::SyncWorkspaceChrome() {
     }
     navigationSidebar_.SetActiveWorkspace(workspace);
     navigationSidebar_.Refresh();
+    navigationChrome_.SetActiveViewMode(static_cast<int>(columnView_.ViewMode()));
+    navigationChrome_.SetDualPaneActive(columnView_.IsDualPane());
+    navigationChrome_.SetDetailsPaneActive(detailsPaneVisible_);
     navigationChrome_.Refresh();
+    UpdateWindowTitle();
+}
+
+void WindowShell::UpdateWindowTitle() {
+    if (!hwnd_ || galleryMode_) return;
+    if (fileOpOutstanding_) return; // active progress title owns caption until finished
+    std::wstring label;
+    if (searchPanel_.Visible()) label = L"Fast Search";
+    else if (storageAnalysis_.Visible()) label = L"Storage Analysis";
+    else if (navigationWorkspace_.ActiveContext().isHomeLocation) label = L"Home";
+    else {
+        const std::wstring path = columnView_.ActivePanePath();
+        if (path.empty()) label = L"This PC";
+        else {
+            const std::wstring disp = NormalizeDisplayPath(path);
+            const size_t slash = disp.find_last_of(L"\\/");
+            label = (slash == std::wstring::npos || slash + 1 >= disp.size()) ? disp : disp.substr(slash + 1);
+        }
+    }
+    const std::wstring full = label.empty() ? L"FastFiles" : (label + L" \u2014 FastFiles");
+    SetWindowTextW(hwnd_, full.c_str());
+}
+
+void WindowShell::ApplyBrowseSettings() {
+    columnView_.SetViewMode(settings_.defaultViewMode);
+    columnView_.SetShowHiddenFiles(settings_.showHiddenFiles);
+    columnView_.SetFoldersFirst(settings_.foldersFirst);
+    columnView_.SetNaturalSort(settings_.naturalSort);
+    navigationChrome_.SetActiveViewMode(static_cast<int>(settings_.defaultViewMode));
+}
+
+void WindowShell::RefreshDriveMetadataAsync() {
+    const HWND target = hwnd_.load();
+    if (!target) return;
+    std::thread([target]() {
+        auto* drives = new std::vector<DriveMetadata>(QueryAllDriveMetadata());
+        if (!PostMessageW(target, WM_APP_DRIVES_READY, 0, reinterpret_cast<LPARAM>(drives))) {
+            delete drives;
+        }
+    }).detach();
+}
+
+void WindowShell::SaveWindowGeometryAndTabs() {
+    if (!hwnd_ || !IsWindow(hwnd_)) return;
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    if (GetWindowPlacement(hwnd_, &wp)) {
+        const RECT& r = wp.rcNormalPosition;
+        navigationWorkspace_.SetWindowGeometry(
+            r.left, r.top, r.right - r.left, r.bottom - r.top, wp.showCmd == SW_SHOWMAXIMIZED);
+    }
+    SaveActiveTabViewState();
+    navigationWorkspace_.CaptureOpenTabsForPersistence();
+}
+
+void WindowShell::ShowSortMenu(POINT screenPoint) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    const BrowseSortField cur = columnView_.SortField();
+    const bool desc = columnView_.SortDescending();
+    auto addRadio = [&](UINT id, const wchar_t* text, bool checked) {
+        AppendMenuW(menu, MF_STRING | (checked ? MF_CHECKED : 0), id, text);
+    };
+    addRadio(1, L"Name", cur == BrowseSortField::Name);
+    addRadio(2, L"Date Modified", cur == BrowseSortField::Modified);
+    addRadio(3, L"Size", cur == BrowseSortField::Size);
+    addRadio(4, L"Type", cur == BrowseSortField::Type);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    addRadio(5, L"Ascending", !desc);
+    addRadio(6, L"Descending", desc);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (columnView_.FoldersFirst() ? MF_CHECKED : 0), 7, L"Folders First");
+    AppendMenuW(menu, MF_STRING | (columnView_.NaturalSort() ? MF_CHECKED : 0), 8, L"Natural Number Sort");
+    AppendMenuW(menu, MF_STRING | (columnView_.ShowHiddenFiles() ? MF_CHECKED : 0), 9, L"Show Hidden Files");
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                                      screenPoint.x, screenPoint.y, hwnd_, nullptr);
+    DestroyMenu(menu);
+    switch (cmd) {
+        case 1: columnView_.SetSort(BrowseSortField::Name, desc); break;
+        case 2: columnView_.SetSort(BrowseSortField::Modified, desc); break;
+        case 3: columnView_.SetSort(BrowseSortField::Size, desc); break;
+        case 4: columnView_.SetSort(BrowseSortField::Type, desc); break;
+        case 5: columnView_.SetSort(cur, false); break;
+        case 6: columnView_.SetSort(cur, true); break;
+        case 7: settings_.foldersFirst = !settings_.foldersFirst; columnView_.SetFoldersFirst(settings_.foldersFirst); SaveAndNotifySettings(); break;
+        case 8: settings_.naturalSort = !settings_.naturalSort; columnView_.SetNaturalSort(settings_.naturalSort); SaveAndNotifySettings(); break;
+        case 9: settings_.showHiddenFiles = !settings_.showHiddenFiles; columnView_.SetShowHiddenFiles(settings_.showHiddenFiles); SaveAndNotifySettings(); break;
+        default: return;
+    }
+    RequestRepaint();
+}
+
+void WindowShell::ShowHomeContextMenu(const HomeActivation& act, POINT screenPoint) {
+    if (act.kind != HomeActionKind::Folder || act.value.empty()) return;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    const auto& bms = navigationWorkspace_.State().bookmarks;
+    size_t pinnedIndex = std::wstring::npos;
+    for (size_t i = 0; i < bms.size(); ++i) {
+        if (_wcsicmp(bms[i].path.c_str(), act.value.c_str()) == 0) { pinnedIndex = i; break; }
+    }
+    const bool pinned = pinnedIndex != std::wstring::npos;
+    AppendMenuW(menu, MF_STRING, 1, L"Open");
+    AppendMenuW(menu, MF_STRING, 2, L"Open in New Tab");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 3, pinned ? L"Unpin from Home & Sidebar" : L"Pin to Home & Sidebar");
+    AppendMenuW(menu, MF_STRING, 4, L"Analyze Storage");
+    AppendMenuW(menu, MF_STRING, 5, L"Copy Path");
+    AppendMenuW(menu, MF_STRING, 6, L"Open Terminal Here");
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPoint.x, screenPoint.y, hwnd_, nullptr);
+    DestroyMenu(menu);
+    if (cmd == 1) {
+        NavigateToLocation(NavigationLocation::FromPath(act.value));
+    } else if (cmd == 2) {
+        SaveActiveTabViewState();
+        navigationWorkspace_.OpenTab(act.value);
+        RestoreActiveTabViewState();
+        SyncWorkspaceChrome();
+        RefreshHomeData();
+        RequestRepaint();
+    } else if (cmd == 3) {
+        if (pinned) navigationWorkspace_.RemoveBookmark(pinnedIndex);
+        else navigationWorkspace_.AddBookmark(act.value);
+        navigationWorkspace_.FlushState();
+        navigationSidebar_.Refresh();
+        RefreshHomeData();
+        RequestRepaint();
+    } else if (cmd == 4) {
+        searchPanel_.Hide();
+        storageAnalysis_.ShowAndFocus(act.value, engineActive_, CurrentShellLayout().contentRect);
+        SyncWorkspaceChrome();
+        RequestRepaint();
+    } else if (cmd == 5) {
+        CopyPathsToClipboard(hwnd_, {act.value});
+        ShowStatusNotice(L"Copied path to clipboard.");
+    } else if (cmd == 6) {
+        LaunchTerminalHere(hwnd_, act.value, settings_.preferredTerminal);
+    }
+}
+
+void WindowShell::OpenQuickLookForSelection() {
+    if (quickLook_.IsOpen()) {
+        quickLook_.Close();
+        return;
+    }
+    const auto selection = CurrentCommandSelection();
+    if (selection.size() != 1) return;
+    const std::wstring target = selection.front().path;
+    if (target.empty()) return;
+    std::vector<std::wstring> siblings;
+    size_t initialIndex = 0;
+    const std::filesystem::path parent = std::filesystem::path(target).parent_path();
+    std::error_code ec;
+    if (!parent.empty() && std::filesystem::exists(parent, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(parent, ec)) {
+            if (!entry.is_directory(ec)) {
+                const std::wstring p = entry.path().wstring();
+                if (_wcsicmp(p.c_str(), target.c_str()) == 0) initialIndex = siblings.size();
+                siblings.push_back(p);
+                if (siblings.size() >= 500) break;
+            }
+        }
+    }
+    if (siblings.empty()) {
+        siblings.push_back(target);
+        initialIndex = 0;
+    }
+    quickLook_.SetOpenFileCallback([this](const std::wstring& p) { OpenWithDefaultApplication(hwnd_, p); });
+    quickLook_.SetCopyPathCallback([this](const std::wstring& p) {
+        CopyPathsToClipboard(hwnd_, {p});
+        ShowStatusNotice(L"Copied path to clipboard.");
+    });
+    quickLook_.Show(hwnd_, siblings, initialIndex, darkTheme_, settings_.maxAutoPreviewBytes);
 }
 
 void WindowShell::NavigateToLocation(const NavigationLocation& location,
@@ -498,7 +680,7 @@ bool WindowShell::InitializeCommands() {
             } else if (commandId == L"file.undo") {
                 const auto undo = operationHistory_.Pop();
                 if (!undo) {
-                    MessageBoxW(hwnd_, L"There is no reversible file operation to undo in this session.", L"Undo", MB_OK | MB_ICONINFORMATION);
+                    ShowStatusNotice(L"Nothing to undo in this session.");
                     return;
                 }
                 const uint64_t undoToken = nextUndoToken_++;
@@ -556,13 +738,13 @@ bool WindowShell::InitializeCommands() {
                 if (!CopyPathsToClipboard(hwnd_, relative)) {
                     ShowStatusNotice(L"Could not copy the path to the clipboard.");
                 }
-                if (fallback) MessageBoxW(hwnd_, L"A relative path was not possible; the absolute path was copied instead.", L"Copy relative path", MB_OK | MB_ICONINFORMATION);
+                if (fallback) ShowStatusNotice(L"Cross-volume selection: copied absolute path instead.");
             } else if (commandId == L"item.open-containing-folder" && paths.size() == 1) {
                 const std::filesystem::path selected(paths.front());
                 NavigateWorkspace(selected.parent_path().wstring(), selected.filename().wstring());
             } else if (commandId == L"item.open-terminal") {
                 const std::wstring target = paths.size() == 1 ? paths.front() : columnView_.ActivePanePath();
-                if (!target.empty()) LaunchTerminalHere(hwnd_, target);
+                if (!target.empty()) LaunchTerminalHere(hwnd_, target, settings_.preferredTerminal);
             } else if (commandId == L"item.properties") {
                 bool ok = false;
                 if (paths.size() == 1) {
@@ -611,8 +793,7 @@ bool WindowShell::InitializeCommands() {
                         navigationWorkspace_.Navigate(std::wstring{});
                         columnView_.NavigateToComputerRoot();
                         RefreshSelectionPresentation();
-                        navigationChrome_.Refresh();
-                        navigationSidebar_.Refresh();
+                        SyncWorkspaceChrome();
                         RefreshHomeData(); // quick-access-home 5.5: navigation records recents
                         RequestRepaint();
                     } else {
@@ -654,7 +835,7 @@ bool WindowShell::InitializeCommands() {
                 navigationWorkspace_.OpenTab(); // quick-access-home D7: Home default
                 RestoreActiveTabViewState();
                 RefreshSelectionPresentation();
-                navigationChrome_.Refresh();
+                SyncWorkspaceChrome();
                 RefreshHomeData();
                 RequestRepaint();
             } else if (commandId == L"navigation.close-tab") {
@@ -662,7 +843,7 @@ bool WindowShell::InitializeCommands() {
                 if (navigationWorkspace_.CloseActiveTab()) {
                     RestoreActiveTabViewState();
                     RefreshSelectionPresentation();
-                    navigationChrome_.Refresh();
+                    SyncWorkspaceChrome();
                     RefreshHomeData();
                     RequestRepaint();
                 }
@@ -677,7 +858,7 @@ bool WindowShell::InitializeCommands() {
                     if (navigationWorkspace_.SwitchTab(next)) {
                         RestoreActiveTabViewState();
                         RefreshSelectionPresentation();
-                        navigationChrome_.Refresh();
+                        SyncWorkspaceChrome();
                         RefreshHomeData();
                         RequestRepaint();
                     }
@@ -686,7 +867,7 @@ bool WindowShell::InitializeCommands() {
                 if (navigationWorkspace_.ReopenClosedTab()) {
                     RestoreActiveTabViewState();
                     RefreshSelectionPresentation();
-                    navigationChrome_.Refresh();
+                    SyncWorkspaceChrome();
                     RefreshHomeData();
                     RequestRepaint();
                 }
@@ -706,8 +887,7 @@ bool WindowShell::InitializeCommands() {
                         NavigateColumnViewTo(context.currentPath);
                     }
                     RefreshSelectionPresentation();
-                    navigationChrome_.Refresh();
-                    navigationSidebar_.Refresh();
+                    SyncWorkspaceChrome();
                     RefreshHomeData();
                     RequestRepaint();
                 }
@@ -735,8 +915,85 @@ bool WindowShell::InitializeCommands() {
                 RequestRepaint();
             } else if (commandId == L"view.toggle-details-pane") {
                 detailsPaneVisible_ = !detailsPaneVisible_;
+                navigationChrome_.SetDetailsPaneActive(detailsPaneVisible_);
                 RequestRepaint();
+            } else if (commandId == L"navigation.toggle-sidebar") {
+                navigationSidebar_.ToggleCollapsed();
+            } else if (commandId == L"navigation.duplicate-tab") {
+                SaveActiveTabViewState();
+                navigationWorkspace_.DuplicateTab(navigationWorkspace_.ActiveTabIndex());
+                RestoreActiveTabViewState();
+                RefreshSelectionPresentation();
+                SyncWorkspaceChrome();
+                RefreshHomeData();
+                RequestRepaint();
+            } else if (commandId == L"view.mode.columns" || commandId == L"view.mode.details" || commandId == L"view.mode.grid") {
+                settings_.defaultViewMode = commandId == L"view.mode.details"
+                    ? ffprotocol::BrowseViewMode::Details
+                    : (commandId == L"view.mode.grid" ? ffprotocol::BrowseViewMode::Grid
+                                                      : ffprotocol::BrowseViewMode::Columns);
+                columnView_.SetViewMode(settings_.defaultViewMode);
+                navigationChrome_.SetActiveViewMode(static_cast<int>(settings_.defaultViewMode));
+                SaveAndNotifySettings();
+                RequestRepaint();
+            } else if (commandId == L"view.sort-menu") {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ShowSortMenu(pt);
+            } else if (commandId == L"view.toggle-hidden") {
+                settings_.showHiddenFiles = !settings_.showHiddenFiles;
+                columnView_.SetShowHiddenFiles(settings_.showHiddenFiles);
+                SaveAndNotifySettings();
+                ShowStatusNotice(settings_.showHiddenFiles ? L"Showing hidden files." : L"Hiding hidden files.");
+                RequestRepaint();
+            } else if (commandId == L"view.quick-filter") {
+                const auto filter = PromptForLeafName(hwnd_, L"Filter current folder (leave empty to clear)", columnView_.QuickFilter());
+                if (filter.has_value()) {
+                    columnView_.SetQuickFilter(*filter);
+                    if (filter->empty()) ShowStatusNotice(L"Folder filter cleared.");
+                    else ShowStatusNotice(L"Filtering folder by \"" + *filter + L"\".");
+                    RequestRepaint();
+                }
+            } else if (commandId == L"view.quick-look") {
+                OpenQuickLookForSelection();
+            } else if (commandId == L"app.toggle-theme") {
+                settings_.theme = ffui::NextThemeTogglePreference(settings_.theme, IsSystemDark());
+                SaveAndNotifySettings();
+                ApplyTheme();
+            } else if (commandId == L"file.batch-rename" && paths.size() >= 2) {
+                const auto renames = ShowBatchRenameDialog(hwnd_, paths, darkTheme_);
+                for (const auto& [src, newName] : renames) {
+                    fileOperations_.Enqueue({FileOperationKind::Rename, {src}, {}, newName, true});
+                }
+            } else if (commandId == L"file.compress-zip" && !paths.empty()) {
+                ShowStatusNotice(L"Compressing to ZIP\u2026");
+                const HWND targetHwnd = hwnd_.load();
+                const std::wstring destDir = columnView_.ActivePanePath();
+                CompressToZipAsync(paths, destDir, [targetHwnd](ArchiveOperationResult result) {
+                    auto* payload = new ArchiveOperationResult(std::move(result));
+                    if (!targetHwnd || !PostMessageW(targetHwnd, WM_APP_ARCHIVE_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
+                        delete payload;
+                    }
+                });
+            } else if (commandId == L"file.extract-here" && paths.size() == 1) {
+                if (!IsSupportedArchivePath(paths.front())) {
+                    ShowStatusNotice(L"Selected file is not a supported archive (.zip/.tar/.gz/.tgz).");
+                    return;
+                }
+                ShowStatusNotice(L"Extracting archive\u2026");
+                const HWND targetHwnd = hwnd_.load();
+                const std::wstring destDir = std::filesystem::path(paths.front()).parent_path().wstring();
+                ExtractArchiveAsync(paths.front(), destDir, [targetHwnd](ArchiveOperationResult result) {
+                    auto* payload = new ArchiveOperationResult(std::move(result));
+                    if (!targetHwnd || !PostMessageW(targetHwnd, WM_APP_ARCHIVE_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
+                        delete payload;
+                    }
+                });
             } else if (commandId == L"file.rename" && paths.size() == 1) {
+                if (!searchPanel_.Visible() && !storageAnalysis_.Visible()) {
+                    BeginInlineRename(paths.front());
+                    return;
+                }
                 const std::filesystem::path source(paths.front());
                 const auto name = PromptForLeafName(hwnd_, L"Rename", source.filename().wstring());
                 if (name && !name->empty() && *name != source.filename().wstring()) {
@@ -744,9 +1001,9 @@ bool WindowShell::InitializeCommands() {
                     const auto sibling = source.parent_path() / *name;
                     const bool caseOnlyRename = _wcsicmp(name->c_str(), source.filename().c_str()) == 0;
                     if (!IsValidFileName(*name, &reason)) {
-                        MessageBoxW(hwnd_, reason.c_str(), L"Invalid name", MB_OK | MB_ICONWARNING);
+                        ShowStatusNotice(reason);
                     } else if (!caseOnlyRename && GetFileAttributesW(ExtendedLengthPath(sibling.wstring()).c_str()) != INVALID_FILE_ATTRIBUTES) {
-                        MessageBoxW(hwnd_, L"An item with that name already exists in this folder.", L"Rename", MB_OK | MB_ICONWARNING);
+                        ShowStatusNotice(L"An item with that name already exists in this folder.");
                     } else {
                         fileOperations_.Enqueue({FileOperationKind::Rename, paths, {}, *name, true});
                     }
@@ -855,24 +1112,31 @@ void WindowShell::BeginInlineRename(const std::wstring& path) {
     FinishInlineRename(false);
     inlineRenamePath_ = path;
     const auto shellLayout = CurrentShellLayout();
-    const int pane = columnView_.ActivePane();
     const float viewportWidth = NavigationViewportWidth();
-    const float paneWidth = columnView_.IsDualPane() ? viewportWidth / 2.0f : viewportWidth;
-    const float paneX = columnView_.IsDualPane() ? pane * paneWidth : 0.0f;
-    const float paneScroll = pane == 0 ? scrollAnim_.Value() : columnView_.ScrollOffset2();
-    const float verticalScroll = columnView_.VerticalScrollOffset(pane);
     const float scale = CurrentDpiScale();
-    const int x = static_cast<int>((shellLayout.contentRect.left + paneX +
-                                    columnView_.FocusedColumnIndex() * ColumnView::kColumnWidth -
-                                    paneScroll + 24.0f) * scale + 0.5f);
-    const int itemIndex = (std::max)(0, columnView_.FocusedItemIndex());
-    const float rowHeight = BrowseRowHeight();
-    const int y = static_cast<int>((shellLayout.contentRect.top +
-                                    ColumnView::kBadgeHeight + static_cast<float>(itemIndex) * rowHeight -
-                                    verticalScroll) * scale + 0.5f);
+    D2D1_RECT_F editRectDip{};
+    int x = 0, y = 0, w = Scaled(205);
     const int editHeight = Scaled(static_cast<int>(ffui::GetUiDensity(ffui::gUiDensityProfile).controlHeight));
-    inlineRename_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::filesystem::path(path).filename().c_str(),
-                                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, x, y, Scaled(205), editHeight, hwnd_,
+    if (columnView_.FocusedItemEditRect(scrollOffset_, viewportWidth, editRectDip)) {
+        x = static_cast<int>((shellLayout.contentRect.left + editRectDip.left) * scale + 0.5f);
+        y = static_cast<int>((shellLayout.contentRect.top + editRectDip.top) * scale + 0.5f);
+        w = (std::max)(Scaled(140), static_cast<int>((editRectDip.right - editRectDip.left) * scale + 0.5f));
+    } else {
+        const int pane = columnView_.ActivePane();
+        const float paneWidth = columnView_.IsDualPane() ? viewportWidth / 2.0f : viewportWidth;
+        const float paneX = columnView_.IsDualPane() ? pane * paneWidth : 0.0f;
+        const float paneScroll = pane == 0 ? scrollAnim_.Value() : columnView_.ScrollOffset2();
+        const float verticalScroll = columnView_.VerticalScrollOffset(pane);
+        x = static_cast<int>((shellLayout.contentRect.left + paneX +
+                              columnView_.FocusedColumnIndex() * ColumnView::kColumnWidth -
+                              paneScroll + 24.0f) * scale + 0.5f);
+        const int itemIndex = (std::max)(0, columnView_.FocusedItemIndex());
+        y = static_cast<int>((shellLayout.contentRect.top + ColumnView::kBadgeHeight +
+                              static_cast<float>(itemIndex) * BrowseRowHeight() - verticalScroll) * scale + 0.5f);
+    }
+    const std::wstring leafName = std::filesystem::path(path).filename().wstring();
+    inlineRename_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", leafName.c_str(),
+                                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, x, y, w, editHeight, hwnd_,
                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(7201)), nullptr, nullptr);
     if (inlineRename_ == nullptr) {
         inlineRenamePath_.clear();
@@ -890,7 +1154,12 @@ void WindowShell::BeginInlineRename(const std::wstring& path) {
                  TRUE);
     ffui::ApplyNativeExplorerTheme(inlineRename_, darkTheme_, ffui::NativeExplorerTheme::Combo);
     SetWindowSubclass(inlineRename_, InlineRenameProc, 1, reinterpret_cast<DWORD_PTR>(this));
-    SendMessageW(inlineRename_, EM_SETSEL, 0, static_cast<LPARAM>(-1));
+    // Select stem only (excluding extension) for files; full name for folders!
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    const bool isDir = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const size_t dot = isDir ? std::wstring::npos : leafName.find_last_of(L'.');
+    const LPARAM selEnd = (dot != std::wstring::npos && dot > 0) ? static_cast<LPARAM>(dot) : static_cast<LPARAM>(-1);
+    SendMessageW(inlineRename_, EM_SETSEL, 0, selEnd);
     SetFocus(inlineRename_);
 }
 
@@ -967,7 +1236,9 @@ bool WindowShell::InvokeCommand(const std::wstring& commandId) {
                               navigationWorkspace_.ActivePaneIndex(), viewDualBefore,
                               columnView_.IsDualPane());
     if (!accepted) {
-        MessageBoxW(hwnd_, L"That command is not available for the current selection.", L"Command unavailable", MB_OK | MB_ICONINFORMATION);
+        const std::wstring reason = (descriptor && !descriptor->disabledReason.empty())
+            ? descriptor->disabledReason : L"That command is not available for the current selection.";
+        ShowStatusNotice(reason);
         return false;
     }
     return true;
@@ -985,13 +1256,41 @@ bool WindowShell::DispatchShortcut(const MSG& message, ShortcutScope scope, bool
 }
 
 void WindowShell::ShowContextMenu(POINT screenPoint) {
-    const CommandContext context = CurrentCommandContext();
     const auto expectedTargets = SelectionPaths(CurrentCommandSelection());
     const bool expectedStorage = storageAnalysis_.Visible();
     const bool expectedSearch = searchPanel_.Visible();
+
+    // Shift+RightClick opens the real native Windows Shell context menu directly!
+    if ((GetKeyState(VK_SHIFT) & 0x8000) != 0 && !expectedTargets.empty()) {
+        if (ShowNativeShellContextMenu(hwnd_, expectedTargets, screenPoint)) {
+            columnView_.RefreshActiveColumn();
+            return;
+        }
+    }
+
+    // Home item right-click context menu.
+    if (!expectedStorage && !expectedSearch && columnView_.IsPaneHome(columnView_.ActivePane())) {
+        POINT clientPt = screenPoint;
+        ScreenToClient(hwnd_, &clientPt);
+        const auto shellLayout = CurrentShellLayout();
+        const float scale = CurrentDpiScale();
+        D2D1_POINT_2F dipPt = D2D1::Point2F(
+            static_cast<float>(clientPt.x) / scale - shellLayout.contentRect.left,
+            static_cast<float>(clientPt.y) / scale - shellLayout.contentRect.top);
+        if (const auto hit = columnView_.HitTestHomeItem(dipPt, shellLayout.details.availableColumnWidthDip)) {
+            ShowHomeContextMenu(*hit, screenPoint);
+        }
+        return;
+    }
+
+    const CommandContext context = CurrentCommandContext();
     std::vector<const CommandDescriptor*> commands;
     for (const auto* command : commandRegistry_.Query(context)) {
-        if (command->category == L"File" || command->category == L"Item") commands.push_back(command);
+        if (command->category != L"File" && command->category != L"Item") continue;
+        if (command->commandId == L"file.cancel-operations" && !context.fileOperationsOutstanding) continue;
+        if (command->commandId == L"file.extract-here" &&
+            (expectedTargets.size() != 1 || !IsSupportedArchivePath(expectedTargets.front()))) continue;
+        commands.push_back(command);
     }
     if (commands.empty()) return;
     HMENU menu = CreatePopupMenu();
@@ -1002,9 +1301,17 @@ void WindowShell::ShowContextMenu(POINT screenPoint) {
         if (!previousCategory.empty() && previousCategory != command->category) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         const bool enabled = CommandEnabled(*command, context);
         const UINT id = kContextCommandBase + static_cast<UINT>(commandIds.size());
-        AppendMenuW(menu, MF_STRING | (enabled ? MF_ENABLED : MF_GRAYED), id, command->displayName.c_str());
+        std::wstring label = command->displayName;
+        if (const ShortcutBinding* binding = shortcuts_.FindByCommand(command->commandId)) {
+            label += L"\t" + FormatKeyChord(binding->chord);
+        }
+        AppendMenuW(menu, MF_STRING | (enabled ? MF_ENABLED : MF_GRAYED), id, label.c_str());
         commandIds.push_back(command->commandId);
         previousCategory = command->category;
+    }
+    if (!expectedTargets.empty()) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | MF_ENABLED, kMenuMoreWindowsOptions, L"More Windows Options\u2026");
     }
     if (!lastOperationFailures_.empty()) {
         if (!commandIds.empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -1013,6 +1320,12 @@ void WindowShell::ShowContextMenu(POINT screenPoint) {
     const UINT selected = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                            screenPoint.x, screenPoint.y, hwnd_, nullptr);
     DestroyMenu(menu);
+    if (selected == kMenuMoreWindowsOptions) {
+        if (ShowNativeShellContextMenu(hwnd_, expectedTargets, screenPoint)) {
+            columnView_.RefreshActiveColumn();
+        }
+        return;
+    }
     if (selected == kMenuOperationDetails) {
         SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kMenuOperationDetails, 0), 0);
         return;
@@ -1071,9 +1384,30 @@ bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
 
     galleryMode_ = ffui::IsGalleryAllowed();
     const wchar_t* windowTitle = galleryMode_ ? L"FastFiles \u2014 Gallery (debug)" : L"FastFiles";
+    // Restore persisted window geometry if valid and visible on a current monitor.
+    int initX = CW_USEDEFAULT, initY = CW_USEDEFAULT, initW = 1240, initH = 780;
+    bool startMaximized = false;
+    {
+        const auto& st = navigationWorkspace_.State();
+        if (st.windowWidth >= 560 && st.windowHeight >= 400) {
+            RECT proposed{st.windowLeft, st.windowTop, st.windowLeft + st.windowWidth, st.windowTop + st.windowHeight};
+            HMONITOR mon = MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (mon && GetMonitorInfoW(mon, &mi)) {
+                initW = (std::min)(st.windowWidth, static_cast<int>(mi.rcWork.right - mi.rcWork.left));
+                initH = (std::min)(st.windowHeight, static_cast<int>(mi.rcWork.bottom - mi.rcWork.top));
+                initX = std::clamp(st.windowLeft, static_cast<int>(mi.rcWork.left),
+                                   (std::max)(static_cast<int>(mi.rcWork.left), static_cast<int>(mi.rcWork.right) - initW));
+                initY = std::clamp(st.windowTop, static_cast<int>(mi.rcWork.top),
+                                   (std::max)(static_cast<int>(mi.rcWork.top), static_cast<int>(mi.rcWork.bottom) - initH));
+                startMaximized = st.windowMaximized;
+            }
+        }
+    }
     hwnd_ = CreateWindowExW(
         0, kWindowClassName, windowTitle, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1024, 640,
+        initX, initY, initW, initH,
         nullptr, nullptr, instance, this);
     if (hwnd_ == nullptr) {
         return false;
@@ -1087,16 +1421,22 @@ bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
         return false;
     }
     settings_ = ffprotocol::LoadSettings();
-    // quick-access-home: typed startup resolution -- a session that ended on
-    // Home restores as Home instead of silently falling back to the default.
-    const NavigationLocation initialLocation = ResolveInitialNavigationLocation(
-        settings_.restorePreviousSession, navigationWorkspace_.State(), settings_.startupLocation);
-    if (!initialLocation.IsHome() && !initialLocation.path.empty() &&
+    // Restore persisted multi-tab session when restorePreviousSession is enabled.
+    const bool restoredMultiTabs = settings_.restorePreviousSession && navigationWorkspace_.RestoreOpenTabsFromState();
+    const auto& initCtx = navigationWorkspace_.ActiveContext();
+    const NavigationLocation initialLocation = restoredMultiTabs
+        ? (initCtx.isHomeLocation ? NavigationLocation::Home() : NavigationLocation::FromPath(initCtx.currentPath))
+        : ResolveInitialNavigationLocation(settings_.restorePreviousSession, navigationWorkspace_.State(), settings_.startupLocation);
+    if (!restoredMultiTabs && !initialLocation.IsHome() && !initialLocation.path.empty() &&
         initialLocation.path != navigationWorkspace_.ActiveContext().currentPath) {
         navigationWorkspace_.Navigate(initialLocation.path);
     }
     ApplyTheme();
     columnView_.Initialize(&engineClient_);
+    ApplyBrowseSettings();
+    columnView_.SetNavigateFolderCallback([this](const std::wstring& path) {
+        if (!path.empty()) NavigateWorkspace(path);
+    });
     // semantic-uia-core-surfaces 2.5: pane-0 horizontal scrolling from the UIA
     // Scroll pattern drives the same animated offset Shift+wheel uses.
     columnView_.SetUiaHorizontalScrollWriter([this](float offset) {
@@ -1116,12 +1456,18 @@ bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
     // bitmap (16 DIP) with a themed glyph placeholder until it arrives.
     iconCache_ = std::make_unique<ffui::IconCache>(hwnd_);
     columnView_.SetIconCache(iconCache_.get());
+    thumbnailCache_ = std::make_unique<ffui::ThumbnailCache>(hwnd_);
+    columnView_.SetThumbnailCache(thumbnailCache_.get());
     if (!navigationChrome_.Initialize(hwnd_, &navigationWorkspace_, [this](const ffui::NavigationLocation& location, bool restoreTabState) {
             // quick-access-home 5.2: restoreTabState restores a target tab's
             // saved view (Home-safe); otherwise route through the single
             // Home-aware navigation entry.
-            if (restoreTabState) RestoreActiveTabViewState();
-            else NavigateToLocation(location);
+            if (restoreTabState) {
+                RestoreActiveTabViewState();
+                SyncWorkspaceChrome();
+            } else {
+                NavigateToLocation(location);
+            }
             RefreshSelectionPresentation();
             RequestRepaint();
         }, [this] { SaveActiveTabViewState(); },
@@ -1147,8 +1493,7 @@ bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
                     NavigateToLocation(NavigationLocation::Home());
                 }
                 RefreshSelectionPresentation();
-                navigationChrome_.Refresh();
-                navigationSidebar_.Refresh();
+                SyncWorkspaceChrome();
                 RefreshHomeData();
                 RequestRepaint();
                 return;
@@ -1165,8 +1510,7 @@ bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
                 navigationWorkspace_.OpenTab(target.path);
                 RestoreActiveTabViewState();
                 RefreshSelectionPresentation();
-                navigationChrome_.Refresh();
-                navigationSidebar_.Refresh();
+                SyncWorkspaceChrome();
                 RequestRepaint();
             } else {
                 // Route filesystem targets through NavigateToLocation so Home
@@ -1184,6 +1528,20 @@ bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
     // quick-access-home 5.5: sidebar bookmark edits (context-menu rename/remove/
     // reorder) change Home's Pinned section; refresh the Home surface.
     navigationSidebar_.SetBookmarksChangedCallback([this] { RefreshHomeData(); });
+    navigationSidebar_.SetActionCallback([this](const std::wstring& action, const std::wstring& path) {
+        if (path.empty()) return;
+        if (action == L"analyze") {
+            searchPanel_.Hide();
+            storageAnalysis_.ShowAndFocus(path, engineActive_, CurrentShellLayout().contentRect);
+            SyncWorkspaceChrome();
+            RequestRepaint();
+        } else if (action == L"copy-path") {
+            CopyPathsToClipboard(hwnd_, {path});
+            ShowStatusNotice(L"Copied path to clipboard.");
+        } else if (action == L"terminal") {
+            LaunchTerminalHere(hwnd_, path, settings_.preferredTerminal);
+        }
+    });
     // quick-access-home 5.4: route Home item activation from ColumnView. Folder
     // -> navigate (new tab when flagged); Search -> open search and run the
     // query; QuickAction -> the named command; the two Clear* kinds empty the
@@ -1298,6 +1656,7 @@ bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
                 ? ffui::UiDensityProfile::Comfortable
                 : ffui::UiDensityProfile::Compact;
             SaveAndNotifySettings();
+            ApplyBrowseSettings();
             UpdatePreviewLimitMenuChecks();
             searchPanel_.SetDefaultScope(settings_.defaultSearchScope);
             searchPanel_.SetRetainHistory(settings_.retainSearchHistory);
@@ -1324,6 +1683,12 @@ bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
                 const float viewportHeight = shellLayout.details.viewportHeightDip;
                 if (clientX < 0.0f || clientX >= viewportWidth || clientY < 0.0f || clientY >= viewportHeight) {
                     return {};
+                }
+                // Subfolder drop targeting: if hovering directly over a folder row, drop into that folder!
+                const std::wstring hoveredFolder = columnView_.FolderPathAtPoint(
+                    D2D1::Point2F(clientX, clientY), scrollOffset_, viewportWidth);
+                if (!hoveredFolder.empty()) {
+                    return hoveredFolder;
                 }
                 if (!columnView_.IsDualPane()) {
                     return columnView_.ActivePanePath();
@@ -1424,7 +1789,9 @@ bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
     });
 
     uiaReady_ = true;
-    ShowWindow(hwnd_, showCommand);
+    RefreshDriveMetadataAsync();
+    SyncWorkspaceChrome();
+    ShowWindow(hwnd_, startMaximized ? SW_SHOWMAXIMIZED : showCommand);
     UpdateWindow(hwnd_);
     UpdatePreviewLimitMenuChecks();
     SetTimer(hwnd_, kWorkspaceSaveTimer, 500, nullptr);
@@ -1434,13 +1801,52 @@ bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
 int WindowShell::RunMessageLoop() {
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (quickLook_.IsOpen() && msg.hwnd == quickLook_.Hwnd()) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            continue;
+        }
         const HWND focused = GetFocus();
         const bool nativeEditFocused = IsNativeTextInput(focused) || IsNativeTextInput(msg.hwnd) ||
-            focused == inlineRename_ || msg.hwnd == inlineRename_;
+            (inlineRename_ != nullptr && (focused == inlineRename_ || msg.hwnd == inlineRename_));
         // Global shortcuts are checked before child-control routing. A
         // successful dispatch consumes this message exactly once, so it can
         // never fall through to a second command or the native edit.
         if (DispatchShortcut(msg, ShortcutScope::Global, nativeEditFocused)) continue;
+        // Additional standard Windows File Manager / browser keyboard shortcuts.
+        if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if ((alt && !ctrl && msg.wParam == 'D') || (!ctrl && !alt && !shift && msg.wParam == VK_F4 && !nativeEditFocused)) {
+                navigationChrome_.FocusAddressBar();
+                continue;
+            }
+            if (alt && !ctrl && !shift && msg.wParam == VK_UP && !nativeEditFocused) {
+                InvokeCommand(L"navigation.up");
+                continue;
+            }
+            if (ctrl && !alt && !shift && msg.wParam >= '1' && msg.wParam <= '9') {
+                const size_t idx = (msg.wParam == '9')
+                    ? (navigationWorkspace_.TabCount() > 0 ? navigationWorkspace_.TabCount() - 1 : 0)
+                    : static_cast<size_t>(msg.wParam - '1');
+                if (idx < navigationWorkspace_.TabCount() && idx != navigationWorkspace_.ActiveTabIndex()) {
+                    SaveActiveTabViewState();
+                    if (navigationWorkspace_.SwitchTab(idx)) {
+                        RestoreActiveTabViewState();
+                        RefreshSelectionPresentation();
+                        SyncWorkspaceChrome();
+                        RefreshHomeData();
+                        RequestRepaint();
+                    }
+                }
+                continue;
+            }
+            if (ctrl && !alt && !shift && (msg.wParam == VK_PRIOR || msg.wParam == VK_NEXT)) {
+                InvokeCommand(msg.wParam == VK_NEXT ? L"navigation.next-tab" : L"navigation.previous-tab");
+                continue;
+            }
+        }
         if (commandPalette_.HandleMessage(msg)) continue;
         if (settingsDialog_.HandleMessage(msg)) continue;
         // Escape closes the search panel even while keyboard focus sits in the
@@ -1508,21 +1914,22 @@ void WindowShell::ApplyTheme() {
     // 6.2 posture: the transition is non-blocking -- ApplyTheme never waits,
     // input stays responsive throughout; the chrome cross-fade below is the only
     // animation and it is gated on the Windows "Show animations" setting.
+    ffui::EnableNativeDarkPopupMenus(dark);
+    ffui::ApplyImmersiveDarkTitleBar(hwnd_, dark);
+    quickLook_.ApplyTheme(dark);
+    if (inlineRenameBgBrush_) {
+        DeleteObject(inlineRenameBgBrush_);
+        inlineRenameBgBrush_ = nullptr;
+    }
+    inlineRenameBgBrush_ = CreateSolidBrush(ffui::ToColorRef(ffui::GetUiTheme(dark).surfaceElevated));
     MarkDeviceDirty();
-    // Win11 immersive dark mode for the title bar / window chrome; harmless no-op
-    // on systems without the attribute.
+    // Win11 Mica backdrop; attribute id is ignored on Windows 10.
     if (HMODULE dwmapi = GetModuleHandleW(L"dwmapi.dll")) {
         using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
         auto dwmSetAttribute = reinterpret_cast<DwmSetWindowAttributeFn>(GetProcAddress(dwmapi, "DwmSetWindowAttribute"));
         if (dwmSetAttribute) {
-            const BOOL useDark = dark ? TRUE : FALSE;
-            dwmSetAttribute(hwnd_, 20, &useDark, sizeof(useDark));  // DWMWA_USE_IMMERSIVE_DARK_MODE (20)
-            // Win11 rounded corners + Mica backdrop; attribute ids are unsupported
-            // on Windows 10, where the HRESULT failure is simply ignored.
-            const DWORD cornerPreference = 2;  // DWMWCP_ROUND
-            dwmSetAttribute(hwnd_, 33, &cornerPreference, sizeof(cornerPreference));  // DWMWA_WINDOW_CORNER_PREFERENCE (33)
-            const DWORD backdropType = 2;      // DWMWA_SYSTEMBACKDROP_TYPE_MICA
-            dwmSetAttribute(hwnd_, 38, &backdropType, sizeof(backdropType));  // DWMWA_SYSTEMBACKDROP_TYPE (38)
+            const DWORD backdropType = 2; // DWMWA_SYSTEMBACKDROP_TYPE_MICA
+            dwmSetAttribute(hwnd_, 38, &backdropType, sizeof(backdropType));
         }
     }
     // Cross-fade the pre-change frame out over the newly themed scene (~150 ms).
@@ -1539,9 +1946,10 @@ void WindowShell::ApplyTheme() {
 }
 
 void WindowShell::MarkDeviceDirty() {
-    // Unconditionally invalidate ColumnView D2D resources even when darkTheme_
-    // has not changed so recovery from D2DERR_RECREATE_TARGET never leaves
-    // dead-device brushes intact (FF-P1-22).
+    // Sync ColumnView theme state and unconditionally invalidate its D2D
+    // resources even when darkTheme_ has not changed so recovery from
+    // D2DERR_RECREATE_TARGET never leaves dead-device brushes intact (FF-P1-22).
+    columnView_.SetDarkTheme(darkTheme_);
     columnView_.InvalidateDeviceResources();
     storageAnalysis_.SetDarkTheme(darkTheme_);
     searchPanel_.SetDarkTheme(darkTheme_);
@@ -1578,6 +1986,9 @@ void WindowShell::MarkDeviceDirty() {
     // device-loss recovery (design D5) rather than reusing stale bitmaps.
     if (iconCache_) {
         iconCache_->Flush();
+    }
+    if (thumbnailCache_) {
+        thumbnailCache_->Flush();
     }
 }
 
@@ -1768,8 +2179,7 @@ void WindowShell::Render() {
     // quick-access-home 5.4: Home has no selection, so the details card must
     // not draw over it. ui-overhaul phase 12: the debug component gallery owns
     // the whole workspace and must not be overlaid by the details surface.
-    if (!searchPanel_.Visible() && !storageAnalysis_.Visible() && !galleryMode_ &&
-        !navigationWorkspace_.ActiveContext().isHomeLocation) {
+    if (!searchPanel_.Visible() && !storageAnalysis_.Visible() && !galleryMode_) {
         RenderDetails(context, detailsLayout);
     }
     context->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -1808,6 +2218,7 @@ void WindowShell::Render() {
 
 void WindowShell::RefreshSelectionPresentation() {
     previewBitmap_.Reset();
+    detailsPreviewScrollY_ = 0.0f;
     attributesCachePath_.clear();
     attributesCacheValid_ = false;
     const auto selection = columnView_.CurrentSelection();
@@ -1930,6 +2341,7 @@ std::wstring WindowShell::FileTypeFor(const std::wstring& path) const {
 // destination provider so the emphasis lands on the pane the drop would use.
 void WindowShell::SetDropFeedback(bool active, POINTL point, DWORD effect) {
     if (!active || effect == DROPEFFECT_NONE || storageAnalysis_.Visible() || searchPanel_.Visible()) {
+        columnView_.SetDropHoverPath({});
         if (!dropFeedbackActive_) return;
         dropFeedbackActive_ = false;
         dropFeedbackValid_ = false;
@@ -1950,6 +2362,11 @@ void WindowShell::SetDropFeedback(bool active, POINTL point, DWORD effect) {
     dropFeedbackValid_ = clientX >= 0.0f && clientX < viewportWidth &&
                          clientY >= 0.0f && clientY < viewportHeight;
     dropFeedbackActive_ = true;
+    if (dropFeedbackValid_) {
+        columnView_.SetDropHoverPath(columnView_.FolderPathAtPoint(D2D1::Point2F(clientX, clientY), scrollOffset_, viewportWidth));
+    } else {
+        columnView_.SetDropHoverPath({});
+    }
     RequestRepaint();
 }
 
@@ -1998,7 +2415,8 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
     constexpr float kProgressHeight = 3.0f;
     const float sceneWidth = layout.viewportWidthDip;
     const float sceneHeight = layout.viewportHeightDip;
-    const bool drawFullPane = layout.paneVisible && !layout.paneCollapsed &&
+    const bool isHomeActive = navigationWorkspace_.ActiveContext().isHomeLocation;
+    const bool drawFullPane = !isHomeActive && layout.paneVisible && !layout.paneCollapsed &&
                               layout.detailsRect.right > layout.detailsRect.left;
     const float left = layout.detailsRect.left;
     // Elevated details card: the pane floats ~8 DIP inside the viewport as a
@@ -2050,7 +2468,7 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
         } else {
             ffui::UiFillRoundedRect(context, D2D1::RectF(cardLeft, cardTop, cardRight, cardBottom), detailsBrush_.Get(), ffui::UiMetrics::kRadiusMedium);
         }
-    } else if (layout.paneCollapsed) {
+    } else if (!isHomeActive && layout.paneCollapsed) {
         context->FillRectangle(D2D1::RectF(layout.detailsRect.left, 0.0f,
                                            layout.detailsRect.right, sceneHeight), detailsBrush_.Get());
         // ui-overhaul phase 7: the rail is a real disclosure control. A
@@ -2300,18 +2718,29 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
                     context->CreateBitmap(D2D1::SizeU(preview->width, preview->height), preview->pixels.data(), preview->width * 4, &properties, &previewBitmap_);
                 }
                 if (previewBitmap_) {
-                    // Letterbox: uniform scale, centered -- never stretch to the
-                    // pane rect (which would distort portraits/panoramas).
+                    const float imgBottom = (preview->sourceWidth > 0 && preview->sourceHeight > 0)
+                        ? (std::max)(previewTop + 24.0f, previewBottom - 18.0f) : previewBottom;
                     const D2D1_RECT_F dest = ffui::ComputeLetterboxRect(
-                        D2D1::RectF(cardLeft + pad, previewTop, cardRight - pad, previewBottom),
+                        D2D1::RectF(cardLeft + pad, previewTop, cardRight - pad, imgBottom),
                         static_cast<float>(preview->width), static_cast<float>(preview->height));
                     context->DrawBitmap(previewBitmap_.Get(), dest);
+                    if (preview->sourceWidth > 0 && preview->sourceHeight > 0 && detailsCaptionFormat_) {
+                        const std::wstring dims = std::to_wstring(preview->sourceWidth) + L" \u00D7 " +
+                            std::to_wstring(preview->sourceHeight) + L" px  \u2022  Space for Quick Look";
+                        ffui::UiDrawTextCentered(context, detailsCaptionFormat_.Get(), dims.c_str(),
+                            D2D1::RectF(cardLeft + pad, imgBottom + 2.0f, cardRight - pad, previewBottom),
+                            detailsSecondaryBrush_.Get());
+                    }
                 }
             } else if (preview && preview->kind == PreviewKind::Text) {
                 std::wstring text = preview->text;
-                if (preview->truncated) text += L"\n\n[Preview truncated]";
+                if (preview->truncated) text += L"\n\n[Preview truncated \u2014 press Space for Quick Look]";
+                const D2D1_RECT_F textBox = D2D1::RectF(cardLeft + pad, previewTop, cardRight - pad, previewBottom);
+                context->PushAxisAlignedClip(textBox, D2D1_ANTIALIAS_MODE_ALIASED);
                 context->DrawText(text.c_str(), static_cast<UINT32>(text.size()), previewTextFormat_.Get(),
-                    D2D1::RectF(cardLeft + pad, previewTop, cardRight - pad, previewBottom), detailsTextBrush_.Get());
+                    D2D1::RectF(textBox.left, textBox.top - detailsPreviewScrollY_, textBox.right, textBox.bottom + 8000.0f),
+                    detailsTextBrush_.Get());
+                context->PopAxisAlignedClip();
             } else {
                 // No content: resolve the sharpest known cause. A
                 // provider-supplied failure wins; a pending request shows
@@ -2332,16 +2761,42 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
             }
         }
     }
-    const std::wstring status = L"Selected: " + std::to_wstring(summary.items.size()) + L"  \u2022  " +
-        ffui::FormatSize(summary.knownSizeBytes) + L"  \u2022  " + columnView_.CurrentPath();
-    // Status bar: full-width strip under the card, separated by a subtle
-    // divider and carrying the slim file-operation progress bar (the primary
-    // progress surface; the window title keeps its textual progress too).
+    std::wstring status;
+    if (isHomeActive) {
+        status = L"Home  \u2022  " + std::to_wstring(driveMetadata_.size()) + L" drive(s)  \u2022  Ctrl+Shift+P Command Palette";
+    } else {
+        const size_t totalItems = columnView_.ActiveItemCount();
+        status = std::to_wstring(totalItems) + (totalItems == 1 ? L" item" : L" items");
+        if (!summary.items.empty()) {
+            status += L"  \u2022  " + std::to_wstring(summary.items.size()) + L" selected";
+            if (summary.knownSizeBytes > 0) status += L" (" + ffui::FormatSize(summary.knownSizeBytes) + L")";
+        }
+        if (const DriveMetadata* dm = FindDriveMetadataForPath(driveMetadata_, columnView_.ActivePanePath());
+            dm && dm->spaceKnown) {
+            status += L"  \u2022  " + ffui::FormatSize(dm->freeBytes) + L" free";
+        }
+        if (!columnView_.QuickFilter().empty()) {
+            status += L"  \u2022  Filter: " + columnView_.QuickFilter();
+        }
+    }
+    // Status bar: full-width strip under the workspace.
     context->FillRectangle(D2D1::RectF(0, statusTop, sceneWidth, sceneHeight), detailsBrush_.Get());
     if (!highContrast) {
         context->DrawLine(D2D1::Point2F(0, statusTop), D2D1::Point2F(sceneWidth, statusTop), dividerBrush_.Get(), 1.0f);
     }
+    statusBarCancelVisible_ = false;
+    float statusRightLimit = sceneWidth - 10.0f;
     if (fileOpInProgress_) {
+        statusBarCancelVisible_ = true;
+        statusCancelBtnRect_ = D2D1::RectF(sceneWidth - 72.0f, statusTop + 3.0f, sceneWidth - 8.0f, sceneHeight - 4.0f);
+        statusRightLimit = statusCancelBtnRect_.left - 8.0f;
+        if (!highContrast) {
+            D2D1_ROUNDED_RECT rr{statusCancelBtnRect_, 4.0f, 4.0f};
+            context->DrawRoundedRectangle(&rr, dividerBrush_.Get(), 1.0f);
+        }
+        if (detailsCaptionFormat_) {
+            ffui::UiDrawTextCentered(context, detailsCaptionFormat_.Get(), L"Cancel", statusCancelBtnRect_, detailsTextBrush_.Get());
+        }
         if (fileOpProgress_ > 0.001f) {
             const float progressWidth = sceneWidth * std::clamp(fileOpProgress_, 0.0f, 1.0f);
             const D2D1_RECT_F progressRect = D2D1::RectF(0, statusTop + kStatusHeight - kProgressHeight, progressWidth, statusTop + kStatusHeight);
@@ -2353,10 +2808,6 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
                 ffui::UiFillRoundedRect(context, progressRect, progressBrush_.Get(), ffui::UiMetrics::kRadiusSmall);
             }
         } else {
-            // ui-overhaul phase 8: an operation that has not reported a
-            // percentage yet (queued, scanning, first item) shows the canonical
-            // indeterminate band instead of an invisible zero-width bar. The
-            // phase advances as the worker's progress events repaint.
             const float phase = ffui::SystemAnimationsEnabled()
                 ? static_cast<float>((GetTickCount64() % 1200) / 1200.0)
                 : 0.5f;
@@ -2366,14 +2817,11 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
                 -1.0f, phase, theme, highContrast, &detailsStateBrushes_);
         }
     }
-    // Transient non-modal notice (copy failures, degraded-mode explanation)
-    // rides the status line until it expires.
     std::wstring statusText = status;
     if (!statusNotice_.empty() && GetTickCount64() < statusNoticeUntilMs_) {
-        // Keep recovery/completion feedback ahead of a potentially long path.
         statusText = statusNotice_ + L"  \u2022  " + status;
     }
-    const D2D1_RECT_F statusRect = D2D1::RectF(8, statusTop, sceneWidth - 8, sceneHeight);
+    const D2D1_RECT_F statusRect = D2D1::RectF(10, statusTop, statusRightLimit, sceneHeight);
     const float statusWidth = statusRect.right - statusRect.left;
     if (statusLineLayout_ == nullptr || statusLineText_ != statusText || statusLineWidth_ != statusWidth) {
         UiCreateSingleLineTextLayout(renderer_.DWriteFactory(), detailsTextFormat_.Get(), statusText.c_str(),
@@ -2713,6 +3161,14 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
 
         case WM_CTLCOLOREDIT:
         case WM_CTLCOLORLISTBOX: {
+            if (message == WM_CTLCOLOREDIT && inlineRename_ != nullptr &&
+                reinterpret_cast<HWND>(lParam) == inlineRename_ && inlineRenameBgBrush_ != nullptr) {
+                HDC dc = reinterpret_cast<HDC>(wParam);
+                const UiTheme theme = GetUiTheme(darkTheme_);
+                SetTextColor(dc, ToColorRef(theme.text));
+                SetBkColor(dc, ToColorRef(theme.surfaceElevated));
+                return reinterpret_cast<LRESULT>(inlineRenameBgBrush_);
+            }
             const LRESULT paletteBrush = commandPalette_.HandleCtlColor(message, wParam, lParam);
             if (paletteBrush != 0) return paletteBrush;
             return DefWindowProcW(hwnd, message, wParam, lParam);
@@ -2723,8 +3179,37 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
             return 0;
 
         case WM_APP_ICON_READY:
+        case WM_APP_THUMBNAIL_READY:
             RequestRepaint();
             return 0;
+
+        case WM_APP_DRIVES_READY: {
+            std::unique_ptr<std::vector<DriveMetadata>> drives(
+                reinterpret_cast<std::vector<DriveMetadata>*>(lParam));
+            if (drives) {
+                driveMetadata_ = std::move(*drives);
+                navigationSidebar_.SetDriveMetadata(driveMetadata_);
+                columnView_.SetDriveMetadata(driveMetadata_);
+                RequestRepaint();
+            }
+            return 0;
+        }
+
+        case WM_APP_ARCHIVE_DONE: {
+            std::unique_ptr<ArchiveOperationResult> res(
+                reinterpret_cast<ArchiveOperationResult*>(lParam));
+            if (res) {
+                ShowStatusNotice(res->summary);
+                columnView_.RefreshActiveColumn();
+                RequestRepaint();
+            }
+            return 0;
+        }
+
+        case WM_DEVICECHANGE:
+            RefreshDriveMetadataAsync();
+            navigationSidebar_.Refresh();
+            return DefWindowProcW(hwnd, message, wParam, lParam);
 
         case WM_APP_UNAVAILABLE_VOLUMES: {
             std::unique_ptr<std::vector<ffprotocol::UnavailableVolumeRecord>> records(
@@ -2883,18 +3368,9 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 fileOpOutstanding_ = true;
                 RequestRepaint();
             } else if (event->kind == FileOperationEventKind::Progress) {
-                std::wstring title = L"FastFiles — ";
-                if (!event->currentItem.empty()) title += event->currentItem + L" — ";
-                title += std::to_wstring(event->percent) + L"%";
-                if (event->workUnitsPerSecond > 0.0) {
-                    title += L" — " + std::to_wstring(static_cast<unsigned long long>(event->workUnitsPerSecond)) + L" units/s";
-                    title += L" — ETA " + std::to_wstring(static_cast<unsigned long long>(event->etaSeconds)) + L" s";
-                } else {
-                    title += L" — speed/ETA estimating…";
-                }
-                SetWindowTextW(hwnd_, title.c_str());
-                // file-operations-core: failure detail is retained from the
-                // terminal event below; a Progress tick never overwrites it.
+                std::wstring notice = L"Working\u2026 " + std::to_wstring(event->percent) + L"%";
+                if (!event->currentItem.empty()) notice += L" \u2022 " + event->currentItem;
+                ShowStatusNotice(notice);
                 fileOpProgress_ = std::clamp(static_cast<float>(event->percent) / 100.0f, 0.0f, 1.0f);
                 RequestRepaint();
             } else if (event->kind == FileOperationEventKind::Completed || event->kind == FileOperationEventKind::Cancelled) {
@@ -2999,6 +3475,7 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                     if (!parent.empty()) engineClient_.RequestDirectory(parent);
                 }
                 fileOpInProgress_ = false;
+                UpdateWindowTitle();
                 columnView_.OnSnapshotUpdated();
                 // ui-overhaul phase 3: a completed move/delete invalidates the
                 // cut ghost for paths that no longer exist in place.
@@ -3044,9 +3521,21 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
             D2D1_POINT_2F point = D2D1::Point2F(
                 static_cast<float>(GET_X_LPARAM(lParam)) / scale - shellLayout.contentRect.left,
                 static_cast<float>(GET_Y_LPARAM(lParam)) / scale - shellLayout.contentRect.top);
+            // Status-bar Cancel button click cancels running file ops immediately!
+            if (statusBarCancelVisible_ &&
+                point.x >= statusCancelBtnRect_.left && point.x <= statusCancelBtnRect_.right &&
+                point.y >= statusCancelBtnRect_.top && point.y <= statusCancelBtnRect_.bottom) {
+                CancelFileOperations();
+                return 0;
+            }
             const float viewportWidth = shellLayout.details.availableColumnWidthDip;
             const float viewportHeight = shellLayout.details.viewportHeightDip;
             if (point.x < 0.0f || point.x >= viewportWidth || point.y < 0.0f || point.y >= viewportHeight) {
+                return 0;
+            }
+            // Column resize drag handle
+            if (columnView_.BeginColumnResize(point, scrollOffset_, viewportWidth)) {
+                SetCapture(hwnd_);
                 return 0;
             }
             columnView_.OnMouseDown(
@@ -3057,23 +3546,91 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
             dragOrigin_ = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             dragStartedInGesture_ = false;
             dragArmed_ = !columnView_.ActiveSelectionPaths().empty();
+            if (!dragArmed_ && !columnView_.IsPaneHome(columnView_.ActivePane()) && point.y >= ColumnView::kBadgeHeight) {
+                if (columnView_.BeginMarquee(point, scrollOffset_, viewportWidth)) {
+                    SetCapture(hwnd_);
+                }
+            }
             ReconcileBrowseInteraction(true);
             return 0;
         }
 
         case WM_LBUTTONDBLCLK: {
-            // The first click in the native double-click sequence has already
-            // selected the item (and, for a folder, populated the next
-            // column).  Only a selected file should be opened here; folders
-            // intentionally retain Finder-style single-click navigation and
-            // must not be activated a second time against a newly focused
-            // column.
+            const auto shellLayout = CurrentShellLayout();
+            const float scale = CurrentDpiScale();
+            D2D1_POINT_2F point = D2D1::Point2F(
+                static_cast<float>(GET_X_LPARAM(lParam)) / scale - shellLayout.contentRect.left,
+                static_cast<float>(GET_Y_LPARAM(lParam)) / scale - shellLayout.contentRect.top);
+            const float viewportWidth = shellLayout.details.availableColumnWidthDip;
+            if (columnView_.IsOverColumnResizeEdge(point, scrollOffset_, viewportWidth)) {
+                columnView_.AutoFitColumnAtEdge(point, scrollOffset_, viewportWidth);
+                RequestRepaint();
+                return 0;
+            }
+            columnView_.OnDoubleClick(point, scrollOffset_, viewportWidth);
             const auto selection = columnView_.ActiveSelectionItems();
             if (ShouldOpenSelectionOnDoubleClick(selection)) {
                 InvokeCommand(L"item.open");
             }
             dragArmed_ = false;
             return 0;
+        }
+
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT && !storageAnalysis_.Visible() && !searchPanel_.Visible()) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd_, &pt);
+                const auto shellLayout = CurrentShellLayout();
+                const float scale = CurrentDpiScale();
+                D2D1_POINT_2F dipPt = D2D1::Point2F(
+                    static_cast<float>(pt.x) / scale - shellLayout.contentRect.left,
+                    static_cast<float>(pt.y) / scale - shellLayout.contentRect.top);
+                if (columnView_.IsResizingColumn() ||
+                    columnView_.IsOverColumnResizeEdge(dipPt, scrollOffset_, shellLayout.details.availableColumnWidthDip)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
+            }
+            return DefWindowProcW(hwnd, message, wParam, lParam);
+        }
+
+        case WM_XBUTTONDOWN: {
+            const WORD xBtn = GET_XBUTTON_WPARAM(wParam);
+            if (xBtn == XBUTTON1) { InvokeCommand(L"navigation.back"); return TRUE; }
+            if (xBtn == XBUTTON2) { InvokeCommand(L"navigation.forward"); return TRUE; }
+            return DefWindowProcW(hwnd, message, wParam, lParam);
+        }
+
+        case WM_MOUSEHWHEEL: {
+            if (!storageAnalysis_.Visible() && !searchPanel_.Visible()) {
+                const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                const auto shellLayout = CurrentShellLayout();
+                const float viewportWidth = shellLayout.details.availableColumnWidthDip;
+                const uint64_t now = GetTickCount64();
+                const float maxScroll = (std::max)(0.0f, columnView_.ContentWidth() - viewportWidth);
+                const float newScroll = std::clamp(scrollAnim_.Value() + static_cast<float>(delta) / 2.0f, 0.0f, maxScroll);
+                scrollAnim_.AnimateTo(newScroll, kUiAnimationDefaultMs, now);
+                HandleAnimationTimer(true);
+                RequestRepaint();
+                return 0;
+            }
+            return DefWindowProcW(hwnd, message, wParam, lParam);
+        }
+
+        case WM_CHAR: {
+            if (!storageAnalysis_.Visible() && !searchPanel_.Visible() &&
+                !commandPalette_.Visible() && inlineRename_ == nullptr) {
+                const wchar_t ch = static_cast<wchar_t>(wParam);
+                if (ch >= 33 && ch < 127 && (GetKeyState(VK_CONTROL) & 0x8000) == 0 && (GetKeyState(VK_MENU) & 0x8000) == 0) {
+                    columnView_.OnChar(ch);
+                    columnView_.EnsureFocusedItemVisible(CurrentShellLayout().details.viewportHeightDip);
+                    RefreshSelectionPresentation();
+                    RequestRepaint();
+                    return 0;
+                }
+            }
+            return DefWindowProcW(hwnd, message, wParam, lParam);
         }
 
         case WM_MOUSEMOVE: {
@@ -3086,6 +3643,27 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                     RequestRepaint();
                     return 0;
                 }
+            }
+            if (columnView_.IsResizingColumn()) {
+                const auto shellLayout = CurrentShellLayout();
+                const float scale = CurrentDpiScale();
+                D2D1_POINT_2F point = D2D1::Point2F(
+                    static_cast<float>(GET_X_LPARAM(lParam)) / scale - shellLayout.contentRect.left,
+                    static_cast<float>(GET_Y_LPARAM(lParam)) / scale - shellLayout.contentRect.top);
+                columnView_.UpdateColumnResize(point);
+                RequestRepaint();
+                return 0;
+            }
+            if (columnView_.IsMarqueeActive()) {
+                const auto shellLayout = CurrentShellLayout();
+                const float scale = CurrentDpiScale();
+                D2D1_POINT_2F point = D2D1::Point2F(
+                    static_cast<float>(GET_X_LPARAM(lParam)) / scale - shellLayout.contentRect.left,
+                    static_cast<float>(GET_Y_LPARAM(lParam)) / scale - shellLayout.contentRect.top);
+                columnView_.UpdateMarquee(point, scrollOffset_, shellLayout.details.availableColumnWidthDip);
+                RefreshSelectionPresentation();
+                RequestRepaint();
+                return 0;
             }
             if (dragArmed_ && (wParam & MK_LBUTTON) != 0 &&
                 (std::abs(GET_X_LPARAM(lParam) - dragOrigin_.x) >= GetSystemMetrics(SM_CXDRAG) ||
@@ -3144,6 +3722,19 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
         }
 
         case WM_LBUTTONUP: {
+            if (columnView_.IsResizingColumn()) {
+                columnView_.EndColumnResize();
+                ReleaseCapture();
+                RequestRepaint();
+                return 0;
+            }
+            if (columnView_.IsMarqueeActive()) {
+                columnView_.EndMarquee();
+                ReleaseCapture();
+                RefreshSelectionPresentation();
+                RequestRepaint();
+                return 0;
+            }
             const bool dragged = dragStartedInGesture_;
             dragArmed_ = false;
             dragStartedInGesture_ = false;
@@ -3184,9 +3775,21 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
             const float viewportWidth = shellLayout.details.availableColumnWidthDip;
             const float viewportHeight = shellLayout.details.viewportHeightDip;
             if ((GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT) == 0) {
-                // Normal wheel input scrolls rows. Shift+wheel retains the
-                // Finder-style horizontal column scrolling path below.
-                columnView_.ScrollVertical(-static_cast<float>(delta) / 2.0f, viewportHeight);
+                POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                ScreenToClient(hwnd_, &pt);
+                const float scale = CurrentDpiScale();
+                const float dipX = static_cast<float>(pt.x) / scale - shellLayout.contentRect.left;
+                const float dipY = static_cast<float>(pt.y) / scale - shellLayout.contentRect.top;
+                // Scroll Details Pane text preview if pointer is over Details Pane!
+                if (detailsPaneVisible_ && !shellLayout.details.paneCollapsed &&
+                    dipX >= shellLayout.details.detailsRect.left && dipX <= shellLayout.details.detailsRect.right) {
+                    detailsPreviewScrollY_ = (std::max)(0.0f, detailsPreviewScrollY_ - static_cast<float>(delta) * 0.45f);
+                    RequestRepaint();
+                    return 0;
+                }
+                // Independent per-column vertical scroll!
+                columnView_.ScrollVerticalAtPoint(D2D1::Point2F(dipX, dipY), scrollOffset_,
+                                                  viewportWidth, -static_cast<float>(delta) / 2.0f, viewportHeight);
                 RequestRepaint();
                 return 0;
             }
@@ -3253,15 +3856,6 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
         }
 
         case WM_KEYDOWN: {
-            if (wParam == VK_F9) {
-                // theme-toggle-follow-system: resolve Follow-System at press
-                // time and flip the RENDERED theme (the historical inline map
-                // made the first press a visible no-op on light systems).
-                settings_.theme = ffui::NextThemeTogglePreference(settings_.theme, IsSystemDark());
-                SaveAndNotifySettings();
-                ApplyTheme();
-                return 0;
-            }
             if (wParam == VK_ESCAPE) {
                 if (searchPanel_.Visible()) {
                     HideToolWorkspaces();
@@ -3377,6 +3971,7 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 default: return DefWindowProcW(hwnd, message, wParam, lParam);
             }
             SaveAndNotifySettings();
+            ApplyBrowseSettings();
             UpdatePreviewLimitMenuChecks();
             // A changed Preview Limit must take effect on the current
             // selection immediately, not only on the next selection change.
@@ -3384,11 +3979,20 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
             ApplyTheme();
             return 0;
 
+        case WM_CLOSE:
+            SaveWindowGeometryAndTabs();
+            quickLook_.Close();
+            return DefWindowProcW(hwnd, message, wParam, lParam);
+
         case WM_DESTROY:
             AppendShutdownPhase(L"wm-destroy", L"begin");
             storageAnalysis_.StopRanking();
             KillTimer(hwnd_, kWorkspaceSaveTimer);
             KillTimer(hwnd_, kUiScrollAnimTimer);
+            if (inlineRenameBgBrush_) {
+                DeleteObject(inlineRenameBgBrush_);
+                inlineRenameBgBrush_ = nullptr;
+            }
             navigationWorkspace_.FlushState();
             if (inlineRename_ != nullptr) FinishInlineRename(false);
             RevokeDragDrop(hwnd);

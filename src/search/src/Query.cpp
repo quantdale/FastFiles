@@ -3,8 +3,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cwchar>
 #include <cwctype>
+#include <limits>
+#include <memory>
+#include <regex>
 #include <windows.h>
 
 namespace ffsearch {
@@ -282,39 +286,97 @@ bool HasOrdinalExtensionWide(std::wstring_view name, std::wstring_view extension
                              extension.data(), static_cast<int>(extension.size()), TRUE) == CSTR_EQUAL;
 }
 
-std::vector<std::wstring> Tokenize(std::wstring_view text) {
-    std::vector<std::wstring> tokens;
+struct RawToken {
+    std::wstring text;
+    bool quoted = false;
+};
+
+std::vector<RawToken> TokenizeRich(std::wstring_view text) {
+    std::vector<RawToken> tokens;
     tokens.reserve(8);
     std::wstring current;
     current.reserve(text.size());
     bool quoted = false;
+    bool tokenHadQuotes = false;
     for (wchar_t c : text) {
-        if (c == L'"') { quoted = !quoted; continue; }
-        if (!quoted && iswspace(c)) { if (!current.empty()) { tokens.push_back(std::move(current)); current.clear(); current.reserve(text.size()); } continue; }
+        if (c == L'"') {
+            quoted = !quoted;
+            tokenHadQuotes = true;
+            continue;
+        }
+        if (!quoted && iswspace(c)) {
+            if (!current.empty()) {
+                tokens.push_back({std::move(current), tokenHadQuotes});
+                current.clear();
+                current.reserve(text.size());
+                tokenHadQuotes = false;
+            }
+            continue;
+        }
+        if (!quoted && c == L'|') {
+            if (!current.empty()) {
+                tokens.push_back({std::move(current), tokenHadQuotes});
+                current.clear();
+                current.reserve(text.size());
+                tokenHadQuotes = false;
+            }
+            tokens.push_back({L"|", false});
+            continue;
+        }
         current.push_back(c);
     }
-    if (!current.empty()) { tokens.push_back(std::move(current)); }
+    if (!current.empty()) {
+        tokens.push_back({std::move(current), tokenHadQuotes});
+    }
     return tokens;
 }
 
 std::optional<uint64_t> ParseSize(std::wstring_view text) {
-    size_t digits = 0;
-    while (digits < text.size() && iswdigit(text[digits])) ++digits;
-    if (digits == 0) return std::nullopt;
-    uint64_t value = 0;
-    for (size_t i = 0; i < digits; ++i) {
-        const uint64_t digit = text[i] - L'0';
-        if (value > (UINT64_MAX - digit) / 10) return std::nullopt;
-        value = value * 10 + digit;
+    if (text.empty()) return std::nullopt;
+    size_t pos = 0;
+    uint64_t intPart = 0;
+    size_t intDigits = 0;
+    while (pos < text.size() && iswdigit(text[pos])) {
+        const uint64_t digit = static_cast<uint64_t>(text[pos] - L'0');
+        if (intPart > (UINT64_MAX - digit) / 10) return std::nullopt;
+        intPart = intPart * 10 + digit;
+        ++pos;
+        ++intDigits;
     }
-    const std::wstring unit = Lower(text.substr(digits));
+    bool hasFraction = false;
+    double fracPart = 0.0;
+    double fracScale = 0.1;
+    if (pos < text.size() && text[pos] == L'.') {
+        ++pos;
+        size_t fracDigits = 0;
+        while (pos < text.size() && iswdigit(text[pos])) {
+            fracPart += static_cast<double>(text[pos] - L'0') * fracScale;
+            fracScale *= 0.1;
+            ++pos;
+            ++fracDigits;
+        }
+        if (fracDigits == 0) return std::nullopt;
+        hasFraction = true;
+    }
+    if (intDigits == 0 && !hasFraction) return std::nullopt;
+
+    const std::wstring unit = Lower(text.substr(pos));
     uint64_t multiplier = 1;
-    if (unit == L"kb") multiplier = 1024;
-    else if (unit == L"mb") multiplier = 1024 * 1024;
-    else if (unit == L"gb") multiplier = 1024ULL * 1024 * 1024;
+    if (unit == L"k" || unit == L"kb" || unit == L"kib") multiplier = 1024ULL;
+    else if (unit == L"m" || unit == L"mb" || unit == L"mib") multiplier = 1024ULL * 1024ULL;
+    else if (unit == L"g" || unit == L"gb" || unit == L"gib") multiplier = 1024ULL * 1024ULL * 1024ULL;
+    else if (unit == L"t" || unit == L"tb" || unit == L"tib") multiplier = 1024ULL * 1024ULL * 1024ULL * 1024ULL;
     else if (!unit.empty() && unit != L"b") return std::nullopt;
-    if (value > UINT64_MAX / multiplier) return std::nullopt;
-    return value * multiplier;
+
+    if (!hasFraction) {
+        if (intPart > UINT64_MAX / multiplier) return std::nullopt;
+        return intPart * multiplier;
+    }
+    if (intPart > UINT64_MAX / multiplier) return std::nullopt;
+    const uint64_t whole = intPart * multiplier;
+    const uint64_t extra = static_cast<uint64_t>(std::llround(fracPart * static_cast<double>(multiplier)));
+    if (extra > UINT64_MAX - whole) return std::nullopt;
+    return whole + extra;
 }
 
 std::optional<FilterValue> ParseSizeFilter(std::wstring_view value) {
@@ -445,7 +507,8 @@ std::optional<uint64_t> LocalDayEndInclusiveUtc(const SYSTEMTIME& localMidnight)
 }
 
 std::optional<FilterValue> ParseDateFilter(std::wstring_view value) {
-    if (Lower(value) == L"today") {
+    const std::wstring lowered = Lower(value);
+    if (lowered == L"today") {
         // Local-day convention: [local midnight, next local midnight) in UTC FILETIME.
         const auto localToday = CurrentLocalMidnight(CurrentFileTime());
         if (!localToday) {
@@ -454,6 +517,47 @@ std::optional<FilterValue> ParseDateFilter(std::wstring_view value) {
             return DateFilter{DateFilter::Op::Range, day, day + kFileTimeTicksPerDay - 1};
         }
         const auto startUtc = LocalSystemTimeToUtcFileTime(*localToday);
+        const auto endUtc = LocalDayEndInclusiveUtc(*localToday);
+        if (!startUtc || !endUtc || *startUtc > *endUtc) return std::nullopt;
+        return DateFilter{DateFilter::Op::Range, *startUtc, *endUtc};
+    }
+    if (lowered == L"yesterday") {
+        const auto localToday = CurrentLocalMidnight(CurrentFileTime());
+        if (!localToday) return std::nullopt;
+        const auto localYesterday = ShiftLocalCalendarDays(*localToday, -1);
+        if (!localYesterday) return std::nullopt;
+        const auto startUtc = LocalSystemTimeToUtcFileTime(*localYesterday);
+        const auto endUtc = LocalDayEndInclusiveUtc(*localYesterday);
+        if (!startUtc || !endUtc || *startUtc > *endUtc) return std::nullopt;
+        return DateFilter{DateFilter::Op::Range, *startUtc, *endUtc};
+    }
+    if (lowered == L"thisweek" || lowered == L"week") {
+        const auto localToday = CurrentLocalMidnight(CurrentFileTime());
+        if (!localToday) return std::nullopt;
+        const auto startLocal = ShiftLocalCalendarDays(*localToday, -static_cast<int64_t>(localToday->wDayOfWeek));
+        if (!startLocal) return std::nullopt;
+        const auto startUtc = LocalSystemTimeToUtcFileTime(*startLocal);
+        const auto endUtc = LocalDayEndInclusiveUtc(*localToday);
+        if (!startUtc || !endUtc || *startUtc > *endUtc) return std::nullopt;
+        return DateFilter{DateFilter::Op::Range, *startUtc, *endUtc};
+    }
+    if (lowered == L"thismonth" || lowered == L"month") {
+        const auto localToday = CurrentLocalMidnight(CurrentFileTime());
+        if (!localToday) return std::nullopt;
+        SYSTEMTIME monthStart = *localToday;
+        monthStart.wDay = 1;
+        const auto startUtc = LocalSystemTimeToUtcFileTime(monthStart);
+        const auto endUtc = LocalDayEndInclusiveUtc(*localToday);
+        if (!startUtc || !endUtc || *startUtc > *endUtc) return std::nullopt;
+        return DateFilter{DateFilter::Op::Range, *startUtc, *endUtc};
+    }
+    if (lowered == L"thisyear" || lowered == L"year") {
+        const auto localToday = CurrentLocalMidnight(CurrentFileTime());
+        if (!localToday) return std::nullopt;
+        SYSTEMTIME yearStart = *localToday;
+        yearStart.wMonth = 1;
+        yearStart.wDay = 1;
+        const auto startUtc = LocalSystemTimeToUtcFileTime(yearStart);
         const auto endUtc = LocalDayEndInclusiveUtc(*localToday);
         if (!startUtc || !endUtc || *startUtc > *endUtc) return std::nullopt;
         return DateFilter{DateFilter::Op::Range, *startUtc, *endUtc};
@@ -468,8 +572,7 @@ std::optional<FilterValue> ParseDateFilter(std::wstring_view value) {
         if (!firstUtc || !secondEndUtc || *firstUtc > *secondEndUtc) return std::nullopt;
         return DateFilter{DateFilter::Op::Range, *firstUtc, *secondEndUtc};
     }
-    if (value.starts_with(L">") && value.size() >= 2 && (value.back() == L'd' || value.back() == L'D')) {
-        const auto digits = value.substr(1, value.size() - 2);
+    const auto parseRelativeDays = [&](std::wstring_view digits) -> std::optional<uint64_t> {
         if (digits.empty() || !std::all_of(digits.begin(), digits.end(), [](wchar_t ch) { return iswdigit(ch) != 0; })) {
             return std::nullopt;
         }
@@ -487,7 +590,45 @@ std::optional<FilterValue> ParseDateFilter(std::wstring_view value) {
         if (!earliestLocal) return std::nullopt;
         const auto earliestUtc = LocalSystemTimeToUtcFileTime(*earliestLocal);
         if (!earliestUtc || *earliestUtc == 0) return std::nullopt;
-        return DateFilter{DateFilter::Op::GreaterThan, *earliestUtc - 1};
+        return *earliestUtc - 1;
+    };
+    if (value.starts_with(L">") && value.size() >= 2 && (value.back() == L'd' || value.back() == L'D')) {
+        const auto cutoff = parseRelativeDays(value.substr(1, value.size() - 2));
+        if (!cutoff) return std::nullopt;
+        return DateFilter{DateFilter::Op::GreaterThan, *cutoff};
+    }
+    if (value.starts_with(L"<") && value.size() >= 2 && (value.back() == L'd' || value.back() == L'D')) {
+        const auto cutoff = parseRelativeDays(value.substr(1, value.size() - 2));
+        if (!cutoff) return std::nullopt;
+        return DateFilter{DateFilter::Op::GreaterThan, *cutoff};
+    }
+    if (value.starts_with(L">=")) {
+        const auto dayLocal = ParseDayLocalMidnight(value.substr(2));
+        if (!dayLocal) return std::nullopt;
+        const auto startUtc = LocalSystemTimeToUtcFileTime(*dayLocal);
+        if (!startUtc || *startUtc == 0) return std::nullopt;
+        return DateFilter{DateFilter::Op::GreaterThan, *startUtc - 1};
+    }
+    if (value.starts_with(L">")) {
+        const auto dayLocal = ParseDayLocalMidnight(value.substr(1));
+        if (!dayLocal) return std::nullopt;
+        const auto endUtc = LocalDayEndInclusiveUtc(*dayLocal);
+        if (!endUtc) return std::nullopt;
+        return DateFilter{DateFilter::Op::GreaterThan, *endUtc};
+    }
+    if (value.starts_with(L"<=")) {
+        const auto dayLocal = ParseDayLocalMidnight(value.substr(2));
+        if (!dayLocal) return std::nullopt;
+        const auto endUtc = LocalDayEndInclusiveUtc(*dayLocal);
+        if (!endUtc) return std::nullopt;
+        return DateFilter{DateFilter::Op::LessThan, *endUtc + 1};
+    }
+    if (value.starts_with(L"<")) {
+        const auto dayLocal = ParseDayLocalMidnight(value.substr(1));
+        if (!dayLocal) return std::nullopt;
+        const auto startUtc = LocalSystemTimeToUtcFileTime(*dayLocal);
+        if (!startUtc) return std::nullopt;
+        return DateFilter{DateFilter::Op::LessThan, *startUtc};
     }
     const auto dayLocal = ParseDayLocalMidnight(value);
     if (!dayLocal) return std::nullopt;
@@ -496,7 +637,104 @@ std::optional<FilterValue> ParseDateFilter(std::wstring_view value) {
     if (!startUtc || !endUtc || *startUtc > *endUtc) return std::nullopt;
     return DateFilter{DateFilter::Op::EqualDay, *startUtc, *endUtc};
 }
-Predicate MakeDatePredicate(const FilterValue& value) { const auto filter = std::get<DateFilter>(value); return [filter](const Candidate& c) { return filter.op == DateFilter::Op::GreaterThan ? c.modifiedTime > filter.first : c.modifiedTime >= filter.first && c.modifiedTime <= filter.second; }; }
+
+bool EvalDateFilter(const DateFilter& filter, uint64_t timestamp) {
+    switch (filter.op) {
+        case DateFilter::Op::GreaterThan: return timestamp > filter.first;
+        case DateFilter::Op::LessThan: return timestamp < filter.first;
+        case DateFilter::Op::EqualDay:
+        case DateFilter::Op::Range: return timestamp >= filter.first && timestamp <= filter.second;
+    }
+    return false;
+}
+
+Predicate MakeDatePredicate(const FilterValue& value) {
+    const auto filter = std::get<DateFilter>(value);
+    return [filter](const Candidate& c) { return EvalDateFilter(filter, c.modifiedTime); };
+}
+
+Predicate MakeCreatedDatePredicate(const FilterValue& value) {
+    const auto filter = std::get<DateFilter>(value);
+    return [filter](const Candidate& c) { return EvalDateFilter(filter, c.createdTime); };
+}
+
+std::vector<std::wstring> SplitExtensions(std::wstring_view raw) {
+    std::vector<std::wstring> exts;
+    size_t start = 0;
+    while (start <= raw.size()) {
+        size_t sep = raw.find_first_of(L";,", start);
+        if (sep == std::wstring_view::npos) sep = raw.size();
+        std::wstring part(raw.substr(start, sep - start));
+        if (!part.empty() && part.front() == L'.') part.erase(0, 1);
+        if (!part.empty()) exts.push_back(std::move(part));
+        if (sep == raw.size()) break;
+        start = sep + 1;
+    }
+    return exts;
+}
+
+bool MatchesKindWide(const std::wstring& k, const Candidate& c) {
+    if (k == L"folder") return c.isDirectory;
+    if (k == L"file") return !c.isDirectory;
+    if (c.isDirectory) return false;
+    auto anyExt = [&](std::initializer_list<const wchar_t*> list) {
+        for (const wchar_t* ext : list) {
+            if (HasOrdinalExtensionWide(c.name, ext)) return true;
+        }
+        return false;
+    };
+    if (k == L"image") return anyExt({L"png", L"jpg", L"jpeg", L"gif", L"bmp", L"webp", L"svg", L"ico", L"tif", L"tiff", L"heic", L"heif", L"avif", L"jfif", L"psd", L"raw", L"dng"});
+    if (k == L"document") return anyExt({L"pdf", L"doc", L"docx", L"txt", L"md", L"rtf", L"odt", L"xls", L"xlsx", L"csv", L"ppt", L"pptx"});
+    if (k == L"video") return anyExt({L"mp4", L"mkv", L"avi", L"mov", L"wmv", L"webm", L"m4v", L"flv", L"ts"});
+    if (k == L"audio") return anyExt({L"mp3", L"wav", L"flac", L"aac", L"ogg", L"m4a", L"wma", L"opus"});
+    if (k == L"archive") return anyExt({L"zip", L"7z", L"rar", L"tar", L"gz", L"bz2", L"xz", L"zst", L"cab", L"iso"});
+    if (k == L"code") return anyExt({L"cpp", L"c", L"h", L"hpp", L"cs", L"py", L"js", L"ts", L"tsx", L"jsx", L"rs", L"go", L"java", L"kt", L"rb", L"php", L"html", L"css", L"scss", L"json", L"xml", L"yaml", L"yml", L"toml", L"sql", L"ps1", L"sh", L"cmake"});
+    return anyExt({L"exe", L"msi", L"dll", L"bat", L"cmd", L"com", L"ps1"});
+}
+
+bool MatchesKind16(const std::wstring& k, const CandidateView& c) {
+    if (k == L"folder") return c.isDirectory;
+    if (k == L"file") return !c.isDirectory;
+    if (c.isDirectory) return false;
+    auto anyExt = [&](std::initializer_list<const wchar_t*> list) {
+        for (const wchar_t* ext : list) {
+            if (HasOrdinalExtension16(c.name, ext)) return true;
+        }
+        return false;
+    };
+    if (k == L"image") return anyExt({L"png", L"jpg", L"jpeg", L"gif", L"bmp", L"webp", L"svg", L"ico", L"tif", L"tiff", L"heic", L"heif", L"avif", L"jfif", L"psd", L"raw", L"dng"});
+    if (k == L"document") return anyExt({L"pdf", L"doc", L"docx", L"txt", L"md", L"rtf", L"odt", L"xls", L"xlsx", L"csv", L"ppt", L"pptx"});
+    if (k == L"video") return anyExt({L"mp4", L"mkv", L"avi", L"mov", L"wmv", L"webm", L"m4v", L"flv", L"ts"});
+    if (k == L"audio") return anyExt({L"mp3", L"wav", L"flac", L"aac", L"ogg", L"m4a", L"wma", L"opus"});
+    if (k == L"archive") return anyExt({L"zip", L"7z", L"rar", L"tar", L"gz", L"bz2", L"xz", L"zst", L"cab", L"iso"});
+    if (k == L"code") return anyExt({L"cpp", L"c", L"h", L"hpp", L"cs", L"py", L"js", L"ts", L"tsx", L"jsx", L"rs", L"go", L"java", L"kt", L"rb", L"php", L"html", L"css", L"scss", L"json", L"xml", L"yaml", L"yml", L"toml", L"sql", L"ps1", L"sh", L"cmake"});
+    return anyExt({L"exe", L"msi", L"dll", L"bat", L"cmd", L"com", L"ps1"});
+}
+
+bool MatchesFullPathWide(std::wstring_view folder, std::wstring_view name, const AsciiFoldNeedle& needle) {
+    if (AsciiFoldContains(folder, needle) || AsciiFoldContains(name, needle)) return true;
+    std::wstring combined;
+    combined.reserve(folder.size() + 1 + name.size());
+    combined.append(folder);
+    if (!combined.empty() && combined.back() != L'\\' && combined.back() != L'/') combined.push_back(L'\\');
+    combined.append(name);
+    return AsciiFoldContains(combined, needle);
+}
+
+bool MatchesFullPath16(std::wstring_view folder, std::u16string_view name, const AsciiFoldNeedle& needle) {
+    if (AsciiFoldContains(folder, needle)) return true;
+    std::wstring combined;
+    combined.reserve(folder.size() + 1 + name.size());
+    combined.append(folder);
+    if (!combined.empty() && combined.back() != L'\\' && combined.back() != L'/') combined.push_back(L'\\');
+    for (char16_t ch : name) combined.push_back(static_cast<wchar_t>(ch));
+    return AsciiFoldContains(combined, needle);
+}
+
+bool IsDrivePrefixedToken(std::wstring_view token) {
+    return token.size() >= 3 && iswalpha(token[0]) && token[1] == L':'
+        && (token[2] == L'\\' || token[2] == L'/');
+}
 
 } // namespace
 
@@ -507,15 +745,23 @@ const FilterRegistry& FilterRegistry::WithDefaults() {
     static const FilterRegistry kCachedDefaults = []() {
         FilterRegistry defaults;
     defaults.Register(L"ext", {[](std::wstring_view v) -> std::optional<FilterValue> {
-        std::wstring x(v);
-        if (!x.empty() && x.front() == L'.') x.erase(0, 1);
-        return x.empty() ? std::nullopt : std::optional<FilterValue>(std::move(x));
+        const auto exts = SplitExtensions(v);
+        if (exts.empty()) return std::nullopt;
+        return FilterValue(std::wstring(v));
     }, [](const FilterValue& v) {
-        const auto extension = std::get<std::wstring>(v);
-        return [extension](const Candidate& c) { return HasOrdinalExtensionWide(c.name, extension); };
+        const auto exts = SplitExtensions(std::get<std::wstring>(v));
+        return [exts](const Candidate& c) {
+            return std::any_of(exts.begin(), exts.end(), [&](const std::wstring& ext) {
+                return HasOrdinalExtensionWide(c.name, ext);
+            });
+        };
     }, [](const FilterValue& v) {
-        const auto extension = std::get<std::wstring>(v);
-        return [extension](const CandidateView& c) { return HasOrdinalExtension16(c.name, extension); };
+        const auto exts = SplitExtensions(std::get<std::wstring>(v));
+        return [exts](const CandidateView& c) {
+            return std::any_of(exts.begin(), exts.end(), [&](const std::wstring& ext) {
+                return HasOrdinalExtension16(c.name, ext);
+            });
+        };
     }});
     defaults.Register(L"name", {[](std::wstring_view value) -> std::optional<FilterValue> {
         return value.empty() ? std::nullopt : std::optional<FilterValue>(std::wstring(value));
@@ -536,13 +782,20 @@ const FilterRegistry& FilterRegistry::WithDefaults() {
     defaults.Register(L"folder", {[](std::wstring_view value) -> std::optional<FilterValue> {
         return value.empty() ? std::nullopt : std::optional<FilterValue>(std::wstring(value));
     }, [](const FilterValue& value) {
-        // Folder paths are long; the prepared fold scan avoids one ordinal
-        // API call per alignment on the dominant ASCII path class.
         const auto needle = PrepareAsciiFoldNeedle(std::get<std::wstring>(value));
         return [needle](const Candidate& candidate) { return AsciiFoldContains(candidate.folder, needle); };
     }, [](const FilterValue& value) {
         const auto needle = PrepareAsciiFoldNeedle(std::get<std::wstring>(value));
         return [needle](const CandidateView& candidate) { return AsciiFoldContains(candidate.folder, needle); };
+    }});
+    defaults.Register(L"path", {[](std::wstring_view value) -> std::optional<FilterValue> {
+        return value.empty() ? std::nullopt : std::optional<FilterValue>(std::wstring(value));
+    }, [](const FilterValue& value) {
+        const auto needle = PrepareAsciiFoldNeedle(std::get<std::wstring>(value));
+        return [needle](const Candidate& candidate) { return MatchesFullPathWide(candidate.folder, candidate.name, needle); };
+    }, [](const FilterValue& value) {
+        const auto needle = PrepareAsciiFoldNeedle(std::get<std::wstring>(value));
+        return [needle](const CandidateView& candidate) { return MatchesFullPath16(candidate.folder, candidate.name, needle); };
     }});
     defaults.Register(L"size", {ParseSizeFilter, MakeSizePredicate, [](const FilterValue& value) {
         const auto filter = std::get<SizeFilter>(value);
@@ -566,44 +819,94 @@ const FilterRegistry& FilterRegistry::WithDefaults() {
             return false;
         };
     }});
-    defaults.Register(L"modified", {ParseDateFilter, MakeDatePredicate, [](const FilterValue& value) {
+    auto makeModifiedView = [](const FilterValue& value) {
         const auto filter = std::get<DateFilter>(value);
-        return [filter](const CandidateView& c) { return filter.op == DateFilter::Op::GreaterThan ? c.modifiedTime > filter.first : c.modifiedTime >= filter.first && c.modifiedTime <= filter.second; };
+        return [filter](const CandidateView& c) { return EvalDateFilter(filter, c.modifiedTime); };
+    };
+    defaults.Register(L"modified", {ParseDateFilter, MakeDatePredicate, makeModifiedView});
+    defaults.Register(L"date", {ParseDateFilter, MakeDatePredicate, makeModifiedView});
+    defaults.Register(L"created", {ParseDateFilter, MakeCreatedDatePredicate, [](const FilterValue& value) {
+        const auto filter = std::get<DateFilter>(value);
+        return [filter](const CandidateView& c) { return EvalDateFilter(filter, c.createdTime); };
     }});
-    defaults.Register(L"kind", {[](std::wstring_view v) -> std::optional<FilterValue> { const auto x = Lower(v); return (x == L"document" || x == L"image" || x == L"video" || x == L"audio" || x == L"archive" || x == L"executable" || x == L"folder" || x == L"file") ? std::optional<FilterValue>(x) : std::nullopt; }, [](const FilterValue& v) {
+    defaults.Register(L"is", {[](std::wstring_view v) -> std::optional<FilterValue> {
+        const auto x = Lower(v);
+        return (x == L"folder" || x == L"dir" || x == L"file" || x == L"empty")
+            ? std::optional<FilterValue>(x) : std::nullopt;
+    }, [](const FilterValue& v) {
         const auto k = std::get<std::wstring>(v);
         return [k](const Candidate& c) {
-            if (k == L"folder") return c.isDirectory;
+            if (k == L"folder" || k == L"dir") return c.isDirectory;
             if (k == L"file") return !c.isDirectory;
-            if (c.isDirectory) return false;
-            if (k == L"image") return HasOrdinalExtensionWide(c.name, L"png") || HasOrdinalExtensionWide(c.name, L"jpg") || HasOrdinalExtensionWide(c.name, L"jpeg") || HasOrdinalExtensionWide(c.name, L"gif");
-            if (k == L"document") return HasOrdinalExtensionWide(c.name, L"pdf") || HasOrdinalExtensionWide(c.name, L"doc") || HasOrdinalExtensionWide(c.name, L"docx") || HasOrdinalExtensionWide(c.name, L"txt");
-            if (k == L"video") return HasOrdinalExtensionWide(c.name, L"mp4") || HasOrdinalExtensionWide(c.name, L"mkv");
-            if (k == L"audio") return HasOrdinalExtensionWide(c.name, L"mp3") || HasOrdinalExtensionWide(c.name, L"wav");
-            if (k == L"archive") return HasOrdinalExtensionWide(c.name, L"zip") || HasOrdinalExtensionWide(c.name, L"7z");
-            return HasOrdinalExtensionWide(c.name, L"exe") || HasOrdinalExtensionWide(c.name, L"bat") || HasOrdinalExtensionWide(c.name, L"cmd");
+            if (k == L"empty") return !c.isDirectory && c.sizeBytes == 0;
+            return false;
         };
     }, [](const FilterValue& v) {
         const auto k = std::get<std::wstring>(v);
         return [k](const CandidateView& c) {
-            if (k == L"folder") return c.isDirectory;
+            if (k == L"folder" || k == L"dir") return c.isDirectory;
             if (k == L"file") return !c.isDirectory;
-            if (c.isDirectory) return false;
-            if (k == L"image") return HasOrdinalExtension16(c.name, L"png") || HasOrdinalExtension16(c.name, L"jpg") || HasOrdinalExtension16(c.name, L"jpeg") || HasOrdinalExtension16(c.name, L"gif");
-            if (k == L"document") return HasOrdinalExtension16(c.name, L"pdf") || HasOrdinalExtension16(c.name, L"doc") || HasOrdinalExtension16(c.name, L"docx") || HasOrdinalExtension16(c.name, L"txt");
-            if (k == L"video") return HasOrdinalExtension16(c.name, L"mp4") || HasOrdinalExtension16(c.name, L"mkv");
-            if (k == L"audio") return HasOrdinalExtension16(c.name, L"mp3") || HasOrdinalExtension16(c.name, L"wav");
-            if (k == L"archive") return HasOrdinalExtension16(c.name, L"zip") || HasOrdinalExtension16(c.name, L"7z");
-            return HasOrdinalExtension16(c.name, L"exe") || HasOrdinalExtension16(c.name, L"bat") || HasOrdinalExtension16(c.name, L"cmd");
+            if (k == L"empty") return !c.isDirectory && c.sizeBytes == 0;
+            return false;
         };
+    }});
+    defaults.Register(L"regex", {[](std::wstring_view v) -> std::optional<FilterValue> {
+        if (v.empty() || v.size() > 256) return std::nullopt;
+        try {
+            std::wregex test(v.begin(), v.end(), std::regex_constants::ECMAScript | std::regex_constants::icase);
+            (void)test;
+            return FilterValue(std::wstring(v));
+        } catch (const std::regex_error&) {
+            return std::nullopt;
+        }
+    }, [](const FilterValue& v) {
+        const auto pattern = std::get<std::wstring>(v);
+        auto compiled = std::make_shared<std::wregex>(pattern, std::regex_constants::ECMAScript | std::regex_constants::icase);
+        return [compiled](const Candidate& c) {
+            try { return std::regex_search(c.name, *compiled); } catch (const std::regex_error&) { return false; }
+        };
+    }, [](const FilterValue& v) {
+        const auto pattern = std::get<std::wstring>(v);
+        auto compiled = std::make_shared<std::wregex>(pattern, std::regex_constants::ECMAScript | std::regex_constants::icase);
+        return [compiled](const CandidateView& c) {
+            std::wstring name;
+            name.reserve(c.name.size());
+            for (char16_t ch : c.name) name.push_back(static_cast<wchar_t>(ch));
+            try { return std::regex_search(name, *compiled); } catch (const std::regex_error&) { return false; }
+        };
+    }});
+    defaults.Register(L"kind", {[](std::wstring_view v) -> std::optional<FilterValue> {
+        const auto x = Lower(v);
+        return (x == L"document" || x == L"image" || x == L"video" || x == L"audio" || x == L"archive" ||
+                x == L"code" || x == L"executable" || x == L"folder" || x == L"file")
+            ? std::optional<FilterValue>(x) : std::nullopt;
+    }, [](const FilterValue& v) {
+        const auto k = std::get<std::wstring>(v);
+        return [k](const Candidate& c) { return MatchesKindWide(k, c); };
+    }, [](const FilterValue& v) {
+        const auto k = std::get<std::wstring>(v);
+        return [k](const CandidateView& c) { return MatchesKind16(k, c); };
     }});
         return defaults;
     }();
     return kCachedDefaults;
 }
 
-bool Query::Matches(const Candidate& candidate) const { return std::all_of(predicates.begin(), predicates.end(), [&](const auto& p) { return p(candidate); }); }
+bool Query::Matches(const Candidate& candidate) const {
+    if (!orBranches.empty()) {
+        return std::any_of(orBranches.begin(), orBranches.end(), [&](const QueryBranch& b) {
+            return std::all_of(b.predicates.begin(), b.predicates.end(), [&](const auto& p) { return p(candidate); });
+        });
+    }
+    return std::all_of(predicates.begin(), predicates.end(), [&](const auto& p) { return p(candidate); });
+}
 bool Query::MatchesWithoutFolder(const Candidate& candidate) const {
+    if (!orBranches.empty()) {
+        return std::any_of(orBranches.begin(), orBranches.end(), [&](const QueryBranch& b) {
+            return std::all_of(b.predicatesWithoutFolder.begin(), b.predicatesWithoutFolder.end(),
+                               [&](const auto& p) { return p(candidate); });
+        });
+    }
     return std::all_of(predicatesWithoutFolder.begin(), predicatesWithoutFolder.end(),
                        [&](const auto& predicate) { return predicate(candidate); });
 }
@@ -695,13 +998,25 @@ bool EvaluateSimpleLiteral(const Query& query, const CandidateView& candidate,
 } // namespace
 
 bool Query::MatchesView(const CandidateView& candidate, MatchDiagnostics* diagnostics) const {
-    if (viewCompatible && simpleLiteralName) return EvaluateSimpleLiteral(*this, candidate, diagnostics);
-    return viewCompatible && EvaluateViewPredicates(viewPredicates, viewPredicateKinds, candidate, diagnostics);
+    if (!viewCompatible) return false;
+    if (!orBranches.empty()) {
+        return std::any_of(orBranches.begin(), orBranches.end(), [&](const QueryBranch& b) {
+            return EvaluateViewPredicates(b.viewPredicates, b.viewPredicateKinds, candidate, diagnostics);
+        });
+    }
+    if (simpleLiteralName) return EvaluateSimpleLiteral(*this, candidate, diagnostics);
+    return EvaluateViewPredicates(viewPredicates, viewPredicateKinds, candidate, diagnostics);
 }
 bool Query::MatchesViewWithoutFolder(const CandidateView& candidate, MatchDiagnostics* diagnostics) const {
-    if (viewCompatible && simpleLiteralName) return EvaluateSimpleLiteral(*this, candidate, diagnostics);
-    return viewCompatible && EvaluateViewPredicates(viewPredicatesWithoutFolder,
-                                                    viewPredicateWithoutFolderKinds, candidate, diagnostics);
+    if (!viewCompatible) return false;
+    if (!orBranches.empty()) {
+        return std::any_of(orBranches.begin(), orBranches.end(), [&](const QueryBranch& b) {
+            return EvaluateViewPredicates(b.viewPredicatesWithoutFolder, b.viewPredicateWithoutFolderKinds, candidate, diagnostics);
+        });
+    }
+    if (simpleLiteralName) return EvaluateSimpleLiteral(*this, candidate, diagnostics);
+    return EvaluateViewPredicates(viewPredicatesWithoutFolder,
+                                  viewPredicateWithoutFolderKinds, candidate, diagnostics);
 }
 bool OrdinalContains(std::wstring_view h, std::wstring_view n) { if (n.empty()) return true; for (size_t i = 0; i + n.size() <= h.size(); ++i) if (CompareStringOrdinal(h.data() + i, static_cast<int>(n.size()), n.data(), static_cast<int>(n.size()), TRUE) == CSTR_EQUAL) return true; return false; }
 bool GlobMatches(std::wstring_view text, std::wstring_view pattern) {
@@ -778,82 +1093,169 @@ bool AsciiFoldStartsWith(std::wstring_view value, std::wstring_view prefix) {
 
 Query ParseQuery(std::wstring_view text, const FilterRegistry& registry) {
     Query query;
+    const auto rawTokens = TokenizeRich(text);
+
+    // Split token stream into OR-separated branches (unquoted "OR" or "|").
+    std::vector<std::vector<RawToken>> branches(1);
+    for (const auto& rt : rawTokens) {
+        if (!rt.quoted && (rt.text == L"|" || rt.text == L"OR")) {
+            if (!branches.back().empty()) {
+                branches.emplace_back();
+            }
+            continue;
+        }
+        branches.back().push_back(rt);
+    }
+    if (branches.size() > 1 && branches.back().empty()) {
+        branches.pop_back();
+    }
+    const bool hasOr = branches.size() > 1;
     std::wstring simpleLiteralTerm;
-    const auto addPredicate = [&query](Predicate predicate, ViewPredicate viewPredicate, bool requiresFolder,
-                                       PredicateKind kind) {
-        query.predicates.push_back(predicate);
-        if (requiresFolder) {
-            query.requiresFolder = true;
-        } else {
-            query.predicatesWithoutFolder.push_back(std::move(predicate));
-        }
-        if (!viewPredicate) {
-            query.viewCompatible = false;
-        } else {
-            query.viewPredicates.push_back(viewPredicate);
-            query.viewPredicateKinds.push_back(kind);
-            if (!requiresFolder) query.viewPredicatesWithoutFolder.push_back(std::move(viewPredicate));
-            if (!requiresFolder) query.viewPredicateWithoutFolderKinds.push_back(kind);
-        }
-    };
-    for (const auto& token : Tokenize(text)) {
-        const size_t colon = token.find(L':');
-        if (colon != std::wstring::npos) {
-            const auto key = std::wstring_view(token).substr(0, colon);
-            const auto value = std::wstring_view(token).substr(colon + 1);
-            if (const auto* definition = registry.Find(key)) {
-                const auto parsed = definition->parseValue(value);
-                if (parsed) {
-                    const bool requiresFolder = Lower(key) == L"folder";
-                    const auto normalizedKey = Lower(key);
-                    const PredicateKind kind = normalizedKey == L"name" ? PredicateKind::LiteralName
-                        : normalizedKey == L"folder" ? PredicateKind::FolderName
-                        : normalizedKey == L"ext" ? PredicateKind::Extension
-                        : normalizedKey == L"size" ? PredicateKind::Size
-                        : normalizedKey == L"ondisk" ? PredicateKind::AllocatedSize
-                        : normalizedKey == L"modified" ? PredicateKind::Modified
-                        : normalizedKey == L"kind" ? PredicateKind::Kind
-                        : PredicateKind::Unknown;
-                    if (kind == PredicateKind::LiteralName) {
-                        simpleLiteralTerm = std::get<std::wstring>(*parsed);
-                        if (query.primaryTerm.empty()) query.primaryTerm = simpleLiteralTerm;
-                        if (simpleLiteralTerm.size() >= 3 && IsAscii(simpleLiteralTerm)) {
-                            query.foldedAsciiLiteralTerms.push_back(FoldAscii16(simpleLiteralTerm));
-                        }
-                    }
-                    const ViewPredicate viewPredicate = definition->makeViewPredicate
-                        ? definition->makeViewPredicate(*parsed) : ViewPredicate{};
-                    addPredicate(definition->makePredicate(*parsed), viewPredicate, requiresFolder, kind);
+    bool hasNegation = false;
+
+    for (const auto& branchTokens : branches) {
+        QueryBranch branch;
+        const auto addPredicate = [&](Predicate predicate, ViewPredicate viewPredicate, bool requiresFolder,
+                                      PredicateKind kind, bool negated) {
+            if (negated) {
+                hasNegation = true;
+                Predicate orig = std::move(predicate);
+                predicate = [orig = std::move(orig)](const Candidate& c) { return !orig(c); };
+                if (viewPredicate) {
+                    ViewPredicate origView = std::move(viewPredicate);
+                    viewPredicate = [origView = std::move(origView)](const CandidateView& c) { return !origView(c); };
                 }
-                else query.invalidFilters.push_back(std::wstring(key));
+            }
+            if (requiresFolder) {
+                query.requiresFolder = true;
+            }
+            if (hasOr) {
+                branch.predicates.push_back(predicate);
+                if (!requiresFolder) branch.predicatesWithoutFolder.push_back(std::move(predicate));
+                if (!viewPredicate) {
+                    query.viewCompatible = false;
+                } else {
+                    branch.viewPredicates.push_back(viewPredicate);
+                    branch.viewPredicateKinds.push_back(kind);
+                    if (!requiresFolder) {
+                        branch.viewPredicatesWithoutFolder.push_back(std::move(viewPredicate));
+                        branch.viewPredicateWithoutFolderKinds.push_back(kind);
+                    }
+                }
+            } else {
+                query.predicates.push_back(predicate);
+                if (!requiresFolder) {
+                    query.predicatesWithoutFolder.push_back(std::move(predicate));
+                }
+                if (!viewPredicate) {
+                    query.viewCompatible = false;
+                } else {
+                    query.viewPredicates.push_back(viewPredicate);
+                    query.viewPredicateKinds.push_back(kind);
+                    if (!requiresFolder) {
+                        query.viewPredicatesWithoutFolder.push_back(std::move(viewPredicate));
+                        query.viewPredicateWithoutFolderKinds.push_back(kind);
+                    }
+                }
+            }
+        };
+
+        for (const auto& rawTok : branchTokens) {
+            std::wstring token = rawTok.text;
+            bool negated = false;
+            if (!rawTok.quoted && token.size() >= 2 && (token[0] == L'!' || token[0] == L'-')) {
+                const bool explicitBang = token[0] == L'!';
+                const std::wstring_view rest = std::wstring_view(token).substr(1);
+                const size_t restColon = rest.find(L':');
+                const bool isNegatedFilter = restColon != std::wstring_view::npos &&
+                                             registry.Find(rest.substr(0, restColon)) != nullptr;
+                if (explicitBang || branchTokens.size() > 1 || isNegatedFilter) {
+                    negated = true;
+                    token.erase(0, 1);
+                }
+            }
+            // Drive-prefixed path tokens (e.g. C:\Users\foo) match full path
+            // instead of being misread as an unknown filter key "C".
+            if (IsDrivePrefixedToken(token)) {
+                const auto needle = PrepareAsciiFoldNeedle(token);
+                if (!negated) {
+                    if (query.primaryTerm.empty()) query.primaryTerm = token;
+                    query.highlightTerms.push_back(token);
+                }
+                addPredicate(
+                    [needle](const Candidate& candidate) { return MatchesFullPathWide(candidate.folder, candidate.name, needle); },
+                    [needle](const CandidateView& candidate) { return MatchesFullPath16(candidate.folder, candidate.name, needle); },
+                    true, PredicateKind::FolderName, negated);
                 continue;
             }
-            query.unrecognizedKeys.push_back(std::wstring(key));
-        }
-        if (token.find_first_of(L"*?") != std::wstring::npos) {
-            addPredicate([token](const Candidate& candidate) { return GlobMatches(candidate.name, token); },
-                         [token](const CandidateView& candidate) { return GlobMatches16(candidate.name, token); }, false,
-                         PredicateKind::GlobName);
-        } else {
-            if (query.primaryTerm.empty()) query.primaryTerm = token;
-            simpleLiteralTerm = token;
-            const auto foldedToken = IsAscii(token) ? FoldAscii16(token) : std::u16string{};
-            if (foldedToken.size() >= 3) {
-                query.foldedAsciiLiteralTerms.push_back(foldedToken);
+
+            const size_t colon = token.find(L':');
+            if (colon != std::wstring::npos) {
+                const auto key = std::wstring_view(token).substr(0, colon);
+                const auto value = std::wstring_view(token).substr(colon + 1);
+                if (const auto* definition = registry.Find(key)) {
+                    const auto parsed = definition->parseValue(value);
+                    if (parsed) {
+                        const auto normalizedKey = Lower(key);
+                        const bool requiresFolder = normalizedKey == L"folder" || normalizedKey == L"path";
+                        const PredicateKind kind = normalizedKey == L"name" ? PredicateKind::LiteralName
+                            : (normalizedKey == L"folder" || normalizedKey == L"path") ? PredicateKind::FolderName
+                            : normalizedKey == L"ext" ? PredicateKind::Extension
+                            : normalizedKey == L"size" ? PredicateKind::Size
+                            : normalizedKey == L"ondisk" ? PredicateKind::AllocatedSize
+                            : (normalizedKey == L"modified" || normalizedKey == L"date" || normalizedKey == L"created") ? PredicateKind::Modified
+                            : (normalizedKey == L"kind" || normalizedKey == L"is") ? PredicateKind::Kind
+                            : PredicateKind::Unknown;
+                        if (kind == PredicateKind::LiteralName && !negated) {
+                            simpleLiteralTerm = std::get<std::wstring>(*parsed);
+                            if (query.primaryTerm.empty()) query.primaryTerm = simpleLiteralTerm;
+                            query.highlightTerms.push_back(simpleLiteralTerm);
+                            if (!hasOr && simpleLiteralTerm.size() >= 3 && IsAscii(simpleLiteralTerm)) {
+                                query.foldedAsciiLiteralTerms.push_back(FoldAscii16(simpleLiteralTerm));
+                            }
+                        }
+                        const ViewPredicate viewPredicate = definition->makeViewPredicate
+                            ? definition->makeViewPredicate(*parsed) : ViewPredicate{};
+                        addPredicate(definition->makePredicate(*parsed), viewPredicate, requiresFolder, kind, negated);
+                    } else {
+                        query.invalidFilters.push_back(std::wstring(key));
+                    }
+                    continue;
+                }
+                query.unrecognizedKeys.push_back(std::wstring(key));
             }
-            const auto foldedTokenShifts = BuildAsciiShifts(foldedToken);
-            const size_t foldedAnchorIndex = ChooseAsciiAnchor(foldedToken);
-            const char16_t foldedAnchor = foldedToken.empty() ? 0 : foldedToken[foldedAnchorIndex];
-            const auto asciiNeedle = PrepareAsciiFoldNeedle(token);
-            addPredicate([asciiNeedle](const Candidate& candidate) { return AsciiFoldContains(candidate.name, asciiNeedle); },
-                         [token, foldedToken, foldedTokenShifts, foldedAnchor, foldedAnchorIndex](const CandidateView& candidate) {
-                             return OrdinalContains16Prepared(candidate.name, token, foldedToken, foldedTokenShifts,
-                                                              candidate.nameIsAscii, foldedAnchor, foldedAnchorIndex);
-                         }, false,
-                         PredicateKind::LiteralName);
+            if (token.find_first_of(L"*?") != std::wstring::npos) {
+                addPredicate([token](const Candidate& candidate) { return GlobMatches(candidate.name, token); },
+                             [token](const CandidateView& candidate) { return GlobMatches16(candidate.name, token); },
+                             false, PredicateKind::GlobName, negated);
+            } else {
+                if (!negated) {
+                    if (query.primaryTerm.empty()) query.primaryTerm = token;
+                    query.highlightTerms.push_back(token);
+                    simpleLiteralTerm = token;
+                }
+                const auto foldedToken = IsAscii(token) ? FoldAscii16(token) : std::u16string{};
+                if (!negated && !hasOr && foldedToken.size() >= 3) {
+                    query.foldedAsciiLiteralTerms.push_back(foldedToken);
+                }
+                const auto foldedTokenShifts = BuildAsciiShifts(foldedToken);
+                const size_t foldedAnchorIndex = ChooseAsciiAnchor(foldedToken);
+                const char16_t foldedAnchor = foldedToken.empty() ? 0 : foldedToken[foldedAnchorIndex];
+                const auto asciiNeedle = PrepareAsciiFoldNeedle(token);
+                addPredicate([asciiNeedle](const Candidate& candidate) { return AsciiFoldContains(candidate.name, asciiNeedle); },
+                             [token, foldedToken, foldedTokenShifts, foldedAnchor, foldedAnchorIndex](const CandidateView& candidate) {
+                                 return OrdinalContains16Prepared(candidate.name, token, foldedToken, foldedTokenShifts,
+                                                                  candidate.nameIsAscii, foldedAnchor, foldedAnchorIndex);
+                             }, false,
+                             PredicateKind::LiteralName, negated);
+            }
+        }
+        if (hasOr) {
+            query.orBranches.push_back(std::move(branch));
         }
     }
-    if (query.viewCompatible && !query.requiresFolder && query.predicates.size() == 1 &&
+
+    if (!hasOr && !hasNegation && query.viewCompatible && !query.requiresFolder && query.predicates.size() == 1 &&
         query.viewPredicateKinds.size() == 1 && query.viewPredicateKinds.front() == PredicateKind::LiteralName &&
         !simpleLiteralTerm.empty()) {
         query.simpleLiteralName = true;

@@ -74,6 +74,9 @@ public:
     void SetDarkTheme(bool dark);
     void OnDpiChanged();
     void SetSearchActive(bool active);
+    void SetActiveViewMode(int mode); // 0=Columns, 1=Details, 2=Grid
+    void SetDualPaneActive(bool active);
+    void SetDetailsPaneActive(bool active);
     bool Visible() const { return window_ != nullptr; }
 
 private:
@@ -115,7 +118,12 @@ private:
     // a keyboard-navigable popup so hidden tabs stay reachable; the shell's
     // Ctrl+Tab cycling also re-centers the visible window on the active tab.
     void ShowTabList();
+    void ShowTabContextMenu(size_t index, POINT screenPoint);
+    void ShowCollapsedBreadcrumbsMenu(POINT screenPoint);
+    void ShowBreadcrumbContextMenu(size_t segmentIndex, POINT screenPoint);
     void CloseTab(size_t index);
+    void EnsureTooltip();
+    void RegisterControlTooltip(HWND control, const wchar_t* text);
     void UpdateChromeBrush();
     void RebuildFonts();
     int Scaled(float dipValue) const;
@@ -123,7 +131,7 @@ private:
     float DpiScale() const;
     // ui-v3 shell: shared icon-button presentation for Back/Forward/New Tab —
     // one family, hover/pressed/disabled/focus resolved identically.
-    void DrawIconButton(const DRAWITEMSTRUCT* item, const wchar_t* glyph, bool mirrorGlyph);
+    void DrawIconButton(const DRAWITEMSTRUCT* item, const wchar_t* glyph, bool mirrorGlyph, bool activeToggle = false);
     void DrawSearchField(const DRAWITEMSTRUCT* item);
     void SetControlHover(HWND control, int controlId, bool hover);
     void SetControlPressed(HWND control, int controlId, bool pressed);
@@ -139,19 +147,29 @@ private:
     HWND back_ = nullptr;
     HWND forward_ = nullptr;
     HWND up_ = nullptr;
+    HWND refresh_ = nullptr;
+    HWND viewColumns_ = nullptr;
+    HWND viewDetails_ = nullptr;
+    HWND viewGrid_ = nullptr;
+    HWND sortMenu_ = nullptr;
+    HWND newFolder_ = nullptr;
+    HWND dualPane_ = nullptr;
+    HWND detailsPane_ = nullptr;
+    HWND tooltip_ = nullptr;
     HWND drives_ = nullptr;
     HWND addressEdit_ = nullptr;
     HWND search_ = nullptr;
     HWND settings_ = nullptr;
     HWND newTab_ = nullptr;
-    // ui-overhaul phase 1: tab-strip overflow affordance; hidden unless the
-    // tab count exceeds the visible window.
     HWND overflow_ = nullptr;
     NavigationWorkspace* workspace_ = nullptr;
     NavigateHandler navigate_;
     BeforeTabChangeHandler beforeTabChange_;
     ToolCommandHandler toolCommand_;
     bool searchActive_ = false;
+    int activeViewMode_ = 0;
+    bool dualPaneActive_ = false;
+    bool detailsPaneActive_ = true;
     std::vector<std::wstring> drivePaths_;
     std::vector<RECT> breadcrumbRects_;
     // ui-v3 shell: original breadcrumb index per painted rect; -1 marks the
@@ -171,8 +189,9 @@ private:
     HBRUSH editBrush_ = nullptr;
     HFONT mdl2Font_ = nullptr;
     HFONT bodyFont_ = nullptr;
-    // ui-v3 shell: target path behind the collapsed-breadcrumb "…" segment.
+    // ui-v3 shell: collapsed breadcrumb ancestor entries for popup menu.
     std::wstring collapsedTargetPath_;
+    std::vector<BreadcrumbSegment> collapsedAncestors_;
 };
 
 } // namespace ffui

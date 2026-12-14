@@ -80,11 +80,19 @@ set(FF_UI_FILE_OPERATION_SOURCES
   src/OleDragDrop.h
   src/QuickActions.cpp
   src/QuickActions.h
+  src/ShellContextMenu.cpp
+  src/ShellContextMenu.h
+  src/BatchRenameDialog.cpp
+  src/BatchRenameDialog.h
+  src/ArchiveOperations.cpp
+  src/ArchiveOperations.h
 )
 
 set(FF_UI_PREVIEW_SOURCES
   src/Preview.cpp
   src/Preview.h
+  src/QuickLookWindow.cpp
+  src/QuickLookWindow.h
 )
 
 set(FF_UI_COMMAND_SOURCES
@@ -109,6 +117,9 @@ set(FF_UI_PRESENTATION_SOURCES
   src/UITheme.h
   src/IconCache.cpp
   src/IconCache.h
+  src/ThumbnailCache.cpp
+  src/ThumbnailCache.h
+  src/DriveInfo.h
 )
 
 # Public, renderer-free seams are listed in the target so Visual Studio shows

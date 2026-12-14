@@ -1,4 +1,5 @@
 #include "NavigationChrome.h"
+#include "QuickActions.h"
 #include "ffui/AddressBarFocus.h"
 #include "ffui/ChromeTabTraversal.h"
 #include "UITheme.h"
@@ -19,7 +20,15 @@ constexpr int kUpId = 8205;
 constexpr int kSearchId = 8206;
 constexpr int kSettingsId = 8207;
 constexpr int kOverflowId = 8208;
-constexpr int kTabCloseBaseId = 8400;
+constexpr int kRefreshId = 8209;
+constexpr int kViewColumnsId = 8210;
+constexpr int kViewDetailsId = 8211;
+constexpr int kViewGridId = 8212;
+constexpr int kSortMenuId = 8213;
+constexpr int kNewFolderId = 8214;
+constexpr int kDualPaneId = 8215;
+constexpr int kDetailsPaneId = 8216;
+constexpr int kTabCloseBaseId = 9000;
 constexpr UINT WM_APP_ADDRESS_FOCUS_LOST = WM_APP + 52;
 
 // Scale a DIP metric to physical pixels for Win32 control layout. Accepts a
@@ -109,6 +118,19 @@ bool NavigationChrome::Initialize(HWND owner, NavigationWorkspace* workspace, Na
                                0, 0, Scaled(28), Scaled(28), window_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kForwardId)), nullptr, nullptr);
     up_ = CreateWindowExW(0, L"BUTTON", L"Up", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                           0, 0, Scaled(28), Scaled(28), window_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kUpId)), nullptr, nullptr);
+    auto makeToolBtn = [this](const wchar_t* label, int id) {
+        return CreateWindowExW(0, L"BUTTON", label, WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+                               0, 0, Scaled(28), Scaled(28), window_,
+                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
+    };
+    refresh_     = makeToolBtn(L"Refresh", kRefreshId);
+    viewColumns_ = makeToolBtn(L"Columns View", kViewColumnsId);
+    viewDetails_ = makeToolBtn(L"Details View", kViewDetailsId);
+    viewGrid_    = makeToolBtn(L"Grid View", kViewGridId);
+    sortMenu_    = makeToolBtn(L"Sort", kSortMenuId);
+    newFolder_   = makeToolBtn(L"New Folder", kNewFolderId);
+    dualPane_    = makeToolBtn(L"Toggle Dual Pane", kDualPaneId);
+    detailsPane_ = makeToolBtn(L"Toggle Preview Pane", kDetailsPaneId);
     drives_ = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST |
                                  CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP,
                               0, 0, Scaled(140), Scaled(260), window_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDriveId)), nullptr, nullptr);
@@ -139,14 +161,55 @@ bool NavigationChrome::Initialize(HWND owner, NavigationWorkspace* workspace, Na
     SetWindowSubclass(back_, HoverButtonProc, 1, reinterpret_cast<DWORD_PTR>(this));
     SetWindowSubclass(forward_, HoverButtonProc, 1, reinterpret_cast<DWORD_PTR>(this));
     SetWindowSubclass(up_, HoverButtonProc, 1, reinterpret_cast<DWORD_PTR>(this));
+    for (HWND tool : {refresh_, viewColumns_, viewDetails_, viewGrid_, sortMenu_, newFolder_, dualPane_, detailsPane_}) {
+        if (tool) SetWindowSubclass(tool, HoverButtonProc, 1, reinterpret_cast<DWORD_PTR>(this));
+    }
     SetWindowSubclass(search_, HoverButtonProc, 1, reinterpret_cast<DWORD_PTR>(this));
     SetWindowSubclass(settings_, HoverButtonProc, 1, reinterpret_cast<DWORD_PTR>(this));
     SetWindowSubclass(newTab_, HoverButtonProc, 1, reinterpret_cast<DWORD_PTR>(this));
     SetWindowSubclass(overflow_, HoverButtonProc, 1, reinterpret_cast<DWORD_PTR>(this));
     SetWindowSubclass(addressEdit_, AddressEditProc, 1, reinterpret_cast<DWORD_PTR>(this));
+    EnsureTooltip();
+    RegisterControlTooltip(back_, L"Back (Alt+Left)");
+    RegisterControlTooltip(forward_, L"Forward (Alt+Right)");
+    RegisterControlTooltip(up_, L"Up One Level (Alt+Up)");
+    RegisterControlTooltip(refresh_, L"Refresh (F5)");
+    RegisterControlTooltip(viewColumns_, L"Miller Columns View (Ctrl+Shift+1)");
+    RegisterControlTooltip(viewDetails_, L"Details Table View (Ctrl+Shift+2)");
+    RegisterControlTooltip(viewGrid_, L"Thumbnail Grid View (Ctrl+Shift+3)");
+    RegisterControlTooltip(sortMenu_, L"Sort & Display Options");
+    RegisterControlTooltip(newFolder_, L"New Folder (Ctrl+Shift+N)");
+    RegisterControlTooltip(dualPane_, L"Split Dual Pane (Ctrl+\\)");
+    RegisterControlTooltip(detailsPane_, L"Preview & Details Pane (Alt+P)");
+    RegisterControlTooltip(search_, L"Fast Search (Ctrl+F)");
+    RegisterControlTooltip(settings_, L"Settings (Ctrl+,)");
+    RegisterControlTooltip(newTab_, L"New Tab (Ctrl+T)");
     RebuildDrives();
     Refresh();
     return true;
+}
+
+void NavigationChrome::EnsureTooltip() {
+    if (tooltip_ || !window_) return;
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_BAR_CLASSES};
+    InitCommonControlsEx(&icc);
+    tooltip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+                               CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                               window_, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (tooltip_ && bodyFont_) {
+        SendMessageW(tooltip_, WM_SETFONT, reinterpret_cast<WPARAM>(bodyFont_), FALSE);
+    }
+}
+
+void NavigationChrome::RegisterControlTooltip(HWND control, const wchar_t* text) {
+    if (!tooltip_ || !control || !text) return;
+    TOOLINFOW ti{};
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    ti.hwnd = window_;
+    ti.uId = reinterpret_cast<UINT_PTR>(control);
+    ti.lpszText = const_cast<LPWSTR>(text);
+    SendMessageW(tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
 }
 
 float NavigationChrome::DpiScale() const {
@@ -222,6 +285,23 @@ void NavigationChrome::Reposition() {
     placeSquare(back_, layout.back);
     placeSquare(forward_, layout.forward);
     placeSquare(up_, layout.up);
+    auto placeTool = [this, show = layout.showToolbarActions](HWND control, const ffui::ChromeRect& rect) {
+        if (!control) return;
+        if (show && rect.Width() > 0.0f) {
+            SetWindowPos(control, HWND_TOP, Scaled(rect.left), Scaled(rect.top),
+                         Scaled(rect.Width()), Scaled(rect.Height()), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        } else if (IsWindowVisible(control)) {
+            ShowWindow(control, SW_HIDE);
+        }
+    };
+    placeTool(refresh_, layout.refresh);
+    placeTool(viewColumns_, layout.viewColumns);
+    placeTool(viewDetails_, layout.viewDetails);
+    placeTool(viewGrid_, layout.viewGrid);
+    placeTool(sortMenu_, layout.sortMenu);
+    placeTool(newFolder_, layout.newFolder);
+    placeTool(dualPane_, layout.dualPane);
+    placeTool(detailsPane_, layout.detailsPane);
     placeSquare(settings_, layout.settings);
     placeSquare(newTab_, layout.newTab);
     placeSquare(overflow_, layout.tabs.overflowButton);
@@ -292,6 +372,26 @@ void NavigationChrome::SetSearchActive(bool active) {
     if (searchActive_ == active) return;
     searchActive_ = active;
     if (search_) InvalidateRect(search_, nullptr, FALSE);
+}
+
+void NavigationChrome::SetActiveViewMode(int mode) {
+    if (activeViewMode_ == mode) return;
+    activeViewMode_ = mode;
+    if (viewColumns_) InvalidateRect(viewColumns_, nullptr, FALSE);
+    if (viewDetails_) InvalidateRect(viewDetails_, nullptr, FALSE);
+    if (viewGrid_) InvalidateRect(viewGrid_, nullptr, FALSE);
+}
+
+void NavigationChrome::SetDualPaneActive(bool active) {
+    if (dualPaneActive_ == active) return;
+    dualPaneActive_ = active;
+    if (dualPane_) InvalidateRect(dualPane_, nullptr, FALSE);
+}
+
+void NavigationChrome::SetDetailsPaneActive(bool active) {
+    if (detailsPaneActive_ == active) return;
+    detailsPaneActive_ = active;
+    if (detailsPane_) InvalidateRect(detailsPane_, nullptr, FALSE);
 }
 
 void NavigationChrome::BeginAddressEdit() {
@@ -528,19 +628,107 @@ void NavigationChrome::ShowTabList() {
 }
 
 void NavigationChrome::CloseTab(size_t index) {
-    if (!workspace_ || index >= workspace_->TabCount()) return;
-    if (beforeTabChange_) beforeTabChange_();
-    if (index != workspace_->ActiveTabIndex()) {
-        workspace_->SwitchTab(index);
-    }
-    if (workspace_->CloseActiveTab()) {
-        // quick-access-home 5.2: navigate the newly-active tab with its typed
-        // location so a Home tab restores as Home, not as an empty path.
-        const auto& context = workspace_->ActiveContext();
-        NavigateToLocation(ffui::LocationOf(context),
-                           true);
+    if (!workspace_ || index >= workspace_->TabCount() || workspace_->TabCount() <= 1) return;
+    const bool closingActive = (index == workspace_->ActiveTabIndex());
+    if (closingActive && beforeTabChange_) beforeTabChange_();
+    if (workspace_->CloseTab(index)) {
+        if (closingActive) {
+            const auto& context = workspace_->ActiveContext();
+            NavigateToLocation(ffui::LocationOf(context), true);
+        } else {
+            Refresh();
+        }
     } else {
         Refresh();
+    }
+}
+
+void NavigationChrome::ShowTabContextMenu(size_t index, POINT screenPoint) {
+    if (!workspace_ || index >= workspace_->TabCount()) return;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    const bool canClose = workspace_->TabCount() > 1;
+    const bool hasRight = index + 1 < workspace_->TabCount();
+    const NavigationLocation loc = workspace_->TabLocation(index);
+    AppendMenuW(menu, MF_STRING, 1, L"Duplicate Tab");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, canClose ? MF_STRING : MF_GRAYED, 2, L"Close Tab");
+    AppendMenuW(menu, canClose ? MF_STRING : MF_GRAYED, 3, L"Close Other Tabs");
+    AppendMenuW(menu, hasRight ? MF_STRING : MF_GRAYED, 4, L"Close Tabs to the Right");
+    if (!loc.IsHome() && !loc.path.empty()) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 5, L"Copy Path");
+    }
+    const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                    screenPoint.x, screenPoint.y, 0, window_, nullptr);
+    DestroyMenu(menu);
+    if (cmd == 1) {
+        if (beforeTabChange_) beforeTabChange_();
+        if (workspace_->DuplicateTab(index)) {
+            NavigateToLocation(ffui::LocationOf(workspace_->ActiveContext()), true);
+        }
+    } else if (cmd == 2) {
+        CloseTab(index);
+    } else if (cmd == 3) {
+        const bool activeKept = (index == workspace_->ActiveTabIndex());
+        if (!activeKept && beforeTabChange_) beforeTabChange_();
+        if (workspace_->CloseOtherTabs(index)) {
+            if (!activeKept) NavigateToLocation(ffui::LocationOf(workspace_->ActiveContext()), true);
+            else Refresh();
+        }
+    } else if (cmd == 4) {
+        const bool activeClosed = workspace_->ActiveTabIndex() > index;
+        if (activeClosed && beforeTabChange_) beforeTabChange_();
+        if (workspace_->CloseTabsToRight(index)) {
+            if (activeClosed) NavigateToLocation(ffui::LocationOf(workspace_->ActiveContext()), true);
+            else Refresh();
+        }
+    } else if (cmd == 5 && !loc.IsHome() && !loc.path.empty()) {
+        CopyTextToClipboard(owner_, loc.path);
+    }
+}
+
+void NavigationChrome::ShowCollapsedBreadcrumbsMenu(POINT screenPoint) {
+    if (collapsedAncestors_.empty()) return;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    for (size_t i = 0; i < collapsedAncestors_.size(); ++i) {
+        AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(i + 1), collapsedAncestors_[i].label.c_str());
+    }
+    const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN,
+                                    screenPoint.x, screenPoint.y, 0, window_, nullptr);
+    DestroyMenu(menu);
+    if (cmd > 0 && static_cast<size_t>(cmd - 1) < collapsedAncestors_.size()) {
+        const auto& chosen = collapsedAncestors_[static_cast<size_t>(cmd - 1)];
+        if (workspace_) workspace_->Navigate(chosen.path);
+        NavigateTo(chosen.path);
+    }
+}
+
+void NavigationChrome::ShowBreadcrumbContextMenu(size_t segmentIndex, POINT screenPoint) {
+    if (!workspace_) return;
+    const auto breadcrumbs = workspace_->Breadcrumbs();
+    if (segmentIndex >= breadcrumbs.size()) return;
+    const auto& seg = breadcrumbs[segmentIndex];
+    if (seg.path.empty() && !seg.syntheticRoot) return;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, 1, L"Open in New Tab");
+    if (!seg.path.empty()) {
+        AppendMenuW(menu, MF_STRING, 2, L"Copy Path");
+        AppendMenuW(menu, MF_STRING, 3, L"Open Terminal Here");
+    }
+    const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                    screenPoint.x, screenPoint.y, 0, window_, nullptr);
+    DestroyMenu(menu);
+    if (cmd == 1) {
+        if (beforeTabChange_) beforeTabChange_();
+        workspace_->OpenTab(seg.path);
+        NavigateToLocation(ffui::LocationOf(workspace_->ActiveContext()), true);
+    } else if (cmd == 2 && !seg.path.empty()) {
+        CopyTextToClipboard(owner_, seg.path);
+    } else if (cmd == 3 && !seg.path.empty()) {
+        LaunchTerminalHere(owner_, seg.path);
     }
 }
 
@@ -563,6 +751,7 @@ void NavigationChrome::DrawBreadcrumbs(HDC dc, const RECT& client) {
     breadcrumbRects_.clear();
     breadcrumbIndices_.clear();
     collapsedTargetPath_.clear();
+    collapsedAncestors_.clear();
     if (!workspace_) return;
     const UiTheme theme = GetUiTheme(darkTheme_);
     const bool highContrast = UiSystemHighContrast();
@@ -581,21 +770,38 @@ void NavigationChrome::DrawBreadcrumbs(HDC dc, const RECT& client) {
         int width;
     };
     const int separatorWidth = Scaled(14);
-    // ui-overhaul phase 1: the breadcrumb band and its right limit come from
-    // the same responsive policy that positions the search affordance, so the
-    // painted path can never collide with the trailing controls.
     const ffui::ChromeLayout chromeLayout = CurrentChromeLayout();
-    int x = Scaled(chromeLayout.addressLeft);
     const ffui::ChromeBand crumbBand = ffui::ChromeLocationBand(chromeLayout);
     const int crumbTop = Scaled(crumbBand.top);
     const int crumbBottom = crumbTop + Scaled(crumbBand.Height());
-    // ui-overhaul: an address error owns a readable slot at the end of the
-    // location row; the breadcrumb run stops at the slot so they never overlap.
     const ffui::ChromeLocationRow locationRow = ffui::ComputeChromeLocationRow(
         chromeLayout, static_cast<float>(MeasureAddressErrorWidth(dc)) / DpiScale());
-    int rightLimit = (std::max)(x + Scaled(40), Scaled(chromeLayout.addressRight));
+
+    // Paint a refined rounded field well behind the breadcrumb bar so it
+    // clearly reads as an interactive, clickable location bar.
+    if (!editing_ && chromeLayout.addressRight > chromeLayout.addressLeft + 24.0f) {
+        RECT well{Scaled(chromeLayout.addressLeft), crumbTop,
+                  Scaled(chromeLayout.addressRight), crumbBottom};
+        DrawPill(dc, well,
+                 highContrast ? GetSysColor(COLOR_WINDOW) : ToColorRef(theme.surfaceElevated),
+                 Scaled(UiMetrics::kRadiusField));
+        HRGN borderRgn = CreateRoundRectRgn(well.left, well.top, well.right, well.bottom,
+                                            Scaled(UiMetrics::kRadiusField), Scaled(UiMetrics::kRadiusField));
+        if (borderRgn) {
+            HBRUSH frame = CreateSolidBrush(highContrast ? GetSysColor(COLOR_WINDOWTEXT)
+                                                         : ToColorRef(theme.border));
+            if (frame) {
+                FrameRgn(dc, borderRgn, frame, 1, 1);
+                DeleteObject(frame);
+            }
+            DeleteObject(borderRgn);
+        }
+    }
+
+    int x = Scaled(chromeLayout.addressLeft) + Scaled(6);
+    int rightLimit = (std::max)(x + Scaled(40), Scaled(chromeLayout.addressRight) - Scaled(6));
     if (locationRow.hasError) {
-        rightLimit = (std::max)(x + Scaled(40), Scaled(locationRow.field.right()));
+        rightLimit = (std::max)(x + Scaled(40), Scaled(locationRow.field.right()) - Scaled(6));
     }
     std::vector<SegmentLayout> layout;
     layout.reserve(breadcrumbs.size());
@@ -611,8 +817,9 @@ void NavigationChrome::DrawBreadcrumbs(HDC dc, const RECT& client) {
     const bool needsCollapse =
         totalWidth > (rightLimit - x) && breadcrumbs.size() > 2;
     if (needsCollapse) {
-        // Collapse indices 1..n-2 into a single "…" segment targeting the
-        // deepest hidden ancestor (breadcrumbs[1]).
+        for (size_t i = 1; i + 1 < breadcrumbs.size(); ++i) {
+            collapsedAncestors_.push_back(breadcrumbs[i]);
+        }
         std::vector<SegmentLayout> collapsed;
         collapsed.reserve(3);
         collapsed.push_back(layout.front());
@@ -623,17 +830,15 @@ void NavigationChrome::DrawBreadcrumbs(HDC dc, const RECT& client) {
             collapsedTotal += segment.width + separatorWidth;
         }
         if (collapsedTotal <= rightLimit - x) {
-            collapsedTargetPath_ = breadcrumbs[1].path;
+            collapsedTargetPath_ = breadcrumbs[breadcrumbs.size() - 2].path;
             layout = std::move(collapsed);
         } else {
-            // Even the collapsed form does not fit: drop from the front of the
-            // remaining run until it does (current segment is last, never dropped).
             while (layout.size() > 1 && totalWidth > rightLimit - x) {
                 totalWidth -= layout.front().width + separatorWidth;
                 layout.erase(layout.begin());
             }
             if (layout.size() == 2 && !breadcrumbs.empty()) {
-                collapsedTargetPath_ = breadcrumbs[1].path;
+                collapsedTargetPath_ = breadcrumbs[breadcrumbs.size() - 2].path;
                 std::vector<SegmentLayout> minimal;
                 minimal.push_back({SIZE_MAX, Scaled(24)});
                 minimal.push_back(layout.back());
@@ -806,7 +1011,7 @@ void NavigationChrome::DrawSearchField(const DRAWITEMSTRUCT* item) {
 }
 
 void NavigationChrome::DrawIconButton(const DRAWITEMSTRUCT* item, const wchar_t* glyph,
-                                      bool mirrorGlyph) {
+                                      bool mirrorGlyph, bool activeToggle) {
     HDC dc = item->hDC;
     const RECT& rect = item->rcItem;
     const UiTheme theme = GetUiTheme(darkTheme_);
@@ -814,13 +1019,16 @@ void NavigationChrome::DrawIconButton(const DRAWITEMSTRUCT* item, const wchar_t*
     const bool enabled = (item->itemState & ODS_DISABLED) == 0;
     const bool hovered = enabled && static_cast<int>(item->CtlID) == hoverItemId_;
     const bool pressed = enabled && static_cast<int>(item->CtlID) == pressedItemId_;
-    // ui-v3 shell icon-button family: quiet at rest, overlay feedback on
-    // hover/press, focus ring independent of hover, no persistent border.
     FillRectColor(dc, rect, highContrast ? GetSysColor(COLOR_WINDOW) : ToColorRef(theme.background));
     if (pressed) {
         DrawPill(dc, rect,
                  highContrast ? GetSysColor(COLOR_HIGHLIGHT)
                               : CompositeOver(theme.pressOverlay, theme.background),
+                 Scaled(UiMetrics::kRadiusSmall));
+    } else if (activeToggle && enabled) {
+        DrawPill(dc, rect,
+                 highContrast ? GetSysColor(COLOR_HIGHLIGHT)
+                              : CompositeOver(theme.selectionSoft, theme.background),
                  Scaled(UiMetrics::kRadiusSmall));
     } else if (hovered) {
         DrawPill(dc, rect,
@@ -829,7 +1037,6 @@ void NavigationChrome::DrawIconButton(const DRAWITEMSTRUCT* item, const wchar_t*
                  Scaled(UiMetrics::kRadiusSmall));
     }
     if ((item->itemState & ODS_FOCUS) != 0) {
-        // ui-v3 shell: keyboard focus indicator inset within the button bounds.
         RECT ring{rect.left + Scaled(2), rect.top + Scaled(2), rect.right - Scaled(2),
                   rect.bottom - Scaled(2)};
         HRGN region = CreateRoundRectRgn(ring.left, ring.top, ring.right, ring.bottom,
@@ -845,20 +1052,17 @@ void NavigationChrome::DrawIconButton(const DRAWITEMSTRUCT* item, const wchar_t*
         }
     }
     COLORREF fg = highContrast
-        ? GetSysColor(enabled ? COLOR_WINDOWTEXT : COLOR_GRAYTEXT)
-        : ToColorRef(enabled ? theme.text : theme.textDisabled);
-    // MDL2 glyphs (E7xx private-use area) need the icon font; Unicode arrow
-    // fallbacks draw with the default UI font.
+        ? GetSysColor(enabled ? (activeToggle ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT) : COLOR_GRAYTEXT)
+        : ToColorRef(!enabled ? theme.textDisabled : (activeToggle ? theme.accent : theme.text));
     HFONT oldFont = nullptr;
     const bool useGlyphFont = mdl2Font_ != nullptr && glyph[0] != L'\0' &&
                               static_cast<UINT>(glyph[0]) >= 0xE000 &&
                               static_cast<UINT>(glyph[0]) <= 0xF8FF;
     if (useGlyphFont) oldFont = static_cast<HFONT>(SelectObject(dc, mdl2Font_));
+    else if (bodyFont_) oldFont = static_cast<HFONT>(SelectObject(dc, bodyFont_));
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, fg);
     if (mirrorGlyph) {
-        // ui-v3 shell: Forward mirrors the Back glyph via DC layout mirroring,
-        // guaranteeing the pair stays one consistent family.
         const DWORD oldLayout = GetLayout(dc);
         SetLayout(dc, oldLayout | LAYOUT_RTL);
         DrawTextW(dc, glyph, -1, const_cast<LPRECT>(&rect),
@@ -902,26 +1106,22 @@ void NavigationChrome::DrawTabButton(const DRAWITEMSTRUCT* item) {
     const RECT& rect = item->rcItem;
     const UiTheme theme = GetUiTheme(darkTheme_);
     const bool highContrast = UiSystemHighContrast();
-    // The real active-tab identity: ODS_DISABLED is never set (all tabs stay
-    // enabled for clickability), so it cannot signal the active tab.
     const int controlId = static_cast<int>(item->CtlID);
+    const int tabIndex = controlId - kTabBaseId;
     const bool active = IsTabDrawItemActive(controlId, workspace_ ? workspace_->ActiveTabIndex() : 0);
-    const bool hovered = !active && controlId == hoverItemId_;
+    const bool hovered = !active && (controlId == hoverItemId_ || tabIndex == hoverCloseTab_);
     const bool pressed = controlId == pressedItemId_;
     const COLORREF parentBg = highContrast ? GetSysColor(COLOR_WINDOW) : ToColorRef(theme.background);
-    // ui-v3 shell tab hierarchy: the active tab is an elevated pill with a thin
-    // accent underline — clear without a large accent block; inactive tabs are
-    // subdued and only surface on hover/press.
     const COLORREF pill = highContrast
         ? GetSysColor(active ? COLOR_HIGHLIGHT : COLOR_WINDOW)
         : (pressed ? CompositeOver(theme.pressOverlay, theme.background)
-                   : hovered ? CompositeOver(theme.hoverOverlay, theme.background)
-                             : active ? ToColorRef(theme.surfaceSubtle)
+                   : active ? ToColorRef(theme.surfaceElevated)
+                            : hovered ? CompositeOver(theme.hoverOverlay, theme.background)
                                       : ToColorRef(theme.background));
     FillRectColor(dc, rect, parentBg);
     DrawPill(dc, rect, pill, Scaled(UiMetrics::kRadiusMedium));
     if (active && !highContrast) {
-        RECT underline{rect.left + Scaled(8), rect.bottom - Scaled(3), rect.right - Scaled(8),
+        RECT underline{rect.left + Scaled(10), rect.bottom - Scaled(3), rect.right - Scaled(10),
                        rect.bottom - Scaled(1)};
         DrawPill(dc, underline, ToColorRef(theme.accent), 1);
     }
@@ -943,14 +1143,41 @@ void NavigationChrome::DrawTabButton(const DRAWITEMSTRUCT* item) {
     const COLORREF fg = highContrast
         ? GetSysColor(active ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT)
         : ToColorRef(active ? theme.text : (hovered ? theme.text : theme.textSecondary));
+
+    int textLeft = rect.left + Scaled(8);
+    if (mdl2Font_ && workspace_ && tabIndex >= 0 && static_cast<size_t>(tabIndex) < workspace_->TabCount()) {
+        const auto loc = workspace_->TabLocation(static_cast<size_t>(tabIndex));
+        const wchar_t glyph = loc.IsHome() ? L'\uE80F' : (loc.path.empty() ? L'\uE7F8' : L'\uE8B7');
+        HFONT prevFont = static_cast<HFONT>(SelectObject(dc, mdl2Font_));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, highContrast ? fg : ToColorRef(active ? theme.accent : theme.textSecondary));
+        RECT glyphRect{textLeft, rect.top, textLeft + Scaled(16), rect.bottom};
+        DrawTextW(dc, &glyph, 1, &glyphRect, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        if (prevFont) SelectObject(dc, prevFont);
+        textLeft += Scaled(20);
+    }
+
+    const bool multiTab = workspace_ != nullptr && workspace_->TabCount() > 1;
     RECT textRect = rect;
-    textRect.left += Scaled(8);
-    textRect.right -= Scaled(26);  // keep clear of the in-pill close affordance
-    if (!active && textRect.right <= textRect.left) textRect.right = textRect.left;
-    const std::wstring label = GetControlText(item->hwndItem);
+    textRect.left = textLeft;
+    textRect.right -= multiTab ? Scaled(26) : Scaled(8);
+    if (textRect.right < textRect.left) textRect.right = textRect.left;
+    std::wstring label = GetControlText(item->hwndItem);
+    // Strip the legacy "N: " prefix visually when drawing so tabs look clean
+    // while keeping TabLabelForLocation compatible with existing tests.
+    const size_t colonPos = label.find(L": ");
+    if (colonPos != std::wstring::npos && colonPos <= 3) {
+        bool allDigits = true;
+        for (size_t i = 0; i < colonPos; ++i) {
+            if (!iswdigit(label[i])) { allDigits = false; break; }
+        }
+        if (allDigits) label = label.substr(colonPos + 2);
+    }
+    HFONT prevFont = bodyFont_ ? static_cast<HFONT>(SelectObject(dc, bodyFont_)) : nullptr;
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, fg);
     DrawTextW(dc, label.c_str(), -1, &textRect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    if (prevFont) SelectObject(dc, prevFont);
 }
 
 void NavigationChrome::DrawCloseButton(const DRAWITEMSTRUCT* item) {
@@ -961,20 +1188,32 @@ void NavigationChrome::DrawCloseButton(const DRAWITEMSTRUCT* item) {
     const RECT& rect = item->rcItem;
     const bool active = IsTabDrawItemActive(kTabBaseId + index,
                                             workspace_ ? workspace_->ActiveTabIndex() : 0);
-    // ui-v3 shell: the close strip sits inside its tab pill, so it blends with
-    // the pill fill; the × reveals on tab hover/focus or hovering the strip.
-    const bool revealed = index == hoverCloseTab_ ||
-                          kTabBaseId + index == hoverItemId_ ||
-                          (item->itemState & ODS_FOCUS) != 0;
+    const bool multiTab = workspace_ != nullptr && workspace_->TabCount() > 1;
+    const bool tabHovered = (kTabBaseId + index == hoverItemId_) || (index == hoverCloseTab_);
+    const bool tabPressed = (kTabBaseId + index == pressedItemId_);
+    // Match the owning tab's exact surface color so the close strip never
+    // punches a mismatched cutout into the tab pill.
     const COLORREF backdrop = highContrast
         ? GetSysColor(active ? COLOR_HIGHLIGHT : COLOR_WINDOW)
-        : ToColorRef(active ? theme.surfaceSubtle : theme.background);
+        : (tabPressed ? CompositeOver(theme.pressOverlay, theme.background)
+                      : active ? ToColorRef(theme.surfaceElevated)
+                               : tabHovered ? CompositeOver(theme.hoverOverlay, theme.background)
+                                            : ToColorRef(theme.background));
     FillRectColor(dc, rect, backdrop);
+    if (!multiTab) return;
+    const bool revealed = active || index == hoverCloseTab_ ||
+                          kTabBaseId + index == hoverItemId_ ||
+                          (item->itemState & ODS_FOCUS) != 0;
     if (!revealed) return;
     const bool stripHovered = index == hoverCloseTab_;
+    if (stripHovered && !highContrast) {
+        RECT circle{rect.left + Scaled(3), rect.top + Scaled(5), rect.right - Scaled(3), rect.bottom - Scaled(5)};
+        DrawPill(dc, circle, CompositeOver(theme.pressOverlay, active ? theme.surfaceElevated : theme.background),
+                 Scaled(4));
+    }
     const COLORREF fg = highContrast
-        ? GetSysColor(COLOR_WINDOWTEXT)
-        : ToColorRef(stripHovered || active ? theme.text : theme.textSecondary);
+        ? GetSysColor(active ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT)
+        : ToColorRef(stripHovered ? theme.text : theme.textSecondary);
     HFONT oldFont = nullptr;
     if (mdl2Font_) oldFont = static_cast<HFONT>(SelectObject(dc, mdl2Font_));
     SetBkMode(dc, TRANSPARENT);
@@ -1036,6 +1275,9 @@ void NavigationChrome::SetDarkTheme(bool dark) {
     if (back_) InvalidateRect(back_, nullptr, FALSE);
     if (forward_) InvalidateRect(forward_, nullptr, FALSE);
     if (up_) InvalidateRect(up_, nullptr, FALSE);
+    for (HWND tool : {refresh_, viewColumns_, viewDetails_, viewGrid_, sortMenu_, newFolder_, dualPane_, detailsPane_}) {
+        if (tool) InvalidateRect(tool, nullptr, FALSE);
+    }
     if (search_) InvalidateRect(search_, nullptr, FALSE);
     if (settings_) InvalidateRect(settings_, nullptr, FALSE);
     if (newTab_) InvalidateRect(newTab_, nullptr, FALSE);
@@ -1158,6 +1400,20 @@ LRESULT CALLBACK NavigationChrome::HoverButtonProc(HWND hwnd, UINT message, WPAR
         case WM_CAPTURECHANGED:
             if (self->pressedItemId_ == controlId) self->SetControlPressed(hwnd, controlId, false);
             break;
+        case WM_MBUTTONUP:
+            if (controlId >= kTabBaseId && controlId < kTabCloseBaseId) {
+                self->CloseTab(static_cast<size_t>(controlId - kTabBaseId));
+                return 0;
+            }
+            break;
+        case WM_RBUTTONUP:
+            if (controlId >= kTabBaseId && controlId < kTabCloseBaseId) {
+                POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                ClientToScreen(hwnd, &pt);
+                self->ShowTabContextMenu(static_cast<size_t>(controlId - kTabBaseId), pt);
+                return 0;
+            }
+            break;
         case WM_DESTROY:
             // ui-v3 shell: a destroyed control can no longer be hovered/pressed.
             if (self->hoverItemId_ == controlId) self->hoverItemId_ = -1;
@@ -1174,12 +1430,31 @@ LRESULT NavigationChrome::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, 
         case WM_SIZE:
             Reposition();
             return 0;
+        case WM_ERASEBKGND:
+            return 1;
         case WM_PAINT: {
             PAINTSTRUCT paint{};
             HDC dc = BeginPaint(hwnd, &paint);
             RECT client{};
             GetClientRect(hwnd, &client);
-            DrawBreadcrumbs(dc, client);
+            const int w = client.right - client.left;
+            const int h = client.bottom - client.top;
+            if (w > 0 && h > 0) {
+                HDC memDc = CreateCompatibleDC(dc);
+                HBITMAP bmp = memDc ? CreateCompatibleBitmap(dc, w, h) : nullptr;
+                if (memDc && bmp) {
+                    HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(memDc, bmp));
+                    DrawBreadcrumbs(memDc, client);
+                    BitBlt(dc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+                    SelectObject(memDc, oldBmp);
+                    DeleteObject(bmp);
+                    DeleteDC(memDc);
+                } else {
+                    if (bmp) DeleteObject(bmp);
+                    if (memDc) DeleteDC(memDc);
+                    DrawBreadcrumbs(dc, client);
+                }
+            }
             EndPaint(hwnd, &paint);
             return 0;
         }
@@ -1217,6 +1492,12 @@ LRESULT NavigationChrome::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, 
                 // the deepest hidden ancestor; real segments keep their model
                 // indices via breadcrumbIndices_.
                 if (breadcrumbIndices_[index] < 0) {
+                    if (!collapsedAncestors_.empty()) {
+                        POINT pt{breadcrumbRects_[index].left, breadcrumbRects_[index].bottom};
+                        ClientToScreen(hwnd, &pt);
+                        ShowCollapsedBreadcrumbsMenu(pt);
+                        return 0;
+                    }
                     if (!collapsedTargetPath_.empty()) {
                         NavigateTo(collapsedTargetPath_);
                         return 0;
@@ -1242,6 +1523,19 @@ LRESULT NavigationChrome::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, 
             }
             break;
         }
+        case WM_RBUTTONUP: {
+            const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            for (size_t index = 0; index < breadcrumbRects_.size(); ++index) {
+                if (!PtInRect(&breadcrumbRects_[index], point)) continue;
+                if (breadcrumbIndices_[index] >= 0) {
+                    POINT screenPt = point;
+                    ClientToScreen(hwnd, &screenPt);
+                    ShowBreadcrumbContextMenu(static_cast<size_t>(breadcrumbIndices_[index]), screenPt);
+                    return 0;
+                }
+            }
+            break;
+        }
         case WM_COMMAND: {
             const int id = LOWORD(wParam);
             if (id == kBackId && HIWORD(wParam) == BN_CLICKED && workspace_ && workspace_->GoBack()) {
@@ -1258,6 +1552,38 @@ LRESULT NavigationChrome::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, 
             }
             if (id == kUpId && HIWORD(wParam) == BN_CLICKED && toolCommand_) {
                 toolCommand_(L"navigation.up");
+                return 0;
+            }
+            if (id == kRefreshId && HIWORD(wParam) == BN_CLICKED && toolCommand_) {
+                toolCommand_(L"navigation.refresh");
+                return 0;
+            }
+            if (id == kViewColumnsId && HIWORD(wParam) == BN_CLICKED && toolCommand_) {
+                toolCommand_(L"view.mode.columns");
+                return 0;
+            }
+            if (id == kViewDetailsId && HIWORD(wParam) == BN_CLICKED && toolCommand_) {
+                toolCommand_(L"view.mode.details");
+                return 0;
+            }
+            if (id == kViewGridId && HIWORD(wParam) == BN_CLICKED && toolCommand_) {
+                toolCommand_(L"view.mode.grid");
+                return 0;
+            }
+            if (id == kSortMenuId && HIWORD(wParam) == BN_CLICKED && toolCommand_) {
+                toolCommand_(L"view.sort-menu");
+                return 0;
+            }
+            if (id == kNewFolderId && HIWORD(wParam) == BN_CLICKED && toolCommand_) {
+                toolCommand_(L"file.new-folder");
+                return 0;
+            }
+            if (id == kDualPaneId && HIWORD(wParam) == BN_CLICKED && toolCommand_) {
+                toolCommand_(L"navigation.toggle-dual-pane");
+                return 0;
+            }
+            if (id == kDetailsPaneId && HIWORD(wParam) == BN_CLICKED && toolCommand_) {
+                toolCommand_(L"view.toggle-details-pane");
                 return 0;
             }
             if (id == kSearchId && HIWORD(wParam) == BN_CLICKED && toolCommand_) {
@@ -1326,6 +1652,38 @@ LRESULT NavigationChrome::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, 
                 }
                 if (id == kUpId) {
                     DrawIconButton(item, L"\uE70E", false);
+                    return TRUE;
+                }
+                if (id == kRefreshId) {
+                    DrawIconButton(item, L"\uE72C", false);
+                    return TRUE;
+                }
+                if (id == kViewColumnsId) {
+                    DrawIconButton(item, L"\uE8F1", false, activeViewMode_ == 0);
+                    return TRUE;
+                }
+                if (id == kViewDetailsId) {
+                    DrawIconButton(item, L"\uE8FD", false, activeViewMode_ == 1);
+                    return TRUE;
+                }
+                if (id == kViewGridId) {
+                    DrawIconButton(item, L"\uE80A", false, activeViewMode_ == 2);
+                    return TRUE;
+                }
+                if (id == kSortMenuId) {
+                    DrawIconButton(item, L"\uE8CB", false);
+                    return TRUE;
+                }
+                if (id == kNewFolderId) {
+                    DrawIconButton(item, L"\uE8F4", false);
+                    return TRUE;
+                }
+                if (id == kDualPaneId) {
+                    DrawIconButton(item, L"\uE8A1", false, dualPaneActive_);
+                    return TRUE;
+                }
+                if (id == kDetailsPaneId) {
+                    DrawIconButton(item, L"\uE8A0", false, detailsPaneActive_);
                     return TRUE;
                 }
                 if (id == kSearchId) {

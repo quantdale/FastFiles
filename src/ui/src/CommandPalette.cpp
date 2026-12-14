@@ -40,10 +40,9 @@ CommandPalette::~CommandPalette() {
     DeleteBrush(ctlEditBrush_);
     DeleteBrush(ctlListBrush_);
     DeleteBrush(ctlAccentBrush_);
-    if (paletteFont_ != nullptr) {
-        DeleteObject(paletteFont_);
-        paletteFont_ = nullptr;
-    }
+    if (paletteFont_ != nullptr) { DeleteObject(paletteFont_); paletteFont_ = nullptr; }
+    if (glyphFont_ != nullptr) { DeleteObject(glyphFont_); glyphFont_ = nullptr; }
+    if (badgeFont_ != nullptr) { DeleteObject(badgeFont_); badgeFont_ = nullptr; }
 }
 
 bool CommandPalette::Initialize(HWND owner, const CommandRegistry* registry, const ShortcutMap* shortcuts,
@@ -60,6 +59,7 @@ bool CommandPalette::Initialize(HWND owner, const CommandRegistry* registry, con
     if (edit_ == nullptr || list_ == nullptr) return false;
     RebuildFonts();
     ApplyDensityMetrics();
+    SendMessageW(edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Type a command\u2026"));
     ApplyNativeExplorerTheme(edit_, ffui::gUiDarkTheme, NativeExplorerTheme::Combo);
     ApplyNativeExplorerTheme(list_, ffui::gUiDarkTheme);
     return true;
@@ -70,15 +70,18 @@ int CommandPalette::Scaled(int dipValue) const {
 }
 
 void CommandPalette::RebuildFonts() {
-    if (paletteFont_ != nullptr) {
-        DeleteObject(paletteFont_);
-        paletteFont_ = nullptr;
-    }
-    // Use DIP-scaled pixel height (-Scaled(kFontSizeBody)), not MulDiv(..., 72)
-    // which treated DIPs as points and rendered 33% oversized (FF-P2-28).
+    if (paletteFont_ != nullptr) { DeleteObject(paletteFont_); paletteFont_ = nullptr; }
+    if (glyphFont_ != nullptr) { DeleteObject(glyphFont_); glyphFont_ = nullptr; }
+    if (badgeFont_ != nullptr) { DeleteObject(badgeFont_); badgeFont_ = nullptr; }
     paletteFont_ = CreateFontW(-Scaled(static_cast<int>(ffui::UiMetrics::kFontSizeBody)), 0, 0, 0, FW_NORMAL,
                                FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    glyphFont_ = CreateFontW(-Scaled(14), 0, 0, 0, FW_NORMAL,
+                             FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe MDL2 Assets");
+    badgeFont_ = CreateFontW(-Scaled(11), 0, 0, 0, FW_SEMIBOLD,
+                             FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     const HFONT font = paletteFont_ != nullptr ? paletteFont_
                                                : reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
     if (edit_ != nullptr) SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
@@ -253,10 +256,12 @@ bool CommandPalette::HandleMessage(const MSG& message) {
         ExecuteSelected();
         return true;
     }
-    if (message.wParam == VK_DOWN || message.wParam == VK_UP) {
+    if (message.wParam == VK_DOWN || message.wParam == VK_UP ||
+        message.wParam == VK_NEXT || message.wParam == VK_PRIOR) {
         LRESULT selected = SendMessageW(list_, LB_GETCURSEL, 0, 0);
         if (selected == LB_ERR) selected = 0;
-        const int delta = message.wParam == VK_DOWN ? 1 : -1;
+        const int delta = message.wParam == VK_DOWN ? 1
+            : (message.wParam == VK_UP ? -1 : (message.wParam == VK_NEXT ? 6 : -6));
         const int maximum = static_cast<int>(results_.size()) - 1;
         if (maximum >= 0) SendMessageW(list_, LB_SETCURSEL, std::clamp(static_cast<int>(selected) + delta, 0, maximum), 0);
         return true;
@@ -326,18 +331,38 @@ bool CommandPalette::HandleDrawItem(LPARAM lParam) {
                                                                                : theme.text));
     }
     SetBkMode(dc, TRANSPARENT);
+    const bool highContrast = ffui::UiSystemHighContrast();
+    const ffui::UiTheme theme = ffui::GetUiTheme(ffui::gUiDarkTheme);
+    const bool emphasized = selected && enabled && haveResult;
+
+    // Render canonical MDL2 command glyph in left 28-DIP gutter.
+    const wchar_t* glyph = haveResult ? CommandDisplayGlyph(results_[item->itemID].command->commandId) : L"";
+    if (glyph != nullptr && glyph[0] != L'\0' && glyphFont_ != nullptr) {
+        HFONT prevFont = static_cast<HFONT>(SelectObject(dc, glyphFont_));
+        RECT glyphRect{item->rcItem.left + Scaled(10), item->rcItem.top,
+                       item->rcItem.left + Scaled(32), item->rcItem.bottom};
+        SetTextColor(dc, highContrast
+                             ? GetSysColor(!enabled ? COLOR_GRAYTEXT : selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT)
+                             : ffui::ToColorRef(!enabled ? theme.textDisabled : emphasized ? theme.textOnAccent : theme.textSecondary));
+        DrawTextW(dc, glyph, 1, &glyphRect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+        SelectObject(dc, prevFont);
+    }
+
+    // Restore primary text color for command name.
+    if (paletteFont_ != nullptr) SelectObject(dc, paletteFont_);
+    SetTextColor(dc, highContrast
+                         ? GetSysColor(!enabled ? COLOR_GRAYTEXT : selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT)
+                         : ffui::ToColorRef(!enabled ? theme.textDisabled : !haveResult ? theme.textSecondary : emphasized ? theme.textOnAccent : theme.text));
+
     RECT textRect = item->rcItem;
-    textRect.left += Scaled(12);
+    textRect.left += Scaled(36);
     textRect.right -= Scaled(12);
     const int rightEdge = item->rcItem.right - Scaled(12);
-    // ui-overhaul phase 6: reserve the trailing shortcut column before drawing
-    // the name so a long command name can never paint under its shortcut.
     RECT nameRect = textRect;
     if (shortcut != nullptr && !shortcut->empty()) {
-        nameRect.right = (std::max)(static_cast<int>(nameRect.left), rightEdge - Scaled(188));
+        nameRect.right = (std::max)(static_cast<int>(nameRect.left), rightEdge - Scaled(168));
     }
     DrawTextW(dc, text, -1, &nameRect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-    // Secondary columns measure against the name so nothing overlaps.
     int nameWidth = 0;
     SIZE measured{};
     const int textLength = static_cast<int>(wcslen(text));
@@ -345,40 +370,54 @@ bool CommandPalette::HandleDrawItem(LPARAM lParam) {
         nameWidth = (std::min)(measured.cx, nameRect.right - nameRect.left);
     }
     if (!enabled) {
-        // Explicit non-color cue paired with the dimmed name.
         RECT unavailableRect{textRect.left + nameWidth + Scaled(8), item->rcItem.top,
                              rightEdge, item->rcItem.bottom};
-        SetTextColor(dc, ffui::UiSystemHighContrast()
-                             ? GetSysColor(COLOR_GRAYTEXT)
-                             : ffui::ToColorRef(ffui::GetUiTheme(ffui::gUiDarkTheme).textTertiary));
+        SetTextColor(dc, highContrast ? GetSysColor(COLOR_GRAYTEXT) : ffui::ToColorRef(theme.textTertiary));
         DrawTextW(dc, L"(unavailable)", -1, &unavailableRect,
                   DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     } else {
-        const bool highContrast = ffui::UiSystemHighContrast();
-        const ffui::UiTheme theme = ffui::GetUiTheme(ffui::gUiDarkTheme);
         if (category != nullptr && category[0] != L'\0') {
-            RECT categoryRect{item->rcItem.left + Scaled(12) + nameWidth + Scaled(10),
-                              item->rcItem.top, rightEdge, item->rcItem.bottom};
+            HFONT prevFont = badgeFont_ ? static_cast<HFONT>(SelectObject(dc, badgeFont_)) : nullptr;
+            RECT categoryRect{textRect.left + nameWidth + Scaled(10),
+                              item->rcItem.top, nameRect.right, item->rcItem.bottom};
             SetTextColor(dc, highContrast
                                  ? GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_GRAYTEXT)
-                                 : ffui::ToColorRef(selected ? theme.textOnAccent : theme.textSecondary));
+                                 : ffui::ToColorRef(emphasized ? theme.textOnAccent : theme.textTertiary));
             DrawTextW(dc, category, -1, &categoryRect,
                       DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            if (prevFont) SelectObject(dc, prevFont);
         }
         if (shortcut != nullptr && !shortcut->empty()) {
-            RECT shortcutRect{rightEdge - Scaled(180), item->rcItem.top, rightEdge,
-                              item->rcItem.bottom};
+            HFONT prevFont = badgeFont_ ? static_cast<HFONT>(SelectObject(dc, badgeFont_)) : nullptr;
+            SIZE scSize{};
+            GetTextExtentPoint32W(dc, shortcut->c_str(), static_cast<int>(shortcut->size()), &scSize);
+            const int pillPadX = Scaled(7);
+            const int pillH = Scaled(20);
+            const int pillY = item->rcItem.top + ((item->rcItem.bottom - item->rcItem.top) - pillH) / 2;
+            const int pillLeft = (std::max)(nameRect.right + Scaled(4), rightEdge - scSize.cx - pillPadX * 2);
+            RECT pillRect{pillLeft, pillY, rightEdge, pillY + pillH};
+            if (!highContrast) {
+                HBRUSH pillBg = CreateSolidBrush(ffui::ToColorRef(emphasized ? theme.accentHover : theme.surfaceElevated));
+                HPEN pillPen = CreatePen(PS_SOLID, 1, ffui::ToColorRef(emphasized ? theme.textOnAccent : theme.border));
+                HGDIOBJ oldB = SelectObject(dc, pillBg);
+                HGDIOBJ oldP = SelectObject(dc, pillPen);
+                RoundRect(dc, pillRect.left, pillRect.top, pillRect.right, pillRect.bottom, Scaled(4), Scaled(4));
+                SelectObject(dc, oldB);
+                SelectObject(dc, oldP);
+                DeleteObject(pillBg);
+                DeleteObject(pillPen);
+            }
             SetTextColor(dc, highContrast
                                  ? GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT)
-                                 : ffui::ToColorRef(selected ? theme.textOnAccent : theme.textTertiary));
-            DrawTextW(dc, shortcut->c_str(), -1, &shortcutRect,
-                      DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+                                 : ffui::ToColorRef(emphasized ? theme.textOnAccent : theme.textSecondary));
+            DrawTextW(dc, shortcut->c_str(), -1, &pillRect,
+                      DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+            if (prevFont) SelectObject(dc, prevFont);
         }
     }
     if ((item->itemState & ODS_FOCUS) != 0) {
         // ui-v3 commands: solid inset focus ring instead of the dotted rect —
         // same grammar as every other keyboard-focus indicator.
-        const ffui::UiTheme theme = ffui::GetUiTheme(ffui::gUiDarkTheme);
         RECT ring{item->rcItem.left + 2, item->rcItem.top + 2, item->rcItem.right - 2,
                   item->rcItem.bottom - 2};
         HBRUSH frame = CreateSolidBrush(ffui::UiSystemHighContrast()

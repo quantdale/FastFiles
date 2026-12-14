@@ -66,79 +66,74 @@ struct UiTheme {
 inline UiTheme GetUiTheme(bool dark) {
     UiTheme t{};
     if (dark) {
-        // Things-like calm organization with Dropbox's tonal dark hierarchy:
-        // the canvas, navigation surface, and primary work surface are close
-        // neighbors, while the blue accent is reserved for interaction.
-        t.background         = D2D1::ColorF(0x111315);
-        t.surface            = D2D1::ColorF(0x1A1E22);
-        t.border             = D2D1::ColorF(0x2A3036);
-        t.text               = D2D1::ColorF(0xF3F5F7);
-        t.textSecondary      = D2D1::ColorF(0xA7B0BA);
-        t.textOnAccent       = D2D1::ColorF(0x101820);
-        t.accent             = D2D1::ColorF(0x4C8DFF);
-        t.accentHover        = D2D1::ColorF(0x6A9FFF);
-        t.folderGlyph        = D2D1::ColorF(0x6A9FFF);
-        t.fileGlyph          = D2D1::ColorF(0xA7B0BA);
+        // Refined obsidian-slate hierarchy: clear tonal separation between
+        // chrome/sidebar, active canvas, elevated cards/details, and popups.
+        t.background         = D2D1::ColorF(0x12151A);
+        t.surface            = D2D1::ColorF(0x1B2028);
+        t.border             = D2D1::ColorF(0x2E3644);
+        t.text               = D2D1::ColorF(0xF1F5F9);
+        t.textSecondary      = D2D1::ColorF(0xA6B3C6);
+        t.textOnAccent       = D2D1::ColorF(0x0B111C);
+        t.accent             = D2D1::ColorF(0x4F93FF);
+        t.accentHover        = D2D1::ColorF(0x6BA6FF);
+        t.folderGlyph        = D2D1::ColorF(0x6BA6FF);
+        t.fileGlyph          = D2D1::ColorF(0xA6B3C6);
         t.error              = D2D1::ColorF(0xFF7B72);
-        t.badgeActiveBg      = D2D1::ColorF(0x173826);
-        t.badgeActiveText    = D2D1::ColorF(0x8DDBA8);
-        t.badgeDegradedBg    = D2D1::ColorF(0x433517);
-        t.badgeDegradedText  = D2D1::ColorF(0xFFD36A);
-        t.treemapCalculating = D2D1::ColorF(0x5A4616);
-        t.searchBorder       = D2D1::ColorF(0x3B424D);
-        t.searchText         = D2D1::ColorF(0xF4F6F8);
-        t.searchPlaceholder  = D2D1::ColorF(0x929CAA);
-        t.surfaceElevated    = D2D1::ColorF(0x20252A);
-        t.surfaceSubtle      = D2D1::ColorF(0x15181B);
-        t.hoverOverlay       = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.060f);
-        t.pressOverlay       = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.105f);
-        t.selectionSoft      = D2D1::ColorF(0x4C8DFF, 0.16f);
-        t.dividerSubtle      = D2D1::ColorF(0xF4F6F8, 0.075f);
-        t.focusStroke        = D2D1::ColorF(0x6A9FFF);
-        t.textTertiary       = D2D1::ColorF(0x74808C);
-        t.textDisabled       = D2D1::ColorF(0x69747F);
-        t.success            = D2D1::ColorF(0x81C995);
-        t.warning            = D2D1::ColorF(0xF9AB00);
-        t.info               = D2D1::ColorF(0x8AB4F8);
-        t.dropTargetStroke   = D2D1::ColorF(0x82B1FF);
+        t.badgeActiveBg      = D2D1::ColorF(0x163827);
+        t.badgeActiveText    = D2D1::ColorF(0x8BE0A8);
+        t.badgeDegradedBg    = D2D1::ColorF(0x3F3216);
+        t.badgeDegradedText  = D2D1::ColorF(0xFFD470);
+        t.treemapCalculating = D2D1::ColorF(0x524018);
+        t.searchBorder       = D2D1::ColorF(0x3B4556);
+        t.searchText         = D2D1::ColorF(0xF4F7FB);
+        t.searchPlaceholder  = D2D1::ColorF(0x98A5B9);
+        t.surfaceElevated    = D2D1::ColorF(0x222833);
+        t.surfaceSubtle      = D2D1::ColorF(0x171B22);
+        t.hoverOverlay       = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.065f);
+        t.pressOverlay       = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.115f);
+        t.selectionSoft      = D2D1::ColorF(0x4F93FF, 0.18f);
+        t.dividerSubtle      = D2D1::ColorF(0xF1F5F9, 0.085f);
+        t.focusStroke        = D2D1::ColorF(0x6BA6FF);
+        t.textTertiary       = D2D1::ColorF(0x8694A8);
+        t.textDisabled       = D2D1::ColorF(0x6C7787);
+        t.success            = D2D1::ColorF(0x6EE7B7);
+        t.warning            = D2D1::ColorF(0xFBBF24);
+        t.info               = D2D1::ColorF(0x93C5FD);
+        t.dropTargetStroke   = D2D1::ColorF(0x7CB2FF);
     } else {
-        // Native Precision Workspace light mode: a cool canvas, a slightly
-        // deeper navigation surface, and white work surfaces keep structure
-        // visible without turning the browser into a wall of cards.
-        t.background         = D2D1::ColorF(0xF7F8FA);
+        // Crisp alabaster precision light mode with clear surface separation.
+        t.background         = D2D1::ColorF(0xF6F8FB);
         t.surface            = D2D1::ColorF(0xFFFFFF);
-        t.border             = D2D1::ColorF(0xE1E5EA);
-        t.text               = D2D1::ColorF(0x202428);
-        t.textSecondary      = D2D1::ColorF(0x66717D);
+        t.border             = D2D1::ColorF(0xD8E0EB);
+        t.text               = D2D1::ColorF(0x181C24);
+        t.textSecondary      = D2D1::ColorF(0x556274);
         t.textOnAccent       = D2D1::ColorF(0xFFFFFF);
-        t.accent             = D2D1::ColorF(0x2A70D1);
-        t.accentHover        = D2D1::ColorF(0x205EBA);
-        t.folderGlyph        = D2D1::ColorF(0x2F78E9);
-        t.fileGlyph          = D2D1::ColorF(0x6B7682);
+        t.accent             = D2D1::ColorF(0x2563EB);
+        t.accentHover        = D2D1::ColorF(0x1D4ED8);
+        t.folderGlyph        = D2D1::ColorF(0x2563EB);
+        t.fileGlyph          = D2D1::ColorF(0x5F6C7E);
         t.error              = D2D1::ColorF(0xB42318);
-        t.badgeActiveBg      = D2D1::ColorF(0xE7F6EC);
-        t.badgeActiveText    = D2D1::ColorF(0x176B35);
-        t.badgeDegradedBg    = D2D1::ColorF(0xFFF4D6);
-        t.badgeDegradedText  = D2D1::ColorF(0x785A00);
-        t.treemapCalculating = D2D1::ColorF(0xFFF4D6);
-        t.searchBorder       = D2D1::ColorF(0xC5CBD3);
-        t.searchText         = D2D1::ColorF(0x202428);
-        t.searchPlaceholder  = D2D1::ColorF(0x66717D);
+        t.badgeActiveBg      = D2D1::ColorF(0xE6F7ED);
+        t.badgeActiveText    = D2D1::ColorF(0x146C38);
+        t.badgeDegradedBg    = D2D1::ColorF(0xFEF3C7);
+        t.badgeDegradedText  = D2D1::ColorF(0x7C4D00);
+        t.treemapCalculating = D2D1::ColorF(0xFEF3C7);
+        t.searchBorder       = D2D1::ColorF(0xC2CBD8);
+        t.searchText         = D2D1::ColorF(0x181C24);
+        t.searchPlaceholder  = D2D1::ColorF(0x5B6778);
         t.surfaceElevated    = D2D1::ColorF(0xFFFFFF);
-        t.surfaceSubtle      = D2D1::ColorF(0xF1F3F5);
-        t.hoverOverlay       = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.035f);
-        t.pressOverlay       = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.070f);
-        t.selectionSoft      = D2D1::ColorF(0x2A70D1, 0.10f);
-        t.dividerSubtle      = D2D1::ColorF(0x1D232C, 0.070f);
-        t.focusStroke        = D2D1::ColorF(0x2A70D1);
-        // Caption text stays close to the secondary role on light surfaces so
-        // small metadata never falls below the product's AA contrast floor.
-        t.textTertiary       = D2D1::ColorF(0x66717D);
-        t.textDisabled       = D2D1::ColorF(0x929CA6);
-        t.success            = D2D1::ColorF(0x188038);
-        t.warning            = D2D1::ColorF(0xB54708);
-        t.info               = D2D1::ColorF(0x2A70D1);
-        t.dropTargetStroke   = D2D1::ColorF(0x2A70D1);
+        t.surfaceSubtle      = D2D1::ColorF(0xEDF1F7);
+        t.hoverOverlay       = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.042f);
+        t.pressOverlay       = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.080f);
+        t.selectionSoft      = D2D1::ColorF(0x2563EB, 0.12f);
+        t.dividerSubtle      = D2D1::ColorF(0x181C24, 0.080f);
+        t.focusStroke        = D2D1::ColorF(0x2563EB);
+        t.textTertiary       = D2D1::ColorF(0x5C687A);
+        t.textDisabled       = D2D1::ColorF(0x8D99A8);
+        t.success            = D2D1::ColorF(0x15803D);
+        t.warning            = D2D1::ColorF(0xB45309);
+        t.info               = D2D1::ColorF(0x2563EB);
+        t.dropTargetStroke   = D2D1::ColorF(0x2563EB);
     }
     return t;
 }
@@ -304,6 +299,61 @@ inline D2D1_COLOR_F ToD2DColor(COLORREF color) {
     return D2D1::ColorF(static_cast<float>(GetRValue(color)) / 255.0f,
                         static_cast<float>(GetGValue(color)) / 255.0f,
                         static_cast<float>(GetBValue(color)) / 255.0f, 1.0f);
+}
+
+// Enables Windows 10 1903+ / Windows 11 dark-mode native popup menus and title
+// bars safely via System32-only loading (DLL search-order hardening).
+inline void EnableNativeDarkPopupMenus(bool dark) {
+    static HMODULE uxtheme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!uxtheme) return;
+    using SetPreferredAppModeFn = int(WINAPI*)(int);
+    using FlushMenuThemesFn = void(WINAPI*)();
+    // Ordinal 135 = SetPreferredAppMode (1 = AllowDark, 2 = ForceDark, 0 = Default)
+    // Ordinal 136 = FlushMenuThemes
+    auto setPreferred = reinterpret_cast<SetPreferredAppModeFn>(GetProcAddress(uxtheme, MAKEINTRESOURCEA(135)));
+    auto flushMenus = reinterpret_cast<FlushMenuThemesFn>(GetProcAddress(uxtheme, MAKEINTRESOURCEA(136)));
+    if (setPreferred) {
+        setPreferred(dark ? 2 : 0);
+    }
+    if (flushMenus) {
+        flushMenus();
+    }
+}
+
+inline void ApplyImmersiveDarkTitleBar(HWND hwnd, bool dark) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    static HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dwm) return;
+    using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    auto setAttr = reinterpret_cast<DwmSetWindowAttributeFn>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
+    if (!setAttr) return;
+    const BOOL darkValue = dark ? TRUE : FALSE;
+    // Attribute 20 on Win10 2004+/Win11, attribute 19 on Win10 1809-1909.
+    if (FAILED(setAttr(hwnd, 20, &darkValue, sizeof(darkValue)))) {
+        setAttr(hwnd, 19, &darkValue, sizeof(darkValue));
+    }
+    // Rounded corners on Windows 11 (DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2).
+    const DWORD cornerPref = 2;
+    setAttr(hwnd, 33, &cornerPref, sizeof(cornerPref));
+}
+
+// Harmonious category accent palette for Storage Analysis Treemap tiles.
+inline D2D1_COLOR_F UiCategoryTileColor(const wchar_t* categoryId, bool dark) {
+    if (!categoryId || categoryId[0] == L'\0') {
+        return dark ? D2D1::ColorF(0x283242) : D2D1::ColorF(0xDCE4F0);
+    }
+    auto eq = [&](const wchar_t* name) { return _wcsicmp(categoryId, name) == 0; };
+    if (eq(L"video") || eq(L"videos"))          return dark ? D2D1::ColorF(0x6E2B3E) : D2D1::ColorF(0xF8B4C4);
+    if (eq(L"image") || eq(L"images"))          return dark ? D2D1::ColorF(0x4D3175) : D2D1::ColorF(0xD8C2F8);
+    if (eq(L"audio") || eq(L"music"))           return dark ? D2D1::ColorF(0x1B5668) : D2D1::ColorF(0xA8E0F0);
+    if (eq(L"document") || eq(L"documents"))    return dark ? D2D1::ColorF(0x1D5945) : D2D1::ColorF(0xAEE8D2);
+    if (eq(L"archive") || eq(L"archives"))      return dark ? D2D1::ColorF(0x6B4B19) : D2D1::ColorF(0xF8D99E);
+    if (eq(L"development") || eq(L"code") || eq(L"dev")) return dark ? D2D1::ColorF(0x1E467A) : D2D1::ColorF(0xB3D4FC);
+    if (eq(L"executable") || eq(L"executables")) return dark ? D2D1::ColorF(0x70391D) : D2D1::ColorF(0xFAC4A6);
+    if (eq(L"vm") || eq(L"vm-image") || eq(L"vms")) return dark ? D2D1::ColorF(0x3B4B6B) : D2D1::ColorF(0xC5D2EA);
+    if (eq(L"game") || eq(L"games"))            return dark ? D2D1::ColorF(0x5B2F5E) : D2D1::ColorF(0xE8BCEB);
+    if (eq(L"folder"))                          return dark ? D2D1::ColorF(0x243044) : D2D1::ColorF(0xD5E2F5);
+    return dark ? D2D1::ColorF(0x2B3340) : D2D1::ColorF(0xDFE6F0);
 }
 
 }  // namespace ffui

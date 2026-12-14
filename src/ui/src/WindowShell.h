@@ -26,6 +26,9 @@
 #include "SettingsDialog.h"
 #include "Gallery.h"
 #include "IconCache.h"
+#include "ThumbnailCache.h"
+#include "DriveInfo.h"
+#include "QuickLookWindow.h"
 #include "UiAnimation.h"
 #include "UiStyle.h"
 #include "Util.h"
@@ -149,6 +152,13 @@ private:
     // Transient, non-modal status-line message (copy failures, degraded-mode
     // explanations). Auto-expires; never blocks input.
     void ShowStatusNotice(const std::wstring& message);
+    void UpdateWindowTitle();
+    void ApplyBrowseSettings();
+    void RefreshDriveMetadataAsync();
+    void ShowSortMenu(POINT screenPoint);
+    void ShowHomeContextMenu(const HomeActivation& act, POINT screenPoint);
+    void OpenQuickLookForSelection();
+    void SaveWindowGeometryAndTabs();
     void UpdatePreviewLimitMenuChecks();
     void RenderDetails(ID2D1DeviceContext* context, const ffui::DetailsLayout& layout);
     void RequestFileType(const std::wstring& path, bool forceAttributeRefresh = false);
@@ -194,6 +204,13 @@ private:
     // it (SetIconCache) and the shell repaints on WM_APP_ICON_READY. Created in
     // Initialize once hwnd_ exists because the cache posts to its owner HWND.
     std::unique_ptr<ffui::IconCache> iconCache_;
+    std::unique_ptr<ffui::ThumbnailCache> thumbnailCache_;
+    QuickLookWindow quickLook_;
+    std::vector<DriveMetadata> driveMetadata_;
+    HBRUSH inlineRenameBgBrush_ = nullptr;
+    float detailsPreviewScrollY_ = 0.0f;
+    D2D1_RECT_F statusCancelBtnRect_{};
+    bool statusBarCancelVisible_ = false;
     // The initial ColumnView surface is the synthetic "This PC" drive root,
     // not C:\\ itself. Keep the workspace sentinel aligned with that model so
     // the first breadcrumb/address state cannot claim a directory that is not

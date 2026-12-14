@@ -5,7 +5,9 @@
 #include <commctrl.h>
 #include <filesystem>
 #include <memory>
+#include <shlobj.h>
 #include <shlwapi.h>
+#include <wrl/client.h>
 
 #include "EngineClient.h"
 #include "NativeChrome.h"
@@ -123,6 +125,7 @@ void SettingsDialog::LayoutControls() {
     };
 
     place(tabControl_, layout.tabControl);
+    place(resetAllButton_, layout.resetAllButton);
     place(okButton_, layout.okButton);
     place(cancelButton_, layout.cancelButton);
 
@@ -132,6 +135,8 @@ void SettingsDialog::LayoutControls() {
     place(themeCombo_, layout.themeCombo);
     place(densityLabel_, layout.densityLabel);
     place(densityCombo_, layout.densityCombo);
+    place(viewModeLabel_, layout.viewModeLabel);
+    place(viewModeCombo_, layout.viewModeCombo);
     place(appearanceHint_, layout.appearanceHint);
     place(previewHeader_, layout.previewHeader);
     place(previewCheck_, layout.previewCheck);
@@ -140,13 +145,20 @@ void SettingsDialog::LayoutControls() {
     place(previewSizeHint_, layout.previewSizeHint);
 
     // Search page
+    place(searchScopeLabel_, layout.searchScopeLabel);
     place(searchScopeCombo_, layout.searchScopeCombo);
     place(retainHistoryCheck_, layout.retainHistoryCheck);
 
     // Navigation page
     place(startupLabel_, layout.startupLabel);
     place(startupPathEdit_, layout.startupPathEdit);
+    place(startupBrowseButton_, layout.startupBrowseButton);
     place(restoreSessionCheck_, layout.restoreSessionCheck);
+    place(showHiddenCheck_, layout.showHiddenCheck);
+    place(foldersFirstCheck_, layout.foldersFirstCheck);
+    place(naturalSortCheck_, layout.naturalSortCheck);
+    place(terminalLabel_, layout.terminalLabel);
+    place(terminalCombo_, layout.terminalCombo);
 
     // Indexing page
     place(volumeList_, layout.volumeList);
@@ -334,18 +346,22 @@ void SettingsDialog::ApplyNativeControlThemes() {
     ApplyNativeExplorerTheme(shortcutList_, dark);
     ApplyNativeExplorerTheme(themeCombo_, dark, NativeExplorerTheme::Combo);
     ApplyNativeExplorerTheme(densityCombo_, dark, NativeExplorerTheme::Combo);
+    ApplyNativeExplorerTheme(viewModeCombo_, dark, NativeExplorerTheme::Combo);
     ApplyNativeExplorerTheme(searchScopeCombo_, dark, NativeExplorerTheme::Combo);
+    ApplyNativeExplorerTheme(terminalCombo_, dark, NativeExplorerTheme::Combo);
     ApplyNativeExplorerTheme(previewSizeEdit_, dark, NativeExplorerTheme::Combo);
     ApplyNativeExplorerTheme(startupPathEdit_, dark, NativeExplorerTheme::Combo);
     ApplyNativeExplorerTheme(shortcutEdit_, dark, NativeExplorerTheme::Combo);
     ApplyNativeExplorerTheme(categoryEdit_, dark, NativeExplorerTheme::Combo);
-    // ui-overhaul phase 10: checkboxes are BUTTON-class controls. The themed
-    // (ComCtl32 v6) checkbox ignores WM_CTLCOLORBTN text color, so the control
-    // itself must switch to the dark visual style or its label stays
-    // black-on-dark in dark mode.
-    for (HWND check : {previewCheck_, retainHistoryCheck_, restoreSessionCheck_, pauseAllCheck_,
-                       excludeRuleCheck_}) {
+    for (HWND check : {previewCheck_, retainHistoryCheck_, restoreSessionCheck_, showHiddenCheck_,
+                       foldersFirstCheck_, naturalSortCheck_, pauseAllCheck_, excludeRuleCheck_}) {
         ApplyNativeExplorerTheme(check, dark);
+    }
+    for (HWND btn : {resetAllButton_, okButton_, cancelButton_, startupBrowseButton_,
+                     addRuleButton_, removeRuleButton_, moveUpButton_, moveDownButton_,
+                     pauseResumeButton_, addToIndexingButton_, addCategoryButton_,
+                     removeCategoryButton_, resetShortcutsButton_}) {
+        ApplyNativeExplorerTheme(btn, dark);
     }
     const bool highContrast = ffui::UiSystemHighContrast();
     for (HWND list : {volumeList_, ruleList_, categoryList_, shortcutList_}) {
@@ -373,17 +389,7 @@ void SettingsDialog::UpdateThemeBrush() {
 
 void SettingsDialog::ApplyDwmDarkTitleBar() {
     if (!dialog_) return;
-    // Win11 immersive dark mode for the title bar / window chrome (attribute
-    // 20); harmless no-op on systems without the attribute (same pattern as
-    // WindowShell::ApplyTheme).
-    if (HMODULE dwmapi = GetModuleHandleW(L"dwmapi.dll")) {
-        using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-        auto dwmSetAttribute = reinterpret_cast<DwmSetWindowAttributeFn>(GetProcAddress(dwmapi, "DwmSetWindowAttribute"));
-        if (dwmSetAttribute) {
-            const BOOL useDark = darkTheme_ ? TRUE : FALSE;
-            dwmSetAttribute(dialog_, 20, &useDark, sizeof(useDark));  // DWMWA_USE_IMMERSIVE_DARK_MODE (20)
-        }
-    }
+    ApplyImmersiveDarkTitleBar(dialog_, darkTheme_);
 }
 
 HBRUSH SettingsDialog::ThemeControlColor(HDC hdc) {
@@ -450,6 +456,35 @@ LRESULT SettingsDialog::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LP
                     ResetShortcuts();
                     PopulateShortcutsPage();
                     return 0;
+                case 40004: // Reset all settings to defaults
+                    settingsDraft_ = ffprotocol::DefaultSettings();
+                    ResetShortcuts();
+                    PopulateGeneralPage();
+                    PopulateSearchPage();
+                    PopulateNavigationPage();
+                    PopulateStoragePage();
+                    PopulateShortcutsPage();
+                    return 0;
+                case 40005: { // Browse startup folder
+                    Microsoft::WRL::ComPtr<IFileOpenDialog> dlg;
+                    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))) && dlg) {
+                        DWORD opts = 0;
+                        dlg->GetOptions(&opts);
+                        dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+                        dlg->SetTitle(L"Choose Startup Folder");
+                        if (SUCCEEDED(dlg->Show(dialog_))) {
+                            Microsoft::WRL::ComPtr<IShellItem> item;
+                            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                                PWSTR folderPath = nullptr;
+                                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &folderPath)) && folderPath) {
+                                    if (startupPathEdit_) SetWindowTextW(startupPathEdit_, folderPath);
+                                    CoTaskMemFree(folderPath);
+                                }
+                            }
+                        }
+                    }
+                    return 0;
+                }
             }
             if (HIWORD(wParam) == BN_CLICKED) {
                 if (lParam == reinterpret_cast<LPARAM>(addRuleButton_)) {
@@ -626,7 +661,10 @@ LRESULT SettingsDialog::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LP
 
 void SettingsDialog::CreateControls(HWND hwnd) {
     (void)hwnd;
-    // OK/Cancel buttons
+    resetAllButton_ = CreateWindowExW(0, L"BUTTON", L"Reset Defaults", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                                      Scaled(kPagePadding), Scaled(kDialogHeight) - Scaled(kControlHeight + 12),
+                                      Scaled(124), Scaled(kControlHeight),
+                                      dialog_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(40004)), GetModuleHandleW(nullptr), nullptr);
     okButton_ = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
                                 Scaled(kDialogWidth) - Scaled(180), Scaled(kDialogHeight) - Scaled(kControlHeight + 12),
                                 Scaled(80), Scaled(kControlHeight),
@@ -664,34 +702,44 @@ void SettingsDialog::PopulateGeneralPage() {
                                         dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
         SendMessageW(densityCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Compact"));
         SendMessageW(densityCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Comfortable"));
+        viewModeLabel_ = CreateWindowExW(0, L"STATIC", L"Default view:", WS_CHILD | WS_VISIBLE,
+                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(130), Scaled(90), Scaled(20),
+                        dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        viewModeCombo_ = CreateWindowExW(0, L"COMBOBOX", L"",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                         Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(126), Scaled(200), Scaled(200),
+                                         dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(viewModeCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Columns"));
+        SendMessageW(viewModeCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Details"));
+        SendMessageW(viewModeCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Grid"));
         appearanceHint_ = CreateWindowExW(0, L"STATIC",
-                        L"Theme and row density apply to every workspace.",
+                        L"Theme, density, and view mode apply immediately across workspaces.",
                         WS_CHILD | WS_VISIBLE,
-                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(134), Scaled(460), Scaled(18),
+                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(162), Scaled(460), Scaled(18),
                         dialog_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSettingsHelperTextId)),
                         GetModuleHandleW(nullptr), nullptr);
         previewHeader_ = CreateWindowExW(0, L"STATIC", L"Preview", WS_CHILD | WS_VISIBLE,
-                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(162), Scaled(200), Scaled(18),
+                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(192), Scaled(200), Scaled(18),
                         dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
-        previewSizeLabel_ = CreateWindowExW(0, L"STATIC", L"Automatic preview size limit (bytes):", WS_CHILD | WS_VISIBLE,
-                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(216), Scaled(240), Scaled(20),
+        previewSizeLabel_ = CreateWindowExW(0, L"STATIC", L"Automatic preview size limit (MB):", WS_CHILD | WS_VISIBLE,
+                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(246), Scaled(240), Scaled(20),
                         dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
         previewSizeEdit_ = CreateWindowExW(0, L"EDIT", L"",
                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL | ES_NUMBER,
-                                           Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(240),
+                                           Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(270),
                                            Scaled(200), Scaled(kControlHeight),
                                            dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
         previewSizeHint_ = CreateWindowExW(0, L"STATIC",
-                        L"Maximum bytes read when generating a preview; enter a positive integer.",
-                        WS_CHILD | WS_VISIBLE,
-                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(278), Scaled(460), Scaled(18),
+                        L"Inline and Quick Look preview limit (1\u2013512 MB).",
+                        WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(308), Scaled(500), Scaled(32),
                         dialog_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSettingsHelperTextId)),
                         GetModuleHandleW(nullptr), nullptr);
     }
     if (!previewCheck_) {
         previewCheck_ = CreateWindowExW(0, L"BUTTON", L"Enable automatic preview",
                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                        Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(188), Scaled(220), Scaled(22),
+                                        Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(216), Scaled(220), Scaled(22),
                                         dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
     }
 
@@ -702,16 +750,23 @@ void SettingsDialog::PopulateGeneralPage() {
         SendMessageW(themeCombo_, CB_SETCURSEL, themeIndex, 0);
         SendMessageW(densityCombo_, CB_SETCURSEL,
                      settingsDraft_.density == ffprotocol::DensityPreference::Comfortable ? 1 : 0, 0);
+        if (viewModeCombo_) {
+            SendMessageW(viewModeCombo_, CB_SETCURSEL, static_cast<WPARAM>(settingsDraft_.defaultViewMode), 0);
+        }
         SendMessageW(previewCheck_, BM_SETCHECK, settingsDraft_.previewEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
-        SetWindowTextW(previewSizeEdit_, std::to_wstring(settingsDraft_.maxAutoPreviewBytes).c_str());
+        const uint64_t mb = std::clamp<uint64_t>((settingsDraft_.maxAutoPreviewBytes + 512ULL * 1024ULL) / (1024ULL * 1024ULL), 1ULL, 512ULL);
+        SetWindowTextW(previewSizeEdit_, std::to_wstring(mb).c_str());
     }
 }
 
 void SettingsDialog::PopulateSearchPage() {
     if (!searchScopeCombo_) {
+        searchScopeLabel_ = CreateWindowExW(0, L"STATIC", L"Default scope:", WS_CHILD | WS_VISIBLE,
+                                            Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(34), Scaled(96), Scaled(20),
+                                            dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
         searchScopeCombo_ = CreateWindowExW(0, L"COMBOBOX", L"",
                                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                             Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(30), Scaled(200), Scaled(200),
+                                             Scaled(kPagePadding) + Scaled(104), Scaled(kPagePadding) + Scaled(30), Scaled(220), Scaled(200),
                                              dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
         SendMessageW(searchScopeCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Current Folder"));
         SendMessageW(searchScopeCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Current Folder + Subfolders"));
@@ -722,15 +777,13 @@ void SettingsDialog::PopulateSearchPage() {
     if (!retainHistoryCheck_) {
         retainHistoryCheck_ = CreateWindowExW(0, L"BUTTON", L"Retain search history",
                                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                              Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(72), Scaled(220), Scaled(22),
+                                              Scaled(kPagePadding) + Scaled(104), Scaled(kPagePadding) + Scaled(72), Scaled(220), Scaled(22),
                                               dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
     }
 
-    // Map the persisted scope explicitly; unknown values fall back to the
-    // persisted default "Everywhere" (index 4), never silently to index 0.
     int scopeIndex = 4;
     if (settings_) {
-        const std::wstring& scope = settings_->defaultSearchScope;
+        const std::wstring& scope = settingsDraft_.defaultSearchScope;
         if (scope == L"Current Folder") scopeIndex = 0;
         else if (scope == L"Current Folder + Subfolders") scopeIndex = 1;
         else if (scope == L"Current Drive") scopeIndex = 2;
@@ -738,30 +791,68 @@ void SettingsDialog::PopulateSearchPage() {
         else if (scope == L"Everywhere") scopeIndex = 4;
     }
     SendMessageW(searchScopeCombo_, CB_SETCURSEL, scopeIndex, 0);
-    SendMessageW(retainHistoryCheck_, BM_SETCHECK, settings_ && settings_->retainSearchHistory ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(retainHistoryCheck_, BM_SETCHECK, settings_ && settingsDraft_.retainSearchHistory ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
 void SettingsDialog::PopulateNavigationPage() {
     if (!startupPathEdit_) {
-        startupLabel_ = CreateWindowExW(0, L"STATIC", L"Startup location:", WS_CHILD | WS_VISIBLE,
-                        Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(30), Scaled(160), Scaled(20),
+        startupLabel_ = CreateWindowExW(0, L"STATIC", L"Startup folder:", WS_CHILD | WS_VISIBLE,
+                        Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(34), Scaled(104), Scaled(20),
                         dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
         startupPathEdit_ = CreateWindowExW(0, L"EDIT", L"",
                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
-                                           Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(55),
-                                           Scaled(300), Scaled(kControlHeight),
+                                           Scaled(kPagePadding) + Scaled(108), Scaled(kPagePadding) + Scaled(30),
+                                           Scaled(320), Scaled(kControlHeight),
                                            dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        startupBrowseButton_ = CreateWindowExW(0, L"BUTTON", L"Browse\u2026",
+                                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                               Scaled(kPagePadding) + Scaled(436), Scaled(kPagePadding) + Scaled(30),
+                                               Scaled(84), Scaled(kControlHeight),
+                                               dialog_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(40005)), GetModuleHandleW(nullptr), nullptr);
     }
     if (!restoreSessionCheck_) {
-        restoreSessionCheck_ = CreateWindowExW(0, L"BUTTON", L"Restore previous session on startup",
+        restoreSessionCheck_ = CreateWindowExW(0, L"BUTTON", L"Restore previous tabs and window on startup",
                                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                               Scaled(kPagePadding) + Scaled(100), Scaled(kPagePadding) + Scaled(96), Scaled(260), Scaled(22),
+                                               Scaled(kPagePadding) + Scaled(108), Scaled(kPagePadding) + Scaled(72), Scaled(280), Scaled(22),
                                                dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        showHiddenCheck_ = CreateWindowExW(0, L"BUTTON", L"Show hidden files and folders",
+                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                           Scaled(kPagePadding) + Scaled(108), Scaled(kPagePadding) + Scaled(102), Scaled(280), Scaled(22),
+                                           dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        foldersFirstCheck_ = CreateWindowExW(0, L"BUTTON", L"Keep folders first when sorting",
+                                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                             Scaled(kPagePadding) + Scaled(108), Scaled(kPagePadding) + Scaled(132), Scaled(280), Scaled(22),
+                                             dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        naturalSortCheck_ = CreateWindowExW(0, L"BUTTON", L"Use natural number sorting (e.g. file2 before file10)",
+                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                            Scaled(kPagePadding) + Scaled(108), Scaled(kPagePadding) + Scaled(162), Scaled(320), Scaled(22),
+                                            dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        terminalLabel_ = CreateWindowExW(0, L"STATIC", L"Terminal:", WS_CHILD | WS_VISIBLE,
+                                         Scaled(kPagePadding), Scaled(kPagePadding) + Scaled(200), Scaled(104), Scaled(20),
+                                         dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        terminalCombo_ = CreateWindowExW(0, L"COMBOBOX", L"",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                         Scaled(kPagePadding) + Scaled(108), Scaled(kPagePadding) + Scaled(196), Scaled(220), Scaled(200),
+                                         dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(terminalCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Auto"));
+        SendMessageW(terminalCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Windows Terminal"));
+        SendMessageW(terminalCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"PowerShell"));
+        SendMessageW(terminalCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Command Prompt"));
     }
 
     if (settings_) {
-        SetWindowTextW(startupPathEdit_, settings_->startupLocation.c_str());
-        SendMessageW(restoreSessionCheck_, BM_SETCHECK, settings_->restorePreviousSession ? BST_CHECKED : BST_UNCHECKED, 0);
+        SetWindowTextW(startupPathEdit_, settingsDraft_.startupLocation.c_str());
+        SendMessageW(restoreSessionCheck_, BM_SETCHECK, settingsDraft_.restorePreviousSession ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (showHiddenCheck_) SendMessageW(showHiddenCheck_, BM_SETCHECK, settingsDraft_.showHiddenFiles ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (foldersFirstCheck_) SendMessageW(foldersFirstCheck_, BM_SETCHECK, settingsDraft_.foldersFirst ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (naturalSortCheck_) SendMessageW(naturalSortCheck_, BM_SETCHECK, settingsDraft_.naturalSort ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (terminalCombo_) {
+            int termIdx = 0;
+            if (settingsDraft_.preferredTerminal == L"Windows Terminal") termIdx = 1;
+            else if (settingsDraft_.preferredTerminal == L"PowerShell") termIdx = 2;
+            else if (settingsDraft_.preferredTerminal == L"Command Prompt") termIdx = 3;
+            SendMessageW(terminalCombo_, CB_SETCURSEL, termIdx, 0);
+        }
     }
 }
 
@@ -806,6 +897,18 @@ void SettingsDialog::SwitchPage(int pageIndex) {
     apply(removeCategoryButton_, kSettingsRemoveCategory);
     apply(shortcutList_, kSettingsShortcutList);
     apply(resetShortcutsButton_, kSettingsResetShortcuts);
+    const auto showIfPage = [pageIndex](HWND hwnd, int targetPage) {
+        if (hwnd != nullptr) ShowWindow(hwnd, pageIndex == targetPage ? SW_SHOW : SW_HIDE);
+    };
+    showIfPage(viewModeLabel_, 0);
+    showIfPage(viewModeCombo_, 0);
+    showIfPage(searchScopeLabel_, 1);
+    showIfPage(startupBrowseButton_, 2);
+    showIfPage(showHiddenCheck_, 2);
+    showIfPage(foldersFirstCheck_, 2);
+    showIfPage(naturalSortCheck_, 2);
+    showIfPage(terminalLabel_, 2);
+    showIfPage(terminalCombo_, 2);
 
     if (pageIndex == 3) {
         UpdateVolumeList();
@@ -814,6 +917,9 @@ void SettingsDialog::SwitchPage(int pageIndex) {
         PopulateStoragePage();
     } else if (pageIndex == 5) {
         PopulateShortcutsPage();
+    }
+    if (dialog_ != nullptr) {
+        RedrawWindow(dialog_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
 }
 
@@ -1049,6 +1155,9 @@ void SettingsDialog::UpdateStatusExplanation(size_t volumeIndex) {
         return;
     }
     const std::wstring status = StatusTextForVolume(volumeIndex);
+    if (pauseResumeButton_) {
+        SetWindowTextW(pauseResumeButton_, status == L"Paused" ? L"Resume" : L"Pause");
+    }
     if (status.empty()) {
         SetWindowTextW(statusDetail_, L"Status unavailable while the engine is starting.");
         return;
@@ -1303,32 +1412,33 @@ void SettingsDialog::PopulateShortcutsPage() {
     }
     
     ListView_DeleteAllItems(shortcutList_);
+    shortcutRowCommandIds_.clear();
     if (commandRegistry_ && shortcuts_) {
-        for (size_t i = 0; i < commandRegistry_->Commands().size(); ++i) {
-            const auto& command = commandRegistry_->Commands()[i];
+        for (const auto& command : commandRegistry_->Commands()) {
+            if (command.paletteHidden) continue;
+            const int row = static_cast<int>(shortcutRowCommandIds_.size());
+            shortcutRowCommandIds_.push_back(command.commandId);
             const auto* binding = shortcutDraft_.FindByCommand(command.commandId);
             LVITEMW item{};
-            item.iItem = static_cast<int>(i);
+            item.iItem = row;
             item.iSubItem = 0;
             item.mask = LVIF_TEXT;
             item.pszText = const_cast<wchar_t*>(command.displayName.c_str());
             ListView_InsertItem(shortcutList_, &item);
-            
             const std::wstring shortcutText = binding ? FormatKeyChord(binding->chord) : L"(Unbound)";
-            ListView_SetItemText(shortcutList_, static_cast<int>(i), 1,
-                                 const_cast<wchar_t*>(shortcutText.c_str()));
+            ListView_SetItemText(shortcutList_, row, 1, const_cast<wchar_t*>(shortcutText.c_str()));
         }
     }
 }
 
 void SettingsDialog::BeginShortcutEdit(int row) {
     if (!shortcutList_ || !commandRegistry_ || shortcutEdit_ != nullptr ||
-        row < 0 || row >= static_cast<int>(commandRegistry_->Commands().size())) return;
+        row < 0 || row >= static_cast<int>(shortcutRowCommandIds_.size())) return;
     RECT bounds{};
     if (!ListView_GetSubItemRect(shortcutList_, row, 1, LVIR_BOUNDS, &bounds)) return;
     MapWindowPoints(shortcutList_, dialog_, reinterpret_cast<POINT*>(&bounds), 2);
-    const auto& command = commandRegistry_->Commands()[static_cast<size_t>(row)];
-    const auto* binding = shortcutDraft_.FindByCommand(command.commandId);
+    const std::wstring& cmdId = shortcutRowCommandIds_[static_cast<size_t>(row)];
+    const auto* binding = shortcutDraft_.FindByCommand(cmdId);
     const std::wstring text = binding ? FormatKeyChord(binding->chord) : L"";
     shortcutEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", text.c_str(),
                                     WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
@@ -1336,7 +1446,7 @@ void SettingsDialog::BeginShortcutEdit(int row) {
                                     dialog_, reinterpret_cast<HMENU>(40002), GetModuleHandleW(nullptr), nullptr);
     if (!shortcutEdit_) return;
     shortcutEditRow_ = row;
-    shortcutEditCommand_ = command.commandId;
+    shortcutEditCommand_ = cmdId;
     SetWindowSubclass(shortcutEdit_, ShortcutEditProc, 1, reinterpret_cast<DWORD_PTR>(this));
     SendMessageW(shortcutEdit_, EM_SETSEL, 0, -1);
     SetFocus(shortcutEdit_);
@@ -1390,8 +1500,8 @@ void SettingsDialog::FinishShortcutEdit(bool accept) {
 LRESULT CALLBACK SettingsDialog::ShortcutEditProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
                                                   UINT_PTR, DWORD_PTR referenceData) {
     auto* self = reinterpret_cast<SettingsDialog*>(referenceData);
-    if (self != nullptr && message == WM_KEYDOWN) {
-        if (wParam == VK_RETURN) {
+    if (self != nullptr && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)) {
+        if (wParam == VK_RETURN && (GetKeyState(VK_MENU) & 0x8000) == 0 && (GetKeyState(VK_CONTROL) & 0x8000) == 0) {
             self->FinishShortcutEdit(true);
             return 0;
         }
@@ -1399,7 +1509,26 @@ LRESULT CALLBACK SettingsDialog::ShortcutEditProc(HWND hwnd, UINT message, WPARA
             self->FinishShortcutEdit(false);
             return 0;
         }
+        if (wParam == VK_BACK && (GetKeyState(VK_CONTROL) & 0x8000) == 0 && (GetKeyState(VK_MENU) & 0x8000) == 0) {
+            SetWindowTextW(hwnd, L"");
+            return 0;
+        }
+        // Ignore standalone modifier presses; capture complete chord live!
+        if (wParam != VK_CONTROL && wParam != VK_SHIFT && wParam != VK_MENU &&
+            wParam != VK_LCONTROL && wParam != VK_RCONTROL &&
+            wParam != VK_LSHIFT && wParam != VK_RSHIFT &&
+            wParam != VK_LMENU && wParam != VK_RMENU) {
+            uint8_t mods = ModifierNone;
+            if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) mods |= ModifierControl;
+            if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) mods |= ModifierShift;
+            if ((GetKeyState(VK_MENU) & 0x8000) != 0) mods |= ModifierAlt;
+            const std::wstring formatted = FormatKeyChord({static_cast<uint16_t>(wParam), mods});
+            SetWindowTextW(hwnd, formatted.c_str());
+            SendMessageW(hwnd, EM_SETSEL, 0, -1);
+            return 0;
+        }
     }
+    if (message == WM_CHAR) return 0; // suppress raw character bleed into recorder
     if (self != nullptr && message == WM_KILLFOCUS && self->shortcutEdit_ == hwnd) {
         self->FinishShortcutEdit(true);
         return 0;
@@ -1425,12 +1554,18 @@ void SettingsDialog::SaveCurrentPage() {
                 ? ffprotocol::DensityPreference::Comfortable
                 : ffprotocol::DensityPreference::Compact;
         }
+        if (viewModeCombo_) {
+            const int vm = static_cast<int>(SendMessageW(viewModeCombo_, CB_GETCURSEL, 0, 0));
+            settingsDraft_.defaultViewMode = vm == 1 ? ffprotocol::BrowseViewMode::Details
+                : (vm == 2 ? ffprotocol::BrowseViewMode::Grid : ffprotocol::BrowseViewMode::Columns);
+        }
         settingsDraft_.previewEnabled = SendMessageW(previewCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         const std::wstring sizeText = GetWindowText(previewSizeEdit_);
         if (!sizeText.empty()) {
-            unsigned long long parsed = settingsDraft_.maxAutoPreviewBytes;
-            try { parsed = std::stoull(sizeText); } catch (const std::exception&) {}
-            if (parsed > 0) settingsDraft_.maxAutoPreviewBytes = parsed;
+            try {
+                const uint64_t mb = std::clamp<uint64_t>(std::stoull(sizeText), 1ULL, 512ULL);
+                settingsDraft_.maxAutoPreviewBytes = mb * 1024ULL * 1024ULL;
+            } catch (const std::exception&) {}
         }
     }
 
@@ -1449,6 +1584,16 @@ void SettingsDialog::SaveCurrentPage() {
     if (startupPathEdit_ && restoreSessionCheck_) {
         settingsDraft_.startupLocation = GetWindowText(startupPathEdit_);
         settingsDraft_.restorePreviousSession = SendMessageW(restoreSessionCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (showHiddenCheck_) settingsDraft_.showHiddenFiles = SendMessageW(showHiddenCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (foldersFirstCheck_) settingsDraft_.foldersFirst = SendMessageW(foldersFirstCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (naturalSortCheck_) settingsDraft_.naturalSort = SendMessageW(naturalSortCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (terminalCombo_) {
+            const int ti = static_cast<int>(SendMessageW(terminalCombo_, CB_GETCURSEL, 0, 0));
+            if (ti == 1) settingsDraft_.preferredTerminal = L"Windows Terminal";
+            else if (ti == 2) settingsDraft_.preferredTerminal = L"PowerShell";
+            else if (ti == 3) settingsDraft_.preferredTerminal = L"Command Prompt";
+            else settingsDraft_.preferredTerminal = L"Auto";
+        }
     }
 
     if (volumeList_) {

@@ -178,5 +178,53 @@ static int TestDateBoundariesAndDiagnostics(const ffsearch::FilterRegistry& regi
     auto mixedUnknown = ffsearch::ParseQuery(L"owner:alice budget", registry);
     Check(mixedUnknown.unrecognizedKeys.size() == 1 && mixedUnknown.unrecognizedKeys.front() == L"owner",
           "unknown filter keys are surfaced alongside normal execution");
+
+    // Rich search operators: OR / |, -negation, path:, drive paths, multi-ext,
+    // decimal/shorthand sizes, date:/created:, regex:, is:empty, kind:code.
+    const ffsearch::Candidate cppFile{L"WindowShell.cpp", L"D:\\src\\ui", 1572864, noonToday.modifiedTime, false, noonToday.modifiedTime};
+    const ffsearch::CandidateView cppView{u"WindowShell.cpp", cppFile.folder, cppFile.sizeBytes, cppFile.modifiedTime, false, cppFile.createdTime};
+    const ffsearch::Candidate draftDoc{L"report_draft.pdf", L"D:\\docs", 0, lastTickYesterday.modifiedTime, false, lastTickYesterday.modifiedTime};
+    const ffsearch::CandidateView draftView{u"report_draft.pdf", draftDoc.folder, draftDoc.sizeBytes, draftDoc.modifiedTime, false, draftDoc.createdTime};
+
+    const auto orQuery = ffsearch::ParseQuery(L"ext:cpp OR ext:pdf", registry);
+    Check(orQuery.Matches(cppFile) && orQuery.Matches(draftDoc) && orQuery.MatchesView(cppView) && orQuery.MatchesView(draftView),
+          "OR disjunction matches either branch in owning and view matchers");
+    const auto pipeOr = ffsearch::ParseQuery(L"window|draft", registry);
+    Check(pipeOr.Matches(cppFile) && pipeOr.Matches(draftDoc) && !pipeOr.Matches(plainReport),
+          "pipe | disjunction splits inline terms cleanly");
+    const auto negQuery = ffsearch::ParseQuery(L"report -draft", registry);
+    Check(negQuery.Matches(plainReport) && !negQuery.Matches(draftDoc) && !negQuery.MatchesView(draftView),
+          "-negation excludes matching candidates");
+    const auto negFilter = ffsearch::ParseQuery(L"-ext:pdf -kind:folder", registry);
+    Check(negFilter.Matches(cppFile) && !negFilter.Matches(draftDoc),
+          "negated filter keys exclude matching candidates");
+    const auto multiExt = ffsearch::ParseQuery(L"ext:cpp;h;hpp", registry);
+    Check(multiExt.Matches(cppFile) && multiExt.MatchesView(cppView) && !multiExt.Matches(draftDoc),
+          "multi-extension ext: matches semicolon-separated extensions");
+    const auto decimalSize = ffsearch::ParseQuery(L"size:>=1.5m size:<2g", registry);
+    Check(decimalSize.invalidFilters.empty() && decimalSize.Matches(cppFile) && !decimalSize.Matches(draftDoc),
+          "decimal and shorthand size units parse and evaluate accurately");
+    const auto pathQuery = ffsearch::ParseQuery(L"path:src\\ui\\window", registry);
+    Check(pathQuery.Matches(cppFile) && pathQuery.MatchesView(cppView) && !pathQuery.Matches(draftDoc),
+          "path: matches across folder and filename boundary");
+    const auto drivePathQuery = ffsearch::ParseQuery(L"D:\\src\\ui", registry);
+    Check(drivePathQuery.unrecognizedKeys.empty() && drivePathQuery.Matches(cppFile) && !drivePathQuery.Matches(plainReport),
+          "Windows drive-prefixed path is not misparsed as an unknown filter key");
+    const auto regexQuery = ffsearch::ParseQuery(L"regex:^window.*\\.cpp$", registry);
+    Check(regexQuery.invalidFilters.empty() && regexQuery.Matches(cppFile) && regexQuery.MatchesView(cppView) && !regexQuery.Matches(draftDoc),
+          "regex: matches valid patterns case-insensitively");
+    Check(!ffsearch::ParseQuery(L"regex:[unclosed", registry).invalidFilters.empty(),
+          "invalid regex syntax is rejected cleanly without throwing");
+    const auto emptyQuery = ffsearch::ParseQuery(L"is:empty", registry);
+    Check(emptyQuery.Matches(draftDoc) && !emptyQuery.Matches(cppFile), "is:empty matches zero-byte files only");
+    const auto codeKind = ffsearch::ParseQuery(L"kind:code", registry);
+    Check(codeKind.Matches(cppFile) && codeKind.MatchesView(cppView) && !codeKind.Matches(draftDoc),
+          "kind:code matches source code files");
+    const auto yestDate = ffsearch::ParseQuery(L"date:yesterday", registry);
+    Check(yestDate.invalidFilters.empty() && yestDate.Matches(draftDoc) && !yestDate.Matches(cppFile),
+          "date:yesterday matches yesterday files and excludes today");
+    const auto createdToday = ffsearch::ParseQuery(L"created:today", registry);
+    Check(createdToday.invalidFilters.empty() && createdToday.Matches(cppFile) && !createdToday.Matches(draftDoc),
+          "created: filters on creation timestamp");
     return fftest::FailureCount() == 0 ? 0 : 1;
 }

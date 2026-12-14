@@ -38,7 +38,27 @@ inline NavigationLocation LocationOf(const NavigationContext& context) {
 // on-disk form stays backward compatible: filesystem entries remain bare path
 // strings; Home entries serialize as {"kind": "home"} objects; legacy string
 // entries deserialize as FileSystem locations.
-struct WorkspaceState { std::vector<Bookmark> bookmarks; std::deque<NavigationLocation> recentlyClosedTabs; std::deque<std::wstring> recentFolders; std::wstring lastLocation; bool lastLocationIsHome = false; bool sidebarCollapsed = false; bool drivesCollapsed = false; bool knownFoldersCollapsed = false; bool bookmarksCollapsed = false; };
+struct WorkspaceState {
+    std::vector<Bookmark> bookmarks;
+    std::deque<NavigationLocation> recentlyClosedTabs;
+    std::deque<std::wstring> recentFolders;
+    std::wstring lastLocation;
+    bool lastLocationIsHome = false;
+    bool sidebarCollapsed = false;
+    bool drivesCollapsed = false;
+    bool knownFoldersCollapsed = false;
+    bool bookmarksCollapsed = false;
+    // Additive persisted window & multi-tab session state (optional in JSON).
+    bool hasWindowRect = false;
+    int windowLeft = 0;
+    int windowTop = 0;
+    int windowWidth = 1280;
+    int windowHeight = 800;
+    bool windowMaximized = false;
+    std::vector<NavigationLocation> openTabs;
+    size_t savedActiveTab = 0;
+    std::vector<std::wstring> savedSearches;
+};
 // Plain UI state: no IPC/engine handles. All contexts use the shared EngineClient snapshot.
 class NavigationWorkspace {
 public:
@@ -57,7 +77,10 @@ public:
     std::vector<BreadcrumbSegment> Breadcrumbs() const;
     void BeginAddressBarEdit(); void CancelAddressBarEdit();
     bool NavigateBreadcrumb(size_t segmentIndex);
-    void OpenTab(); void OpenTab(const NavigationLocation& location); void OpenTab(const std::wstring& path); bool CloseActiveTab(); bool SwitchTab(size_t index); bool ReopenClosedTab();
+    void OpenTab(); void OpenTab(const NavigationLocation& location); void OpenTab(const std::wstring& path);
+    bool CloseActiveTab(); bool CloseTab(size_t index); bool DuplicateTab(size_t index);
+    bool CloseOtherTabs(size_t keepIndex); bool CloseTabsToRight(size_t index);
+    bool SwitchTab(size_t index); bool ReopenClosedTab();
     void EnableDualPane(); void DisableDualPane(); void ActivatePane(size_t paneIndex);
     // Returns the other (inactive) pane's current location in dual-pane mode
     // (the base folder Copy Relative Path resolves against per the
@@ -77,6 +100,31 @@ public:
     // quick-access-home 2.3: recent-folder history accessors (cleared entries
     // persist via the existing dirty-flag/flush machinery).
     void ClearRecentFolders(); std::vector<std::wstring> RecentFoldersForHome(size_t maxCount) const;
+    void SetWindowGeometry(int left, int top, int width, int height, bool maximized) {
+        state_.hasWindowRect = (width > 0 && height > 0);
+        state_.windowLeft = left; state_.windowTop = top;
+        state_.windowWidth = width; state_.windowHeight = height;
+        state_.windowMaximized = maximized;
+        stateDirty_ = true;
+    }
+    void CaptureOpenTabsForPersistence() {
+        state_.openTabs.clear();
+        for (size_t i = 0; i < tabs_.size(); ++i) {
+            state_.openTabs.push_back(TabLocation(i));
+        }
+        state_.savedActiveTab = activeTab_;
+        stateDirty_ = true;
+    }
+    bool RestoreOpenTabsFromState() {
+        if (state_.openTabs.empty()) return false;
+        tabs_.clear();
+        for (const auto& loc : state_.openTabs) {
+            tabs_.push_back(Tab{{MakeContext(loc)}, 0});
+        }
+        if (tabs_.empty()) return false;
+        activeTab_ = (std::min)(state_.savedActiveTab, tabs_.size() - 1);
+        return true;
+    }
     // harden-workspace-state-multi-writer D1: Ok = parsed, Missing = no file
     // (defaults are truth), Failed = the file exists but cannot be trusted;
     // Failed forbids clobbering writes until a user mutation in this session.

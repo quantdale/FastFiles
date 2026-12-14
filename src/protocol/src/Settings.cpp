@@ -204,6 +204,15 @@ std::wstring DensityName(DensityPreference density) {
     return density == DensityPreference::Comfortable ? L"Comfortable" : L"Compact";
 }
 
+std::wstring ViewModeName(BrowseViewMode mode) {
+    switch (mode) {
+        case BrowseViewMode::Details: return L"Details";
+        case BrowseViewMode::Grid: return L"Grid";
+        case BrowseViewMode::Columns:
+        default: return L"Columns";
+    }
+}
+
 bool ReadVolumes(const Json& section, std::vector<VolumeSetting>& result) {
     const Json* volumes = section.Member(L"volumes");
     if (!volumes) return true;
@@ -338,11 +347,16 @@ Settings LoadSettings(bool preserveCorruptFile) {
     section(L"indexing", [&](const Json& value) { return ReadVolumes(value, result.indexing); });
     section(L"appearance", [&](const Json& value) {
         std::wstring theme = ThemeName(result.theme), density = DensityName(result.density);
+        std::wstring viewMode = ViewModeName(result.defaultViewMode);
         if (!StringField(value, L"theme", theme) || !StringField(value, L"density", density)
+            || !StringField(value, L"viewMode", viewMode)
             || (theme != L"Light" && theme != L"Dark" && theme != L"Follow-System")
-            || (density != L"Compact" && density != L"Comfortable")) return false;
+            || (density != L"Compact" && density != L"Comfortable")
+            || (viewMode != L"Columns" && viewMode != L"Details" && viewMode != L"Grid")) return false;
         result.theme = theme == L"Light" ? ThemePreference::Light : theme == L"Dark" ? ThemePreference::Dark : ThemePreference::FollowSystem;
         result.density = density == L"Comfortable" ? DensityPreference::Comfortable : DensityPreference::Compact;
+        result.defaultViewMode = viewMode == L"Details" ? BrowseViewMode::Details
+            : viewMode == L"Grid" ? BrowseViewMode::Grid : BrowseViewMode::Columns;
         return true;
     });
     section(L"search", [&](const Json& value) {
@@ -356,9 +370,22 @@ Settings LoadSettings(bool preserveCorruptFile) {
     section(L"navigation", [&](const Json& value) {
         std::wstring location = result.startupLocation;
         bool restore = result.restorePreviousSession;
-        if (!StringField(value, L"startupLocation", location) || !BoolField(value, L"restorePreviousSession", restore)) return false;
+        bool showHidden = result.showHiddenFiles;
+        bool foldersFirst = result.foldersFirst;
+        bool naturalSort = result.naturalSort;
+        std::wstring terminal = result.preferredTerminal;
+        if (!StringField(value, L"startupLocation", location)
+            || !BoolField(value, L"restorePreviousSession", restore)
+            || !BoolField(value, L"showHiddenFiles", showHidden)
+            || !BoolField(value, L"foldersFirst", foldersFirst)
+            || !BoolField(value, L"naturalSort", naturalSort)
+            || !StringField(value, L"preferredTerminal", terminal)) return false;
         result.startupLocation = std::move(location);
         result.restorePreviousSession = restore;
+        result.showHiddenFiles = showHidden;
+        result.foldersFirst = foldersFirst;
+        result.naturalSort = naturalSort;
+        result.preferredTerminal = std::move(terminal);
         return true;
     });
     section(L"preview", [&](const Json& value) {
@@ -400,8 +427,14 @@ bool SaveSettings(const Settings& settings) {
     file << L"]},\n  \"search\": {\"defaultSearchScope\":\"" << Escape(settings.defaultSearchScope) << L"\",\"retainSearchHistory\":" << (settings.retainSearchHistory ? L"true" : L"false")
          << L"},\n  \"appearance\": {\"theme\":\"" << ThemeName(settings.theme)
          << L"\",\"density\":\"" << DensityName(settings.density)
-         << L"\"},\n  \"navigation\": {\"startupLocation\":\"" << Escape(settings.startupLocation) << L"\",\"restorePreviousSession\":" << (settings.restorePreviousSession ? L"true" : L"false")
-         << L"},\n  \"preview\": {\"previewEnabled\":" << (settings.previewEnabled ? L"true" : L"false") << L",\"maxAutoPreviewBytes\":" << settings.maxAutoPreviewBytes
+         << L"\",\"viewMode\":\"" << ViewModeName(settings.defaultViewMode)
+         << L"\"},\n  \"navigation\": {\"startupLocation\":\"" << Escape(settings.startupLocation)
+         << L"\",\"restorePreviousSession\":" << (settings.restorePreviousSession ? L"true" : L"false")
+         << L",\"showHiddenFiles\":" << (settings.showHiddenFiles ? L"true" : L"false")
+         << L",\"foldersFirst\":" << (settings.foldersFirst ? L"true" : L"false")
+         << L",\"naturalSort\":" << (settings.naturalSort ? L"true" : L"false")
+         << L",\"preferredTerminal\":\"" << Escape(settings.preferredTerminal)
+         << L"\"},\n  \"preview\": {\"previewEnabled\":" << (settings.previewEnabled ? L"true" : L"false") << L",\"maxAutoPreviewBytes\":" << settings.maxAutoPreviewBytes
          << L"},\n  \"maintenance\": {\"vacuumIntervalHours\":" << settings.vacuumIntervalHours
          << L",\"vacuumSizeGrowthPercent\":" << settings.vacuumSizeGrowthPercent
          << L"},\n  \"storage-analysis\": {\"categories\":[";

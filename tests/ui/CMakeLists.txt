@@ -390,3 +390,14 @@ target_include_directories(ffasync_file_attribute_cache_tests PRIVATE
   ../../src/ipc/include ../../src/setup/include ../../src/search/include)
 add_test(NAME ffasync_file_attribute_cache_tests COMMAND ffasync_file_attribute_cache_tests)
 set_tests_properties(ffasync_file_attribute_cache_tests PROPERTIES TIMEOUT 30)
+
+add_executable(ffoverhaul_features_tests test_overhaul_features.cpp
+  ../../src/ui/src/BatchRenameDialog.cpp
+  ../../src/ui/src/ArchiveOperations.cpp
+  ../../src/ui/src/CommandSystem.cpp)
+target_include_directories(ffoverhaul_features_tests PRIVATE
+  .. ../../src/ui/src ../../src/ui/include ../../src/protocol/include)
+target_link_libraries(ffoverhaul_features_tests PRIVATE
+  ffprotocol user32 gdi32 comctl32 shell32)
+add_test(NAME ffoverhaul_features_tests COMMAND ffoverhaul_features_tests)
+set_tests_properties(ffoverhaul_features_tests PROPERTIES TIMEOUT 30)

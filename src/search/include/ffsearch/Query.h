@@ -74,7 +74,7 @@ struct CandidateView {
 };
 
 struct SizeFilter { enum class Op { Equal, Greater, GreaterEqual, Less, LessEqual, Range }; Op op; uint64_t first; uint64_t second = 0; };
-struct DateFilter { enum class Op { EqualDay, GreaterThan, Range }; Op op; uint64_t first; uint64_t second = 0; };
+struct DateFilter { enum class Op { EqualDay, GreaterThan, LessThan, Range }; Op op; uint64_t first; uint64_t second = 0; };
 using FilterValue = std::variant<std::wstring, SizeFilter, DateFilter>;
 using Predicate = std::function<bool(const Candidate&)>;
 using ViewPredicate = std::function<bool(const CandidateView&)>;
@@ -128,6 +128,15 @@ private:
     std::unordered_map<std::wstring, FilterDefinition> definitions_;
 };
 
+struct QueryBranch {
+    std::vector<Predicate> predicates;
+    std::vector<Predicate> predicatesWithoutFolder;
+    std::vector<ViewPredicate> viewPredicates;
+    std::vector<ViewPredicate> viewPredicatesWithoutFolder;
+    std::vector<PredicateKind> viewPredicateKinds;
+    std::vector<PredicateKind> viewPredicateWithoutFolderKinds;
+};
+
 struct Query {
     std::vector<Predicate> predicates;
     // The canonical matcher keeps folder-dependent predicates separate so a
@@ -138,6 +147,11 @@ struct Query {
     std::vector<ViewPredicate> viewPredicatesWithoutFolder;
     std::vector<PredicateKind> viewPredicateKinds;
     std::vector<PredicateKind> viewPredicateWithoutFolderKinds;
+    // Non-empty when the query contains OR / | disjunction branches; each
+    // branch is an AND-group and the query matches if any branch matches.
+    std::vector<QueryBranch> orBranches;
+    // All positive literal terms (for multi-term UI match highlighting).
+    std::vector<std::wstring> highlightTerms;
     std::vector<std::wstring> unrecognizedKeys;
     std::vector<std::wstring> invalidFilters;
     std::wstring primaryTerm;

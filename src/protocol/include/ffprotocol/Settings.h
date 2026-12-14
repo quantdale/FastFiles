@@ -8,6 +8,7 @@ namespace ffprotocol {
 
 enum class ThemePreference { Light, Dark, FollowSystem };
 enum class DensityPreference { Compact, Comfortable };
+enum class BrowseViewMode { Columns, Details, Grid };
 
 struct DirectoryRule {
     std::wstring path;
@@ -27,8 +28,13 @@ struct Settings {
     bool retainSearchHistory = true;
     ThemePreference theme = ThemePreference::FollowSystem;
     DensityPreference density = DensityPreference::Compact;
+    BrowseViewMode defaultViewMode = BrowseViewMode::Columns;
     std::wstring startupLocation = L"This PC";
     bool restorePreviousSession = true;
+    bool showHiddenFiles = false;
+    bool foldersFirst = true;
+    bool naturalSort = true;
+    std::wstring preferredTerminal = L"Auto";
     bool previewEnabled = true;
     unsigned long long maxAutoPreviewBytes = 16ULL * 1024ULL * 1024ULL;
     unsigned long long vacuumIntervalHours = 24;

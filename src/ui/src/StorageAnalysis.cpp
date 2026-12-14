@@ -235,6 +235,11 @@ void DrawStoragePushButton(HWND hwnd, HDC dc, bool darkTheme) {
     const bool highContrast = UiSystemHighContrast();
     if (highContrast) return;
 
+    HBRUSH erase = CreateSolidBrush(ToColorRef(theme.background));
+    if (erase != nullptr) {
+        FillRect(dc, &rect, erase);
+        DeleteObject(erase);
+    }
     COLORREF fill = ToColorRef(theme.surface);
     if (!enabled) {
         fill = ToColorRef(theme.background);
@@ -1030,7 +1035,7 @@ bool StorageAnalysis::Initialize(HWND owner, EngineClient* engine,
     status_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_ENDELLIPSIS | SS_LEFTNOWORDWRAP,
                               0, 0, 0, 0, owner, nullptr, nullptr, nullptr);
     list_ = CreateWindowExW(0, WC_LISTVIEWW, L"",
-                            WS_CHILD | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
+                            WS_CHILD | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | WS_TABSTOP,
                             0, 0, 0, 0, owner, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kListId)), nullptr, nullptr);
     overview_ = CreateWindowExW(0, WC_LISTVIEWW, L"",
                                 WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
@@ -1841,6 +1846,68 @@ void StorageAnalysis::RankingWorkerMain() {
             completion->truncated = ranked.truncated;
             for (auto& result : ranked.results) completion->candidates.push_back(std::move(result.candidate));
         }
+        // In degraded mode, if the snapshot only knew immediate entries, run a fast
+        // cancellable FindFirstFileExW recursive scan (capped at 50k files) so
+        // Largest Files discovers real files inside unexpanded subfolders too!
+        if (completion->candidates.size() < 25 && !work.scope.matchPath.empty() && !cancelled()) {
+            std::vector<std::wstring> dirStack;
+            dirStack.push_back(work.scope.matchPath);
+            std::vector<ffsearch::Candidate> liveFiles;
+            size_t visited = 0;
+            constexpr size_t kMaxScanVisited = 50000;
+            while (!dirStack.empty() && visited < kMaxScanVisited && !cancelled()) {
+                std::wstring dir = std::move(dirStack.back());
+                dirStack.pop_back();
+                std::wstring pattern = dir;
+                if (!pattern.empty() && pattern.back() != L'\\') pattern.push_back(L'\\');
+                pattern.push_back(L'*');
+                WIN32_FIND_DATAW fd{};
+                HANDLE hFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd,
+                                                FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+                if (hFind == INVALID_HANDLE_VALUE) continue;
+                do {
+                    if (cancelled() || visited >= kMaxScanVisited) break;
+                    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                    ++visited;
+                    const bool isReparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                    const bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    if (isDir) {
+                        if (!isReparse) {
+                            std::wstring child = dir;
+                            if (!child.empty() && child.back() != L'\\') child.push_back(L'\\');
+                            child += fd.cFileName;
+                            dirStack.push_back(std::move(child));
+                        }
+                    } else {
+                        ULARGE_INTEGER sz{};
+                        sz.LowPart = fd.nFileSizeLow;
+                        sz.HighPart = fd.nFileSizeHigh;
+                        ULARGE_INTEGER mod{};
+                        mod.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+                        mod.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+                        ffsearch::Candidate c{};
+                        c.name = fd.cFileName;
+                        c.folder = dir;
+                        c.sizeBytes = sz.QuadPart;
+                        c.modifiedTime = mod.QuadPart;
+                        c.isDirectory = false;
+                        liveFiles.push_back(std::move(c));
+                    }
+                } while (FindNextFileW(hFind, &fd));
+                FindClose(hFind);
+            }
+            if (!cancelled() && liveFiles.size() > completion->candidates.size()) {
+                std::sort(liveFiles.begin(), liveFiles.end(), [](const ffsearch::Candidate& a, const ffsearch::Candidate& b) {
+                    return a.sizeBytes > b.sizeBytes;
+                });
+                if (liveFiles.size() > kStorageRankingLimit) {
+                    liveFiles.resize(kStorageRankingLimit);
+                    completion->truncated = true;
+                }
+                completion->candidates = std::move(liveFiles);
+                completion->available = true;
+            }
+        }
         if (cancelled()) continue;
         std::lock_guard lock(rankingCallbackState_->mutex);
         if (rankingCallbackState_->alive && rankingCallbackState_->owner != nullptr &&
@@ -2558,12 +2625,16 @@ void StorageAnalysis::SetDarkTheme(bool dark) {
 std::vector<SelectionItem> StorageAnalysis::ActiveSelectionItems() const {
     if (!visible_ || !StorageRowsAreFiles(viewMode_) || displayedPath_ != currentPath_ ||
         currentPath_.empty() || list_ == nullptr) return {};
-    const int selected = ListView_GetNextItem(list_, -1, LVNI_SELECTED);
-    if (selected < 0 || static_cast<size_t>(selected) >= items_.size()) return {};
-    const DrillItem& item = items_[static_cast<size_t>(selected)];
-    if (!item.categoryId.empty()) return {};
-    const auto path = StorageRankingItemPath(item.folder, item.name);
-    return path.empty() ? std::vector<SelectionItem>{} : std::vector<SelectionItem>{{path, item.isDirectory}};
+    std::vector<SelectionItem> result;
+    int idx = -1;
+    while ((idx = ListView_GetNextItem(list_, idx, LVNI_SELECTED)) >= 0) {
+        if (static_cast<size_t>(idx) >= items_.size()) break;
+        const DrillItem& item = items_[static_cast<size_t>(idx)];
+        if (!item.categoryId.empty()) continue;
+        const auto path = StorageRankingItemPath(item.folder, item.name);
+        if (!path.empty()) result.push_back({path, item.isDirectory});
+    }
+    return result;
 }
 
 bool StorageAnalysis::HandleContextMenu(WPARAM wParam, LPARAM lParam) {
@@ -2577,17 +2648,18 @@ bool StorageAnalysis::HandleContextMenu(WPARAM wParam, LPARAM lParam) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return false;
 
-    AppendMenuW(menu, MF_STRING, 1, L"Open");
-    if (!selection.front().isDirectory) AppendMenuW(menu, MF_STRING, 5, L"Open containing folder");
-    AppendMenuW(menu, MF_STRING, 2, L"Copy Path");
-    AppendMenuW(menu, MF_STRING, 4, L"Cut");
-    if (!selection.front().isDirectory) {
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, 3, L"Delete");
+    if (selection.size() == 1) {
+        AppendMenuW(menu, MF_STRING, 1, L"Open");
+        AppendMenuW(menu, MF_STRING, 5, L"Open containing folder");
     }
+    AppendMenuW(menu, MF_STRING, 2, L"Copy Path");
+    AppendMenuW(menu, MF_STRING, 6, L"Copy");
+    AppendMenuW(menu, MF_STRING, 4, L"Cut");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 3, L"Delete");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 7, L"Properties");
 
-    // Keyboard invocation (Shift+F10 / menu key) passes lParam == -1: anchor
-    // the menu at the selected item's on-screen rect instead of (-1,-1).
     POINT menuPos{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
     if (lParam == static_cast<LPARAM>(-1)) {
         RECT itemRect{};
@@ -2604,21 +2676,13 @@ bool StorageAnalysis::HandleContextMenu(WPARAM wParam, LPARAM lParam) {
     DestroyMenu(menu);
 
     switch (cmd) {
-        case 1:
-            invokeCommand_(L"item.open", paths);
-            return true;
-        case 2:
-            invokeCommand_(L"item.copy-path", paths);
-            return true;
-        case 3:
-            invokeCommand_(L"file.delete", paths);
-            return true;
-        case 4:
-            invokeCommand_(L"file.cut", paths);
-            return true;
-        case 5:
-            invokeCommand_(L"item.open-containing-folder", paths);
-            return true;
+        case 1: invokeCommand_(L"item.open", paths); return true;
+        case 2: invokeCommand_(L"item.copy-path", paths); return true;
+        case 3: invokeCommand_(L"file.delete", paths); return true;
+        case 4: invokeCommand_(L"file.cut", paths); return true;
+        case 5: invokeCommand_(L"item.open-containing-folder", paths); return true;
+        case 6: invokeCommand_(L"file.copy", paths); return true;
+        case 7: invokeCommand_(L"item.properties", paths); return true;
     }
     return false;
 }

@@ -321,22 +321,45 @@ ProcessLaunchSpec BuildTerminalLaunchSpec(const std::wstring& targetDirectory,
     return {preferredShell, preferredShell, targetDirectory};
 }
 
-bool LaunchTerminalHere(HWND owner, const std::wstring& targetDirectory) {
-    for (const wchar_t* executable : {L"powershell.exe", L"cmd.exe"}) {
-        ProcessLaunchSpec spec = BuildTerminalLaunchSpec(targetDirectory, executable);
-        std::vector<wchar_t> commandLine(spec.commandLine.begin(), spec.commandLine.end());
-        commandLine.push_back(L'\0');
+bool LaunchTerminalHere(HWND owner, const std::wstring& targetDirectory,
+                        const std::wstring& preferredTerminal) {
+    auto tryLaunch = [&](const std::wstring& cmdLine, DWORD flags) -> bool {
+        std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
+        mutableCmd.push_back(L'\0');
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
         PROCESS_INFORMATION process{};
-        if (CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE,
-                           nullptr, spec.currentDirectory.c_str(), &startup, &process)) {
+        if (CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE, flags,
+                           nullptr, targetDirectory.empty() ? nullptr : targetDirectory.c_str(),
+                           &startup, &process)) {
             CloseHandle(process.hThread);
             CloseHandle(process.hProcess);
             return true;
         }
+        return false;
+    };
+    auto tryWt = [&]() -> bool {
+        std::wstring wtDir = targetDirectory;
+        while (wtDir.size() > 3 && wtDir.back() == L'\\') wtDir.pop_back();
+        std::wstring cmd = L"wt.exe";
+        if (!wtDir.empty()) cmd += L" -d \"" + wtDir + L"\"";
+        return tryLaunch(cmd, 0);
+    };
+    const bool prefAuto = preferredTerminal.empty() || _wcsicmp(preferredTerminal.c_str(), L"Auto") == 0;
+    if (prefAuto || _wcsicmp(preferredTerminal.c_str(), L"Windows Terminal") == 0 ||
+        _wcsicmp(preferredTerminal.c_str(), L"wt.exe") == 0) {
+        if (tryWt()) return true;
     }
-    MessageBoxW(owner, L"Neither PowerShell nor the Windows Command Processor could be launched.",
+    if (prefAuto || _wcsicmp(preferredTerminal.c_str(), L"PowerShell 7") == 0 ||
+        _wcsicmp(preferredTerminal.c_str(), L"pwsh.exe") == 0) {
+        if (tryLaunch(L"pwsh.exe", CREATE_NEW_CONSOLE)) return true;
+    }
+    if (prefAuto || _wcsicmp(preferredTerminal.c_str(), L"Windows PowerShell") == 0 ||
+        _wcsicmp(preferredTerminal.c_str(), L"powershell.exe") == 0) {
+        if (tryLaunch(L"powershell.exe", CREATE_NEW_CONSOLE)) return true;
+    }
+    if (tryLaunch(L"cmd.exe", CREATE_NEW_CONSOLE)) return true;
+    MessageBoxW(owner, L"No terminal emulator (Windows Terminal, PowerShell, or Command Prompt) could be launched.",
                 L"Open terminal", MB_OK | MB_ICONERROR);
     return false;
 }

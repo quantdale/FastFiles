@@ -279,42 +279,35 @@ inline void Squarify(std::vector<TreemapRect>& rects, float x, float y, float wi
                      int /*depth*/) {
     if (nodes.empty()) return;
 
-    const bool horizontal = width >= height;
-    // Sum of the EFFECTIVE sizes: unknown nodes participate by their
-    // placeholder share, so shares sum to exactly 1 and the band math covers
-    // the container with no residual. This is what makes the layout use the
-    // caller's placeholder for "Calculating…" tiles.
-    const float totalSize = std::max(1.0f, static_cast<float>(std::accumulate(
+    float remX = x;
+    float remY = y;
+    float remW = width;
+    float remH = height;
+    float remainingSize = std::max(1.0f, static_cast<float>(std::accumulate(
         effectiveSizes.begin(), effectiveSizes.end(), 0ULL)));
-
-    // 'pos' is the running offset along the long axis (x when horizontal, y
-    // otherwise); each slice is a band of width/height 'sliceSize' whose nodes
-    // are stacked along the short axis, so the rects tile the area exactly
-    // without overlapping.
-    float pos = 0.0f;
     size_t startIdx = 0;
 
-    while (startIdx < nodes.size()) {
+    while (startIdx < nodes.size() && remW > 0.001f && remH > 0.001f) {
+        const bool horizontal = remW >= remH;
+        const float longAxis = horizontal ? remW : remH;
+        const float shortAxis = horizontal ? remH : remW;
+
         float currentSum = 0.0f;
         size_t endIdx = startIdx;
-        float bestAspect = 1e10f;
+        float bestWorstAspect = 1e10f;
 
         for (size_t i = startIdx; i < nodes.size(); ++i) {
-            float newSum = currentSum + static_cast<float>(effectiveSizes[i]) / totalSize;
-            float newAspect;
-
-            if (horizontal) {
-                float side1 = newSum * width;
-                float side2 = height;
-                newAspect = AspectRatio(side1, side2);
-            } else {
-                float side1 = newSum * height;
-                float side2 = width;
-                newAspect = AspectRatio(side1, side2);
+            const float newSum = currentSum + static_cast<float>(effectiveSizes[i]) / remainingSize;
+            const float stripThickness = newSum * longAxis;
+            float worstAspect = 1.0f;
+            for (size_t k = startIdx; k <= i; ++k) {
+                const float itemShare = static_cast<float>(effectiveSizes[k]) / remainingSize;
+                const float itemSpan = (itemShare / newSum) * shortAxis;
+                worstAspect = std::max(worstAspect, AspectRatio(stripThickness, itemSpan));
             }
 
-            if (newAspect <= bestAspect || i == startIdx) {
-                bestAspect = newAspect;
+            if (worstAspect <= bestWorstAspect || i == startIdx) {
+                bestWorstAspect = worstAspect;
                 currentSum = newSum;
                 endIdx = i + 1;
             } else {
@@ -322,31 +315,30 @@ inline void Squarify(std::vector<TreemapRect>& rects, float x, float y, float wi
             }
         }
 
-        const float sliceSize = currentSum * (horizontal ? width : height);
-
+        const float sliceSize = std::min(longAxis, currentSum * longAxis);
         float innerPos = 0.0f;
+        float stripEffectiveSum = 0.0f;
         for (size_t i = startIdx; i < endIdx; ++i) {
+            stripEffectiveSum += static_cast<float>(effectiveSizes[i]);
+        }
+        stripEffectiveSum = std::max(1.0f, stripEffectiveSum);
+
+        for (size_t i = startIdx; i < endIdx; ++i) {
+            const float fraction = static_cast<float>(effectiveSizes[i]) / stripEffectiveSum;
             TreemapRect rect;
             if (horizontal) {
-                // Vertical band of width sliceSize and full height; nodes stack
-                // vertically, each spanning the band width. Exact shares -- no
-                // clamping: the members were already partitioned so every laid
-                // out node has a readable dimension, and clamping here is what
-                // used to break the tiling invariant.
-                float rectHeight = (static_cast<float>(effectiveSizes[i]) / totalSize) * height / currentSum;
-                rect.x = x + pos;
-                rect.y = y + innerPos;
+                const float rectHeight = fraction * remH;
+                rect.x = remX;
+                rect.y = remY + innerPos;
                 rect.width = sliceSize;
                 rect.height = rectHeight;
                 rect.node = nodes[i];
                 rects.push_back(rect);
                 innerPos += rectHeight;
             } else {
-                // Horizontal band of height sliceSize and full width; nodes
-                // stack horizontally, each spanning the band height.
-                float rectWidth = (static_cast<float>(effectiveSizes[i]) / totalSize) * width / currentSum;
-                rect.x = x + innerPos;
-                rect.y = y + pos;
+                const float rectWidth = fraction * remW;
+                rect.x = remX + innerPos;
+                rect.y = remY;
                 rect.width = rectWidth;
                 rect.height = sliceSize;
                 rect.node = nodes[i];
@@ -355,7 +347,14 @@ inline void Squarify(std::vector<TreemapRect>& rects, float x, float y, float wi
             }
         }
 
-        pos += sliceSize;
+        if (horizontal) {
+            remX += sliceSize;
+            remW = std::max(0.0f, remW - sliceSize);
+        } else {
+            remY += sliceSize;
+            remH = std::max(0.0f, remH - sliceSize);
+        }
+        remainingSize = std::max(1.0f, remainingSize - stripEffectiveSum);
         startIdx = endIdx;
     }
 }

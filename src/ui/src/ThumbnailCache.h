@@ -1,0 +1,80 @@
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <d2d1_1.h>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_set>
+#include <wincodec.h>
+#include <windows.h>
+#include <wrl/client.h>
+
+#include "ffui/IconLru.h"
+
+namespace ffui {
+
+// Posted to owner HWND when a background Windows Shell thumbnail finishes loading.
+constexpr UINT WM_APP_THUMBNAIL_READY = WM_APP + 58;
+
+// Asynchronous, bounded LRU cache of Windows Shell thumbnails via
+// IShellItemImageFactory. Strictly cloud-placeholder safe (never triggers
+// OneDrive recall-on-open / offline hydration).
+class ThumbnailCache {
+public:
+    explicit ThumbnailCache(HWND owner);
+    ~ThumbnailCache();
+
+    ThumbnailCache(const ThumbnailCache&) = delete;
+    ThumbnailCache& operator=(const ThumbnailCache&) = delete;
+
+    // Requests an async thumbnail at `targetPx` square pixels (e.g. 96 or 128).
+    // `attributes` may be 0 if unknown; the worker also checks GetFileAttributesW
+    // to ensure cloud placeholders are never hydrated.
+    void Prefetch(const std::wstring& path, UINT targetPx, uint32_t attributes = 0);
+
+    // Returns cached ID2D1Bitmap1 or converts a pending HBITMAP on the UI thread.
+    // Returns false if not yet ready (caller falls back to IconCache).
+    bool Get(ID2D1DeviceContext* context, const std::wstring& path, UINT targetPx,
+             ID2D1Bitmap1** outBitmap);
+
+    // Drops device-dependent D2D bitmaps (e.g. on device loss or DPI change).
+    void Flush();
+
+private:
+    static constexpr size_t kMaxCachedThumbnails = 256;
+    static constexpr size_t kMaxPendingQueue = 128;
+
+    struct Request {
+        std::wstring key;
+        std::wstring path;
+        UINT targetPx = 96;
+        uint32_t attributes = 0;
+    };
+
+    static std::wstring MakeCacheKey(const std::wstring& path, UINT targetPx);
+    static HBITMAP ResolveThumbnail(const std::wstring& path, UINT targetPx, uint32_t attributes);
+    void WorkerMain();
+    void WorkerLoop();
+    HRESULT EnsureWicFactory();
+    bool ConvertPendingBitmap(ID2D1DeviceContext* context, const std::wstring& key, HBITMAP hbitmap);
+
+    HWND owner_ = nullptr;
+    std::thread worker_;
+    mutable std::mutex mutex_;
+    std::condition_variable workAvailable_;
+    std::atomic<bool> stopping_{false};
+    std::deque<Request> queue_;
+    std::unordered_set<std::wstring> queuedSet_;
+    std::unordered_set<std::wstring> failedSet_;
+    std::map<std::wstring, HBITMAP> pendingBitmaps_;
+    std::map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap1>> bitmaps_;
+    IconLru lru_;
+    Microsoft::WRL::ComPtr<IWICImagingFactory> wicFactory_;
+};
+
+}  // namespace ffui

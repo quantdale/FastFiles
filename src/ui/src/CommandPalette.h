@@ -57,6 +57,8 @@ private:
     // Themed chrome: Segoe UI 14 DIP font (created in Initialize) and cached
     // GDI brushes (created on first paint, deleted on theme change/teardown).
     HFONT paletteFont_ = nullptr;
+    HFONT glyphFont_ = nullptr;
+    HFONT badgeFont_ = nullptr;
     HBRUSH ctlEditBrush_ = nullptr;
     HBRUSH ctlListBrush_ = nullptr;
     HBRUSH ctlAccentBrush_ = nullptr;

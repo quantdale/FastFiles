@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <thread>
 #include <windows.h>
+#include <shobjidl.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 
@@ -60,7 +61,8 @@ bool IsCloudPlaceholderFile(const FileDescriptor& descriptor) {
 class ImagePreviewProvider final : public IPreviewProvider {
 public:
     MatchResult GetPriority(const FileDescriptor& descriptor) const override {
-        return HasExtension(descriptor.path, {L".jpg", L".jpeg", L".png", L".bmp", L".gif", L".tiff"})
+        return HasExtension(descriptor.path, {L".jpg", L".jpeg", L".png", L".bmp", L".gif", L".tiff",
+                                               L".tif", L".webp", L".ico", L".jfif", L".heic", L".heif", L".avif"})
             ? MatchResult::ExtensionMatch : MatchResult::NoMatch;
     }
 
@@ -81,8 +83,6 @@ public:
         const HRESULT openResult = factory->CreateDecoderFromFilename(descriptor.path.c_str(), nullptr, GENERIC_READ,
                                                                       WICDecodeMetadataCacheOnDemand, &decoder);
         if (FAILED(openResult)) {
-            // ui-v3 preview: denied opens are a distinct pane state; every
-            // other decode-open failure is unsupported/corrupt image data.
             PreviewResult failure;
             failure.state =
                 HRESULT_FACILITY(openResult) == FACILITY_WIN32 && HRESULT_CODE(openResult) == ERROR_ACCESS_DENIED
@@ -100,8 +100,6 @@ public:
             height = 0;
         }
         if (width > 16384 || height > 16384) {
-            // ui-v3 preview: oversized frames get the deliberate too-large
-            // state instead of a bare no-content result.
             PreviewResult tooLarge;
             tooLarge.state = PreviewState::TooLarge;
             return tooLarge;
@@ -109,25 +107,58 @@ public:
         if (width == 0 || height == 0) {
             return {};
         }
-        // Bound decoded preview bitmap memory by scaling large images down to
-        // preview bounds via IWICBitmapScaler before CopyPixels (FF-P2-27).
-        constexpr UINT kMaxPreviewDimension = 1024;
-        Microsoft::WRL::ComPtr<IWICBitmapSource> source = frame;
-        UINT targetWidth = width;
-        UINT targetHeight = height;
-        if (width > kMaxPreviewDimension || height > kMaxPreviewDimension) {
+
+        // Apply EXIF orientation automatically when present so portrait photos
+        // render right-side-up.
+        Microsoft::WRL::ComPtr<IWICBitmapSource> orientedSource = frame;
+        UINT orientedW = width;
+        UINT orientedH = height;
+        Microsoft::WRL::ComPtr<IWICMetadataQueryReader> metadata;
+        if (SUCCEEDED(frame->GetMetadataQueryReader(&metadata)) && metadata) {
+            PROPVARIANT orientProp;
+            PropVariantInit(&orientProp);
+            if (SUCCEEDED(metadata->GetMetadataByName(L"/app1/ifd/{ushort=274}", &orientProp)) &&
+                orientProp.vt == VT_UI2) {
+                WICBitmapTransformOptions xform = WICBitmapTransformRotate0;
+                switch (orientProp.uiVal) {
+                    case 2: xform = WICBitmapTransformFlipHorizontal; break;
+                    case 3: xform = WICBitmapTransformRotate180; break;
+                    case 4: xform = WICBitmapTransformFlipVertical; break;
+                    case 5: xform = static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal); break;
+                    case 6: xform = WICBitmapTransformRotate90; break;
+                    case 7: xform = static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal); break;
+                    case 8: xform = WICBitmapTransformRotate270; break;
+                    default: break;
+                }
+                if (xform != WICBitmapTransformRotate0) {
+                    Microsoft::WRL::ComPtr<IWICBitmapFlipRotator> rotator;
+                    if (SUCCEEDED(factory->CreateBitmapFlipRotator(&rotator)) &&
+                        SUCCEEDED(rotator->Initialize(frame.Get(), xform))) {
+                        orientedSource = rotator;
+                        rotator->GetSize(&orientedW, &orientedH);
+                    }
+                }
+            }
+            PropVariantClear(&orientProp);
+        }
+
+        constexpr UINT kMaxPreviewDimension = 1600;
+        Microsoft::WRL::ComPtr<IWICBitmapSource> source = orientedSource;
+        UINT targetWidth = orientedW;
+        UINT targetHeight = orientedH;
+        if (orientedW > kMaxPreviewDimension || orientedH > kMaxPreviewDimension) {
             const double scale = (std::min)(
-                static_cast<double>(kMaxPreviewDimension) / static_cast<double>(width),
-                static_cast<double>(kMaxPreviewDimension) / static_cast<double>(height));
-            targetWidth = (std::max)(1u, static_cast<UINT>(static_cast<double>(width) * scale + 0.5));
-            targetHeight = (std::max)(1u, static_cast<UINT>(static_cast<double>(height) * scale + 0.5));
+                static_cast<double>(kMaxPreviewDimension) / static_cast<double>(orientedW),
+                static_cast<double>(kMaxPreviewDimension) / static_cast<double>(orientedH));
+            targetWidth = (std::max)(1u, static_cast<UINT>(static_cast<double>(orientedW) * scale + 0.5));
+            targetHeight = (std::max)(1u, static_cast<UINT>(static_cast<double>(orientedH) * scale + 0.5));
             Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
             if (SUCCEEDED(factory->CreateBitmapScaler(&scaler)) &&
-                SUCCEEDED(scaler->Initialize(frame.Get(), targetWidth, targetHeight, WICBitmapInterpolationModeFant))) {
+                SUCCEEDED(scaler->Initialize(orientedSource.Get(), targetWidth, targetHeight, WICBitmapInterpolationModeFant))) {
                 source = scaler;
             } else {
-                targetWidth = width;
-                targetHeight = height;
+                targetWidth = orientedW;
+                targetHeight = orientedH;
             }
         }
         Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
@@ -150,6 +181,8 @@ public:
         result.state = PreviewState::Ready;
         result.width = targetWidth;
         result.height = targetHeight;
+        result.sourceWidth = orientedW;
+        result.sourceHeight = orientedH;
         result.pixels.resize(static_cast<size_t>(byteCount));
         if (FAILED(converter->CopyPixels(nullptr, targetWidth * 4, static_cast<UINT>(byteCount), result.pixels.data())) ||
             cancellation.IsCancelled()) {
@@ -162,9 +195,55 @@ public:
 class TextPreviewProvider final : public IPreviewProvider {
 public:
     MatchResult GetPriority(const FileDescriptor& descriptor) const override {
-        return HasExtension(descriptor.path, {L".txt", L".log", L".md", L".json", L".xml", L".yaml", L".yml",
-                                               L".cpp", L".c", L".h", L".hpp", L".cs", L".py", L".js", L".ts",
-                                               L".html", L".css", L".cmake"}) ? MatchResult::ExtensionMatch : MatchResult::NoMatch;
+        if (HasExtension(descriptor.path, {L".txt", L".log", L".md", L".markdown", L".json", L".jsonc",
+                                           L".xml", L".yaml", L".yml", L".toml", L".ini", L".cfg", L".conf",
+                                           L".csv", L".tsv", L".sql", L".cpp", L".cc", L".cxx", L".c",
+                                           L".h", L".hpp", L".hh", L".cs", L".py", L".js", L".mjs", L".cjs",
+                                           L".ts", L".tsx", L".jsx", L".vue", L".svelte", L".rs", L".go",
+                                           L".java", L".kt", L".rb", L".php", L".html", L".htm", L".css",
+                                           L".scss", L".less", L".cmake", L".ps1", L".psm1", L".psd1",
+                                           L".bat", L".cmd", L".sh", L".bash", L".zsh", L".gitignore",
+                                           L".gitattributes", L".editorconfig", L".env", L".sln",
+                                           L".vcxproj", L".csproj", L".gradle", L".svg", L".rc", L".manifest"})) {
+            return MatchResult::ExtensionMatch;
+        }
+        // Known extensionless text files
+        const size_t slash = descriptor.path.find_last_of(L"\\/");
+        const std::wstring leaf = slash == std::wstring::npos ? descriptor.path : descriptor.path.substr(slash + 1);
+        if (_wcsicmp(leaf.c_str(), L"Makefile") == 0 || _wcsicmp(leaf.c_str(), L"Dockerfile") == 0 ||
+            _wcsicmp(leaf.c_str(), L"LICENSE") == 0 || _wcsicmp(leaf.c_str(), L"README") == 0 ||
+            _wcsicmp(leaf.c_str(), L"CHANGELOG") == 0 || _wcsicmp(leaf.c_str(), L"AUTHORS") == 0) {
+            return MatchResult::ExtensionMatch;
+        }
+        // Reject known binary extensions from content sniffing so corrupt
+        // images/archives/executables fall through cleanly.
+        if (HasExtension(descriptor.path, {L".png", L".jpg", L".jpeg", L".gif", L".bmp", L".ico", L".webp",
+                                           L".tiff", L".tif", L".heic", L".heif", L".avif", L".pdf",
+                                           L".zip", L".7z", L".rar", L".tar", L".gz", L".exe", L".dll",
+                                           L".msi", L".pdb", L".obj", L".lib", L".mp4", L".mkv", L".avi",
+                                           L".mov", L".mp3", L".wav", L".flac", L".db", L".sqlite", L".bin"})) {
+            return MatchResult::NoMatch;
+        }
+        if (IsCloudPlaceholderFile(descriptor) || descriptor.isDirectory || descriptor.path.empty()) {
+            return MatchResult::NoMatch;
+        }
+        // Content sniff: read up to 2 KiB and check for valid printable UTF-8/ASCII with no NUL bytes.
+        HANDLE probe = CreateFileW(descriptor.path.c_str(), GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (probe == INVALID_HANDLE_VALUE) return MatchResult::NoMatch;
+        char sample[2048]{};
+        DWORD read = 0;
+        const BOOL ok = ReadFile(probe, sample, sizeof(sample), &read, nullptr);
+        CloseHandle(probe);
+        if (!ok || read == 0) return MatchResult::NoMatch;
+        size_t suspicious = 0;
+        for (DWORD i = 0; i < read; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(sample[i]);
+            if (ch == 0) return MatchResult::NoMatch;
+            if (ch < 0x09 || (ch > 0x0D && ch < 0x20)) ++suspicious;
+        }
+        return (suspicious * 20 <= read) ? MatchResult::ContentSniffMatch : MatchResult::NoMatch;
     }
 
     PreviewResult CreatePreview(const FileDescriptor& descriptor, const CancellationToken& cancellation) const override {
@@ -285,6 +364,180 @@ private:
     }
 };
 
+class ArchivePreviewProvider final : public IPreviewProvider {
+public:
+    MatchResult GetPriority(const FileDescriptor& descriptor) const override {
+        return HasExtension(descriptor.path, {L".zip", L".jar", L".nupkg", L".whl"})
+            ? MatchResult::ExtensionMatch : MatchResult::NoMatch;
+    }
+
+    PreviewResult CreatePreview(const FileDescriptor& descriptor, const CancellationToken& cancellation) const override {
+        if (cancellation.IsCancelled()) return {};
+        if (IsCloudPlaceholderFile(descriptor)) {
+            PreviewResult cloud;
+            cloud.state = PreviewState::CloudPlaceholder;
+            return cloud;
+        }
+        HANDLE file = CreateFileW(descriptor.path.c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            PreviewResult fail;
+            fail.state = StateForFileError(GetLastError());
+            return fail;
+        }
+        LARGE_INTEGER fileSize{};
+        if (!GetFileSizeEx(file, &fileSize) || fileSize.QuadPart < 22) {
+            CloseHandle(file);
+            return {};
+        }
+        // Scan trailing 65 KiB for ZIP End-of-Central-Directory signature 0x06054b50.
+        const uint64_t tailSize = static_cast<uint64_t>((std::min)(fileSize.QuadPart, static_cast<LONGLONG>(65557)));
+        LARGE_INTEGER seekPos{};
+        seekPos.QuadPart = fileSize.QuadPart - static_cast<LONGLONG>(tailSize);
+        if (!SetFilePointerEx(file, seekPos, nullptr, FILE_BEGIN)) {
+            CloseHandle(file);
+            return {};
+        }
+        std::vector<uint8_t> tail(static_cast<size_t>(tailSize));
+        DWORD tailRead = 0;
+        if (!ReadFile(file, tail.data(), static_cast<DWORD>(tailSize), &tailRead, nullptr) || tailRead < 22) {
+            CloseHandle(file);
+            return {};
+        }
+        auto readU16 = [](const uint8_t* p) -> uint16_t {
+            return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+        };
+        auto readU32 = [](const uint8_t* p) -> uint32_t {
+            return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                   (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+        };
+        size_t eocdPos = std::string::npos;
+        for (size_t i = tailRead - 22 + 1; i-- > 0;) {
+            if (readU32(tail.data() + i) == 0x06054b50u) {
+                eocdPos = i;
+                break;
+            }
+        }
+        if (eocdPos == std::string::npos) {
+            CloseHandle(file);
+            return {};
+        }
+        const uint16_t entryCount = readU16(tail.data() + eocdPos + 10);
+        const uint32_t cdSize = readU32(tail.data() + eocdPos + 12);
+        const uint32_t cdOffset = readU32(tail.data() + eocdPos + 16);
+        constexpr uint32_t kMaxCdRead = 2 * 1024 * 1024;
+        const uint32_t readBytes = (std::min)(cdSize, kMaxCdRead);
+        LARGE_INTEGER cdSeek{};
+        cdSeek.QuadPart = cdOffset;
+        if (readBytes == 0 || !SetFilePointerEx(file, cdSeek, nullptr, FILE_BEGIN)) {
+            CloseHandle(file);
+            return {};
+        }
+        std::vector<uint8_t> cd(readBytes);
+        DWORD cdRead = 0;
+        const BOOL cdOk = ReadFile(file, cd.data(), readBytes, &cdRead, nullptr);
+        CloseHandle(file);
+        if (!cdOk || cdRead < 46) return {};
+
+        std::wstring listing = L"ZIP Archive \u2022 " + std::to_wstring(entryCount) +
+                               (entryCount == 1 ? L" entry\n" : L" entries\n") +
+                               L"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n";
+        size_t pos = 0;
+        uint32_t shown = 0;
+        constexpr uint32_t kMaxEntriesShown = 400;
+        while (pos + 46 <= cdRead && shown < kMaxEntriesShown && !cancellation.IsCancelled()) {
+            if (readU32(cd.data() + pos) != 0x02014b50u) break;
+            const uint32_t uncompSize = readU32(cd.data() + pos + 24);
+            const uint16_t nameLen = readU16(cd.data() + pos + 28);
+            const uint16_t extraLen = readU16(cd.data() + pos + 30);
+            const uint16_t commentLen = readU16(cd.data() + pos + 32);
+            if (pos + 46 + nameLen > cdRead) break;
+            std::string rawName(reinterpret_cast<const char*>(cd.data() + pos + 46), nameLen);
+            int wlen = MultiByteToWideChar(CP_UTF8, 0, rawName.data(), static_cast<int>(rawName.size()), nullptr, 0);
+            std::wstring wname(static_cast<size_t>((std::max)(0, wlen)), L'\0');
+            if (wlen > 0) MultiByteToWideChar(CP_UTF8, 0, rawName.data(), static_cast<int>(rawName.size()), wname.data(), wlen);
+            listing += wname;
+            if (!wname.empty() && wname.back() != L'/') {
+                listing += L"   (" + std::to_wstring(uncompSize) + L" B)";
+            }
+            listing += L"\n";
+            ++shown;
+            pos += 46 + static_cast<size_t>(nameLen) + extraLen + commentLen;
+        }
+        PreviewResult result;
+        result.kind = PreviewKind::Text;
+        result.state = PreviewState::Ready;
+        result.text = std::move(listing);
+        result.isArchiveListing = true;
+        result.truncated = shown < entryCount;
+        return result;
+    }
+};
+
+class ShellThumbnailPreviewProvider final : public IPreviewProvider {
+public:
+    MatchResult GetPriority(const FileDescriptor& descriptor) const override {
+        if (descriptor.isDirectory || descriptor.path.empty() || IsCloudPlaceholderFile(descriptor)) {
+            return MatchResult::NoMatch;
+        }
+        return HasExtension(descriptor.path, {L".pdf", L".mp4", L".mkv", L".avi", L".mov", L".wmv", L".webm",
+                                              L".docx", L".xlsx", L".pptx", L".psd", L".svg", L".eps", L".ai",
+                                              L".ttf", L".otf", L".3mf", L".stl"})
+            ? MatchResult::ContentSniffMatch : MatchResult::NoMatch;
+    }
+
+    PreviewResult CreatePreview(const FileDescriptor& descriptor, const CancellationToken& cancellation) const override {
+        if (cancellation.IsCancelled()) return {};
+        if (IsCloudPlaceholderFile(descriptor)) {
+            PreviewResult cloud;
+            cloud.state = PreviewState::CloudPlaceholder;
+            return cloud;
+        }
+        Microsoft::WRL::ComPtr<IShellItem> item;
+        if (FAILED(SHCreateItemFromParsingName(descriptor.path.c_str(), nullptr, IID_PPV_ARGS(&item))) || !item) {
+            return {};
+        }
+        Microsoft::WRL::ComPtr<IShellItemImageFactory> factory;
+        if (FAILED(item.As(&factory)) || !factory) return {};
+        SIZE size{512, 512};
+        HBITMAP hbmp = nullptr;
+        if (FAILED(factory->GetImage(size, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK, &hbmp)) || hbmp == nullptr) {
+            return {};
+        }
+        Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) || !wic) {
+            DeleteObject(hbmp);
+            return {};
+        }
+        Microsoft::WRL::ComPtr<IWICBitmap> wicBmp;
+        const HRESULT hrBmp = wic->CreateBitmapFromHBITMAP(hbmp, nullptr, WICBitmapUsePremultipliedAlpha, &wicBmp);
+        DeleteObject(hbmp);
+        if (FAILED(hrBmp) || !wicBmp) return {};
+        UINT w = 0, h = 0;
+        if (FAILED(wicBmp->GetSize(&w, &h)) || w == 0 || h == 0) return {};
+        Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+        if (FAILED(wic->CreateFormatConverter(&converter)) ||
+            FAILED(converter->Initialize(wicBmp.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+                                         nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+            return {};
+        }
+        PreviewResult result;
+        result.kind = PreviewKind::Image;
+        result.state = PreviewState::Ready;
+        result.width = w;
+        result.height = h;
+        result.sourceWidth = w;
+        result.sourceHeight = h;
+        result.pixels.resize(static_cast<size_t>(w) * h * 4);
+        if (FAILED(converter->CopyPixels(nullptr, w * 4, static_cast<UINT>(result.pixels.size()), result.pixels.data())) ||
+            cancellation.IsCancelled()) {
+            return {};
+        }
+        return result;
+    }
+};
+
 } // namespace
 
 void PreviewProviderRegistry::Register(std::unique_ptr<IPreviewProvider> provider) {
@@ -333,10 +586,14 @@ PreviewResult PreviewProviderRegistry::CreatePreview(const FileDescriptor& descr
 
 std::unique_ptr<IPreviewProvider> CreateImagePreviewProvider() { return std::make_unique<ImagePreviewProvider>(); }
 std::unique_ptr<IPreviewProvider> CreateTextPreviewProvider() { return std::make_unique<TextPreviewProvider>(); }
+std::unique_ptr<IPreviewProvider> CreateArchivePreviewProvider() { return std::make_unique<ArchivePreviewProvider>(); }
+std::unique_ptr<IPreviewProvider> CreateShellThumbnailPreviewProvider() { return std::make_unique<ShellThumbnailPreviewProvider>(); }
 
 PreviewController::PreviewController(Completion completion) : completion_(std::move(completion)) {
     registry_.Register(CreateImagePreviewProvider());
+    registry_.Register(CreateArchivePreviewProvider());
     registry_.Register(CreateTextPreviewProvider());
+    registry_.Register(CreateShellThumbnailPreviewProvider());
     workers_.emplace_back(&PreviewController::WorkerLoop, this);
     workers_.emplace_back(&PreviewController::WorkerLoop, this);
 }
@@ -393,11 +650,9 @@ uint64_t PreviewController::Request(const FileDescriptor& descriptor) {
         if (SUCCEEDED(comResult)) {
             CoUninitialize();
         }
-        // Give a rapid selection burst a short coalescing window. Without
-        // this grace period a very fast file can complete between two UI
-        // selection messages and briefly publish an obsolete preview even
-        // though a newer request is already queued by the caller.
-        for (int delay = 0; delay < 25 && !cancellation->load(); ++delay) {
+        // Brief 16ms coalesce window (one 60 Hz frame, early-exit on cancel)
+        // to absorb rapid arrow-key bursts and OS scheduler quanta cleanly.
+        for (int delay = 0; delay < 16 && !cancellation->load(); ++delay) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
 

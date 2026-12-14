@@ -5,6 +5,8 @@
 #include "UITheme.h"
 #include "UiAnimation.h"
 #include "UiComponents.h" // ui-v3 column-view: canonical row-state/brush-cache painters
+#include "DriveInfo.h"
+#include "ffprotocol/Settings.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -51,6 +53,14 @@ class TreemapUiaSurface;
 // Provided by the shared type-icon cache (IconCache.h); forward-declared here
 // because ColumnView only stores the pointer and never needs the complete type.
 class IconCache;
+class ThumbnailCache;
+
+enum class BrowseSortField {
+    Name = 0,
+    Modified = 1,
+    Size = 2,
+    Type = 3,
+};
 
 struct ColumnItem {
     std::wstring name;
@@ -64,6 +74,8 @@ struct ColumnItem {
     uint64_t fileIdLow = 0;
     uint64_t fileIdHigh = 0;
     int64_t volumeRowId = 0;
+    uint64_t creationTime = 0;
+    uint64_t lastModifiedTime = 0;
 };
 
 struct SelectionSummary {
@@ -86,10 +98,13 @@ struct SelectionDiagnostics {
 struct Column {
     std::wstring path;
     std::vector<ColumnItem> items;
+    std::vector<ColumnItem> allItems; // unfiltered items for live quick-filter & show-hidden toggle
     std::set<int> selectedIndices;
     int selectionAnchor = -1;
     int focusIndex = -1;
     SnapshotFreshness freshness;
+    float verticalScrollOffset = 0.0f;
+    float widthDip = UiMetrics::kColumnWidth;
 };
 
 // Pure path-chain construction used by direct address/sidebar/startup
@@ -262,6 +277,51 @@ public:
     // type-icon cache. WindowShell keeps its animation timer alive while
     // HoverAnimating() returns true so Render can advance the fade each frame.
     void SetIconCache(IconCache* iconCache);
+    void SetThumbnailCache(ThumbnailCache* thumbnailCache) { thumbnailCache_ = thumbnailCache; }
+    void SetDriveMetadata(std::vector<DriveMetadata> drives);
+    void SetViewMode(ffprotocol::BrowseViewMode mode);
+    ffprotocol::BrowseViewMode ViewMode() const { return viewMode_; }
+    void SetSort(BrowseSortField field, bool descending);
+    BrowseSortField SortField() const { return sortField_; }
+    bool SortDescending() const { return sortDescending_; }
+    void SetFoldersFirst(bool foldersFirst);
+    bool FoldersFirst() const { return foldersFirst_; }
+    void SetNaturalSort(bool naturalSort);
+    bool NaturalSort() const { return naturalSort_; }
+    void SetShowHiddenFiles(bool showHidden);
+    bool ShowHiddenFiles() const { return showHidden_; }
+    void SetQuickFilter(const std::wstring& filter);
+    std::wstring QuickFilter() const;
+    void SetNavigateFolderCallback(std::function<void(const std::wstring&)> cb) {
+        navigateFolderCallback_ = std::move(cb);
+    }
+    void SetHomeContextMenuCallback(std::function<void(const HomeActivation&, POINT)> cb) {
+        homeContextMenuCallback_ = std::move(cb);
+    }
+    std::optional<HomeActivation> HitTestHomeItem(D2D1_POINT_2F clientPoint, float viewportWidth) const;
+    void OnChar(wchar_t ch);
+    void OnDoubleClick(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth);
+    std::wstring FolderPathAtPoint(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth) const;
+    void SetDropHoverPath(const std::wstring& path);
+    // Column / Details-header resize & rubber-band marquee drag support.
+    bool IsOverColumnResizeEdge(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth) const;
+    bool BeginColumnResize(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth);
+    void UpdateColumnResize(D2D1_POINT_2F clientPoint);
+    void EndColumnResize();
+    bool IsResizingColumn() const { return resizingColumnIndex_ >= 0; }
+    void AutoFitColumnAtEdge(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth);
+    bool BeginMarquee(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth);
+    void UpdateMarquee(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth);
+    void EndMarquee();
+    bool IsMarqueeActive() const { return marqueeActive_; }
+    // Bounding rect (in pane-local DIP coordinates relative to columnViewportRect)
+    // for inline rename placement across Columns, Details, and Grid views.
+    bool FocusedItemEditRect(float scrollOffset, float viewportWidth, D2D1_RECT_F& outRect) const;
+    size_t ActiveItemCount() const;
+    std::wstring ActiveStatusSummary() const;
+    // Scroll the column under `clientPoint` (for independent per-column scroll).
+    void ScrollVerticalAtPoint(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth,
+                               float delta, float viewportHeight);
     // ui-overhaul phase 3: items whose paths are pending a cut/move render
     // ghosted (dimmed) until the move is pasted or the clipboard changes,
     // matching the file-manager grammar for an in-flight cut. Pass an empty
@@ -544,6 +604,52 @@ private:
     // HoverAnimating). hoverOpacity_ is advanced by Render every frame the
     // shell repaints under the HoverAnimating() contract.
     IconCache* iconCache_ = nullptr;
+    ThumbnailCache* thumbnailCache_ = nullptr;
+    std::vector<DriveMetadata> driveMetadata_;
+    ffprotocol::BrowseViewMode viewMode_ = ffprotocol::BrowseViewMode::Columns;
+    BrowseSortField sortField_ = BrowseSortField::Name;
+    bool sortDescending_ = false;
+    bool foldersFirst_ = true;
+    bool naturalSort_ = true;
+    bool showHidden_ = false;
+    std::wstring quickFilter_;
+    std::wstring typeAheadBuffer_;
+    uint64_t typeAheadLastMs_ = 0;
+    std::wstring dropHoverPath_;
+    // Column / details resize drag state
+    int resizingColumnIndex_ = -1;
+    int resizingPane_ = 0;
+    float resizeStartX_ = 0.0f;
+    float resizeStartWidth_ = 0.0f;
+    // Rubber-band marquee drag selection state
+    bool marqueeActive_ = false;
+    int marqueePane_ = 0;
+    int marqueeColumn_ = 0;
+    D2D1_POINT_2F marqueeStart_{};
+    D2D1_POINT_2F marqueeCurrent_{};
+    // Details column widths (DIPs): Name is flex, these are trailing fixed cols
+    float detailsModifiedColW_ = 148.0f;
+    float detailsTypeColW_ = 118.0f;
+    float detailsSizeColW_ = 96.0f;
+    std::function<void(const std::wstring&)> navigateFolderCallback_;
+    std::function<void(const HomeActivation&, POINT)> homeContextMenuCallback_;
+    // Helper for applying sort + hidden + quick-filter to one or all columns.
+    void ApplyFilterAndSortLocked(Column& column);
+    void ReapplyFilterAndSortAll();
+    float ColumnLeftOffsetLocked(const std::vector<Column>& columns, int columnIndex) const;
+    int ColumnIndexAtLocalXLocked(const std::vector<Column>& columns, float localX) const;
+    int GridColumnsForWidth(float paneWidth) const;
+    void RenderDetailsPane(ID2D1DeviceContext* context, IDWriteFactory* dwriteFactory,
+                           const std::vector<Column>& columns, int focusedColumnIndex,
+                           float paneX, float paneWidth, float viewportHeight, bool isActivePane,
+                           const ffui::UiTheme& theme, bool highContrast, bool lingerFade);
+    void RenderGridPane(ID2D1DeviceContext* context, IDWriteFactory* dwriteFactory,
+                        const std::vector<Column>& columns, int focusedColumnIndex,
+                        float paneX, float paneWidth, float viewportHeight, bool isActivePane,
+                        const ffui::UiTheme& theme, bool highContrast, bool lingerFade);
+    void DrawThinScrollbar(ID2D1DeviceContext* context, float trackRight, float trackTop,
+                           float trackHeight, float contentHeight, float scrollOffset,
+                           const ffui::UiTheme& theme, bool highContrast);
     std::function<void()> repaint_;
     // selection-input-hardening: Enter-over-file open request (see setter).
     std::function<void()> openFocusedItemCallback_;

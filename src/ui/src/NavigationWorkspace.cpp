@@ -401,7 +401,11 @@ void NavigationWorkspace::BeginAddressBarEdit() {
     context.addressBarMode = AddressBarMode::EditableText;
     // The editable field is the path identity surface. Display-only prefix
     // stripping and 8.3 expansion belong to breadcrumbs/tabs, never here.
-    context.addressBarText = context.currentPath.empty() ? L"This PC" : context.currentPath;
+    if (context.isHomeLocation) {
+        context.addressBarText = L"Home";
+    } else {
+        context.addressBarText = context.currentPath.empty() ? L"This PC" : context.currentPath;
+    }
     context.addressBarError.clear();
 }
 
@@ -439,14 +443,68 @@ void NavigationWorkspace::OpenTab(const std::wstring& path) {
 }
 
 bool NavigationWorkspace::CloseActiveTab() {
-    if (tabs_.size() == 1) return false;
-    // quick-access-home hardening (HOME-POST-01): remember the TYPED location.
-    // A closed Home tab (empty path) must reopen as Home, never as an empty
-    // filesystem path ("This PC").
-    state_.recentlyClosedTabs.push_front(LocationOf(ActiveContext()));
+    return CloseTab(activeTab_);
+}
+
+bool NavigationWorkspace::CloseTab(size_t index) {
+    if (tabs_.size() <= 1 || index >= tabs_.size()) return false;
+    const auto& closingTab = tabs_[index];
+    const auto& closingCtx = closingTab.panes[closingTab.activePane];
+    state_.recentlyClosedTabs.push_front(LocationOf(closingCtx));
     if (state_.recentlyClosedTabs.size() > kMaxRecentlyClosedTabs) state_.recentlyClosedTabs.pop_back();
-    tabs_.erase(tabs_.begin() + static_cast<std::ptrdiff_t>(activeTab_));
-    activeTab_ = std::min(activeTab_, tabs_.size() - 1);
+    tabs_.erase(tabs_.begin() + static_cast<std::ptrdiff_t>(index));
+    if (index < activeTab_) {
+        --activeTab_;
+    } else if (activeTab_ >= tabs_.size()) {
+        activeTab_ = tabs_.size() - 1;
+    }
+    stateDirty_ = true;
+    userStateMutated_ = true;
+    return true;
+}
+
+bool NavigationWorkspace::DuplicateTab(size_t index) {
+    if (index >= tabs_.size()) return false;
+    const auto& source = tabs_[index];
+    Tab copy;
+    copy.activePane = source.activePane;
+    for (const auto& pane : source.panes) {
+        copy.panes.push_back(MakeContext(LocationOf(pane)));
+    }
+    const size_t insertPos = index + 1;
+    tabs_.insert(tabs_.begin() + static_cast<std::ptrdiff_t>(insertPos), std::move(copy));
+    activeTab_ = insertPos;
+    stateDirty_ = true;
+    userStateMutated_ = true;
+    return true;
+}
+
+bool NavigationWorkspace::CloseOtherTabs(size_t keepIndex) {
+    if (tabs_.size() <= 1 || keepIndex >= tabs_.size()) return false;
+    Tab kept = std::move(tabs_[keepIndex]);
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        if (i == keepIndex) continue;
+        const auto& ctx = tabs_[i].panes[tabs_[i].activePane];
+        state_.recentlyClosedTabs.push_front(LocationOf(ctx));
+        if (state_.recentlyClosedTabs.size() > kMaxRecentlyClosedTabs) state_.recentlyClosedTabs.pop_back();
+    }
+    tabs_.clear();
+    tabs_.push_back(std::move(kept));
+    activeTab_ = 0;
+    stateDirty_ = true;
+    userStateMutated_ = true;
+    return true;
+}
+
+bool NavigationWorkspace::CloseTabsToRight(size_t index) {
+    if (index + 1 >= tabs_.size()) return false;
+    for (size_t i = tabs_.size(); i-- > index + 1;) {
+        const auto& ctx = tabs_[i].panes[tabs_[i].activePane];
+        state_.recentlyClosedTabs.push_front(LocationOf(ctx));
+        if (state_.recentlyClosedTabs.size() > kMaxRecentlyClosedTabs) state_.recentlyClosedTabs.pop_back();
+    }
+    tabs_.resize(index + 1);
+    if (activeTab_ >= tabs_.size()) activeTab_ = tabs_.size() - 1;
     stateDirty_ = true;
     userStateMutated_ = true;
     return true;
@@ -632,92 +690,127 @@ bool DeserializeState(const std::wstring& json, WorkspaceState& out) {
     out.bookmarksCollapsed = ReadBoolean(json, L"bookmarksCollapsed");
     size_t lastLocationCursor = 0;
     ExtractJsonString(json, L"lastLocation", 0, out.lastLocation, lastLocationCursor);
-    // quick-access-home: additive typed kind for the persisted last location
-    // (older documents simply load as filesystem).
     out.lastLocationIsHome = ReadBoolean(json, L"lastLocationIsHome");
 
-    size_t cursor = 0;
-    std::wstring path;
-    while (ExtractJsonString(json, L"path", cursor, path, cursor)) {
-        std::wstring displayName;
-        size_t displayCursor = cursor;
-        if (!ExtractJsonString(json, L"displayName", displayCursor, displayName, displayCursor)) break;
-        out.bookmarks.push_back({std::move(path), std::move(displayName)});
-        cursor = displayCursor;
+    auto readIntField = [&](const wchar_t* key, int& target) -> bool {
+        const std::wstring needle = std::wstring(L"\"") + key + L"\"";
+        const size_t pos = json.find(needle);
+        if (pos == std::wstring::npos) return false;
+        const size_t colon = json.find(L':', pos + needle.size());
+        if (colon == std::wstring::npos) return false;
+        const size_t start = json.find_first_not_of(L" \t\r\n", colon + 1);
+        if (start == std::wstring::npos) return false;
+        wchar_t* endPtr = nullptr;
+        const long val = std::wcstol(json.c_str() + start, &endPtr, 10);
+        if (endPtr == json.c_str() + start) return false;
+        target = static_cast<int>(val);
+        return true;
+    };
+    int wLeft = 0, wTop = 0, wWidth = 1280, wHeight = 800;
+    if (readIntField(L"windowWidth", wWidth) && readIntField(L"windowHeight", wHeight) &&
+        wWidth >= 480 && wHeight >= 360) {
+        readIntField(L"windowLeft", wLeft);
+        readIntField(L"windowTop", wTop);
+        out.hasWindowRect = true;
+        out.windowLeft = wLeft;
+        out.windowTop = wTop;
+        out.windowWidth = wWidth;
+        out.windowHeight = wHeight;
+    }
+    out.windowMaximized = ReadBoolean(json, L"windowMaximized");
+    int savedTab = 0;
+    if (readIntField(L"savedActiveTab", savedTab) && savedTab >= 0) {
+        out.savedActiveTab = static_cast<size_t>(savedTab);
     }
 
-    // quick-access-home hardening (HOME-POST-01): recently-closed tabs are
-    // typed. Legacy documents store bare path strings; those load as
-    // FileSystem locations ("This PC" when the string is empty). Home entries
-    // are stored as {"kind": "home"} objects (and {"kind": "filesystem",
-    // "path": ...} objects are accepted for forward robustness). Malformed
-    // entries are skipped without failing the whole document.
-    const size_t closedKey = json.find(L"\"recentlyClosedTabs\"");
-    const size_t open = closedKey == std::wstring::npos ? std::wstring::npos : json.find(L'[', closedKey);
-    const size_t close = open == std::wstring::npos ? std::wstring::npos : json.find(L']', open + 1);
-    size_t closedCursor = open == std::wstring::npos ? 0 : open + 1;
-    while (open != std::wstring::npos && close != std::wstring::npos && closedCursor < close &&
-           out.recentlyClosedTabs.size() < kMaxRecentlyClosedTabs) {
-        closedCursor = json.find_first_not_of(L" \t\r\n", closedCursor);
-        if (closedCursor == std::wstring::npos || closedCursor >= close) break;
-        if (json[closedCursor] == L'"') {
-            std::wstring closedPath;
-            size_t next = closedCursor;
-            if (!ParseQuoted(json, closedCursor, closedPath, next)) break;
-            out.recentlyClosedTabs.push_back(NavigationLocation::FromPath(std::move(closedPath)));
-            closedCursor = next;
-        } else if (json[closedCursor] == L'{') {
-            const size_t braceEnd = json.find(L'}', closedCursor + 1);
-            if (braceEnd == std::wstring::npos || braceEnd > close) break;
-            const std::wstring object = json.substr(closedCursor, braceEnd - closedCursor + 1);
-            std::wstring kind;
-            size_t kindNext = 0;
-            std::wstring closedPath;
-            size_t pathNext = 0;
-            if (ExtractJsonString(object, L"kind", 0, kind, kindNext)) {
-                const bool hasPath = ExtractJsonString(object, L"path", kindNext, closedPath, pathNext);
-                if (kind == L"home") {
-                    out.recentlyClosedTabs.push_back(NavigationLocation::Home());
-                } else {
-                    out.recentlyClosedTabs.push_back(
-                        NavigationLocation::FromPath(hasPath ? std::move(closedPath) : std::wstring{}));
+    // Scope bookmark extraction to the "bookmarks" array so future object arrays
+    // containing "path" fields (like openTabs) cannot be mistaken for bookmarks.
+    const size_t bmKey = json.find(L"\"bookmarks\"");
+    const size_t bmOpen = bmKey == std::wstring::npos ? std::wstring::npos : json.find(L'[', bmKey);
+    const size_t bmClose = bmOpen == std::wstring::npos ? std::wstring::npos : json.find(L']', bmOpen + 1);
+    if (bmOpen != std::wstring::npos && bmClose != std::wstring::npos) {
+        const std::wstring bmSlice = json.substr(bmOpen, bmClose - bmOpen + 1);
+        size_t cursor = 0;
+        std::wstring path;
+        while (ExtractJsonString(bmSlice, L"path", cursor, path, cursor)) {
+            std::wstring displayName;
+            size_t displayCursor = cursor;
+            if (!ExtractJsonString(bmSlice, L"displayName", displayCursor, displayName, displayCursor)) break;
+            out.bookmarks.push_back({std::move(path), std::move(displayName)});
+            cursor = displayCursor;
+        }
+    }
+
+    auto readLocationArray = [&](const wchar_t* arrayKey, auto& dest, size_t maxCount) {
+        const std::wstring keyStr = std::wstring(L"\"") + arrayKey + L"\"";
+        const size_t keyPos = json.find(keyStr);
+        const size_t open = keyPos == std::wstring::npos ? std::wstring::npos : json.find(L'[', keyPos);
+        const size_t close = open == std::wstring::npos ? std::wstring::npos : json.find(L']', open + 1);
+        size_t cursor = open == std::wstring::npos ? 0 : open + 1;
+        while (open != std::wstring::npos && close != std::wstring::npos && cursor < close &&
+               dest.size() < maxCount) {
+            cursor = json.find_first_not_of(L" \t\r\n", cursor);
+            if (cursor == std::wstring::npos || cursor >= close) break;
+            if (json[cursor] == L'"') {
+                std::wstring locPath;
+                size_t next = cursor;
+                if (!ParseQuoted(json, cursor, locPath, next)) break;
+                dest.push_back(NavigationLocation::FromPath(std::move(locPath)));
+                cursor = next;
+            } else if (json[cursor] == L'{') {
+                const size_t braceEnd = json.find(L'}', cursor + 1);
+                if (braceEnd == std::wstring::npos || braceEnd > close) break;
+                const std::wstring object = json.substr(cursor, braceEnd - cursor + 1);
+                std::wstring kind;
+                size_t kindNext = 0;
+                std::wstring locPath;
+                size_t pathNext = 0;
+                if (ExtractJsonString(object, L"kind", 0, kind, kindNext)) {
+                    const bool hasPath = ExtractJsonString(object, L"path", kindNext, locPath, pathNext);
+                    if (kind == L"home") {
+                        dest.push_back(NavigationLocation::Home());
+                    } else {
+                        dest.push_back(NavigationLocation::FromPath(hasPath ? std::move(locPath) : std::wstring{}));
+                    }
                 }
+                cursor = braceEnd + 1;
+            } else {
+                const size_t commaOrClose = json.find_first_of(L",]", cursor);
+                if (commaOrClose == std::wstring::npos || json[commaOrClose] == L']') break;
+                cursor = commaOrClose + 1;
             }
-            closedCursor = braceEnd + 1;
-        } else {
-            // Not a string or object entry (e.g. a number or null): skip it.
-            const size_t commaOrClose = json.find_first_of(L",]", closedCursor);
-            if (commaOrClose == std::wstring::npos) break;
-            if (json[commaOrClose] == L']') break;
-            closedCursor = commaOrClose + 1;
         }
-    }
+    };
 
-    // quick-access-home 2.4: recentFolders is additive and optional. Missing
-    // field -> empty list; malformed/over-long individual entries are skipped
-    // without failing the whole document.
-    const size_t foldersKey = json.find(L"\"recentFolders\"");
-    const size_t fOpen = foldersKey == std::wstring::npos ? std::wstring::npos : json.find(L'[', foldersKey);
-    const size_t fClose = fOpen == std::wstring::npos ? std::wstring::npos : json.find(L']', fOpen + 1);
-    size_t fCursor = fOpen == std::wstring::npos ? 0 : fOpen + 1;
-    while (fOpen != std::wstring::npos && fClose != std::wstring::npos && fCursor < fClose &&
-           out.recentFolders.size() < RecentFolderHistory::kMaxRecentFoldersPersisted) {
-        fCursor = json.find_first_not_of(L" \t\r\n", fCursor);
-        if (fCursor == std::wstring::npos || fCursor >= fClose) break;
-        if (json[fCursor] != L'"') {
-            // Not a string entry (e.g. a number, object, or null): skip it.
-            const size_t commaOrClose = json.find_first_of(L",]", fCursor);
-            if (commaOrClose == std::wstring::npos) break;
-            if (json[commaOrClose] == L']') break;
-            fCursor = commaOrClose + 1;
-            continue;
+    readLocationArray(L"recentlyClosedTabs", out.recentlyClosedTabs, kMaxRecentlyClosedTabs);
+    readLocationArray(L"openTabs", out.openTabs, 32);
+
+    auto readStringArray = [&](const wchar_t* arrayKey, auto& dest, size_t maxCount) {
+        const std::wstring keyStr = std::wstring(L"\"") + arrayKey + L"\"";
+        const size_t keyPos = json.find(keyStr);
+        const size_t open = keyPos == std::wstring::npos ? std::wstring::npos : json.find(L'[', keyPos);
+        const size_t close = open == std::wstring::npos ? std::wstring::npos : json.find(L']', open + 1);
+        size_t cursor = open == std::wstring::npos ? 0 : open + 1;
+        while (open != std::wstring::npos && close != std::wstring::npos && cursor < close &&
+               dest.size() < maxCount) {
+            cursor = json.find_first_not_of(L" \t\r\n", cursor);
+            if (cursor == std::wstring::npos || cursor >= close) break;
+            if (json[cursor] != L'"') {
+                const size_t commaOrClose = json.find_first_of(L",]", cursor);
+                if (commaOrClose == std::wstring::npos || json[commaOrClose] == L']') break;
+                cursor = commaOrClose + 1;
+                continue;
+            }
+            std::wstring entry;
+            size_t next = cursor;
+            if (!ParseQuoted(json, cursor, entry, next)) break;
+            dest.push_back(std::move(entry));
+            cursor = next;
         }
-        std::wstring folderPath;
-        size_t next = fCursor;
-        if (!ParseQuoted(json, fCursor, folderPath, next)) break;
-        out.recentFolders.push_back(std::move(folderPath));
-        fCursor = next;
-    }
+    };
+
+    readStringArray(L"recentFolders", out.recentFolders, RecentFolderHistory::kMaxRecentFoldersPersisted);
+    readStringArray(L"savedSearches", out.savedSearches, 32);
     return true;
 }
 
@@ -783,7 +876,36 @@ std::wstring SerializeState(const WorkspaceState& state) {
     for (size_t i = 0; i < state.recentFolders.size(); ++i) {
         document << (i ? L", " : L"") << L"\"" << EscapeJson(state.recentFolders[i]) << L"\"";
     }
-    document << L"]\n}\n";
+    document << L"]";
+    if (state.hasWindowRect) {
+        document << L",\n  \"windowLeft\": " << state.windowLeft
+                 << L",\n  \"windowTop\": " << state.windowTop
+                 << L",\n  \"windowWidth\": " << state.windowWidth
+                 << L",\n  \"windowHeight\": " << state.windowHeight
+                 << L",\n  \"windowMaximized\": " << (state.windowMaximized ? L"true" : L"false");
+    }
+    if (!state.openTabs.empty()) {
+        document << L",\n  \"savedActiveTab\": " << state.savedActiveTab
+                 << L",\n  \"openTabs\": [";
+        for (size_t i = 0; i < state.openTabs.size(); ++i) {
+            const auto& entry = state.openTabs[i];
+            document << (i ? L", " : L"");
+            if (entry.IsHome()) {
+                document << L"{\"kind\": \"home\"}";
+            } else {
+                document << L"\"" << EscapeJson(entry.path) << L"\"";
+            }
+        }
+        document << L"]";
+    }
+    if (!state.savedSearches.empty()) {
+        document << L",\n  \"savedSearches\": [";
+        for (size_t i = 0; i < state.savedSearches.size(); ++i) {
+            document << (i ? L", " : L"") << L"\"" << EscapeJson(state.savedSearches[i]) << L"\"";
+        }
+        document << L"]";
+    }
+    document << L"\n}\n";
     return document.str();
 }
 
@@ -857,6 +979,13 @@ ParsedPath ParseNavigationPath(const std::wstring& input) {
     std::wstring value = input.substr(first, last - first + 1);
     if (value.size() >= 2 && value.front() == L'"' && value.back() == L'"') value = value.substr(1, value.size() - 2);
     if (_wcsicmp(value.c_str(), L"This PC") == 0) return {{}, {}};
+    if (value == L"~" || value.starts_with(L"~\\") || value.starts_with(L"~/")) {
+        wchar_t profile[MAX_PATH * 4]{};
+        const DWORD len = GetEnvironmentVariableW(L"USERPROFILE", profile, static_cast<DWORD>(std::size(profile)));
+        if (len > 0 && len < std::size(profile)) {
+            value = std::wstring(profile, len) + value.substr(1);
+        }
+    }
     std::replace(value.begin(), value.end(), L'/', L'\\');
     const DWORD needed = ExpandEnvironmentStringsW(value.c_str(), nullptr, 0);
     if (needed != 0) {
@@ -923,6 +1052,15 @@ NavigationLocation ResolveInitialNavigationLocation(bool restorePreviousSession,
 }
 
 PathCommitResult CommitAddressBarPath(NavigationWorkspace& workspace, const std::wstring& input) {
+    const auto first = input.find_first_not_of(L" \t\r\n");
+    const auto last = input.find_last_not_of(L" \t\r\n");
+    if (first != std::wstring::npos) {
+        const std::wstring trimmed = input.substr(first, last - first + 1);
+        if (_wcsicmp(trimmed.c_str(), L"Home") == 0) {
+            workspace.Navigate(NavigationLocation::Home());
+            return PathCommitResult::Navigated;
+        }
+    }
     const auto parsed = ParseNavigationPath(input);
     auto& context = workspace.ActiveContext();
     if (!parsed.error.empty()) {
