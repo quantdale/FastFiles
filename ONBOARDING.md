@@ -1,17 +1,13 @@
 # Fresh-machine onboarding
 
-This is the canonical bootstrap entry point for a new workstation or a fresh coding-agent environment. Complete this document before implementation work. The objective is a reproducible machine that can build, test, inspect, and operate this repository without rediscovering tooling mid-campaign.
+Practical bootstrap guide for setting up a new Windows workstation or coding-agent environment so you can build, launch, and iterate on FastFiles quickly. For development philosophy, architecture, and security invariants, read `AGENTS.md`.
 
-## 1. Preflight rule
+## 1. Quick bootstrap
 
-1. Clone the repository and enter its root.
-2. Confirm the intended repository/branch and fetch current `origin/main`.
-3. Read the repository control-plane documents before changing code: `AGENTS.md`, `AUTONOMOUS.md`, `CLAUDE.md`, `README.md`, `.agent/`, `progress.md`, active OpenSpec state.
-4. Install/verify the machine prerequisites below.
-5. Enable the committed agent integrations and repository-local skills.
-6. Restore dependencies from lockfiles/pins; do not casually upgrade them during bootstrap.
-7. Run the baseline validation commands.
-8. Only then begin a development campaign. If a prerequisite cannot be satisfied, record it as an environment blocker rather than weakening a gate.
+1. Use the canonical repo or an isolated worktree under `D:\Documents\tryPython\_AgentWorktrees\FastFiles\<slug>` (never rebuild `D:\Documents\tryPython\FastFiles\build\debug` — a logon scheduled task runs it).
+2. Confirm the branch and fetch `origin/main`.
+3. Read `AGENTS.md` (and `README.md` if you need detailed troubleshooting).
+4. Verify the machine prerequisites below, restore pinned dependencies, and build `debug-diagnostic` so you can run and experience the app immediately.
 
 Credentials, API keys, signing material, account logins, licensed models/assets, and other secrets are machine/user responsibilities. Never commit them.
 
@@ -90,6 +86,4 @@ A fresh machine is considered **development-ready** only when the applicable non
 
 ## 7. Fresh-agent instruction
 
-Use this exact operating rule when handing the repository to a new agent:
-
-> Read `ONBOARDING.md` first. Set up every applicable prerequisite, repository-local skill, MCP/plugin, dependency, browser/device/runtime tool, and validation gate described there. Then read the repository's durable agent state and only start implementation after preflight is green or a genuine environment blocker is recorded. Do not replace pinned tooling, skip gates, or invent work to compensate for a missing machine capability.
+> Read `AGENTS.md` first for the **Product First, Engineering Second** philosophy and technical invariants. Use `ONBOARDING.md` to verify prerequisites and get `FastFiles.exe` building and running locally. Distinguish rapid product exploration from production hardening, and never bypass security invariants or weaken release gates.

@@ -1,9 +1,12 @@
-# FastFiles Autonomous Engineering (AUTONOMOUS)
+# FastFiles Autonomous Verification Loop (AUTONOMOUS)
 
-This document is the **one entry point, resume protocol, and future-agent intake contract**
-for FastFiles' autonomous engineering loop. It is the machine- and agent-readable companion
-to `verify/autonomous/contract.json` (the machine contract) and the `AGENTS.md` section of
-the same name.
+This document describes the resumable verification and evidence harness (`verify/intake.ps1`)
+for **hardening, regression qualification, and release-readiness** runs. It is the companion
+to `verify/autonomous/contract.json` and `AGENTS.md`.
+
+> **When to use this:** Use `verify/intake.ps1` for formal hardening and qualification campaigns —
+> not as upfront ceremony during creative product discovery, prototyping, or ordinary feature work
+> (see `AGENTS.md`: *Product First, Engineering Second*).
 
 ## Purpose
 
