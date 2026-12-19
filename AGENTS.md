@@ -26,7 +26,7 @@ FastFiles is a Windows-only C++20 native file manager built around a persistent 
 
 ## Build & Test Commands
 
-`kilo.json` enables bash execution. Run from a Visual Studio developer PowerShell (or via `.\dev.ps1`, which discovers VS/CMake/Ninja via `vswhere`; `FASTFILES_NINJA_EXE` is optional):
+Run from a Visual Studio developer PowerShell (or via `.\dev.ps1`, which discovers VS/CMake/Ninja via `vswhere`; `FASTFILES_NINJA_EXE` is optional):
 
 ```powershell
 cmake --preset debug
@@ -50,10 +50,11 @@ Tests are on by default (`FASTFILES_BUILD_TESTS=ON`). Compiler/linker flags are 
 
 ## Normal Development vs. Privileged Trust-Store Validation
 
-Unless explicitly asked to work on production signing, privileged `FastFilesIndexSvc` release validation, clean-host testing, or certificate provisioning, **do not** mutate trusted-root stores (`CurrentUser\Root` or `LocalMachine`), require elevation, block ordinary work on signing gates, or reopen the deferred production-validation state (`archive/workstates/agent_workstate_fastfiles-production-validation-state.md`).
+Unless explicitly asked to work on production signing, privileged `FastFilesIndexSvc` release validation, clean-host testing, or certificate provisioning, **do not** mutate trusted-root stores (`CurrentUser\Root` or `LocalMachine`), require elevation, block ordinary work on signing gates, or bypass fail-closed release pin checks.
 
 - **Portable suite** (default, mandatory): `ffengine_authenticode_verification_tests` and `ffsetup_package_trust_tests` run in `ctest` with no admin rights or certs.
 - **Privileged trust-store suite** (opt-in only): `-DFASTFILES_ENABLE_PRIVILEGED_TRUST_TESTS=ON` via `pwsh ./verify/run_privileged_trust_tests.ps1`.
+- **Workstation Option A local service** (gitignored `.local/workstation-pin.cmake`): `.\dev.ps1 install-local-service -Elevate` builds/signs `local-release` (`FastFilesIndexSvc`, `FastFilesEngine`, `FastFiles`), installs the service under `%ProgramFiles%\FastFiles\`, stages matching signed binaries to `%LOCALAPPDATA%\Programs\FastFiles\`, and verifies live MFT/USN mode via `.\dev.ps1 verify-live-service`.
 - Production `release` configuration remains fail-closed without authorized signing pins (`FASTFILES_ENGINE_SIGNATURE_THUMBPRINT` / `FASTFILES_INDEX_SVC_SIGNATURE_THUMBPRINT`).
 
 ## Runtime Verification & Autonomous Loop
@@ -66,10 +67,10 @@ Fixed non-interactive verbs: `build`, `install`, `run`, `diagnose`, `report`, `r
 Exit codes: `0`=PASS, `1`=FAIL, `2`=SKIPPED, `3`=HARNESS ERROR, `10`=NOT-YET-IMPLEMENTED (authoritative values: the `$Exit*` constants in that script).
 <!-- /ff-truth:exit-codes -->
 
-Tier-1 verbs need `-Elevate`. `verify/intake.ps1` (`autonomous`, `status`, `archive-gate`) drives the resumable 15-phase autonomous loop (see `AUTONOMOUS.md` and `verify/autonomous/contract.json`). **Never read or glob `verify/runs/`, `verify/baselines/`, or `verify/.signing/`.**
+Tier-1 verbs need `-Elevate`. `verify/intake.ps1` (`autonomous`, `status`, `archive-gate`) drives the resumable 15-phase autonomous loop (see `verify/autonomous/contract.json`). **Never read or glob `verify/runs/`, `verify/baselines/`, or `verify/.signing/`.**
 
 ## Workflow, Lifecycle & Style
 
-- **OpenSpec & lifecycle authority**: Changes live under `openspec/changes/<name>/` (`tasks.md` holds raw checkboxes). Change lifecycle states and task dispositions are owned by `openspec/lifecycle.json` (with `.agent/EXECUTION_PROMPT.md` as planner contract); use the canonical `openspec-*` skills in `.agents/skills/`. Historical workstates are archived under `archive/workstates/` (including `archive/workstates/docs_agent_WORKSTATE.md`).
+- **OpenSpec & lifecycle authority**: Changes live under `openspec/changes/<name>/` (`tasks.md` holds raw checkboxes; completed changes are archived under `openspec/changes/archive/`). Change lifecycle states and task dispositions are owned by `openspec/lifecycle.json`; use the canonical `openspec-*` skills in `.agents/skills/`.
 - **C++ style**: 4-space indent, opening brace on same line, `PascalCase` types/public methods, `camelCase` locals/params, `member_` trailing underscore, `kPascalCase` constants, `ff<component>` namespaces, self-contained headers.
 - **Commits & UX/DX/AX**: Imperative, outcome-oriented commit subjects; check `git diff --check`. Cut taglines, helper text, and secondary labels; elevate UX, DX, and AX together without breaking invariants.

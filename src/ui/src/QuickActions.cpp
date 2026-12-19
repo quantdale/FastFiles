@@ -1,5 +1,6 @@
 #include "QuickActions.h"
 
+#include "ExtendedPath.h"
 #include "UITheme.h"
 
 #include <algorithm>
@@ -286,6 +287,43 @@ bool HasFilesOnClipboard(HWND owner) {
     return GetClipboardData(CF_HDROP) != nullptr;
 }
 
+bool WriteClipboardPerformedDropEffect(DWORD effect, DWORD expectedSequenceNumber) {
+    if (expectedSequenceNumber != 0 && GetClipboardSequenceNumber() != expectedSequenceNumber) {
+        return false;
+    }
+    IDataObject* dataObject = nullptr;
+    if (FAILED(OleGetClipboard(&dataObject)) || dataObject == nullptr) {
+        return false;
+    }
+    const UINT performedFormat = RegisterClipboardFormatW(CFSTR_PERFORMEDDROPEFFECT);
+    bool written = false;
+    if (performedFormat != 0) {
+        HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DWORD));
+        if (memory != nullptr) {
+            auto* value = static_cast<DWORD*>(GlobalLock(memory));
+            if (value != nullptr) {
+                *value = effect;
+                GlobalUnlock(memory);
+                FORMATETC format{static_cast<CLIPFORMAT>(performedFormat), nullptr,
+                                 DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+                STGMEDIUM medium{};
+                medium.tymed = TYMED_HGLOBAL;
+                medium.hGlobal = memory;
+                medium.pUnkForRelease = nullptr;
+                if (SUCCEEDED(dataObject->SetData(&format, &medium, TRUE))) {
+                    written = true;
+                } else {
+                    ReleaseStgMedium(&medium);
+                }
+            } else {
+                GlobalFree(memory);
+            }
+        }
+    }
+    dataObject->Release();
+    return written;
+}
+
 std::vector<std::wstring> PathsRelativeTo(const std::vector<std::wstring>& paths,
                                           const std::wstring& base, bool& usedAbsoluteFallback) {
     usedAbsoluteFallback = false;
@@ -320,12 +358,7 @@ bool ShowOpenWithPicker(HWND owner, const std::wstring& path) {
 
 bool RevealInExplorer(HWND owner, const std::wstring& path) {
     if (path.empty()) return false;
-    std::wstring cleanPath = path;
-    if (cleanPath.size() >= 8 && _wcsnicmp(cleanPath.c_str(), L"\\\\?\\UNC\\", 8) == 0) {
-        cleanPath = L"\\\\" + cleanPath.substr(8);
-    } else if (cleanPath.starts_with(L"\\\\?\\")) {
-        cleanPath.erase(0, 4);
-    }
+    const std::wstring cleanPath = StripExtendedLengthPrefix(path);
     PIDLIST_ABSOLUTE pidl = nullptr;
     if (SUCCEEDED(SHParseDisplayName(cleanPath.c_str(), nullptr, &pidl, 0, nullptr)) && pidl != nullptr) {
         const HRESULT hr = SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
@@ -426,7 +459,7 @@ std::optional<std::wstring> PromptForLeafName(HWND owner, const std::wstring& ti
     GetWindowRect(owner, &ownerRect);
     auto scaled = [](float dip) { return static_cast<int>(UiScale(dip)); };
     HWND prompt = CreateWindowExW(WS_EX_DLGMODALFRAME, kNamePromptClass, title.c_str(),
-                                  WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                                  WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
                                   ownerRect.left + scaled(80), ownerRect.top + scaled(80),
                                   scaled(410), scaled(120),
                                   owner, nullptr, instance, &state);

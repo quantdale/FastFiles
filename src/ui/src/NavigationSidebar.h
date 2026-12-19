@@ -53,6 +53,8 @@ public:
     void ToggleCollapsed();
     void UpdateLayout();
     IRawElementProviderFragmentRoot* EnsureUiaProvider();
+    void ReleaseUiaProvider();
+    bool HasUiaProvider() const noexcept { return uiaHandedOut_; }
     // final-product-completion-and-production-readiness 2.2: selected-state for
     // Fast Search / Storage Analysis while those workspaces occupy contentRect.
     enum class ActiveWorkspace { Browse, Home, Search, Storage };
@@ -148,6 +150,8 @@ private:
     bool collapsePressed_ = false;
     UiaOwnerStatePtr uiaState_;
     IRawElementProviderSimple* uiaProvider_ = nullptr;
+    bool uiaClosing_ = false;
+    bool uiaHandedOut_ = false;
     RailHit hoveredRail_ = RailHit::None;
     RailHit pressedRail_ = RailHit::None;
     // ui-v3 sidebar: shared GDI fonts (body/caption/glyph), recreated on DPI change.

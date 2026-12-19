@@ -1,3 +1,4 @@
+#include "ExtendedPath.h"
 #include "FileOperations.h"
 #include "RestartManagerAttribution.h"
 
@@ -1765,6 +1766,67 @@ int main(int argc, char** argv) {
         if (readyEvent != nullptr) {
             CloseHandle(readyEvent);
         }
+    }
+
+    // W2.3-A: Extended-length prefix boundary + >260-char Copy/Move/Delete fallback.
+    {
+        Check(ffui::StripExtendedLengthPrefix(L"\\\\?\\C:\\Work/File.txt") == L"C:\\Work\\File.txt",
+              "StripExtendedLengthPrefix normalizes drive paths");
+        Check(ffui::StripExtendedLengthPrefix(L"\\\\?\\UNC\\server\\share/doc.txt") == L"\\\\server\\share\\doc.txt",
+              "StripExtendedLengthPrefix normalizes UNC paths");
+
+        const std::wstring seg(55, L'a');
+        std::wstring longSrcDir = ffui::ExtendedLengthPath((root / L"long-src").wstring());
+        std::wstring longDstDir = ffui::ExtendedLengthPath((root / L"long-dst").wstring());
+        Check(CreateDirectoryW(longSrcDir.c_str(), nullptr) != FALSE, "create long-src root");
+        Check(CreateDirectoryW(longDstDir.c_str(), nullptr) != FALSE, "create long-dst root");
+        for (int depth = 0; depth < 5; ++depth) {
+            longSrcDir += L"\\" + seg;
+            longDstDir += L"\\" + seg;
+            Check(CreateDirectoryW(longSrcDir.c_str(), nullptr) != FALSE, "create nested long src segment");
+            Check(CreateDirectoryW(longDstDir.c_str(), nullptr) != FALSE, "create nested long dst segment");
+        }
+        const std::wstring longSrcFile = longSrcDir + L"\\long-payload.txt";
+        const std::wstring longCopiedFile = longDstDir + L"\\long-payload.txt";
+        const std::wstring longMovedDir = longDstDir + L"\\moved-here";
+        Check(CreateDirectoryW(longMovedDir.c_str(), nullptr) != FALSE, "create nested long move target");
+        const std::wstring longMovedFile = longMovedDir + L"\\long-payload.txt";
+        Check(ffui::StripExtendedLengthPrefix(longSrcFile).size() > 260,
+              "long-path fixture exceeds MAX_PATH (260)");
+
+        {
+            HANDLE f = CreateFileW(longSrcFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            Check(f != INVALID_HANDLE_VALUE, "create >260-char source file");
+            if (f != INVALID_HANDLE_VALUE) {
+                const char payload[] = "long-path-content";
+                DWORD written = 0;
+                WriteFile(f, payload, static_cast<DWORD>(sizeof(payload) - 1), &written, nullptr);
+                CloseHandle(f);
+            }
+        }
+
+        const std::wstring unprefixedSrc = ffui::StripExtendedLengthPrefix(longSrcFile);
+        const std::wstring unprefixedDstDir = ffui::StripExtendedLengthPrefix(longDstDir);
+        const std::wstring unprefixedMovedDir = ffui::StripExtendedLengthPrefix(longMovedDir);
+
+        auto copyLong = Run(operations, {ffui::FileOperationKind::Copy, {unprefixedSrc}, unprefixedDstDir, {}, true});
+        Check(copyLong && copyLong->failures.empty() && copyLong->completed == 1 &&
+                  GetFileAttributesW(longCopiedFile.c_str()) != INVALID_FILE_ATTRIBUTES,
+              ">260-char Copy succeeds across Shell/Win32 boundary");
+
+        auto moveLong = Run(operations, {ffui::FileOperationKind::Move, {ffui::StripExtendedLengthPrefix(longCopiedFile)},
+                                         unprefixedMovedDir, {}, true});
+        Check(moveLong && moveLong->failures.empty() && moveLong->completed == 1 &&
+                  GetFileAttributesW(longCopiedFile.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                  GetFileAttributesW(longMovedFile.c_str()) != INVALID_FILE_ATTRIBUTES,
+              ">260-char Move succeeds across Shell/Win32 boundary");
+
+        auto delLong = Run(operations, {ffui::FileOperationKind::Delete, {ffui::StripExtendedLengthPrefix(longMovedFile)},
+                                        {}, {}, false});
+        Check(delLong && delLong->failures.empty() && delLong->completed == 1 &&
+                  GetFileAttributesW(longMovedFile.c_str()) == INVALID_FILE_ATTRIBUTES,
+              ">260-char Delete succeeds across Shell/Win32 boundary");
     }
 
     operations.Stop();

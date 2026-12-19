@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     FastFiles autonomous intake orchestrator — the single resumable agent entry point
     (zero-touch-autonomous-engineering tasks 7.1-7.6).
@@ -24,7 +24,7 @@
       2  SKIPPED
       3  HARNESS ERROR
       10 NOT-YET-IMPLEMENTED
-    See verify/autonomous/contract.json and AUTONOMOUS.md for the intake contract.
+    See verify/autonomous/contract.json for the intake contract.
 #>
 
 [CmdletBinding()]
@@ -743,7 +743,6 @@ function Invoke-PhaseCommit {
         'verify/intake.ps1',
         'verify/autonomous/contract.json',
         'verify/autonomous/schemas/run-state.schema.json',
-        'AUTONOMOUS.md',
         'AGENTS.md'
     )
     $existing = @($paths | Where-Object { Test-Path -LiteralPath (Join-Path $RepoRoot $_) })

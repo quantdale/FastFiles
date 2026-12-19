@@ -1518,6 +1518,69 @@ void TestDegradedWorkingSetLruCapAndRemovalImmunity() {
     server.Stop();
 }
 
+void TestPeerSessionMismatchRejectedBeforeCommands() {
+    ffengine::UiServer server;
+    const DWORD sessionTag = GetCurrentProcessId() + 73;
+    DWORD actualServerSession = 0;
+    Check(ProcessIdToSessionId(GetCurrentProcessId(), &actualServerSession) != FALSE,
+          "peer-session: current process session ID resolves");
+
+    server.SetClientSessionLookupForTesting([actualServerSession](DWORD clientPid, DWORD* outSessionId) {
+        Check(clientPid == GetCurrentProcessId(),
+              "peer-session: UiServer resolved real client PID from named pipe");
+        if (outSessionId != nullptr) {
+            *outSessionId = actualServerSession + 1;
+        }
+        return true;
+    });
+    Check(server.Start(sessionTag), "peer-session: UI server starts");
+
+    const std::wstring pipeName = PipeName(sessionTag);
+    HANDLE mismatchedClient = ConnectToServer(pipeName);
+    Check(mismatchedClient != INVALID_HANDLE_VALUE, "peer-session: client connects at transport layer");
+    if (mismatchedClient != INVALID_HANDLE_VALUE) {
+        (void)SendSubscribe(mismatchedClient);
+        // Server must close the pipe immediately without sending SubscribeAck.
+        const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(kWaitDeadline.count());
+        bool disconnected = false;
+        while (GetTickCount64() < deadline) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(mismatchedClient, nullptr, 0, nullptr, &avail, nullptr)) {
+                disconnected = true;
+                break;
+            }
+            if (avail > 0) {
+                break;
+            }
+            Sleep(10);
+        }
+        Check(disconnected, "peer-session: mismatched session client is disconnected without SubscribeAck");
+        Check(server.ActiveClientCount() == 0,
+              "peer-session: mismatched session client never becomes subscribed");
+        CloseHandle(mismatchedClient);
+    }
+
+    // Clear the test seam so production ProcessIdToSessionId validation runs.
+    server.SetClientSessionLookupForTesting({});
+    HANDLE matchingClient = ConnectToServer(pipeName);
+    Check(matchingClient != INVALID_HANDLE_VALUE, "peer-session: same-session client connects");
+    if (matchingClient != INVALID_HANDLE_VALUE) {
+        Check(SendSubscribe(matchingClient), "peer-session: same-session client sends Subscribe");
+        const auto ack = ReadFrameUntilType(
+            matchingClient, static_cast<uint16_t>(ffprotocol::UiMessageType::SubscribeAck), kWaitDeadline);
+        Check(ack.has_value(), "peer-session: same-session client receives SubscribeAck");
+        const ULONGLONG countDeadline = GetTickCount64() + static_cast<ULONGLONG>(kWaitDeadline.count());
+        while (server.ActiveClientCount() != 1 && GetTickCount64() < countDeadline) {
+            Sleep(5);
+        }
+        Check(server.ActiveClientCount() == 1,
+              "peer-session: same-session client is accepted and subscribed");
+        CloseHandle(matchingClient);
+    }
+
+    server.Stop();
+}
+
 } // namespace
 
 int main() {
@@ -1541,5 +1604,6 @@ int main() {
     TestIndexedWorkingSetCapAndRecency();
     TestPA020FresherDegradedSuccessPreservedOverStaleIndexedMerge();
     TestDegradedWorkingSetLruCapAndRemovalImmunity();
+    TestPeerSessionMismatchRejectedBeforeCommands();
     return FailureCount() == 0 ? 0 : 1;
 }

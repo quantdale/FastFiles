@@ -455,6 +455,7 @@ void IndexPipeline::AdvanceResidencyEpochsForStructuralChangeLocked() {
 }
 
 bool IndexPipeline::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed) {
+    shutdownRequested_.store(false, std::memory_order_release);
     lifecycleEpoch_.fetch_add(1, std::memory_order_acq_rel);
     std::lock_guard<std::mutex> lock(mutex_);
     recordsSinceAnalyze_ = 0;
@@ -469,8 +470,28 @@ bool IndexPipeline::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed
     return true;
 }
 
-void IndexPipeline::Close() {
+void IndexPipeline::BeginShutdown() noexcept {
+    shutdownRequested_.store(true, std::memory_order_release);
+    maintenanceAbortGeneration_.fetch_add(1, std::memory_order_acq_rel);
     lifecycleEpoch_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void IndexPipeline::NotifyUserActivity() noexcept {
+    maintenanceAbortGeneration_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void IndexPipeline::TryEmergencyClose() {
+    BeginShutdown();
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || !store_.IsOpen()) {
+        return;
+    }
+    const bool truncateWal = activeDurableReaders_.load(std::memory_order_acquire) == 0;
+    store_.Close(truncateWal);
+}
+
+void IndexPipeline::Close() {
+    BeginShutdown();
     const auto drainDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (activeMaintenanceOps_.load(std::memory_order_acquire) > 0 &&
            std::chrono::steady_clock::now() < drainDeadline) {
@@ -564,8 +585,9 @@ void IndexPipeline::SetBulkScanActive(const bool active) {
     RecordMetadataOnlyUpdateLocked();
 }
 
-void IndexPipeline::RunStoreMaintenance(bool userIdle, uint64_t vacuumIntervalHours,
-                                         uint64_t vacuumSizeGrowthPercent) {
+void IndexPipeline::RunStoreMaintenance(
+    bool userIdle, uint64_t vacuumIntervalHours, uint64_t vacuumSizeGrowthPercent,
+    const ffindexstore::Store::MaintenanceAbortPredicate& shouldAbort) {
     struct MaintLease {
         std::atomic<size_t>& active;
         explicit MaintLease(std::atomic<size_t>& counter) noexcept : active(counter) {
@@ -574,8 +596,9 @@ void IndexPipeline::RunStoreMaintenance(bool userIdle, uint64_t vacuumIntervalHo
         ~MaintLease() noexcept { active.fetch_sub(1, std::memory_order_acq_rel); }
     };
 
+    const uint64_t startActivityGen = maintenanceAbortGeneration_.load(std::memory_order_acquire);
     std::unique_lock<std::mutex> lock(mutex_);
-    if (!store_.IsOpen()) {
+    if (!store_.IsOpen() || shutdownRequested_.load(std::memory_order_acquire)) {
         return;
     }
     store_.CheckpointPassive();
@@ -584,10 +607,21 @@ void IndexPipeline::RunStoreMaintenance(bool userIdle, uint64_t vacuumIntervalHo
     const bool isInMemory = dbPath.empty() || dbPath == ":memory:" || dbPath.rfind("file::memory:", 0) == 0;
     const uint64_t nowEpochSeconds = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count());
+    const uint64_t maintEpoch = lifecycleEpoch_.load(std::memory_order_acquire);
+    const auto abortPredicate = [this, maintEpoch, startActivityGen, &shouldAbort]() -> bool {
+        return shutdownRequested_.load(std::memory_order_acquire) ||
+               lifecycleEpoch_.load(std::memory_order_acquire) != maintEpoch ||
+               maintenanceAbortGeneration_.load(std::memory_order_acquire) != startActivityGen ||
+               (shouldAbort && shouldAbort());
+    };
     if (isInMemory) {
         FlushPendingPlannerStatsLocked();
-        if (userIdle) {
-            store_.VacuumIfDue(true, nowEpochSeconds, vacuumIntervalHours, vacuumSizeGrowthPercent);
+        if (userIdle && !abortPredicate()) {
+            (void)store_.Optimize(abortPredicate);
+            if (!abortPredicate()) {
+                store_.VacuumIfDue(true, nowEpochSeconds, vacuumIntervalHours,
+                                   vacuumSizeGrowthPercent, abortPredicate);
+            }
         }
         RecordMetadataOnlyUpdateLocked();
         return;
@@ -596,20 +630,22 @@ void IndexPipeline::RunStoreMaintenance(bool userIdle, uint64_t vacuumIntervalHo
     const bool shouldAnalyze = recordsSinceAnalyze_ >= kAnalyzeRecordThreshold;
     uint64_t lastVacuumTime = store_.LastVacuumTimeSeconds();
     uint64_t lastVacuumSize = store_.LastVacuumSizeBytes();
-    const uint64_t maintEpoch = lifecycleEpoch_.load(std::memory_order_acquire);
     MaintLease maintLease(activeMaintenanceOps_);
     (void)maintLease;
     lock.unlock();
 
     bool analyzedOk = false;
-    if (shouldAnalyze && lifecycleEpoch_.load(std::memory_order_acquire) == maintEpoch) {
-        analyzedOk = ffindexstore::Store::AnalyzeDatabaseFile(dbPath);
+    if (shouldAnalyze && !abortPredicate()) {
+        analyzedOk = ffindexstore::Store::AnalyzeDatabaseFile(dbPath, abortPredicate);
     }
     bool vacuumedOk = false;
-    if (userIdle && lifecycleEpoch_.load(std::memory_order_acquire) == maintEpoch) {
-        vacuumedOk = ffindexstore::Store::VacuumDatabaseFileIfDue(
-            dbPath, nowEpochSeconds, vacuumIntervalHours, vacuumSizeGrowthPercent,
-            lastVacuumTime, lastVacuumSize);
+    if (userIdle && !abortPredicate()) {
+        (void)ffindexstore::Store::OptimizeDatabaseFile(dbPath, abortPredicate);
+        if (!abortPredicate()) {
+            vacuumedOk = ffindexstore::Store::VacuumDatabaseFileIfDue(
+                dbPath, nowEpochSeconds, vacuumIntervalHours, vacuumSizeGrowthPercent,
+                lastVacuumTime, lastVacuumSize, abortPredicate);
+        }
     }
 
     lock.lock();
@@ -2815,6 +2851,7 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
 ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexed(
     const ffprotocol::IndexedSearchRequest& request, SearchTimings* timings,
     const SearchCancellation& cancelled) {
+    NotifyUserActivity();
     return SearchIndexedReadPlane(request, timings, cancelled);
 }
 

@@ -6,7 +6,7 @@ This is the canonical bootstrap entry point for a new workstation or a fresh cod
 
 1. Clone the repository and enter its root.
 2. Confirm the intended repository/branch and fetch current `origin/main`.
-3. Read the repository control-plane documents before changing code: `AGENTS.md`, `AUTONOMOUS.md`, `CLAUDE.md`, `README.md`, `.agent/`, `progress.md`, active OpenSpec state.
+3. Read the repository control-plane documents before changing code: `AGENTS.md`, `README.md`, `CODE_INDEX.md`, and `openspec/lifecycle.json`.
 4. Install/verify the machine prerequisites below.
 5. Enable the committed agent integrations and repository-local skills.
 6. Restore dependencies from lockfiles/pins; do not casually upgrade them during bootstrap.
@@ -35,9 +35,9 @@ Credentials, API keys, signing material, account logins, licensed models/assets,
 ## 3. Agent setup
 
 - Load repository instructions before acting. Prefer committed repository state over chat history.
-- Repository-local skills: `goal`.
+- Repository-local skills: `.agents/skills/` (`goal` and `openspec-*`).
 - Agent adapter/config directories present in this repository should be discovered and used in-place; do not duplicate them globally unless the harness cannot load repository-local configuration.
-- Relevant committed agent surfaces: `.agent/`, `.agents/`, `.claude/`, `.cline/`, `.codex/`, `.cursor/`, `.gemini/`, `.kilocode/`, `.kimi*/`, `.opencode/`.
+- Relevant committed agent surfaces: `AGENTS.md`, `.agents/rules/`, `.agents/skills/`, `.github/copilot-instructions.md`.
 - MCP policy: Use committed `.mcp.json`: Playwright MCP, Context7, GitHub MCP (`GITHUB_PERSONAL_ACCESS_TOKEN` from environment only), and Python `mcp_server_fetch`. Do not commit PATs or broaden MCP authority.
 - Keep MCP/plugin authority narrow. Documentation/diagnostic MCPs are not permission to change architecture, bypass tests, or publish.
 - Authentication for GitHub and coding-agent CLIs is configured separately on the machine. Never write tokens into tracked files.

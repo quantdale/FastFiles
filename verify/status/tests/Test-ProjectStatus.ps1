@@ -10,7 +10,7 @@ function Check {
 }
 
 $clean = Get-ProjectStatusGitStateFromLines -Branch 'main' -Sha ('a' * 40) -StatusLines @()
-$dirty = Get-ProjectStatusGitStateFromLines -Branch 'feature' -Sha ('b' * 40) -StatusLines @(' M progress.md') -DiffCheckPassed:$false
+$dirty = Get-ProjectStatusGitStateFromLines -Branch 'feature' -Sha ('b' * 40) -StatusLines @(' M README.md') -DiffCheckPassed:$false
 Check (-not $clean.dirty -and $clean.diffCheck -eq 'PASS') 'clean Git fixture is classified clean'
 Check ($dirty.dirty -and $dirty.diffCheck -eq 'FAIL' -and $dirty.changedPaths.Count -eq 1) 'dirty Git fixture preserves the changed path and diff failure'
 

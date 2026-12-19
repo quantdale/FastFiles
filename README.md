@@ -237,9 +237,20 @@ Debug builds accept a `--gallery` flag that renders the component gallery instea
 
 The flag is debug-only: optimized (non-`_DEBUG`) builds refuse it at startup.
 
-### The privileged service and the installer
+### Privileged service, installer, and workstation Option A mode
 
-`FastFilesIndexSvc.exe` is registered as a Windows service by `FastFilesSetup.exe`, not run directly. Both the installer and its package verification require an approved Authenticode signer and a signed package manifest; with the repository's placeholder pins both **fail closed**, by design. Ordinary development therefore uses the degraded engine path. Production registration, signing pins, and clean-host install validation are external, release-time prerequisites — see `docs/release/README.md`.
+`FastFilesIndexSvc.exe` is registered as a Windows service by `FastFilesSetup.exe` (or locally via `.\dev.ps1 install-local-service -Elevate`). Both the installer and peer authentication enforce pinned Authenticode thumbprints; with the repository's placeholder pins the standard `debug` and `release` presets **fail closed**, by design.
+
+For personal workstation daily-driver use with live privileged NTFS MFT/USN indexing:
+
+```powershell
+.\dev.ps1 install-local-service -Elevate   # builds/signs local-release, installs service in %ProgramFiles%\FastFiles\, stages signed UI/engine to %LOCALAPPDATA%\Programs\FastFiles\
+.\dev.ps1 verify-live-service              # confirms Running service, Valid signatures, and active MFT/USN mode
+.\dev.ps1 install-local                    # refreshes %LOCALAPPDATA%\Programs\FastFiles\ (auto-selects local-release when .local\workstation-pin.cmake exists)
+.\dev.ps1 uninstall-local-service -Elevate # removes the local workstation service
+```
+
+Machine-local signing state lives strictly in gitignored `.local/workstation-pin.cmake` and the machine certificate store, never in tracked source. Production registration, external signing pins, and clean-host install validation remain release-time prerequisites — see `docs/release/README.md`.
 
 ### Application state
 
@@ -415,15 +426,14 @@ tests/          Plain C++ test executables mirroring components (see tests/READM
 verify/         PowerShell runtime-verification harness (verify.ps1)
 openspec/       OpenSpec design proposals, specs, and task tracking
 third_party/    Vendored code (SQLite amalgamation) — avoid incidental edits
-docs/           Release procedure, quality matrix, benchmarks, agent docs
-archive/        Archived historical workstates and point-in-time reports
+docs/           Release procedure, quality matrix, product alignment, benchmark summaries
 ```
 
 Public headers live in each component's `include/ff*` directory; implementation files live in `src/`. Tests mirror components under `tests/`; benchmarks use `bench_<behavior>.cpp`.
 
 ## Project conventions & workflow
 
-This project uses **OpenSpec** (`openspec/`, schema: spec-driven). Work is organized as *changes* under `openspec/changes/<name>/`, each with `proposal.md`, `design.md`, `specs/<capability>/spec.md`, and `tasks.md`. `tasks.md` files track implementation with `[x]`/`[ ]` checkboxes and remain the raw acceptance source of truth. Which changes are active, completed, superseded, or external-evidence-only is owned by the schema-v2 lifecycle manifest `openspec/lifecycle.json`; consult it (plus `.agent/EXECUTION_PROMPT.md`) instead of any campaign list copied here — completed campaigns remain in-tree as historical evidence only. Code comments frequently cite task numbers (e.g. `// Task 4.10:`) that refer to the corresponding `tasks.md`.
+This project uses **OpenSpec** (`openspec/`, schema: spec-driven). Work is organized as *changes* under `openspec/changes/<name>/`, each with `proposal.md`, `design.md`, `specs/<capability>/spec.md`, and `tasks.md` (completed changes are archived under `openspec/changes/archive/`). `tasks.md` files track implementation with `[x]`/`[ ]` checkboxes and remain the raw acceptance source of truth. Which changes are active, completed, superseded, or external-evidence-only is owned by the schema-v2 lifecycle manifest `openspec/lifecycle.json` — completed campaigns remain in-tree as historical evidence only. Code comments frequently cite task numbers (e.g. `// Task 4.10:`) that refer to the corresponding `tasks.md`.
 
 C++ style: four-space indentation, opening braces on the same line, `PascalCase` types and public methods, `camelCase` locals and parameters, trailing-underscore members, `kPascalCase` constants, and `ff<component>` namespaces. Keep headers self-contained and prefer standard C++ types at component boundaries. Run the focused test first, then the full suite, before submitting.
 
@@ -438,4 +448,3 @@ Commit history favors imperative, outcome-oriented subjects; PRs should summariz
 - `verify/README.md` — verification harness verbs, tiers, exit codes, and capability contract.
 - `docs/release/README.md` — release-candidate and production-signing procedure.
 - `docs/quality/SUPPORT_MATRIX.md` — supported vs. externally validated platform matrix.
-- `archive/workstates/docs_agent_WORKSTATE.md` — archived historical engineering workstates.

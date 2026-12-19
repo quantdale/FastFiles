@@ -63,7 +63,8 @@ public:
     using VolumeStatusCallback = std::function<void(std::vector<ffprotocol::VolumeStatusRecord>)>;
     using IndexedSearchCallback = std::function<void(ffprotocol::IndexedSearchResponse)>;
 
-    void Start(GenerationCallback onNewGeneration, StatusCallback onStatus, DirectoryErrorCallback onDirectoryError);
+    void Start(GenerationCallback onNewGeneration, StatusCallback onStatus, DirectoryErrorCallback onDirectoryError,
+               const std::wstring& pipeNameOverride = {});
     void Stop();
 
     // Asks the engine to enumerate and start watching `path`. The result
@@ -149,10 +150,13 @@ private:
 
     // Replays any pending config reload and pause overrides after reconnect.
     void ReplayPendingConfiguration();
+    void CloseIsolatedJob();
 
     static constexpr size_t kMaxInvalidationQueueSize = 64;
 
     std::wstring enginePipeName_;
+    bool isIsolatedPipe_ = false;
+    HANDLE isolatedEngineJob_ = nullptr;
     std::mutex pipeStateMutex_;
     PipePtr pipe_;
     PipePtr connectingPipe_;

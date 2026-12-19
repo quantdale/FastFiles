@@ -149,6 +149,18 @@ LRESULT CALLBACK DialogProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         DestroyWindow(window);
         return 0;
     }
+    if ((message == WM_THEMECHANGED || message == WM_SETTINGCHANGE) && state != nullptr) {
+        if (state->themeBrush != nullptr) {
+            DeleteObject(state->themeBrush);
+            state->themeBrush = nullptr;
+        }
+        const bool hc = UiSystemHighContrast();
+        state->themeBrush = CreateSolidBrush(hc ? GetSysColor(COLOR_WINDOW)
+                                                : ToColorRef(GetUiTheme(gUiDarkTheme).background));
+        ApplyImmersiveDarkTitleBar(window, gUiDarkTheme && !hc);
+        RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        return 0;
+    }
     // original-vision-journey-recovery 2.10: this is a custom window, so
     // WM_CTLCOLORDLG alone cannot erase its native class background.
     if (message == WM_ERASEBKGND && state != nullptr && state->themeBrush != nullptr) {
@@ -162,6 +174,13 @@ LRESULT CALLBACK DialogProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     // dark mode. Channeled through gUiDarkTheme, which WindowShell publishes.
     if ((message == WM_CTLCOLORDLG || message == WM_CTLCOLORSTATIC) && state != nullptr) {
         HDC hdc = reinterpret_cast<HDC>(wParam);
+        const bool hc = UiSystemHighContrast();
+        if (hc) {
+            SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+            SetBkColor(hdc, GetSysColor(COLOR_WINDOW));
+            return reinterpret_cast<LRESULT>(state->themeBrush != nullptr ? state->themeBrush
+                                                                          : GetSysColorBrush(COLOR_WINDOW));
+        }
         const UiTheme theme = GetUiTheme(gUiDarkTheme);
         const bool headline = GetDlgCtrlID(reinterpret_cast<HWND>(lParam)) == kHeadlineId;
         SetTextColor(hdc, ToColorRef(headline ? theme.text : theme.textSecondary));
@@ -172,6 +191,13 @@ LRESULT CALLBACK DialogProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     // with the themed surface so no system-light island appears behind it.
     if (message == WM_CTLCOLORBTN && state != nullptr) {
         HDC hdc = reinterpret_cast<HDC>(wParam);
+        const bool hc = UiSystemHighContrast();
+        if (hc) {
+            SetBkColor(hdc, GetSysColor(COLOR_WINDOW));
+            SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+            return reinterpret_cast<LRESULT>(state->themeBrush != nullptr ? state->themeBrush
+                                                                          : GetSysColorBrush(COLOR_WINDOW));
+        }
         const UiTheme theme = GetUiTheme(gUiDarkTheme);
         SetBkColor(hdc, ToColorRef(theme.background));
         SetTextColor(hdc, ToColorRef(theme.text));
@@ -234,7 +260,7 @@ ConflictDecision ShowConflictDialog(HWND owner, const std::wstring& source, cons
         if (y < work.top) y = work.top;
     }
     HWND dialog = CreateWindowExW(WS_EX_DLGMODALFRAME, kConflictWindowClass, L"File name conflict",
-                                  WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, width, height,
+                                  WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, x, y, width, height,
                                   owner, nullptr, GetModuleHandleW(nullptr), &state);
     if (dialog == nullptr) {
         if (bodyFont) DeleteObject(bodyFont);
@@ -245,15 +271,10 @@ ConflictDecision ShowConflictDialog(HWND owner, const std::wstring& source, cons
     // hbrBackground is a stable system brush (the class is registered once and
     // reused across calls, so a per-call brush must not live there); the live
     // themed background is delivered per-paint by WM_CTLCOLORDLG below.
-    state.themeBrush = CreateSolidBrush(ToColorRef(GetUiTheme(gUiDarkTheme).background));
-    if (HMODULE dwmapi = GetModuleHandleW(L"dwmapi.dll")) {
-        using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-        auto dwmSetAttribute = reinterpret_cast<DwmSetWindowAttributeFn>(GetProcAddress(dwmapi, "DwmSetWindowAttribute"));
-        if (dwmSetAttribute) {
-            const BOOL useDark = gUiDarkTheme ? TRUE : FALSE;
-            dwmSetAttribute(dialog, 20, &useDark, sizeof(useDark));  // DWMWA_USE_IMMERSIVE_DARK_MODE (20)
-        }
-    }
+    const bool hc = UiSystemHighContrast();
+    state.themeBrush = CreateSolidBrush(hc ? GetSysColor(COLOR_WINDOW)
+                                           : ToColorRef(GetUiTheme(gUiDarkTheme).background));
+    ApplyImmersiveDarkTitleBar(dialog, gUiDarkTheme && !hc);
 
     // ui-v3 conflict dialog: identify the conflicting item by name, then lay
     // both sides out side-by-side with aligned label/value typography so the

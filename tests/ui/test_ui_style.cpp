@@ -333,6 +333,15 @@ void TestBoundedStatusTextLayout() {
           "zero-width resize clears the prior layout instead of reusing stale geometry");
 }
 
+void TestIconFontResolution() {
+    const wchar_t* family = ffui::ResolveUiIconFontFamily();
+    Check(family != nullptr &&
+              (_wcsicmp(family, L"Segoe Fluent Icons") == 0 || _wcsicmp(family, L"Segoe MDL2 Assets") == 0),
+          "icon font resolves to Segoe Fluent Icons or Segoe MDL2 Assets");
+    Check(ffui::ResolveUiIconFontFamily() == family,
+          "icon font resolution is cached and deterministic");
+}
+
 } // namespace
 
 int main() {
@@ -348,5 +357,6 @@ int main() {
     TestThemeContrast();
     TestNativePrecisionTypeAndDensityRamp();
     TestBoundedStatusTextLayout();
+    TestIconFontResolution();
     return fftest::FailureCount() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

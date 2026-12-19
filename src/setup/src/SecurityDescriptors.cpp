@@ -187,6 +187,10 @@ std::optional<OwnedSecurityDescriptor> BuildCurrentUserPipeSecurityDescriptor() 
 
     EXPLICIT_ACCESS_W entries[2] = {
         MakeGrant(systemSid->Get(), FILE_ALL_ACCESS, GRANT_ACCESS, NO_INHERITANCE),
+        // UiServer runs as userSid (unprivileged) and must create replacement
+        // named-pipe instances for multi-window UI clients and reconnects;
+        // stripping FILE_CREATE_PIPE_INSTANCE from userSid causes Windows
+        // CreateNamedPipeW(isFirstInstance=false) to fail with ERROR_ACCESS_DENIED.
         MakeGrant(userSid, FILE_GENERIC_READ | FILE_GENERIC_WRITE, GRANT_ACCESS, NO_INHERITANCE),
     };
     return BuildFromExplicitAccess(entries, 2);

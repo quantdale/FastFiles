@@ -1093,12 +1093,7 @@ NavigationSidebarUiaProvider::CreateRowElement(int itemKind, uint64_t identityHa
 }
 
 NavigationSidebar::~NavigationSidebar() {
-    if (uiaState_) uiaState_->alive.store(false, std::memory_order_release);
-    if (uiaProvider_ != nullptr) {
-        UiaDisconnectProvider(uiaProvider_);
-        uiaProvider_->Release();
-        uiaProvider_ = nullptr;
-    }
+    ReleaseUiaProvider();
     if (window_ != nullptr) {
         if (IsWindow(window_)) {
             SetWindowLongPtrW(window_, GWLP_USERDATA, 0);
@@ -1239,12 +1234,23 @@ void NavigationSidebar::LayoutRows(const RECT& client) {
 }
 
 IRawElementProviderFragmentRoot* NavigationSidebar::EnsureUiaProvider() {
-    if (!window_ || !IsWindow(window_)) return nullptr;
+    if (uiaClosing_ || !window_ || !IsWindow(window_)) return nullptr;
     if (!uiaState_) uiaState_ = std::make_shared<UiaOwnerState>();
     if (uiaProvider_ == nullptr) {
         uiaProvider_ = new NavigationSidebarUiaProvider(uiaState_, this, window_);
     }
     return static_cast<NavigationSidebarUiaProvider*>(uiaProvider_);
+}
+
+void NavigationSidebar::ReleaseUiaProvider() {
+    uiaClosing_ = true;
+    if (uiaState_) uiaState_->alive.store(false, std::memory_order_release);
+    if (uiaProvider_ != nullptr) {
+        UiaDisconnectProvider(uiaProvider_);
+        uiaProvider_->Release();
+        uiaProvider_ = nullptr;
+    }
+    uiaState_.reset();
 }
 
 void NavigationSidebar::SetDarkTheme(bool dark) {
@@ -1583,7 +1589,7 @@ void NavigationSidebar::EnsureFonts() {
                                CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     glyphFont_ = CreateFontW(-Scaled(UiMetrics::kFontSizeCaption), 0, 0, 0, FW_NORMAL,
                              FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe MDL2 Assets");
+                             CLEARTYPE_QUALITY, DEFAULT_PITCH, ffui::ResolveUiIconFontFamily());
     // Verify the glyph font actually mapped (font fallback would render tofu).
     glyphsAvailable_ = false;
     if (glyphFont_ != nullptr && window_ != nullptr) {
@@ -2169,9 +2175,11 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
             return 0;
         }
         case WM_GETOBJECT: {
-            if (static_cast<LONG>(lParam) == UiaRootObjectId && !UiaHostQueryGuard::Active(hwnd)) {
-                EnsureUiaProvider();
-                return UiaReturnRawElementProvider(hwnd, wParam, lParam, uiaProvider_);
+            if (static_cast<LONG>(lParam) == UiaRootObjectId && !uiaClosing_ && !UiaHostQueryGuard::Active(hwnd)) {
+                if (EnsureUiaProvider() != nullptr) {
+                    uiaHandedOut_ = true;
+                    return UiaReturnRawElementProvider(hwnd, wParam, lParam, uiaProvider_);
+                }
             }
             break;
         }
@@ -2359,12 +2367,7 @@ LRESULT NavigationSidebar::HandleMessage(HWND hwnd, UINT message, WPARAM wParam,
             break;
         }
         case WM_NCDESTROY: {
-            if (uiaState_) uiaState_->alive.store(false, std::memory_order_release);
-            if (uiaProvider_ != nullptr) {
-                UiaDisconnectProvider(uiaProvider_);
-                uiaProvider_->Release();
-                uiaProvider_ = nullptr;
-            }
+            ReleaseUiaProvider();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             window_ = nullptr;
             ReleaseFonts();

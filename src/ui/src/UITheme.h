@@ -12,6 +12,9 @@
 
 #include <windows.h>
 #include <d2d1.h>
+#include <dwrite.h>
+#include <mutex>
+#include <vector>
 
 namespace ffui {
 
@@ -299,6 +302,106 @@ inline D2D1_COLOR_F ToD2DColor(COLORREF color) {
     return D2D1::ColorF(static_cast<float>(GetRValue(color)) / 255.0f,
                         static_cast<float>(GetGValue(color)) / 255.0f,
                         static_cast<float>(GetBValue(color)) / 255.0f, 1.0f);
+}
+
+// Queues same-parent child HWND repositions and commits them atomically via
+// BeginDeferWindowPos / DeferWindowPos / EndDeferWindowPos. If any Win32 batch
+// call fails, all queued moves fall back cleanly to SetWindowPos in order.
+// Callers MUST ensure every HWND in one batch shares the same parent HWND.
+class DeferredWindowPosBatch {
+public:
+    explicit DeferredWindowPosBatch(size_t reserveCount = 0) {
+        if (reserveCount > 0) {
+            moves_.reserve(reserveCount);
+        }
+    }
+
+    void Add(HWND control, HWND insertAfter, int x, int y, int cx, int cy, UINT flags) {
+        if (control == nullptr) return;
+        moves_.push_back({control, insertAfter, x, y, cx, cy, flags});
+    }
+
+    void Add(HWND control, int x, int y, int cx, int cy, UINT flags = SWP_NOZORDER | SWP_NOACTIVATE) {
+        Add(control, nullptr, x, y, cx, cy, flags);
+    }
+
+    void Commit() {
+        if (moves_.empty()) return;
+        HDWP hdwp = BeginDeferWindowPos(static_cast<int>(moves_.size()));
+        if (hdwp != nullptr) {
+            for (const auto& move : moves_) {
+                HDWP next = DeferWindowPos(hdwp, move.control, move.insertAfter,
+                                           move.x, move.y, move.cx, move.cy, move.flags);
+                if (next == nullptr) {
+                    hdwp = nullptr;
+                    break;
+                }
+                hdwp = next;
+            }
+            if (hdwp != nullptr && EndDeferWindowPos(hdwp)) {
+                moves_.clear();
+                return;
+            }
+        }
+        for (const auto& move : moves_) {
+            SetWindowPos(move.control, move.insertAfter, move.x, move.y, move.cx, move.cy, move.flags);
+        }
+        moves_.clear();
+    }
+
+private:
+    struct Move {
+        HWND control;
+        HWND insertAfter;
+        int x;
+        int y;
+        int cx;
+        int cy;
+        UINT flags;
+    };
+    std::vector<Move> moves_;
+};
+
+// Probes IDWriteFontCollection once for Windows 11's "Segoe Fluent Icons"
+// and falls back to "Segoe MDL2 Assets" on Windows 10 or stripped systems.
+inline const wchar_t* ResolveUiIconFontFamily(IDWriteFactory* dwriteFactory = nullptr) {
+    static const wchar_t* cachedFamily = nullptr;
+    static std::once_flag probeOnce;
+    std::call_once(probeOnce, [dwriteFactory]() {
+        cachedFamily = L"Segoe MDL2 Assets";
+        IDWriteFactory* factory = dwriteFactory;
+        IDWriteFactory* ownedFactory = nullptr;
+        if (factory == nullptr) {
+            if (HMODULE dwriteDll = LoadLibraryExW(L"dwrite.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+                using DWriteCreateFactoryFn = HRESULT(WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**);
+                auto createFactory = reinterpret_cast<DWriteCreateFactoryFn>(
+                    GetProcAddress(dwriteDll, "DWriteCreateFactory"));
+                if (createFactory != nullptr) {
+                    IUnknown* rawFactory = nullptr;
+                    if (SUCCEEDED(createFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), &rawFactory)) &&
+                        rawFactory != nullptr) {
+                        ownedFactory = static_cast<IDWriteFactory*>(rawFactory);
+                        factory = ownedFactory;
+                    }
+                }
+            }
+        }
+        if (factory != nullptr) {
+            IDWriteFontCollection* collection = nullptr;
+            if (SUCCEEDED(factory->GetSystemFontCollection(&collection, FALSE)) && collection != nullptr) {
+                UINT32 index = 0;
+                BOOL exists = FALSE;
+                if (SUCCEEDED(collection->FindFamilyName(L"Segoe Fluent Icons", &index, &exists)) && exists) {
+                    cachedFamily = L"Segoe Fluent Icons";
+                }
+                collection->Release();
+            }
+        }
+        if (ownedFactory != nullptr) {
+            ownedFactory->Release();
+        }
+    });
+    return cachedFamily;
 }
 
 // Enables Windows 10 1903+ / Windows 11 dark-mode native popup menus and title

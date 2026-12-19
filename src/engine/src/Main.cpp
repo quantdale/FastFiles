@@ -12,15 +12,18 @@
 #include <windows.h>
 #include <objbase.h>
 #include <shlobj.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <cwchar>
 #include <iterator>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -156,6 +159,36 @@ HANDLE gShutdownEvent = nullptr;
 HANDLE gTeardownDoneEvent = nullptr;
 constexpr wchar_t kShutdownWindowClassName[] = L"FastFilesEngineShutdownWindow";
 constexpr std::chrono::milliseconds kUiOwnedZeroClientGrace{2000};
+
+constexpr DWORD kAccessDeniedParentPollMs = 500;
+constexpr std::chrono::seconds kTeardownWatchdogTimeout{10};
+
+bool IsParentProcessAlive(DWORD pid, HANDLE queryHandle) noexcept {
+    if (queryHandle != nullptr) {
+        DWORD exitCode = 0;
+        if (!GetExitCodeProcess(queryHandle, &exitCode)) {
+            return false;
+        }
+        return exitCode == STILL_ACTIVE;
+    }
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return true;
+    }
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    bool found = false;
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (entry.th32ProcessID == pid) {
+                found = true;
+                break;
+            }
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return found;
+}
 
 BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) noexcept {
     switch (ctrlType) {
@@ -323,7 +356,10 @@ int wmain(int argc, wchar_t** argv) {
     uiServer.onSetIndexingPaused = [&volumeSessions](uint8_t scope, bool paused) {
         volumeSessions.SetIndexingPaused(scope, paused);
     };
-    uiServer.onActivity = [&idleManager] { idleManager.NotifyActivity(); };
+    uiServer.onActivity = [&idleManager, &indexPipeline] {
+        idleManager.NotifyActivity();
+        indexPipeline.NotifyUserActivity();
+    };
 
     std::atomic<bool> uiEverConnected{false};
     HANDLE uiWakeEvent = uiOwnedParentPid.has_value() ? CreateEventW(nullptr, FALSE, FALSE, nullptr) : nullptr;
@@ -533,11 +569,22 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     HANDLE parentProcess = nullptr;
+    HANDLE parentQueryProcess = nullptr;
     bool parentExited = false;
+    bool useParentLivenessPoll = false;
     if (uiOwnedParentPid.has_value()) {
         parentProcess = OpenProcess(SYNCHRONIZE, FALSE, *uiOwnedParentPid);
-        if (parentProcess == nullptr && GetLastError() != ERROR_ACCESS_DENIED) {
-            parentExited = true;
+        if (parentProcess == nullptr) {
+            if (GetLastError() == ERROR_ACCESS_DENIED) {
+                parentQueryProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, *uiOwnedParentPid);
+                if (!IsParentProcessAlive(*uiOwnedParentPid, parentQueryProcess)) {
+                    parentExited = true;
+                } else {
+                    useParentLivenessPoll = true;
+                }
+            } else {
+                parentExited = true;
+            }
         }
     }
 
@@ -564,8 +611,15 @@ int wmain(int argc, wchar_t** argv) {
             }
             const bool everConnected = uiEverConnected.load(std::memory_order_acquire);
             if (!everConnected) {
+                if (useParentLivenessPoll && !parentExited &&
+                    !IsParentProcessAlive(*uiOwnedParentPid, parentQueryProcess)) {
+                    parentExited = true;
+                }
                 if (parentExited) {
                     break;
+                }
+                if (useParentLivenessPoll) {
+                    waitMs = (std::min)(waitMs, kAccessDeniedParentPollMs);
                 }
             } else if (activeClients == 0) {
                 const auto now = std::chrono::steady_clock::now();
@@ -607,6 +661,34 @@ int wmain(int argc, wchar_t** argv) {
         CloseHandle(parentProcess);
         parentProcess = nullptr;
     }
+    if (parentQueryProcess != nullptr) {
+        CloseHandle(parentQueryProcess);
+        parentQueryProcess = nullptr;
+    }
+
+    // Signal background maintenance to interrupt immediately and guard the
+    // teardown sequence with a bounded watchdog so a wedged worker cannot
+    // leave SQLite WAL locks held indefinitely.
+    indexPipeline.BeginShutdown();
+    std::mutex teardownWatchdogMutex;
+    std::condition_variable teardownWatchdogCv;
+    bool teardownCompleted = false;
+    std::atomic<bool> inPipelineClose{false};
+    std::thread teardownWatchdog([&] {
+        std::unique_lock<std::mutex> lock(teardownWatchdogMutex);
+        const bool finished = teardownWatchdogCv.wait_for(
+            lock, kTeardownWatchdogTimeout, [&] { return teardownCompleted; });
+        if (finished) {
+            return;
+        }
+        ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::VolumeStateTransition,
+                                      ffprotocol::DiagnosticCode::FFDIAG_ENGINE_PARK_EVENT_FAILED,
+                                      ownPath, {}, L"engine-teardown-watchdog-timeout", ERROR_TIMEOUT, 0});
+        if (!inPipelineClose.load(std::memory_order_acquire)) {
+            indexPipeline.TryEmergencyClose();
+        }
+        TerminateProcess(GetCurrentProcess(), 1);
+    });
 
     // Deterministic teardown order:
     // 1) Task Scheduler helper -> 2) idleManager -> 3) uiServer ->
@@ -618,7 +700,16 @@ int wmain(int argc, wchar_t** argv) {
     uiServer.Stop();
     volumeSessions.Stop();
     privilegedConnection.Stop();
+    inPipelineClose.store(true, std::memory_order_release);
     indexPipeline.Close();
+    {
+        std::lock_guard<std::mutex> lock(teardownWatchdogMutex);
+        teardownCompleted = true;
+    }
+    teardownWatchdogCv.notify_all();
+    if (teardownWatchdog.joinable()) {
+        teardownWatchdog.join();
+    }
 
     if (uiWakeEvent != nullptr) {
         CloseHandle(uiWakeEvent);

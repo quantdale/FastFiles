@@ -1,6 +1,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -1622,6 +1623,117 @@ int main(int argc, char** argv) {
     }
 
     TestOsBuildCachedFoldSignatureAndQuickCheck();
+
+    // W2.2-A & W2.2-B: PRAGMA mmap_size, writer Store::Close PRAGMA optimize,
+    // and sqlite3_progress_handler interruptible maintenance.
+    {
+        const std::string dbPath = FreshDbPath("store_mmap_and_optimize_close.db");
+        Store store;
+        Check(store.Open(dbPath), "mmap/optimize test store opens");
+        Check(store.QueryMmapSize() == 268435456,
+              "Store::Open configures PRAGMA mmap_size=268435456 on file-backed DB");
+
+        const VolumeRowId vol = *store.GetOrCreateVolume(TestVolumeKey(9101));
+        std::vector<EntryChange> changes;
+        changes.reserve(2500);
+        for (uint64_t i = 0; i < 2500; ++i) {
+            changes.push_back({EntryChangeKind::Upsert,
+                               MakeEntry(100 + i, 5, u"item_" + std::u16string(20, u'a'))});
+        }
+        Check(store.ApplyBatch(vol, changes), "mmap/optimize fixture rows commit");
+        Check(store.CheckpointPassive(), "mmap/optimize fixture checkpoints");
+
+        {
+            auto readSession = store.OpenReadSession();
+            Check(readSession != nullptr, "StoreReadSession opens on file-backed DB");
+            if (readSession != nullptr) {
+                Check(readSession->QueryMmapSize() == 268435456,
+                      "StoreReadSession::Open configures PRAGMA mmap_size=268435456");
+                readSession->Close();
+            }
+        }
+
+        // Verify sqlite_stat1 is absent prior to Close() / Optimize().
+        auto hasStat1 = [&dbPath]() -> bool {
+            sqlite3* raw = nullptr;
+            if (sqlite3_open_v2(dbPath.c_str(), &raw, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+                if (raw != nullptr) sqlite3_close(raw);
+                return false;
+            }
+            sqlite3_stmt* stmt = nullptr;
+            const bool ok = sqlite3_prepare_v2(
+                raw, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1';",
+                -1, &stmt, nullptr) == SQLITE_OK;
+            const bool found = ok && sqlite3_step(stmt) == SQLITE_ROW;
+            if (stmt != nullptr) sqlite3_finalize(stmt);
+            sqlite3_close(raw);
+            return found;
+        };
+        Check(!hasStat1(), "StoreReadSession::Close does not populate sqlite_stat1");
+
+        // Clean writer shutdown runs PRAGMA optimize; creating planner stats.
+        store.Close();
+        Check(hasStat1(), "clean writer Store::Close runs PRAGMA optimize");
+
+        // In-memory Store::Open must succeed safely with mmap_size guarded.
+        Store memStore;
+        Check(memStore.Open(":memory:"), "in-memory Store::Open succeeds cleanly");
+        Check(memStore.QueryMmapSize() <= 0, "in-memory Store::Open does not enable file mmap");
+        memStore.Close();
+    }
+
+    // W2.2-B: Interruptible maintenance via sqlite3_progress_handler and RAII cleanup.
+    {
+        const std::string dbPath = FreshDbPath("store_interruptible_maintenance.db");
+        Store store;
+        Check(store.Open(dbPath), "interruptible maintenance store opens");
+        const VolumeRowId vol = *store.GetOrCreateVolume(TestVolumeKey(9102));
+        std::vector<EntryChange> changes;
+        changes.reserve(4000);
+        const std::u16string longName(128, u'm');
+        for (uint64_t i = 0; i < 4000; ++i) {
+            changes.push_back({EntryChangeKind::Upsert, MakeEntry(1000 + i, 5, longName)});
+        }
+        Check(store.ApplyBatch(vol, changes), "interruptible maintenance bulk rows commit");
+        Check(store.CheckpointPassive(), "interruptible maintenance fixture checkpoints");
+
+        constexpr uint64_t kFarFuture = std::numeric_limits<uint64_t>::max();
+        std::atomic<int> progressChecks{0};
+        const bool abortedVacuum = !store.VacuumIfDue(
+            true, kFarFuture, 0, 10, [&progressChecks]() -> bool {
+                return progressChecks.fetch_add(1, std::memory_order_relaxed) >= 2;
+            });
+        Check(abortedVacuum && progressChecks.load() >= 3,
+              "Store::VacuumIfDue aborts cleanly via sqlite3_progress_handler");
+
+        // Progress handler must have been cleared by RAII so subsequent calls succeed.
+        Check(store.Analyze(), "Store::Analyze succeeds after interrupted VACUUM (progress handler cleared)");
+        Check(store.Optimize(), "Store::Optimize succeeds after interrupted VACUUM");
+        Check(store.VacuumIfDue(true, kFarFuture, 0, 10),
+              "Store::VacuumIfDue completes cleanly once abort predicate is cleared");
+
+        // Also test standalone file-based maintenance interruption.
+        std::atomic<int> fileChecks{0};
+        uint64_t lastVacTime = 0;
+        uint64_t lastVacSize = 1;
+        const bool abortedFileVacuum = !Store::VacuumDatabaseFileIfDue(
+            dbPath, kFarFuture, 0, 10, lastVacTime, lastVacSize,
+            [&fileChecks]() -> bool {
+                return fileChecks.fetch_add(1, std::memory_order_relaxed) >= 2;
+            });
+        Check(abortedFileVacuum && fileChecks.load() >= 3 && lastVacTime == 0 && lastVacSize == 1,
+              "Store::VacuumDatabaseFileIfDue aborts cleanly via sqlite3_progress_handler without mutating baselines");
+
+        const bool abortedFileAnalyze = !Store::AnalyzeDatabaseFile(
+            dbPath, []() -> bool { return true; });
+        Check(abortedFileAnalyze, "Store::AnalyzeDatabaseFile honors immediate abort predicate");
+        const bool abortedFileOptimize = !Store::OptimizeDatabaseFile(
+            dbPath, []() -> bool { return true; });
+        Check(abortedFileOptimize, "Store::OptimizeDatabaseFile honors immediate abort predicate");
+        Check(Store::OptimizeDatabaseFile(dbPath),
+              "Store::OptimizeDatabaseFile succeeds without abort predicate");
+        store.Close();
+    }
 
     // P0 regression: Store::Open must reject mismatched/future user_version BEFORE
     // mutating existing tables or executing schema DDL.

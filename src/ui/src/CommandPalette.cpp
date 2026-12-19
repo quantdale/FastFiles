@@ -103,7 +103,7 @@ bool CommandPalette::GlyphMapped(HDC dc, wchar_t glyph) const {
     HFONT prevFont = static_cast<HFONT>(SelectObject(dc, glyphFont_));
     wchar_t face[64]{};
     GetTextFaceW(dc, static_cast<int>(std::size(face)), face);
-    bool mapped = _wcsicmp(face, L"Segoe MDL2 Assets") == 0;
+    bool mapped = _wcsicmp(face, ffui::ResolveUiIconFontFamily()) == 0;
     if (mapped) {
         wchar_t codes[3] = {glyph, L'\uF8FF', L'\0'};
         WORD indices[2]{0xFFFF, 0xFFFF};
@@ -127,7 +127,8 @@ void CommandPalette::RebuildFonts() {
                                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     glyphFont_ = CreateFontW(-Scaled(14), 0, 0, 0, FW_NORMAL,
                              FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe MDL2 Assets");
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+                             ffui::ResolveUiIconFontFamily());
     badgeFont_ = CreateFontW(-Scaled(11), 0, 0, 0, FW_SEMIBOLD,
                              FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                              CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");

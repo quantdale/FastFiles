@@ -497,7 +497,7 @@ LRESULT CALLBACK ButtonHoverProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         return 0;
     }
     if (message == WM_GETOBJECT && static_cast<LONG>(lParam) == UiaRootObjectId && self != nullptr &&
-        self->Visible()) {
+        self->Visible() && !self->IsUiaClosing()) {
         static thread_local int serving = 0;
         if (serving > 0 || UiaHostQueryGuard::Active(hwnd)) {
             return DefSubclassProc(hwnd, message, wParam, lParam);
@@ -506,6 +506,7 @@ LRESULT CALLBACK ButtonHoverProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         Microsoft::WRL::ComPtr<IRawElementProviderSimple> fixup = self->UiaButtonFixupProvider(hwnd);
         LRESULT result = 0;
         if (fixup != nullptr) {
+            self->MarkUiaHandedOut();
             result = UiaReturnRawElementProvider(hwnd, wParam, lParam, fixup.Get());
         } else {
             result = DefSubclassProc(hwnd, message, wParam, lParam);
@@ -570,7 +571,7 @@ LRESULT CALLBACK SearchListProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         if (self->HandleUiaListMessage(message, lParam, result)) return result;
     }
     if (message == WM_GETOBJECT && static_cast<LONG>(lParam) == UiaRootObjectId && self != nullptr &&
-        self->Visible()) {
+        self->Visible() && !self->IsUiaClosing()) {
         static thread_local int serving = 0;
         if (serving > 0 || UiaHostQueryGuard::Active(hwnd)) {
             return DefSubclassProc(hwnd, message, wParam, lParam);
@@ -581,6 +582,7 @@ LRESULT CALLBACK SearchListProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         if (root != nullptr) {
             Microsoft::WRL::ComPtr<IRawElementProviderSimple> simple;
             if (SUCCEEDED(root.As(&simple)) && simple != nullptr) {
+                self->MarkUiaHandedOut();
                 result = UiaReturnRawElementProvider(hwnd, wParam, lParam, simple.Get());
             }
         }
@@ -912,51 +914,48 @@ void SearchPanel::Reposition(const ShellLayoutRect& surfaceRect) {
     const ShellLayoutRect listRect{left, listTop, right,
                                    (std::max)(listTop, surfaceRect.bottom - kListBottomMarginDip)};
 
+    ffui::DeferredWindowPosBatch batch(9);
     const auto scaledDip = [this](float dip) {
         return static_cast<int>(std::lround(ffui::UiScaleForWindow(owner_, dip)));
     };
     // Moves a control into DIP-space rect; visibility is applied after the
     // move so a shown control never flashes at its stale position.
-    const auto place = [this, scaledDip](HWND control, const ShellLayoutRect& rect, float heightDip,
-                                         bool show) {
+    const auto place = [this, &batch, scaledDip](HWND control, const ShellLayoutRect& rect, float heightDip,
+                                                 bool show, HWND insertAfter = nullptr) {
+        if (control == nullptr) return;
         const int pxLeft = scaledDip(rect.left);
         const int pxTop = scaledDip(rect.top);
         const int pxRight = scaledDip(rect.right);
         const int pxHeight = Scaled(heightDip);
-        SetWindowPos(control, nullptr, pxLeft, pxTop, (std::max)(0, pxRight - pxLeft), pxHeight,
-                     kNativeWorkspaceLayoutFlags | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+        const UINT flags = (insertAfter != nullptr ? SWP_NOACTIVATE : kNativeWorkspaceLayoutFlags) |
+                           (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+        batch.Add(control, insertAfter, pxLeft, pxTop, (std::max)(0, pxRight - pxLeft), pxHeight, flags);
     };
 
+    // The clear affordance floats inside the query field's right edge, clear of
+    // the combo's dropdown arrow; place clearQuery_ first so query_ can be
+    // positioned immediately behind it in Z-order within the same batch.
+    if (clearQuery_ != nullptr) {
+        const int buttonPx = Scaled(UiMetrics::kTargetMinSize - UiMetrics::kSpaceXxs);
+        const int fieldRight = scaledDip(queryRect.right);
+        const int fieldTop = scaledDip(queryRect.top);
+        const int fieldBottom = scaledDip(queryRect.bottom);
+        batch.Add(
+            clearQuery_, nullptr,
+            (std::max)(scaledDip(queryRect.left), fieldRight - buttonPx - Scaled(kSpaceClearArrowMarginDip)),
+            fieldTop + (std::max)(0, (fieldBottom - fieldTop) - buttonPx) / 2,
+            buttonPx, buttonPx, kNativeWorkspaceLayoutFlags);
+    }
     // Combo parents keep their historical 300-DIP dropdown height; the closed
     // control height is font-driven, so the row geometry above governs layout.
-    place(query_, queryRect, kComboDropdownHeightPx, true);
-    place(filterBar_, barRect, kFilterBarHeightDip, true);
+    place(query_, queryRect, kComboDropdownHeightPx, true, clearQuery_);
     // ui-v3 search a11y: the Filters disclosure is always visible while the
     // panel is open (it is the only way to reach the collapsed scope/sort
     // row), placed over the bar's left inset with the shared toggle geometry.
     place(filtersToggle_, {left + kFiltersToggleInsetDip, barTop,
                            left + kFiltersToggleInsetDip + kFiltersToggleWidthDip, barBottom},
           kFilterBarHeightDip, true);
-    if (filtersToggle_ != nullptr && filterBar_ != nullptr) {
-        SetWindowPos(filterBar_, filtersToggle_, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    }
-    // The clear affordance floats inside the query field's right edge, clear of
-    // the combo's dropdown arrow.
-    if (clearQuery_ != nullptr) {
-        const int buttonPx = Scaled(UiMetrics::kTargetMinSize - UiMetrics::kSpaceXxs);
-        const int fieldRight = scaledDip(queryRect.right);
-        const int fieldTop = scaledDip(queryRect.top);
-        const int fieldBottom = scaledDip(queryRect.bottom);
-        SetWindowPos(clearQuery_, nullptr,
-                     (std::max)(scaledDip(queryRect.left), fieldRight - buttonPx - Scaled(kSpaceClearArrowMarginDip)),
-                     fieldTop + (std::max)(0, (fieldBottom - fieldTop) - buttonPx) / 2,
-                     buttonPx, buttonPx, kNativeWorkspaceLayoutFlags);
-        if (query_ != nullptr) {
-            SetWindowPos(query_, clearQuery_, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
-    }
+    place(filterBar_, barRect, kFilterBarHeightDip, true, filtersToggle_);
 
     // Expanded filter row(s). Wide packs one row; the narrow fallback keeps a
     // two-row stack so no control gets a negative width.
@@ -982,6 +981,7 @@ void SearchPanel::Reposition(const ShellLayoutRect& surfaceRect) {
               kFilterRowHeightDip, filtersExpanded_);
     }
     place(list_, listRect, listRect.Height(), true);
+    batch.Commit();
     FitResultViewport();
 
     UpdateClearAffordance(); // visibility follows the freshly placed geometry
@@ -1849,20 +1849,21 @@ void SearchPanel::PaintSearchEdit(HWND hwnd) {
                 searchFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 Microsoft::WRL::ComPtr<IDWriteTextFormat> glyphFormat;
                 searchGlyphMapped_ = false;
+                const wchar_t* iconFont = ffui::ResolveUiIconFontFamily(searchWriteFactory_.Get());
                 if (SUCCEEDED(UiCreateTextFormat(searchWriteFactory_.Get(), UiTypeSize(UiTypeRole::Body),
-                                                 DWRITE_FONT_WEIGHT_NORMAL, L"Segoe MDL2 Assets",
+                                                 DWRITE_FONT_WEIGHT_NORMAL, iconFont,
                                                  &glyphFormat))) {
                     glyphFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                     searchGlyphFormat_ = std::move(glyphFormat);
                     HFONT probeFont = CreateFontW(-Scaled(UiTypeSize(UiTypeRole::Body)), 0, 0, 0, FW_NORMAL,
                                                   FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                                                   CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
-                                                  L"Segoe MDL2 Assets");
+                                                  iconFont);
                     if (probeFont != nullptr) {
                         HFONT oldProbe = static_cast<HFONT>(SelectObject(dc, probeFont));
                         wchar_t face[64]{};
                         GetTextFaceW(dc, static_cast<int>(std::size(face)), face);
-                        if (_wcsicmp(face, L"Segoe MDL2 Assets") == 0) {
+                        if (_wcsicmp(face, iconFont) == 0) {
                             wchar_t codes[2] = {L'\uE721', L'\uF8FF'};
                             WORD indices[2]{0xFFFF, 0xFFFF};
                             if (GetGlyphIndicesW(dc, codes, 2, indices, GGI_MARK_NONEXISTING_GLYPHS) == 2 &&
@@ -2014,7 +2015,7 @@ void SearchPanel::PaintSearchEdit(HWND hwnd) {
             }
         }
         searchTarget_->DrawText(text.c_str(), static_cast<UINT32>(text.size()), searchFormat_.Get(), textRect,
-                                textBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                textBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         if (highContrast && !hcSelectionRects.empty()) {
             ComPtr<ID2D1SolidColorBrush> hcSelTextBrush;
             if (SUCCEEDED(searchTarget_->CreateSolidColorBrush(
@@ -2022,7 +2023,8 @@ void SearchPanel::PaintSearchEdit(HWND hwnd) {
                 for (const D2D1_RECT_F& selRect : hcSelectionRects) {
                     searchTarget_->PushAxisAlignedClip(selRect, D2D1_ANTIALIAS_MODE_ALIASED);
                     searchTarget_->DrawText(text.c_str(), static_cast<UINT32>(text.size()), searchFormat_.Get(),
-                                            textRect, hcSelTextBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                            textRect, hcSelTextBrush.Get(),
+                                            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                     searchTarget_->PopAxisAlignedClip();
                 }
             }
@@ -3149,6 +3151,18 @@ void SearchPanel::ReleaseUiaProvider() {
             delete reinterpret_cast<UiaListAction*>(pending.lParam);
         });
     }
+    if (uiaProvider_ != nullptr) {
+        Microsoft::WRL::ComPtr<IRawElementProviderSimple> simple;
+        if (SUCCEEDED(uiaProvider_.As(&simple)) && simple != nullptr) {
+            UiaDisconnectProvider(simple.Get());
+        }
+    }
+    for (auto& entry : buttonUiaProviders_) {
+        if (entry.second != nullptr) {
+            UiaDisconnectProvider(entry.second.Get());
+        }
+    }
+    buttonUiaProviders_.clear();
     uiaState_.reset();
     uiaProvider_.Reset();
 }
@@ -3162,6 +3176,12 @@ void SearchPanel::NotifyUia(const UiaEventNotification& notification) {
 // toggles a successful expansion back to collapsed) and AutomationId is
 // Search.Filters rather than an empty overlay property.
 Microsoft::WRL::ComPtr<IRawElementProviderSimple> SearchPanel::UiaButtonFixupProvider(HWND button) {
+    if (uiaClosing_.load(std::memory_order_acquire)) return nullptr;
+    for (const auto& entry : buttonUiaProviders_) {
+        if (entry.first == button) {
+            return entry.second;
+        }
+    }
     if (!uiaState_) uiaState_ = std::make_shared<UiaOwnerState>();
     const SearchButtonKind kind = button == filtersToggle_ ? SearchButtonKind::FiltersDisclosure
                                                            : SearchButtonKind::InvokeOnly;
@@ -3169,8 +3189,10 @@ Microsoft::WRL::ComPtr<IRawElementProviderSimple> SearchPanel::UiaButtonFixupPro
     if (kind == SearchButtonKind::FiltersDisclosure) {
         expandedReader = [this]() { return filtersExpanded_; };
     }
-    return Microsoft::WRL::ComPtr<IRawElementProviderSimple>(
+    Microsoft::WRL::ComPtr<IRawElementProviderSimple> provider(
         new SearchButtonUiaProvider(uiaState_, button, kind, std::move(expandedReader)));
+    buttonUiaProviders_.emplace_back(button, provider);
+    return provider;
 }
 
 // ui-v3 search a11y hardening: explicit Tab traversal. Maps the focused HWND

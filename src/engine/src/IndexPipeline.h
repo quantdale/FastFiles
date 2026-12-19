@@ -171,6 +171,9 @@ public:
     // I/O failure.
     bool Open(const std::string& dbPathUtf8, bool* outIntegrityFailed = nullptr);
     void Close();
+    void BeginShutdown() noexcept;
+    void TryEmergencyClose();
+    void NotifyUserActivity() noexcept;
 
     // nonblocking-indexed-read-plane 2.1: test-only phase injection. The
     // callback is never invoked when no hook is installed.
@@ -218,7 +221,8 @@ public:
     // grown past the threshold (design.md "Risks": unbounded WAL growth
     // under sustained write bursts). No-op if the store was never opened.
     void RunStoreMaintenance(bool userIdle = false, uint64_t vacuumIntervalHours = 24,
-                             uint64_t vacuumSizeGrowthPercent = 10);
+                             uint64_t vacuumSizeGrowthPercent = 10,
+                             const ffindexstore::Store::MaintenanceAbortPredicate& shouldAbort = {});
 
     // task 3.1/3.2: rebuilds every volume already known to the durable
     // store, invoking onVolumeRebuilt once per volume whose rebuild and rule
@@ -469,6 +473,8 @@ private:
     std::atomic<uint64_t> failedDurableFallbacks_{0};
     std::atomic<uint64_t> durableFallbackRowsStreamed_{0};
     std::atomic<uint64_t> lifecycleEpoch_{1};
+    std::atomic<uint64_t> maintenanceAbortGeneration_{0};
+    std::atomic<bool> shutdownRequested_{false};
 
     // zero-touch-autonomous-engineering (subtree gating): per-volume rules +
     // drive-letter prefix (VolumeSetting.key, e.g. "C:") used to evaluate

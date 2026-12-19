@@ -236,14 +236,41 @@ void EngineClient::LaunchEngineIfNotRunning(const std::wstring& pipeName) {
 
         const std::wstring launchPath = validation.canonicalPath.empty() ? candidate : validation.canonicalPath;
         std::wstring commandLine = L"\"" + launchPath + L"\" --ui-owned " + std::to_wstring(GetCurrentProcessId());
+        if (isIsolatedPipe_ && !pipeName.empty()) {
+            commandLine += L" --ui-pipe \"" + pipeName + L"\"";
+        }
+        HANDLE jobObject = nullptr;
+        if (isIsolatedPipe_) {
+            jobObject = CreateJobObjectW(nullptr, nullptr);
+            if (jobObject != nullptr) {
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION jobLimits{};
+                jobLimits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if (!SetInformationJobObject(jobObject, JobObjectExtendedLimitInformation, &jobLimits, sizeof(jobLimits))) {
+                    CloseHandle(jobObject);
+                    jobObject = nullptr;
+                }
+            }
+        }
+        const DWORD creationFlags = CREATE_NO_WINDOW | (jobObject != nullptr ? CREATE_SUSPENDED : 0);
         STARTUPINFOW startupInfo{};
         startupInfo.cb = sizeof(startupInfo);
         PROCESS_INFORMATION processInfo{};
         const BOOL created = CreateProcessW(
-            launchPath.c_str(), commandLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+            launchPath.c_str(), commandLine.data(), nullptr, nullptr, FALSE, creationFlags,
             nullptr, nullptr, &startupInfo, &processInfo);
         lockedBinaryHandle.Reset();
         if (created) {
+            if (jobObject != nullptr) {
+                if (AssignProcessToJobObject(jobObject, processInfo.hProcess)) {
+                    CloseIsolatedJob();
+                    isolatedEngineJob_ = jobObject;
+                    jobObject = nullptr;
+                } else {
+                    CloseHandle(jobObject);
+                    jobObject = nullptr;
+                }
+                ResumeThread(processInfo.hThread);
+            }
             CloseHandle(processInfo.hThread);
             CloseHandle(processInfo.hProcess);
             ffprotocol::DiagnosticEvent launchedEvent{};
@@ -278,6 +305,10 @@ void EngineClient::LaunchEngineIfNotRunning(const std::wstring& pipeName) {
             break;
         }
         lastError = GetLastError();
+        if (jobObject != nullptr) {
+            CloseHandle(jobObject);
+            jobObject = nullptr;
+        }
         ffprotocol::DiagnosticEvent launchFailure{};
         launchFailure.category = ffprotocol::DiagnosticCategory::VolumeStateTransition;
         launchFailure.code = ffprotocol::DiagnosticCode::FFDIAG_ENGINE_LAUNCH_FAILED;
@@ -1059,16 +1090,29 @@ void EngineClient::RetryConnect() {
     retryCv_.notify_all();
 }
 
-void EngineClient::Start(GenerationCallback onNewGeneration, StatusCallback onStatus, DirectoryErrorCallback onDirectoryError) {
+void EngineClient::CloseIsolatedJob() {
+    if (isolatedEngineJob_ != nullptr) {
+        CloseHandle(isolatedEngineJob_);
+        isolatedEngineJob_ = nullptr;
+    }
+}
+
+void EngineClient::Start(GenerationCallback onNewGeneration, StatusCallback onStatus,
+                         DirectoryErrorCallback onDirectoryError, const std::wstring& pipeNameOverride) {
     onNewGeneration_ = std::move(onNewGeneration);
     onStatus_ = std::move(onStatus);
     onDirectoryError_ = std::move(onDirectoryError);
 
-    DWORD sessionId = 0;
-    ProcessIdToSessionId(GetCurrentProcessId(), &sessionId);
-    wchar_t pipeName[128];
-    swprintf(pipeName, std::size(pipeName), ffsetup::kUiCtrlPipeNameFormat, sessionId);
-    enginePipeName_ = pipeName;
+    isIsolatedPipe_ = !pipeNameOverride.empty();
+    if (isIsolatedPipe_) {
+        enginePipeName_ = pipeNameOverride;
+    } else {
+        DWORD sessionId = 0;
+        ProcessIdToSessionId(GetCurrentProcessId(), &sessionId);
+        wchar_t pipeName[128];
+        swprintf(pipeName, std::size(pipeName), ffsetup::kUiCtrlPipeNameFormat, sessionId);
+        enginePipeName_ = pipeName;
+    }
 
     if (shutdownEvent_ != nullptr) {
         CloseHandle(shutdownEvent_);
@@ -1132,6 +1176,7 @@ void EngineClient::Stop() {
         CloseHandle(shutdownEvent_);
         shutdownEvent_ = nullptr;
     }
+    CloseIsolatedJob();
 }
 
 uint32_t EngineClient::ReleaseDirectoryWatches(const std::vector<std::wstring>& paths, uint32_t timeoutMs) {

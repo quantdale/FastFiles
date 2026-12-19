@@ -400,7 +400,8 @@ int RunHandshakeImpostorProbe(const wchar_t* installDirectory) {
     const std::wstring pipeName = L"\\\\.\\pipe\\FastFiles.Verify.Handshake."
         + std::to_wstring(GetCurrentProcessId());
     HANDLE server = CreateNamedPipeW(pipeName.c_str(), PIPE_ACCESS_DUPLEX,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 4096, 4096, 5000, nullptr);
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1, 4096, 4096, 5000, nullptr);
     if (server == INVALID_HANDLE_VALUE) {
         std::printf("{\"tool\":\"fftest\",\"probe\":\"handshake-impostor\",\"status\":\"FAIL\",\"error\":%lu}\n", GetLastError());
         return kProbeFail;

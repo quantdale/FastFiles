@@ -182,9 +182,9 @@ add_test(NAME ffshortcut_routing_tests COMMAND ffshortcut_routing_tests)
 # completion-integrity-hardening-and-release-certification: a clipboard
 # manager may strip Preferred DropEffect while preserving CF_HDROP. Keep the
 # app-local cut fallback bound to the exact publication and path list.
-add_executable(ffquick_actions_tests test_quick_actions.cpp ../../src/ui/src/QuickActions.cpp)
+add_executable(ffquick_actions_tests test_quick_actions.cpp ../../src/ui/src/QuickActions.cpp ../../src/ui/src/OleDragDrop.cpp)
 target_include_directories(ffquick_actions_tests PRIVATE ../../src/ui/src)
-target_link_libraries(ffquick_actions_tests PRIVATE shell32 ole32)
+target_link_libraries(ffquick_actions_tests PRIVATE shell32 ole32 uuid)
 add_test(NAME ffquick_actions_tests COMMAND ffquick_actions_tests)
 
 # large-index-lifecycle-and-search-scalability review-remediation (P2-B):

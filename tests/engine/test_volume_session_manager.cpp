@@ -3749,6 +3749,79 @@ void TestUsnOomDuringReconciliationDefersFinalizationUntilCleanPass() {
     manager.Stop();
 }
 
+void TestPrivilegedServiceBinaryPathAndStartNameValidation() {
+    using ffengine::PrivilegedConnection;
+
+    // Quoted paths with and without arguments, plus whitespace handling.
+    const auto quotedNoArgs = PrivilegedConnection::ParseServiceBinaryPath(
+        L"\"C:\\Program Files\\FastFiles\\FastFilesIndexSvc.exe\"");
+    Check(quotedNoArgs && *quotedNoArgs == L"C:\\Program Files\\FastFiles\\FastFilesIndexSvc.exe",
+          "ParseServiceBinaryPath handles quoted path without arguments");
+
+    const auto quotedWithArgs = PrivilegedConnection::ParseServiceBinaryPath(
+        L"  \"C:\\Program Files\\FastFiles\\FastFilesIndexSvc.exe\" --service --verbose  ");
+    Check(quotedWithArgs && *quotedWithArgs == L"C:\\Program Files\\FastFiles\\FastFilesIndexSvc.exe",
+          "ParseServiceBinaryPath strips arguments after quoted path");
+
+    // Unquoted paths with spaces (including .exe inside a directory segment).
+    const auto unquotedNoArgs = PrivilegedConnection::ParseServiceBinaryPath(
+        L"C:\\Program Files\\FastFiles\\FastFilesIndexSvc.exe");
+    Check(unquotedNoArgs && *unquotedNoArgs == L"C:\\Program Files\\FastFiles\\FastFilesIndexSvc.exe",
+          "ParseServiceBinaryPath handles unquoted path with spaces");
+
+    const auto unquotedWithArgs = PrivilegedConnection::ParseServiceBinaryPath(
+        L"C:\\Program Files\\FastFiles\\FastFilesIndexSvc.exe --service");
+    Check(unquotedWithArgs && *unquotedWithArgs == L"C:\\Program Files\\FastFiles\\FastFilesIndexSvc.exe",
+          "ParseServiceBinaryPath handles unquoted path with spaces and trailing arguments");
+
+    const auto unquotedDirDotExe = PrivilegedConnection::ParseServiceBinaryPath(
+        L"C:\\dir.exe.tmp\\FastFiles\\FastFilesIndexSvc.EXE --flag");
+    Check(unquotedDirDotExe && *unquotedDirDotExe == L"C:\\dir.exe.tmp\\FastFiles\\FastFilesIndexSvc.EXE",
+          "ParseServiceBinaryPath ignores non-terminal .exe segments in parent directories");
+
+    // Empty and malformed command lines must fail closed.
+    Check(!PrivilegedConnection::ParseServiceBinaryPath(L"").has_value(),
+          "ParseServiceBinaryPath rejects empty command line");
+    Check(!PrivilegedConnection::ParseServiceBinaryPath(L"   \t  ").has_value(),
+          "ParseServiceBinaryPath rejects whitespace-only command line");
+    Check(!PrivilegedConnection::ParseServiceBinaryPath(L"\"").has_value(),
+          "ParseServiceBinaryPath rejects unterminated quote");
+    Check(!PrivilegedConnection::ParseServiceBinaryPath(L"\"\"").has_value(),
+          "ParseServiceBinaryPath rejects empty quoted path");
+    Check(!PrivilegedConnection::ParseServiceBinaryPath(
+              L"\"C:\\Program Files\\FastFiles\\FastFilesIndexSvc.exe\"trailing").has_value(),
+          "ParseServiceBinaryPath rejects non-whitespace trailing data after closing quote");
+
+    // Service start-account validation.
+    Check(PrivilegedConnection::IsAllowedServiceStartName(L"LocalSystem"),
+          "IsAllowedServiceStartName accepts LocalSystem");
+    Check(PrivilegedConnection::IsAllowedServiceStartName(L"NT AUTHORITY\\SYSTEM"),
+          "IsAllowedServiceStartName accepts NT AUTHORITY\\SYSTEM");
+    Check(PrivilegedConnection::IsAllowedServiceStartName(ffsetup::kServiceVirtualAccountName),
+          "IsAllowedServiceStartName accepts NT SERVICE\\FastFilesIndexSvc");
+    Check(!PrivilegedConnection::IsAllowedServiceStartName(nullptr),
+          "IsAllowedServiceStartName rejects nullptr");
+    Check(!PrivilegedConnection::IsAllowedServiceStartName(L""),
+          "IsAllowedServiceStartName rejects empty string");
+    Check(!PrivilegedConnection::IsAllowedServiceStartName(L".\\RogueUser"),
+          "IsAllowedServiceStartName rejects arbitrary local account");
+
+    // Production VerifyServiceIdentity fail-closed behavior against invalid/impostor pipe.
+    PrivilegedConnection connection;
+    connection.installDir_ = L"C:\\Program Files\\FastFiles";
+    Check(!connection.VerifyServiceIdentityForTesting(INVALID_HANDLE_VALUE),
+          "VerifyServiceIdentity fails closed on INVALID_HANDLE_VALUE");
+
+    auto capture = CreatePipeCapture();
+    Check(capture != nullptr, "VerifyServiceIdentity impostor pipe fixture created");
+    if (capture != nullptr) {
+        // Test binary is not FastFilesIndexSvc.exe in C:\Program Files\FastFiles;
+        // production VerifyServiceIdentity must reject it fail-closed.
+        Check(!connection.VerifyServiceIdentityForTesting(capture->client),
+              "VerifyServiceIdentity rejects same-user pipe whose image path does not match installDir");
+    }
+}
+
 int main() {
     fftest::ScopedTestAppDataSandbox appDataSandbox;
     fftest::Check(appDataSandbox.IsActive(), "volume session manager test isolates LOCALAPPDATA/APPDATA in temp sandbox");
@@ -3803,5 +3876,6 @@ int main() {
     TestReauthenticationFailurePreservesFloorKindForFreshId();
     TestMftOomDuringReconciliationTakesNonAuthoritativeRetryPath();
     TestUsnOomDuringReconciliationDefersFinalizationUntilCleanPass();
+    TestPrivilegedServiceBinaryPathAndStartNameValidation();
     return fftest::FailureCount() == 0 ? 0 : 1;
 }

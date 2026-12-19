@@ -11,26 +11,29 @@ verify/status/generated/
 verify/.signing/
 ci-status/
 
-# Build artifact output.
+# Build and local artifact outputs.
 dist/
 *.obj
 *.pdb
+*.dmp
+*.mdmp
+*.cer
+*.pfx
 __pycache__/
 *.pyc
-
-# Merged audit dump (superseded by codebase-audit/).
 all-edit-with-results-*.md
 
-# OpenCode loop execution state (transient session/journal files; goal .md files stay tracked).
+# Generated benchmark raw dumps and logs (keep concise Markdown summaries).
+docs/benchmarks/*.json
+docs/benchmarks/*.log
+
+# Scratch wrappers and transient agent/tool workspaces.
+.tmp-ff/
+.kilo/
+.tower/
+.workbuddy-ai/
 .opencode/opencode-loop/loop.log
 .opencode/opencode-loop/ses_*.json
-
-# Scratch wrappers for agent-local MSVC/ctest invocation
-.tmp-ff/
-
-# WorkBuddy agent workspace: per-session memory and logs. Machine-local session
-# state describing a specific agent run, not project source — never checked in.
-.workbuddy-ai/
 
 # Machine-local workstation signing cert, pin cache, and local-service state.
 .local/

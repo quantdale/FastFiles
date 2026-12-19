@@ -355,6 +355,79 @@ void TestCurrentUserPipeDescriptor() {
     }
     std::printf("current-user pipe SDDL: %ls\n", sddl->c_str());
     AssertNoEveryoneOrAuthenticatedUsers(*sddl, "current-user pipe");
+
+    HANDLE token = nullptr;
+    Check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) != FALSE,
+          "current-user pipe: process token opens");
+    if (token == nullptr) {
+        return;
+    }
+    DWORD needed = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+    std::vector<uint8_t> tokenUserBuffer(needed);
+    const bool gotUser = needed > 0 && GetTokenInformation(token, TokenUser, tokenUserBuffer.data(), needed, &needed);
+    CloseHandle(token);
+    Check(gotUser, "current-user pipe: process TokenUser resolves");
+    if (!gotUser) {
+        return;
+    }
+    PSID userSid = reinterpret_cast<const TOKEN_USER*>(tokenUserBuffer.data())->User.Sid;
+    const auto systemSid = WellKnownSid(WinLocalSystemSid);
+    const bool userIsSystem = systemSid && EqualSid(userSid, systemSid->Get()) != FALSE;
+
+    BOOL present = FALSE;
+    BOOL defaulted = FALSE;
+    PACL acl = nullptr;
+    const bool haveAcl = GetSecurityDescriptorDacl(sd->attributes.lpSecurityDescriptor, &present, &acl, &defaulted)
+        && present && acl != nullptr;
+    Check(haveAcl, "current-user pipe: descriptor has an explicit DACL");
+    if (haveAcl && !userIsSystem) {
+        ACL_SIZE_INFORMATION sizeInfo{};
+        Check(GetAclInformation(acl, &sizeInfo, sizeof(sizeInfo), AclSizeInformation) != FALSE,
+              "current-user pipe: DACL size information resolves");
+        bool foundUserAce = false;
+        for (DWORD i = 0; i < sizeInfo.AceCount; ++i) {
+            void* rawAce = nullptr;
+            if (!GetAce(acl, i, &rawAce) || rawAce == nullptr) {
+                continue;
+            }
+            const auto* header = static_cast<const ACE_HEADER*>(rawAce);
+            if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+                continue;
+            }
+            const auto* allowAce = static_cast<const ACCESS_ALLOWED_ACE*>(rawAce);
+            const PSID aceSid = reinterpret_cast<PSID>(const_cast<DWORD*>(&allowAce->SidStart));
+            if (EqualSid(aceSid, userSid) != FALSE) {
+                foundUserAce = true;
+                Check((allowAce->Mask & (FILE_READ_DATA | FILE_WRITE_DATA)) == (FILE_READ_DATA | FILE_WRITE_DATA),
+                      "current-user pipe: user ACE grants read-data and write-data");
+                Check((allowAce->Mask & FILE_CREATE_PIPE_INSTANCE) != 0,
+                      "current-user pipe: user ACE retains FILE_CREATE_PIPE_INSTANCE for same-user multi-instance PipeListener");
+                Check((allowAce->Mask & (kWriteDac | kWriteOwner)) == 0,
+                      "current-user pipe: user ACE grants no WRITE_DAC/WRITE_OWNER");
+            }
+        }
+        Check(foundUserAce, "current-user pipe: DACL contains an explicit ACE for the current user");
+    }
+
+    if (!userIsSystem) {
+        const auto userSidStr = SidToString(userSid);
+        Check(userSidStr.has_value(), "current-user pipe: user SID converts to string");
+        if (userSidStr.has_value()) {
+            const auto rights = RightsForSid(AceSegments(*sddl), *userSidStr);
+            Check(rights.has_value(), "current-user pipe: user SID has an ACE in SDDL");
+            if (rights.has_value()) {
+                const auto mask = SddlRightsToMask(*rights);
+                Check(mask.has_value(), "current-user pipe: user ACE rights decode to an access mask");
+                if (mask.has_value()) {
+                    Check((*mask & kReadBits) != 0, "current-user pipe: user ACE grants read");
+                    Check((*mask & kWriteBits) != 0, "current-user pipe: user ACE grants write");
+                    Check((*mask & (kWriteDac | kWriteOwner)) == 0,
+                          "current-user pipe: SDDL mask grants no WRITE_DAC/WRITE_OWNER");
+                }
+            }
+        }
+    }
 }
 
 }  // namespace

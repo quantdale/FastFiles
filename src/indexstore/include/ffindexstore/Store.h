@@ -223,22 +223,30 @@ public:
     bool CheckpointIfWalExceeds(uint64_t thresholdBytes);
     // address-engineering-audit-findings 5.1: refresh SQLite query-planner
     // statistics after a sufficiently large ingestion batch.
-    bool Analyze();
+    using MaintenanceAbortPredicate = std::function<bool()>;
+    bool Analyze(const MaintenanceAbortPredicate& shouldAbort = {});
+    bool Optimize(const MaintenanceAbortPredicate& shouldAbort = {});
     // address-engineering-audit-findings 5.2: run VACUUM only during an
     // idle window after the configured interval and size-growth gates pass.
     // nowEpochSeconds is injectable so the gating policy is deterministic in
     // tests; the production caller passes current wall-clock seconds.
     bool VacuumIfDue(bool userIdle, uint64_t nowEpochSeconds, uint64_t intervalHours,
-                     uint64_t sizeGrowthPercent);
+                     uint64_t sizeGrowthPercent,
+                     const MaintenanceAbortPredicate& shouldAbort = {});
     std::string DatabasePathUtf8() const noexcept { return dbPathUtf8_; }
+    int64_t QueryMmapSize() const;
     uint64_t LastVacuumTimeSeconds() const noexcept { return lastVacuumTimeSeconds_; }
     uint64_t LastVacuumSizeBytes() const noexcept { return lastVacuumSizeBytes_; }
     void NoteVacuumCompleted(uint64_t vacuumTimeSeconds, uint64_t vacuumSizeBytes) noexcept;
-    static bool AnalyzeDatabaseFile(const std::string& dbPathUtf8);
+    static bool AnalyzeDatabaseFile(const std::string& dbPathUtf8,
+                                    const MaintenanceAbortPredicate& shouldAbort = {});
+    static bool OptimizeDatabaseFile(const std::string& dbPathUtf8,
+                                     const MaintenanceAbortPredicate& shouldAbort = {});
     static bool VacuumDatabaseFileIfDue(const std::string& dbPathUtf8, uint64_t nowEpochSeconds,
                                           uint64_t intervalHours, uint64_t sizeGrowthPercent,
                                           uint64_t& inOutLastVacuumTimeSeconds,
-                                          uint64_t& inOutLastVacuumSizeBytes);
+                                          uint64_t& inOutLastVacuumSizeBytes,
+                                          const MaintenanceAbortPredicate& shouldAbort = {});
 
     // --- Volume metadata (tasks.md 1.3, section 7/8's persistence needs) ---
 
@@ -338,6 +346,7 @@ private:
 
     sqlite3* db_ = nullptr;
     std::string dbPathUtf8_;
+    bool openComplete_ = false;
     uint64_t lastVacuumTimeSeconds_ = 0;
     uint64_t lastVacuumSizeBytes_ = 0;
     mutable int cachedPageSize_ = 0;
@@ -360,6 +369,7 @@ public:
 
     bool IsOpen() const noexcept { return db_ != nullptr && transactionActive_; }
     bool Failed() const noexcept { return failed_; }
+    int64_t QueryMmapSize() const;
     void Close() noexcept;
 
     bool ForEachEntryUntil(VolumeRowId volumeRowId, const Store::EntryVisitorUntil& visitor);

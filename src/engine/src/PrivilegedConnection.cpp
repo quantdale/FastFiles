@@ -1,9 +1,11 @@
 #include "PrivilegedConnection.h"
 
 #include <windows.h>
+#include <winsvc.h>
 
 #include <algorithm>
 #include <cstring>
+#include <cwctype>
 #include <iterator>
 
 #include "ffprotocol/Version.h"
@@ -33,6 +35,104 @@ std::optional<std::wstring> GetProcessImagePath(HANDLE processHandle) {
         return std::nullopt;
     }
     return std::wstring(buffer, size);
+}
+
+struct ScopedScHandle {
+    SC_HANDLE handle = nullptr;
+    explicit ScopedScHandle(SC_HANDLE value = nullptr) noexcept : handle(value) {}
+    ~ScopedScHandle() {
+        if (handle != nullptr) {
+            CloseServiceHandle(handle);
+        }
+    }
+    ScopedScHandle(const ScopedScHandle&) = delete;
+    ScopedScHandle& operator=(const ScopedScHandle&) = delete;
+};
+
+bool IsWhitespace(wchar_t ch) noexcept {
+    return ch == L' ' || ch == L'\t';
+}
+
+bool EqualsIgnoreCaseAscii4(std::wstring_view text, size_t offset, const wchar_t* suffix) noexcept {
+    if (offset + 4 > text.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        if (std::towlower(text[offset + i]) != suffix[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::optional<std::wstring> ResolveRunningServiceImagePathViaScm(
+    ULONG expectedServerPid, const wchar_t*& outFailStage, DWORD& outError) {
+    ScopedScHandle scm{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
+    if (scm.handle == nullptr) {
+        outFailStage = L"service-identity-scm-open";
+        outError = GetLastError();
+        return std::nullopt;
+    }
+    ScopedScHandle service{OpenServiceW(
+        scm.handle, ffsetup::kServiceName, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG)};
+    if (service.handle == nullptr) {
+        outFailStage = L"service-identity-service-open";
+        outError = GetLastError();
+        return std::nullopt;
+    }
+
+    SERVICE_STATUS_PROCESS ssp{};
+    DWORD statusBytesNeeded = 0;
+    if (!QueryServiceStatusEx(service.handle, SC_STATUS_PROCESS_INFO,
+                              reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &statusBytesNeeded)) {
+        outFailStage = L"service-identity-service-status";
+        outError = GetLastError();
+        return std::nullopt;
+    }
+    if (ssp.dwCurrentState != SERVICE_RUNNING || ssp.dwProcessId == 0 ||
+        ssp.dwProcessId != expectedServerPid) {
+        outFailStage = L"service-identity-service-pid-mismatch";
+        outError = ERROR_INVALID_DATA;
+        return std::nullopt;
+    }
+
+    DWORD configBytesNeeded = 0;
+    if (!QueryServiceConfigW(service.handle, nullptr, 0, &configBytesNeeded) &&
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+        outFailStage = L"service-identity-service-config-size";
+        outError = GetLastError();
+        return std::nullopt;
+    }
+    if (configBytesNeeded < sizeof(QUERY_SERVICE_CONFIGW) || configBytesNeeded > 64u * 1024u) {
+        outFailStage = L"service-identity-service-config-size";
+        outError = ERROR_INVALID_DATA;
+        return std::nullopt;
+    }
+    std::vector<uint8_t> configBuffer(configBytesNeeded);
+    auto* qsc = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(configBuffer.data());
+    if (!QueryServiceConfigW(service.handle, qsc, configBytesNeeded, &configBytesNeeded)) {
+        outFailStage = L"service-identity-service-config";
+        outError = GetLastError();
+        return std::nullopt;
+    }
+
+    if (!PrivilegedConnection::IsAllowedServiceStartName(qsc->lpServiceStartName)) {
+        outFailStage = L"service-identity-service-account-mismatch";
+        outError = ERROR_INVALID_DATA;
+        return std::nullopt;
+    }
+    if (qsc->lpBinaryPathName == nullptr) {
+        outFailStage = L"service-identity-service-binary-path";
+        outError = ERROR_INVALID_DATA;
+        return std::nullopt;
+    }
+    auto parsed = PrivilegedConnection::ParseServiceBinaryPath(qsc->lpBinaryPathName);
+    if (!parsed) {
+        outFailStage = L"service-identity-service-binary-path";
+        outError = ERROR_INVALID_DATA;
+        return std::nullopt;
+    }
+    return parsed;
 }
 
 std::optional<std::vector<ffprotocol::VolumeInfo>> ParseVolumeList(const std::vector<uint8_t>& payload) {
@@ -180,6 +280,65 @@ bool PrivilegedConnection::SendRequest(uint16_t messageType, const void* payload
         std::chrono::steady_clock::now() + std::chrono::seconds(5));
 }
 
+std::optional<std::wstring> PrivilegedConnection::ParseServiceBinaryPath(
+    std::wstring_view commandLine) {
+    while (!commandLine.empty() && IsWhitespace(commandLine.front())) {
+        commandLine.remove_prefix(1);
+    }
+    while (!commandLine.empty() && IsWhitespace(commandLine.back())) {
+        commandLine.remove_suffix(1);
+    }
+    if (commandLine.empty()) {
+        return std::nullopt;
+    }
+
+    if (commandLine.front() == L'"') {
+        const size_t closeQuote = commandLine.find(L'"', 1);
+        if (closeQuote == std::wstring_view::npos || closeQuote == 1) {
+            return std::nullopt;
+        }
+        if (closeQuote + 1 < commandLine.size() && !IsWhitespace(commandLine[closeQuote + 1])) {
+            return std::nullopt;
+        }
+        return std::wstring(commandLine.substr(1, closeQuote - 1));
+    }
+
+    // Unquoted path: may contain spaces (e.g. "C:\Program Files\...\FastFilesIndexSvc.exe --arg").
+    // Prefer the first ".exe" token boundary (followed by end-of-string or whitespace).
+    for (size_t i = 1; i + 4 <= commandLine.size(); ++i) {
+        if (EqualsIgnoreCaseAscii4(commandLine, i, L".exe") &&
+            (i + 4 == commandLine.size() || IsWhitespace(commandLine[i + 4]))) {
+            const std::wstring_view candidate = commandLine.substr(0, i + 4);
+            if (candidate.find(L'"') != std::wstring_view::npos) {
+                return std::nullopt;
+            }
+            return std::wstring(candidate);
+        }
+    }
+
+    // Fallback for unquoted paths without an .exe suffix: take up to the first whitespace.
+    size_t tokenEnd = 0;
+    while (tokenEnd < commandLine.size() && !IsWhitespace(commandLine[tokenEnd])) {
+        if (commandLine[tokenEnd] == L'"') {
+            return std::nullopt;
+        }
+        ++tokenEnd;
+    }
+    if (tokenEnd == 0) {
+        return std::nullopt;
+    }
+    return std::wstring(commandLine.substr(0, tokenEnd));
+}
+
+bool PrivilegedConnection::IsAllowedServiceStartName(const wchar_t* startName) noexcept {
+    if (startName == nullptr || startName[0] == L'\0') {
+        return false;
+    }
+    return _wcsicmp(startName, L"LocalSystem") == 0 ||
+           _wcsicmp(startName, L"NT AUTHORITY\\SYSTEM") == 0 ||
+           _wcsicmp(startName, ffsetup::kServiceVirtualAccountName) == 0;
+}
+
 bool PrivilegedConnection::VerifyServiceIdentity(HANDLE pipe) const {
 #ifdef FF_PRIVILEGED_CONNECTION_TESTING
     if (serviceIdentityVerifier_) {
@@ -194,18 +353,34 @@ bool PrivilegedConnection::VerifyServiceIdentity(HANDLE pipe) const {
     };
 
     ULONG serverPid = 0;
-    if (!GetNamedPipeServerProcessId(pipe, &serverPid)) {
-        return reject(L"service-identity-server-pid", GetLastError());
-    }
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, serverPid);
-    if (process == nullptr) {
-        return reject(L"service-identity-open-process", GetLastError());
+    if (!GetNamedPipeServerProcessId(pipe, &serverPid) || serverPid == 0) {
+        const DWORD err = GetLastError();
+        return reject(L"service-identity-server-pid", err != 0 ? err : ERROR_INVALID_DATA);
     }
 
-    auto imagePath = GetProcessImagePath(process);
-    CloseHandle(process);
-    if (!imagePath) {
-        return reject(L"service-identity-image-path", GetLastError());
+    std::optional<std::wstring> imagePath;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, serverPid);
+    if (process != nullptr) {
+        imagePath = GetProcessImagePath(process);
+        CloseHandle(process);
+        if (!imagePath) {
+            return reject(L"service-identity-image-path", GetLastError());
+        }
+    } else {
+        const DWORD openError = GetLastError();
+        if (openError != ERROR_ACCESS_DENIED) {
+            return reject(L"service-identity-open-process", openError);
+        }
+        // Standard FastFilesUsers processes cannot open a LocalSystem process
+        // handle; fall back to query-only SCM verification of the running PID,
+        // start account, and configured binary path before canonical-path and
+        // Authenticode checks.
+        const wchar_t* scmFailStage = L"service-identity-open-process";
+        DWORD scmError = openError;
+        imagePath = ResolveRunningServiceImagePathViaScm(serverPid, scmFailStage, scmError);
+        if (!imagePath) {
+            return reject(scmFailStage, scmError);
+        }
     }
 
     if (!ffsetup::IsExpectedInstalledBinary(*imagePath, installDir_, ffsetup::kIndexSvcExeName)) {
@@ -637,6 +812,10 @@ bool PrivilegedConnection::DispatchFrameForTesting(const ffipc::ReceivedFrame& f
     std::atomic<bool> protocolViolation{false};
     DispatchReceivedFrame(frame, heartbeatAckPending, ackMutex, ackCv, protocolViolation);
     return !protocolViolation.load();
+}
+
+bool PrivilegedConnection::VerifyServiceIdentityForTesting(HANDLE pipe) const {
+    return VerifyServiceIdentity(pipe);
 }
 #endif
 

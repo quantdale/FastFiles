@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <cstdio>
+#include <memory>
 
 #include "ffprotocol/Diagnostics.h"
 #include "ffsetup/PinnedSignatures.h"
@@ -65,14 +66,14 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, _I
     } oleLifetime;
     int exitCode = 1;
     {
-        ffui::WindowShell shell;
-        if (!shell.Initialize(instance, showCommand)) {
+        auto shell = std::make_unique<ffui::WindowShell>();
+        if (!shell->Initialize(instance, showCommand)) {
             MessageBoxW(nullptr, L"FastFiles could not initialize its window or renderer.\n\n"
                                 L"Check the diagnostics log under %LOCALAPPDATA%\\FastFiles\\logs.",
                         L"FastFiles startup failed", MB_OK | MB_ICONERROR);
             ffui::AppendShutdownPhase(L"shell-destruction", L"begin-initialize-failed");
         } else {
-            exitCode = shell.RunMessageLoop();
+            exitCode = shell->RunMessageLoop();
             ffui::AppendShutdownPhase(L"shell-destruction", L"begin");
         }
     }

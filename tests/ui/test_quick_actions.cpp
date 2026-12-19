@@ -1,7 +1,9 @@
 #include "QuickActions.h"
+#include "OleDragDrop.h"
 
 #include <cstring>
 #include <iostream>
+#include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
 
@@ -226,6 +228,28 @@ int main() {
                 CloseClipboard();
             }
         }
+    }
+
+    // W2.3-B: External OLE cut clipboard (CF_HDROP + Preferred DropEffect == DROPEFFECT_MOVE)
+    // writes CFSTR_PERFORMEDDROPEFFECT (DROPEFFECT_MOVE) when sequence matches, and rejects stale sequence.
+    if (SUCCEEDED(OleInitialize(nullptr))) {
+        IDataObject* cutData = nullptr;
+        const std::vector<std::wstring> cutPaths{L"C:\\Fixture\\CutItem.txt"};
+        if (SUCCEEDED(ffui::CreateFileDataObject(cutPaths, DROPEFFECT_MOVE, &cutData)) && cutData != nullptr) {
+            if (SUCCEEDED(OleSetClipboard(cutData))) {
+                const DWORD cutSeq = GetClipboardSequenceNumber();
+                Check(!ffui::WriteClipboardPerformedDropEffect(DROPEFFECT_MOVE, cutSeq + 1),
+                      "WriteClipboardPerformedDropEffect rejects mismatched clipboard sequence");
+                const bool wrotePerformed = ffui::WriteClipboardPerformedDropEffect(DROPEFFECT_MOVE, cutSeq);
+                Check(wrotePerformed, "WriteClipboardPerformedDropEffect writes CFSTR_PERFORMEDDROPEFFECT on matching sequence");
+                const auto performed = ffui::PerformedDropEffectFromDataObject(cutData);
+                Check(performed.has_value() && *performed == DROPEFFECT_MOVE,
+                      "OLE clipboard IDataObject records DROPEFFECT_MOVE");
+                OleSetClipboard(nullptr);
+            }
+            cutData->Release();
+        }
+        OleUninitialize();
     }
 
     return FailureCount();

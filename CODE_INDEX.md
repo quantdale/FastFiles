@@ -442,8 +442,7 @@ frames/records at the parsers — update it when protocol parsing changes.
 - `verify/` — capability runners, UIA driver, release gates, and `verify/e2e/`.
 - `tools/development/` — legacy compatibility helpers that are not part of the
   product build.
-- `docs/` — maintained development, testing, release, and audit
-  documents; archived point-in-time campaign reports and historical workstates
-  live under `archive/workstates/`.
+- `docs/` — maintained development, testing, release, product alignment,
+  quality, and concise benchmark summary documents.
 - `openspec/` — architecture and change contracts; `third_party/` — vendored
   dependencies.

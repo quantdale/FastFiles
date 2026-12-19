@@ -4,19 +4,19 @@
 # pwsh-gated). Exit code 0 = PASS, 1 = FAIL. Prints a PASS/FAIL line per check.
 #
 # Checks:
-#  (a) The four guidance docs (README.md, AGENTS.md, CLAUDE.md, CODE_INDEX.md)
+#  (a) The guidance docs (README.md, AGENTS.md, CODE_INDEX.md)
 #      must not contain superseded claims as current statements. The exact
 #      strings below describe the pre-constrained-broker model ("never
 #      LocalSystem", "SeBackupPrivilege only") or the pre-scanning skeleton
 #      ("scan calls are stubbed", "not yet implemented"). Historical/superseded
-#      context lives in openspec/ and audit logs, never in current guidance,
-#      so these strings are banned outright from the four files.
+#      context lives in openspec/, never in current guidance,
+#      so these strings are banned outright from those files.
 #  (b) No .cpp/.h file under src/ or tests/ may have mixed line endings (both
 #      CRLF and lone LF). With `* text=auto` renormalization, a mixed-ending
 #      worktree file indicates line-ending corruption or a partial conversion.
 #  (c) Excluded vendor-specific VM-provider terminology must not appear in
-#      tracked documentation prose (.md under docs/, openspec/, .agent/,
-#      verify/, tests/, codebase-audit/, plus root guidance .md). Owner
+#      tracked documentation prose (.md under docs/, openspec/,
+#      verify/, tests/, plus root guidance .md). Owner
 #      directive: vendor-specific VM-provider execution/testing is out of
 #      scope, and the excluded provider technology must not be named in docs.
 #      Generic replacements ("vendor-specific VM provider", "external
@@ -28,7 +28,7 @@
 #      seams (verifier verbs/exit codes, CMake presets/targets, lifecycle
 #      manifest states, snapshot publication source seam); stale
 #      current-campaign claims fail closed; orphaned fences fail closed.
-#      See openspec/changes/repository-truth-surface-and-doc-drift-convergence/.
+#      See openspec/changes/archive/2026-12-19-repository-truth-surface-and-doc-drift-convergence/.
 #
 # Run standalone: pwsh -NoProfile -File tests/drift/check_doc_drift.ps1
 
@@ -44,7 +44,7 @@ function Test-SupersededClaims {
         'scan calls are stubbed',
         'not yet implemented'
     )
-    $docFiles = @('README.md', 'AGENTS.md', 'CLAUDE.md', 'CODE_INDEX.md')
+    $docFiles = @('README.md', 'AGENTS.md', 'CODE_INDEX.md')
     foreach ($doc in $docFiles) {
         $path = Join-Path $repoRoot $doc
         if (-not (Test-Path -LiteralPath $path)) {
@@ -61,7 +61,7 @@ function Test-SupersededClaims {
         }
     }
     if ($failures -eq 0) {
-        Write-Host 'PASS: README.md/AGENTS.md/CLAUDE.md/CODE_INDEX.md contain no superseded claims'
+        Write-Host 'PASS: README.md/AGENTS.md/CODE_INDEX.md contain no superseded claims'
     }
     return $failures
 }
@@ -100,8 +100,8 @@ function Test-ExcludedProviderTerminology {
     # forbidding the vendor technology name in all hyphenations/casings.
     # "VMware"/"VirtualBox" are vendor names outright.
     $pattern = 'hyper[\s-]*v(?!isor)|vmware|virtualbox'
-    $scopeDirs = @('docs', 'openspec', '.agent', 'verify', 'tests', 'codebase-audit')
-    $rootDocs = @('README.md', 'AGENTS.md', 'CLAUDE.md', 'CODE_INDEX.md', 'AUTONOMOUS.md', 'progress.md')
+    $scopeDirs = @('docs', 'openspec', 'verify', 'tests')
+    $rootDocs = @('README.md', 'AGENTS.md', 'CODE_INDEX.md')
     $tracked = @()
     try {
         $tracked = @(git -C $repoRoot ls-files 2>$null | ForEach-Object { $_.ToString() })

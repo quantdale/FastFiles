@@ -5,4 +5,4 @@ type: prompt
 whenToUse: When the user asks to continue, resume, execute, or finish the current development goal.
 disableModelInvocation: false
 ---
-Read applicable `AGENTS.md`, `.agent/PLANNER_HANDOFF.md`, `.agent/EXECUTION_PROMPT.md` if present, and native goal/campaign/state/OpenSpec files. Inspect current Git/implementation. If the prompt is ACTIVE, reconcile work since Planned-From and resume the first genuinely incomplete requirement autonomously through validation, state updates, commits, and pushes. Otherwise fall back to native continuation semantics; if none exists, report that a planner pass is required.
+Read applicable `AGENTS.md`, `openspec/lifecycle.json`, and active OpenSpec files under `openspec/changes/`. Inspect current Git/implementation and resume the first genuinely incomplete requirement autonomously through validation, state updates, commits, and pushes. If no active campaign exists, report that a planner pass is required.

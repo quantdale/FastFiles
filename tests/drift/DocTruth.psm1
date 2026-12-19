@@ -10,18 +10,15 @@
 # Every failure carries a stable reason code. Unreadable authority input fails
 # closed (AUTHORITY_UNREADABLE) instead of passing vacuously.
 #
-# Design record: openspec/changes/repository-truth-surface-and-doc-drift-convergence/design.md
+# Design record: openspec/changes/archive/2026-12-19-repository-truth-surface-and-doc-drift-convergence/design.md
 
 Set-StrictMode -Version Latest
 
 $script:TruthSurfaces = @(
     'README.md',
     'AGENTS.md',
-    'CLAUDE.md',
     'CODE_INDEX.md',
-    'AUTONOMOUS.md',
-    'verify/README.md',
-    'progress.md'
+    'verify/README.md'
 )
 
 # Surfaces that must reference the lifecycle manifest as the current-work
@@ -29,11 +26,8 @@ $script:TruthSurfaces = @(
 $script:LifecyclePointerSurfaces = @(
     'README.md',
     'AGENTS.md',
-    'CLAUDE.md',
     'CODE_INDEX.md',
-    'AUTONOMOUS.md',
-    'verify/README.md',
-    'progress.md'
+    'verify/README.md'
 )
 
 # Removed snapshot mechanics banned from current-facing surfaces. Tied to the

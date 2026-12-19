@@ -443,7 +443,8 @@ LRESULT CALLBACK StorageAnalysis::ListSubclassProc(HWND hwnd, UINT message, WPAR
                                                    UINT_PTR subclassId, DWORD_PTR refData) {
     auto* self = reinterpret_cast<StorageAnalysis*>(refData);
     if (!self) return DefSubclassProc(hwnd, message, wParam, lParam);
-    if (message == WM_GETOBJECT && static_cast<LONG>(lParam) == UiaRootObjectId && self->UiaSearchVisible()) {
+    if (message == WM_GETOBJECT && static_cast<LONG>(lParam) == UiaRootObjectId &&
+        !self->uiaClosing_.load(std::memory_order_acquire) && self->UiaSearchVisible()) {
         static thread_local bool serving = false;
         if (serving || UiaHostQueryGuard::Active(hwnd)) return DefSubclassProc(hwnd, message, wParam, lParam);
         serving = true;
@@ -453,6 +454,7 @@ LRESULT CALLBACK StorageAnalysis::ListSubclassProc(HWND hwnd, UINT message, WPAR
                 self->listUiaState_, self, hwnd, {L"Storage items", L"7201", kUiaNsStorageList}));
             self->listEvents_.Set(&SearchUiaProvider::SinkThunk, self->listProvider_.Get());
         }
+        self->uiaHandedOut_ = true;
         const LRESULT result = UiaReturnRawElementProvider(hwnd, wParam, lParam, self->listProvider_.Get());
         serving = false;
         return result;
@@ -476,10 +478,7 @@ LRESULT CALLBACK StorageAnalysis::ListSubclassProc(HWND hwnd, UINT message, WPAR
         return 0;
     }
     if (message == WM_NCDESTROY) {
-        self->listEvents_.Clear();
-        if (self->listUiaState_) self->listUiaState_->alive = false;
-        self->listProvider_.Reset();
-        self->listUiaState_.reset();
+        self->ReleaseUiaProviders();
         DrainOwnedMessages(hwnd, kStorageListActivate, [](const MSG& pending) {
             delete reinterpret_cast<ListAction*>(pending.lParam);
         });
@@ -693,12 +692,33 @@ void StorageAnalysis::NotifyListChanged() {
         listNotificationPending_ = PostMessageW(list_, kStorageListChanged, 0, 0) != FALSE;
     }
 }
-StorageAnalysis::~StorageAnalysis() {
-    DrainPendingMessages();
+void StorageAnalysis::ReleaseUiaProviders() {
+    uiaClosing_.store(true, std::memory_order_release);
     listEvents_.Clear();
     if (listUiaState_) listUiaState_->alive = false;
-    listProvider_.Reset();
+    if (listProvider_) {
+        UiaDisconnectProvider(listProvider_.Get());
+        listProvider_.Reset();
+    }
     listUiaState_.reset();
+    uiaEvents_.Clear();
+    if (uiaState_) uiaState_->alive = false;
+    for (auto& entry : buttonUiaProviders_) {
+        if (entry.second != nullptr) UiaDisconnectProvider(entry.second.Get());
+    }
+    buttonUiaProviders_.clear();
+    for (auto& entry : radioUiaProviders_) {
+        if (entry.second != nullptr) UiaDisconnectProvider(entry.second.Get());
+    }
+    radioUiaProviders_.clear();
+    uiaState_.reset();
+    treemapView_.SetUiaEventHandler(nullptr);
+}
+
+StorageAnalysis::~StorageAnalysis() {
+    DrainPendingMessages();
+    ReleaseUiaProviders();
+    ReleaseStatusBgBrush();
     if (list_ != nullptr) {
         DrainOwnedMessages(list_, kStorageListActivate, [](const MSG& pending) {
             delete reinterpret_cast<ListAction*>(pending.lParam);
@@ -729,10 +749,6 @@ StorageAnalysis::~StorageAnalysis() {
     for (HWND control : {status_, modeLabel_}) {
         if (control != nullptr) RemoveWindowSubclass(control, StatusSubclassProc, kStatusSubclassId);
     }
-    uiaEvents_.Clear();
-    if (uiaState_) uiaState_->alive = false;
-    uiaState_.reset();
-    treemapView_.SetUiaEventHandler(nullptr);
     Hide();
 }
 
@@ -802,14 +818,12 @@ LRESULT CALLBACK StorageAnalysis::StorageButtonSubclassProc(HWND hwnd, UINT mess
     auto* self = reinterpret_cast<StorageAnalysis*>(refData);
     if (self == nullptr) return DefSubclassProc(hwnd, message, wParam, lParam);
     if (message == WM_GETOBJECT && static_cast<LONG>(lParam) == UiaRootObjectId &&
-        !UiaHostQueryGuard::Active(hwnd)) {
-        if (!self->uiaState_) self->uiaState_ = std::make_shared<UiaOwnerState>();
-        auto* provider = new SearchButtonUiaProvider(
-            self->uiaState_, hwnd, SearchButtonKind::InvokeOnly, nullptr,
-            [self]() { return self->Visible(); });
-        const LRESULT result = UiaReturnRawElementProvider(hwnd, wParam, lParam, provider);
-        provider->Release();
-        return result;
+        !self->uiaClosing_.load(std::memory_order_acquire) && !UiaHostQueryGuard::Active(hwnd)) {
+        Microsoft::WRL::ComPtr<IRawElementProviderSimple> provider = self->UiaButtonFixupProvider(hwnd);
+        if (provider != nullptr) {
+            self->uiaHandedOut_ = true;
+            return UiaReturnRawElementProvider(hwnd, wParam, lParam, provider.Get());
+        }
     }
     if (UiSystemHighContrast()) {
         if (message == WM_NCDESTROY) {
@@ -870,9 +884,10 @@ LRESULT CALLBACK StorageAnalysis::RadioSubclassProc(HWND hwnd, UINT message, WPA
     if (self == nullptr) return DefSubclassProc(hwnd, message, wParam, lParam);
 
     if (message == WM_GETOBJECT && static_cast<LONG>(lParam) == UiaRootObjectId &&
-        !UiaHostQueryGuard::Active(hwnd)) {
+        !self->uiaClosing_.load(std::memory_order_acquire) && !UiaHostQueryGuard::Active(hwnd)) {
         Microsoft::WRL::ComPtr<IRawElementProviderSimple> fixup = self->UiaRadioFixupProvider(hwnd);
         if (fixup != nullptr) {
+            self->uiaHandedOut_ = true;
             return UiaReturnRawElementProvider(hwnd, wParam, lParam, fixup.Get());
         }
     }
@@ -971,10 +986,8 @@ LRESULT CALLBACK StorageAnalysis::StatusSubclassProc(HWND hwnd, UINT message, WP
                 const bool highContrast = UiSystemHighContrast();
                 const COLORREF fill = highContrast ? GetSysColor(COLOR_BTNFACE) : ToColorRef(theme.background);
                 const COLORREF text = highContrast ? GetSysColor(COLOR_WINDOWTEXT) : ToColorRef(theme.textSecondary);
-                HBRUSH brush = CreateSolidBrush(fill);
-                if (brush != nullptr) {
+                if (HBRUSH brush = self->EnsureStatusBgBrush(fill)) {
                     FillRect(dc, &rect, brush);
-                    DeleteObject(brush);
                 }
                 wchar_t label[256]{};
                 GetWindowTextW(hwnd, label, static_cast<int>(std::size(label)));
@@ -998,6 +1011,7 @@ LRESULT CALLBACK StorageAnalysis::StatusSubclassProc(HWND hwnd, UINT message, WP
             return result;
         }
         case WM_NCDESTROY:
+            self->ReleaseStatusBgBrush();
             RemoveWindowSubclass(hwnd, StatusSubclassProc, subclassId);
             break;
         default:
@@ -1304,13 +1318,15 @@ void StorageAnalysis::Reposition(const ShellLayoutRect& surfaceRect) {
     const bool presentationChanged = compactModes_ != layout.compactModes;
     const HWND priorFocus = GetFocus();
     compactModes_ = layout.compactModes;
-    const auto place = [scaledDip](HWND control, const ShellLayoutRect& rect) {
+    ffui::DeferredWindowPosBatch batch(14);
+    const auto place = [&batch, scaledDip](HWND control, const ShellLayoutRect& rect) {
+        if (control == nullptr) return;
         const int left = scaledDip(rect.left);
         const int top = scaledDip(rect.top);
         const int right = scaledDip(rect.right);
         const int bottom = scaledDip(rect.bottom);
-        SetWindowPos(control, nullptr, left, top, (std::max)(0, right - left),
-                     (std::max)(0, bottom - top), kNativeWorkspaceLayoutFlags);
+        batch.Add(control, nullptr, left, top, (std::max)(0, right - left),
+                  (std::max)(0, bottom - top), kNativeWorkspaceLayoutFlags);
     };
     place(back_, layout.buttons[0]);
     place(up_, layout.buttons[1]);
@@ -1330,6 +1346,7 @@ void StorageAnalysis::Reposition(const ShellLayoutRect& surfaceRect) {
     place(status_, statusRect);
     place(list_, layout.list);
     place(overview_, layout.overview);
+    batch.Commit();
     ConfigureListColumns();
     if (presentationChanged) {
         ApplyModeVisibility();
@@ -1343,20 +1360,21 @@ void StorageAnalysis::Reposition(const ShellLayoutRect& surfaceRect) {
 }
 
 void StorageAnalysis::ApplyModeVisibility() {
-    const auto apply = [this](HWND control, StorageControl semanticControl) {
+    ffui::DeferredWindowPosBatch batch(14);
+    const auto apply = [this, &batch](HWND control, StorageControl semanticControl) {
         if (control == nullptr) return;
         const bool modeButton = semanticControl >= StorageControl::OverviewButton && semanticControl <= StorageControl::TreemapButton;
         const bool show = visible_ && StorageControlVisible(viewMode_, semanticControl) && !(compactModes_ && modeButton);
         // ShowWindow(SW_SHOW) raises z-order and would cover the command palette.
-        SetWindowPos(control, nullptr, 0, 0, 0, 0,
-                     kNativeWorkspaceLayoutFlags | SWP_NOMOVE | SWP_NOSIZE |
-                         (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+        batch.Add(control, nullptr, 0, 0, 0, 0,
+                  kNativeWorkspaceLayoutFlags | SWP_NOMOVE | SWP_NOSIZE |
+                      (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     };
 
     for (HWND control : {modeLabel_, modeSelector_}) {
-        SetWindowPos(control, nullptr, 0, 0, 0, 0,
-                     kNativeWorkspaceLayoutFlags | SWP_NOMOVE | SWP_NOSIZE |
-                         (visible_ && compactModes_ ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+        batch.Add(control, nullptr, 0, 0, 0, 0,
+                  kNativeWorkspaceLayoutFlags | SWP_NOMOVE | SWP_NOSIZE |
+                      (visible_ && compactModes_ ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     }
     apply(back_, StorageControl::Back);
     apply(up_, StorageControl::Up);
@@ -1370,6 +1388,7 @@ void StorageAnalysis::ApplyModeVisibility() {
     apply(overview_, StorageControl::OverviewList);
     apply(categoryFilter_, StorageControl::CategoryFilter);
     apply(status_, StorageControl::Status);
+    batch.Commit();
 
     if (visible_ && StorageControlVisible(viewMode_, StorageControl::TreemapSurface)) {
         if (!treemapView_.Visible()) treemapView_.ShowAndFocus(currentPath_);
@@ -2655,14 +2674,54 @@ bool StorageAnalysis::SelectRadioFromUia(HWND radio) {
 }
 
 Microsoft::WRL::ComPtr<IRawElementProviderSimple> StorageAnalysis::UiaRadioFixupProvider(HWND radio) {
-    if (radio == nullptr || !IsWindow(radio)) return nullptr;
+    if (uiaClosing_.load(std::memory_order_acquire) || radio == nullptr || !IsWindow(radio)) return nullptr;
+    for (const auto& entry : radioUiaProviders_) {
+        if (entry.first == radio) return entry.second;
+    }
     if (!uiaState_) uiaState_ = std::make_shared<UiaOwnerState>();
-    return Microsoft::WRL::ComPtr<IRawElementProviderSimple>(
+    Microsoft::WRL::ComPtr<IRawElementProviderSimple> provider(
         new StorageRadioProvider(uiaState_, this, radio));
+    radioUiaProviders_.emplace_back(radio, provider);
+    return provider;
+}
+
+Microsoft::WRL::ComPtr<IRawElementProviderSimple> StorageAnalysis::UiaButtonFixupProvider(HWND button) {
+    if (uiaClosing_.load(std::memory_order_acquire) || button == nullptr || !IsWindow(button)) return nullptr;
+    for (const auto& entry : buttonUiaProviders_) {
+        if (entry.first == button) return entry.second;
+    }
+    if (!uiaState_) uiaState_ = std::make_shared<UiaOwnerState>();
+    Microsoft::WRL::ComPtr<IRawElementProviderSimple> provider(
+        new SearchButtonUiaProvider(
+            uiaState_, button, SearchButtonKind::InvokeOnly, nullptr,
+            [self = this]() { return self->Visible(); }));
+    buttonUiaProviders_.emplace_back(button, provider);
+    return provider;
+}
+
+HBRUSH StorageAnalysis::EnsureStatusBgBrush(COLORREF fill) {
+    if (statusBgBrush_ != nullptr && statusBgBrushColor_ == fill) {
+        return statusBgBrush_;
+    }
+    ReleaseStatusBgBrush();
+    statusBgBrush_ = CreateSolidBrush(fill);
+    if (statusBgBrush_ != nullptr) {
+        statusBgBrushColor_ = fill;
+    }
+    return statusBgBrush_;
+}
+
+void StorageAnalysis::ReleaseStatusBgBrush() {
+    if (statusBgBrush_ != nullptr) {
+        DeleteObject(statusBgBrush_);
+        statusBgBrush_ = nullptr;
+    }
+    statusBgBrushColor_ = CLR_INVALID;
 }
 
 void StorageAnalysis::SetDarkTheme(bool dark) {
     darkTheme_ = dark;
+    ReleaseStatusBgBrush();
     treemapView_.SetDarkTheme(dark);
     // ui-v3 hardening: theme the two report lists (they previously kept
     // system-white backgrounds in dark mode) and repaint their headers.

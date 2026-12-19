@@ -9,10 +9,6 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
-        },
-        {
-          "kind": "repository-path",
           "path": "openspec/changes/autonomous-runtime-verification/tasks.md"
         }
       ],
@@ -30,10 +26,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/autonomous-runtime-verification/tasks.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -48,10 +40,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/autonomous-runtime-verification/tasks.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         }
@@ -64,10 +52,6 @@
         {
           "kind": "repository-path",
           "path": "openspec/changes/close-independent-validation-gaps/evidence/production-validation-finding-matrix.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         }
       ],
       "supersededBy": null,
@@ -88,10 +72,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/close-independent-validation-gaps/evidence/privileged-trust-protectedroots-boundary.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -112,10 +92,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/close-independent-validation-gaps/evidence/production-validation-finding-matrix.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -131,10 +107,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/close-independent-validation-gaps/evidence/production-validation-finding-matrix.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -149,10 +121,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/close-independent-validation-gaps/evidence/production-validation-finding-matrix.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -167,10 +135,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/close-independent-validation-gaps/evidence/production-validation-finding-matrix.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -186,10 +150,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/close-independent-validation-gaps/evidence/production-validation-finding-matrix.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -204,10 +164,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/close-independent-validation-gaps/tasks.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         }
@@ -219,15 +175,11 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
+          "path": "openspec/changes/archive/2026-12-19-interactive-ui-runtime-determinism/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/interactive-ui-runtime-determinism/tasks.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "openspec/changes/interactive-ui-runtime-determinism/evidence/implementation-and-validation.md"
+          "path": "openspec/changes/archive/2026-12-19-interactive-ui-runtime-determinism/evidence/implementation-and-validation.md"
         }
       ],
       "supersededBy": null,
@@ -239,15 +191,15 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/measured-performance-acceleration-and-exact-certification/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-measured-performance-acceleration-and-exact-certification/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/measured-performance-acceleration-and-exact-certification/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-measured-performance-acceleration-and-exact-certification/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/measured-performance-acceleration-and-exact-certification/specs/measured-performance-and-exact-certification/spec.md"
+          "path": "openspec/changes/archive/2026-12-19-measured-performance-acceleration-and-exact-certification/specs/measured-performance-and-exact-certification/spec.md"
         }
       ],
       "supersededBy": null,
@@ -259,7 +211,7 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/openspec-frontier-lifecycle-truthfulness/evidence/historical-ledger-reconciliation.md"
+          "path": "openspec/changes/archive/2026-12-19-openspec-frontier-lifecycle-truthfulness/evidence/historical-ledger-reconciliation.md"
         },
         {
           "kind": "git-commit",
@@ -283,43 +235,43 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/performance-closure-and-multisurface-acceleration/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-performance-closure-and-multisurface-acceleration/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/performance-closure-and-multisurface-acceleration/design.md"
+          "path": "openspec/changes/archive/2026-12-19-performance-closure-and-multisurface-acceleration/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/performance-closure-and-multisurface-acceleration/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-performance-closure-and-multisurface-acceleration/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/performance-closure-and-multisurface-acceleration/specs/performance-closure-and-multisurface-acceleration/spec.md"
+          "path": "openspec/changes/archive/2026-12-19-performance-closure-and-multisurface-acceleration/specs/performance-closure-and-multisurface-acceleration/spec.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/performance-closure-and-multisurface-acceleration/evidence/explore-findings.md"
+          "path": "openspec/changes/archive/2026-12-19-performance-closure-and-multisurface-acceleration/evidence/explore-findings.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/performance-closure-and-multisurface-acceleration/evidence/final-report.md"
+          "path": "openspec/changes/archive/2026-12-19-performance-closure-and-multisurface-acceleration/evidence/final-report.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/performance-closure-and-multisurface-acceleration/evidence/projection-memory-decomposition-final.md"
+          "path": "openspec/changes/archive/2026-12-19-performance-closure-and-multisurface-acceleration/evidence/projection-memory-decomposition-final.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/performance-closure-and-multisurface-acceleration/evidence/projection-memory/projection-memory-200k.json"
+          "path": "openspec/changes/archive/2026-12-19-performance-closure-and-multisurface-acceleration/evidence/projection-memory/projection-memory-200k.json"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/performance-closure-and-multisurface-acceleration/evidence/projection-memory/projection-memory-1m.json"
+          "path": "openspec/changes/archive/2026-12-19-performance-closure-and-multisurface-acceleration/evidence/projection-memory/projection-memory-1m.json"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/performance-closure-and-multisurface-acceleration/evidence/projection-memory/run-decomposition.ps1"
+          "path": "openspec/changes/archive/2026-12-19-performance-closure-and-multisurface-acceleration/evidence/projection-memory/run-decomposition.ps1"
         }
       ],
       "supersededBy": null,
@@ -331,15 +283,11 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/openspec-frontier-lifecycle-truthfulness/evidence/historical-ledger-reconciliation.md"
+          "path": "openspec/changes/archive/2026-12-19-openspec-frontier-lifecycle-truthfulness/evidence/historical-ledger-reconciliation.md"
         },
         {
           "kind": "git-commit",
           "sha": "55408b73e7b9cbb937f1d24399190b7fe9a62541"
-        },
-        {
-          "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         }
       ],
       "supersededBy": null,
@@ -355,10 +303,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/phase8-release-readiness-convergence/tasks.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -375,10 +319,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/phase8-release-readiness-convergence/tasks.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -394,10 +334,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/phase8-release-readiness-convergence/tasks.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         }
@@ -409,15 +345,11 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/openspec-frontier-lifecycle-truthfulness/evidence/historical-ledger-reconciliation.md"
+          "path": "openspec/changes/archive/2026-12-19-openspec-frontier-lifecycle-truthfulness/evidence/historical-ledger-reconciliation.md"
         },
         {
           "kind": "git-commit",
           "sha": "83e668c3b82f7b9af9811b94381c9d878fea5041"
-        },
-        {
-          "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         }
       ],
       "supersededBy": null,
@@ -429,15 +361,11 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/runtime-certification-and-verifier-convergence/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-runtime-certification-and-verifier-convergence/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/runtime-certification-and-verifier-convergence/evidence/budget-matrix-and-final-closure-20260905.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
+          "path": "openspec/changes/archive/2026-12-19-runtime-certification-and-verifier-convergence/evidence/budget-matrix-and-final-closure-20260905.md"
         },
         {
           "kind": "git-commit",
@@ -451,7 +379,7 @@
           "kind": "hosted-run",
           "runId": "33983389425",
           "sha": "b6a04e649984355d58a9014f925a0504e16f9722",
-          "record": "openspec/changes/runtime-certification-and-verifier-convergence/evidence/budget-matrix-and-final-closure-20260905.md"
+          "record": "openspec/changes/archive/2026-12-19-runtime-certification-and-verifier-convergence/evidence/budget-matrix-and-final-closure-20260905.md"
         }
       ],
       "supersededBy": null,
@@ -461,10 +389,6 @@
       "name": "ship-ready-ui-ux-hardening-convergence",
       "state": "external-evidence-only",
       "evidence": [
-        {
-          "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
-        },
         {
           "kind": "repository-path",
           "path": "openspec/changes/ship-ready-ui-ux-hardening-convergence/evidence/audit.md"
@@ -490,7 +414,11 @@
           "evidence": [
             {
               "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
+              "path": "openspec/changes/ship-ready-ui-ux-hardening-convergence/tasks.md"
+            },
+            {
+              "kind": "repository-path",
+              "path": "openspec/changes/ship-ready-ui-ux-hardening-convergence/evidence/audit.md"
             }
           ]
         }
@@ -500,10 +428,6 @@
       "name": "zero-touch-autonomous-engineering",
       "state": "external-evidence-only",
       "evidence": [
-        {
-          "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
-        },
         {
           "kind": "repository-path",
           "path": "openspec/changes/zero-touch-autonomous-engineering/tasks.md"
@@ -522,10 +446,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/zero-touch-autonomous-engineering/tasks.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -540,10 +460,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/zero-touch-autonomous-engineering/tasks.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -558,10 +474,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/zero-touch-autonomous-engineering/tasks.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         }
@@ -573,11 +485,7 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": ".agent/EXECUTION_PROMPT.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "openspec/changes/openspec-frontier-lifecycle-truthfulness/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-openspec-frontier-lifecycle-truthfulness/tasks.md"
         },
         {
           "kind": "git-commit",
@@ -587,7 +495,7 @@
           "kind": "hosted-run",
           "runId": "32848021114",
           "sha": "2b600eb9a8d1f8d4e20168653da50afcddc97717",
-          "record": "openspec/changes/openspec-frontier-lifecycle-truthfulness/evidence/implementation-and-validation.md"
+          "record": "openspec/changes/archive/2026-12-19-openspec-frontier-lifecycle-truthfulness/evidence/implementation-and-validation.md"
         }
       ],
       "supersededBy": null,
@@ -599,11 +507,7 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "openspec/changes/interactive-ui-runtime-determinism"
+          "path": "openspec/changes/archive/2026-12-19-interactive-ui-runtime-determinism/"
         }
       ],
       "supersededBy": "interactive-ui-runtime-determinism",
@@ -615,19 +519,19 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/openspec-lifecycle-evidence-integrity-and-semantic-convergence/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-openspec-lifecycle-evidence-integrity-and-semantic-convergence/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/openspec-lifecycle-evidence-integrity-and-semantic-convergence/design.md"
+          "path": "openspec/changes/archive/2026-12-19-openspec-lifecycle-evidence-integrity-and-semantic-convergence/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/openspec-lifecycle-evidence-integrity-and-semantic-convergence/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-openspec-lifecycle-evidence-integrity-and-semantic-convergence/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/openspec-lifecycle-evidence-integrity-and-semantic-convergence/evidence/implementation-and-validation.md"
+          "path": "openspec/changes/archive/2026-12-19-openspec-lifecycle-evidence-integrity-and-semantic-convergence/evidence/implementation-and-validation.md"
         },
         {
           "kind": "git-commit",
@@ -637,7 +541,7 @@
           "kind": "hosted-run",
           "runId": "32865014793",
           "sha": "09bac46a5371ecaad58b7c38ab044deb2c5d8163",
-          "record": "openspec/changes/openspec-lifecycle-evidence-integrity-and-semantic-convergence/evidence/implementation-and-validation.md"
+          "record": "openspec/changes/archive/2026-12-19-openspec-lifecycle-evidence-integrity-and-semantic-convergence/evidence/implementation-and-validation.md"
         }
       ],
       "supersededBy": null,
@@ -649,19 +553,19 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/repository-truth-surface-and-doc-drift-convergence/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-repository-truth-surface-and-doc-drift-convergence/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/repository-truth-surface-and-doc-drift-convergence/design.md"
+          "path": "openspec/changes/archive/2026-12-19-repository-truth-surface-and-doc-drift-convergence/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/repository-truth-surface-and-doc-drift-convergence/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-repository-truth-surface-and-doc-drift-convergence/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/repository-truth-surface-and-doc-drift-convergence/evidence/implementation-and-validation.md"
+          "path": "openspec/changes/archive/2026-12-19-repository-truth-surface-and-doc-drift-convergence/evidence/implementation-and-validation.md"
         },
         {
           "kind": "git-commit",
@@ -675,7 +579,7 @@
           "kind": "hosted-run",
           "runId": "32935961728",
           "sha": "72db280e9b41723a571c0f1367aa4ba8bb0be15b",
-          "record": "openspec/changes/repository-truth-surface-and-doc-drift-convergence/evidence/implementation-and-validation.md"
+          "record": "openspec/changes/archive/2026-12-19-repository-truth-surface-and-doc-drift-convergence/evidence/implementation-and-validation.md"
         }
       ],
       "supersededBy": null,
@@ -687,19 +591,19 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/committed-tree-validation-provenance-and-clean-checkout-parity/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-committed-tree-validation-provenance-and-clean-checkout-parity/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/committed-tree-validation-provenance-and-clean-checkout-parity/design.md"
+          "path": "openspec/changes/archive/2026-12-19-committed-tree-validation-provenance-and-clean-checkout-parity/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/committed-tree-validation-provenance-and-clean-checkout-parity/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-committed-tree-validation-provenance-and-clean-checkout-parity/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/committed-tree-validation-provenance-and-clean-checkout-parity/evidence/implementation-and-validation.md"
+          "path": "openspec/changes/archive/2026-12-19-committed-tree-validation-provenance-and-clean-checkout-parity/evidence/implementation-and-validation.md"
         },
         {
           "kind": "git-commit",
@@ -713,7 +617,7 @@
           "kind": "hosted-run",
           "runId": "32956387761",
           "sha": "35deafe13e601b82bc88fc2e893f0df0b788a5f4",
-          "record": "openspec/changes/committed-tree-validation-provenance-and-clean-checkout-parity/evidence/implementation-and-validation.md"
+          "record": "openspec/changes/archive/2026-12-19-committed-tree-validation-provenance-and-clean-checkout-parity/evidence/implementation-and-validation.md"
         }
       ],
       "supersededBy": null,
@@ -725,19 +629,19 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/indexed-search-zero-copy-hot-path-and-lock-pressure-convergence/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-indexed-search-zero-copy-hot-path-and-lock-pressure-convergence/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/indexed-search-zero-copy-hot-path-and-lock-pressure-convergence/design.md"
+          "path": "openspec/changes/archive/2026-12-19-indexed-search-zero-copy-hot-path-and-lock-pressure-convergence/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/indexed-search-zero-copy-hot-path-and-lock-pressure-convergence/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-indexed-search-zero-copy-hot-path-and-lock-pressure-convergence/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/indexed-search-zero-copy-hot-path-and-lock-pressure-convergence/evidence/baseline.md"
+          "path": "openspec/changes/archive/2026-12-19-indexed-search-zero-copy-hot-path-and-lock-pressure-convergence/evidence/baseline.md"
         },
         {
           "kind": "git-commit",
@@ -757,27 +661,27 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/rule-pruning-durability-and-reconciliation-failure-closure/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-rule-pruning-durability-and-reconciliation-failure-closure/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/rule-pruning-durability-and-reconciliation-failure-closure/design.md"
+          "path": "openspec/changes/archive/2026-12-19-rule-pruning-durability-and-reconciliation-failure-closure/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/rule-pruning-durability-and-reconciliation-failure-closure/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-rule-pruning-durability-and-reconciliation-failure-closure/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/rule-pruning-durability-and-reconciliation-failure-closure/specs/index/rule-pruning-durability/spec.md"
+          "path": "openspec/changes/archive/2026-12-19-rule-pruning-durability-and-reconciliation-failure-closure/specs/index/rule-pruning-durability/spec.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/rule-pruning-durability-and-reconciliation-failure-closure/evidence/implementation-and-validation.md"
+          "path": "openspec/changes/archive/2026-12-19-rule-pruning-durability-and-reconciliation-failure-closure/evidence/implementation-and-validation.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/rule-pruning-durability-and-reconciliation-failure-closure/evidence/committed-prefix-read-invalidation.md"
+          "path": "openspec/changes/archive/2026-12-19-rule-pruning-durability-and-reconciliation-failure-closure/evidence/committed-prefix-read-invalidation.md"
         },
         {
           "kind": "git-commit",
@@ -787,7 +691,7 @@
           "kind": "hosted-run",
           "runId": "43947668140",
           "sha": "da4111e7905b1b5f7094f584f65e84a006303177",
-          "record": "openspec/changes/rule-pruning-durability-and-reconciliation-failure-closure/evidence/committed-prefix-read-invalidation.md"
+          "record": "openspec/changes/archive/2026-12-19-rule-pruning-durability-and-reconciliation-failure-closure/evidence/committed-prefix-read-invalidation.md"
         },
         {
           "kind": "git-commit",
@@ -797,7 +701,7 @@
           "kind": "hosted-run",
           "runId": "33122565103",
           "sha": "f65b3bfc770587b4f28f3fa49f3da68faa4142a3",
-          "record": "openspec/changes/rule-pruning-durability-and-reconciliation-failure-closure/evidence/implementation-and-validation.md"
+          "record": "openspec/changes/archive/2026-12-19-rule-pruning-durability-and-reconciliation-failure-closure/evidence/implementation-and-validation.md"
         }
       ],
       "supersededBy": null,
@@ -809,15 +713,15 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/final-product-completion-and-production-readiness/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-final-product-completion-and-production-readiness/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/final-product-completion-and-production-readiness/design.md"
+          "path": "openspec/changes/archive/2026-12-19-final-product-completion-and-production-readiness/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/final-product-completion-and-production-readiness/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-final-product-completion-and-production-readiness/tasks.md"
         },
         {
           "kind": "git-commit",
@@ -831,7 +735,7 @@
           "kind": "hosted-run",
           "runId": "33294518606",
           "sha": "0ad79a8caeab30f6c129c0f285279d1508b62c48",
-          "record": "archive/workstates/docs_agent_WORKSTATE.md"
+          "record": "openspec/changes/archive/2026-12-19-final-product-completion-and-production-readiness/tasks.md"
         }
       ],
       "supersededBy": null,
@@ -866,10 +770,6 @@
           "path": "openspec/changes/completion-integrity-hardening-and-release-certification/evidence/final-ui-journey-disposition.md"
         },
         {
-          "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
-        },
-        {
           "kind": "git-commit",
           "sha": "0ad79a8caeab30f6c129c0f285279d1508b62c48"
         },
@@ -877,7 +777,7 @@
           "kind": "hosted-run",
           "runId": "33294518606",
           "sha": "0ad79a8caeab30f6c129c0f285279d1508b62c48",
-          "record": "archive/workstates/docs_agent_WORKSTATE.md"
+          "record": "openspec/changes/completion-integrity-hardening-and-release-certification/tasks.md"
         }
       ],
       "supersededBy": null,
@@ -894,10 +794,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/completion-integrity-hardening-and-release-certification/evidence/final-ui-journey-disposition.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -913,10 +809,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/completion-integrity-hardening-and-release-certification/evidence/final-ui-journey-disposition.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -934,10 +826,6 @@
             {
               "kind": "repository-path",
               "path": "openspec/changes/completion-integrity-hardening-and-release-certification/evidence/final-ui-journey-disposition.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -955,11 +843,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "openspec/changes/final-product-completion-and-production-readiness/evidence/external-blockers.md"
-            },
-            {
-              "kind": "repository-path",
-              "path": "archive/workstates/docs_agent_WORKSTATE.md"
+              "path": "openspec/changes/archive/2026-12-19-final-product-completion-and-production-readiness/evidence/external-blockers.md"
             }
           ]
         }
@@ -971,23 +855,23 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/visual-intelligence-autopilot/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-visual-intelligence-autopilot/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/visual-intelligence-autopilot/design.md"
+          "path": "openspec/changes/archive/2026-12-19-visual-intelligence-autopilot/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/visual-intelligence-autopilot/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-visual-intelligence-autopilot/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/visual-intelligence-autopilot/evidence/visual-closure-ff-vis-focus-001.md"
+          "path": "openspec/changes/archive/2026-12-19-visual-intelligence-autopilot/evidence/visual-closure-ff-vis-focus-001.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/visual-intelligence-autopilot/evidence/sanitized-visual-catalog-dossier.md"
+          "path": "openspec/changes/archive/2026-12-19-visual-intelligence-autopilot/evidence/sanitized-visual-catalog-dossier.md"
         },
         {
           "kind": "git-commit",
@@ -1005,7 +889,7 @@
           "kind": "hosted-run",
           "runId": "33746740302",
           "sha": "f339a4895d4180314ba7e7573b196c103e91b2fd",
-          "record": "openspec/changes/visual-intelligence-autopilot/evidence/visual-closure-ff-vis-focus-001.md"
+          "record": "openspec/changes/archive/2026-12-19-visual-intelligence-autopilot/evidence/visual-closure-ff-vis-focus-001.md"
         }
       ],
       "supersededBy": null,
@@ -1017,39 +901,35 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/external-certification-readiness-and-evidence-convergence/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-external-certification-readiness-and-evidence-convergence/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/external-certification-readiness-and-evidence-convergence/design.md"
+          "path": "openspec/changes/archive/2026-12-19-external-certification-readiness-and-evidence-convergence/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/external-certification-readiness-and-evidence-convergence/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-external-certification-readiness-and-evidence-convergence/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/external-certification-readiness-and-evidence-convergence/evidence/local-long-run-certification.md"
+          "path": "openspec/changes/archive/2026-12-19-external-certification-readiness-and-evidence-convergence/evidence/local-long-run-certification.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/external-certification-readiness-and-evidence-convergence/evidence/long-run-summary.json"
+          "path": "openspec/changes/archive/2026-12-19-external-certification-readiness-and-evidence-convergence/evidence/long-run-summary.json"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/external-certification-readiness-and-evidence-convergence/evidence/resource-soak-summary.json"
+          "path": "openspec/changes/archive/2026-12-19-external-certification-readiness-and-evidence-convergence/evidence/resource-soak-summary.json"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/external-certification-readiness-and-evidence-convergence/evidence/external-frontier-summary.json"
+          "path": "openspec/changes/archive/2026-12-19-external-certification-readiness-and-evidence-convergence/evidence/external-frontier-summary.json"
         },
         {
           "kind": "repository-path",
           "path": "verify/certification/external-frontier.json"
-        },
-        {
-          "kind": "repository-path",
-          "path": "docs/certification/EXTERNAL_CERTIFICATION_RUNBOOK.md"
         },
         {
           "kind": "git-commit",
@@ -1059,7 +939,7 @@
           "kind": "hosted-run",
           "runId": "33807003147",
           "sha": "7b4315ea267acfc7c29c9c46cdfe29b79437e02d",
-          "record": "openspec/changes/external-certification-readiness-and-evidence-convergence/evidence/local-long-run-certification.md"
+          "record": "openspec/changes/archive/2026-12-19-external-certification-readiness-and-evidence-convergence/evidence/local-long-run-certification.md"
         }
       ],
       "supersededBy": null,
@@ -1071,39 +951,35 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/certification-truthfulness-repair-and-recertification/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-certification-truthfulness-repair-and-recertification/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/certification-truthfulness-repair-and-recertification/design.md"
+          "path": "openspec/changes/archive/2026-12-19-certification-truthfulness-repair-and-recertification/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/certification-truthfulness-repair-and-recertification/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-certification-truthfulness-repair-and-recertification/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/certification-truthfulness-repair-and-recertification/evidence/local-long-run-certification.md"
+          "path": "openspec/changes/archive/2026-12-19-certification-truthfulness-repair-and-recertification/evidence/local-long-run-certification.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/certification-truthfulness-repair-and-recertification/evidence/resource-soak-summary.md"
+          "path": "openspec/changes/archive/2026-12-19-certification-truthfulness-repair-and-recertification/evidence/resource-soak-summary.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/certification-truthfulness-repair-and-recertification/evidence/long-run-summary.json"
+          "path": "openspec/changes/archive/2026-12-19-certification-truthfulness-repair-and-recertification/evidence/long-run-summary.json"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/certification-truthfulness-repair-and-recertification/evidence/resource-soak-summary.json"
+          "path": "openspec/changes/archive/2026-12-19-certification-truthfulness-repair-and-recertification/evidence/resource-soak-summary.json"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/certification-truthfulness-repair-and-recertification/evidence/evidence-manifest.json"
-        },
-        {
-          "kind": "repository-path",
-          "path": "docs/agent/CERTIFICATION_TRUTHFULNESS_DEFECT_LEDGER_2026-09-04.md"
+          "path": "openspec/changes/archive/2026-12-19-certification-truthfulness-repair-and-recertification/evidence/evidence-manifest.json"
         },
         {
           "kind": "git-commit",
@@ -1113,7 +989,7 @@
           "kind": "hosted-run",
           "runId": "33833816000",
           "sha": "f635cc5327e10d6305c499278a7d8a291acd9be6",
-          "record": "openspec/changes/certification-truthfulness-repair-and-recertification/evidence/local-long-run-certification.md"
+          "record": "openspec/changes/archive/2026-12-19-certification-truthfulness-repair-and-recertification/evidence/local-long-run-certification.md"
         }
       ],
       "supersededBy": null,
@@ -1125,41 +1001,27 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/external-certification-execution-engine-and-frontier-truthfulness/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-external-certification-execution-engine-and-frontier-truthfulness/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/external-certification-execution-engine-and-frontier-truthfulness/design.md"
+          "path": "openspec/changes/archive/2026-12-19-external-certification-execution-engine-and-frontier-truthfulness/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/external-certification-execution-engine-and-frontier-truthfulness/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-external-certification-execution-engine-and-frontier-truthfulness/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/NTFS_VISUAL_CERTIFICATION_DEFECT_LEDGER_2026-09-04.md"
+          "path": "openspec/changes/archive/2026-12-19-external-certification-execution-engine-and-frontier-truthfulness/evidence/exact-tree-5dbe234/evidence-manifest.json"
         },
         {
           "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "openspec/changes/external-certification-execution-engine-and-frontier-truthfulness/evidence/exact-tree-5dbe234/evidence-manifest.json"
-        },
-        {
-          "kind": "repository-path",
-          "path": "openspec/changes/external-certification-execution-engine-and-frontier-truthfulness/evidence/exact-tree-5dbe234/SUPERSESSION.md"
+          "path": "openspec/changes/archive/2026-12-19-external-certification-execution-engine-and-frontier-truthfulness/evidence/exact-tree-5dbe234/SUPERSESSION.md"
         },
         {
           "kind": "git-commit",
           "sha": "630960bec2051649fe511d02eebb133b846e41ad"
-        },
-        {
-          "kind": "hosted-run",
-          "runId": "33932827458",
-          "sha": "630960bec2051649fe511d02eebb133b846e41ad",
-          "record": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "git-commit",
@@ -1174,10 +1036,8 @@
           "sha": "a8662a02df73651d8613676aa7a97c5a3ce99a6f"
         },
         {
-          "kind": "hosted-run",
-          "runId": "33897389042",
-          "sha": "227902eaecfdcaccd733d328ec6e63bb56c57d82",
-          "record": "archive/workstates/docs_agent_WORKSTATE.md"
+          "kind": "git-commit",
+          "sha": "227902eaecfdcaccd733d328ec6e63bb56c57d82"
         }
       ],
       "supersededBy": null,
@@ -1189,23 +1049,15 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/index-durability-false-success-closure/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-index-durability-false-success-closure/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/index-durability-false-success-closure/design.md"
+          "path": "openspec/changes/archive/2026-12-19-index-durability-false-success-closure/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/index-durability-false-success-closure/tasks.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "docs/agent/POST_CERTIFICATION_PRODUCT_AUDIT_2026-09-05.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
+          "path": "openspec/changes/archive/2026-12-19-index-durability-false-success-closure/tasks.md"
         },
         {
           "kind": "git-commit",
@@ -1226,12 +1078,6 @@
         {
           "kind": "git-commit",
           "sha": "d7217327ba2f454cce7c66eb65eb0aa8e3a46bc3"
-        },
-        {
-          "kind": "hosted-run",
-          "runId": "33941775599",
-          "sha": "d7217327ba2f454cce7c66eb65eb0aa8e3a46bc3",
-          "record": "archive/workstates/docs_agent_WORKSTATE.md"
         }
       ],
       "supersededBy": null,
@@ -1252,14 +1098,6 @@
         {
           "kind": "repository-path",
           "path": "openspec/changes/archive/2026-09-14-close-file-ops-conflict-lifetime-and-outcome-truth/tasks.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "docs/agent/POST_CERTIFICATION_PRODUCT_AUDIT_2026-09-05.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "repository-path",
@@ -1287,14 +1125,6 @@
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/POST_CERTIFICATION_PRODUCT_AUDIT_2026-09-05.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
-        },
-        {
-          "kind": "repository-path",
           "path": "openspec/changes/archive/2026-09-14-complete-ole-drag-source-move-effect/evidence/implementation-and-validation.md"
         }
       ],
@@ -1316,14 +1146,6 @@
         {
           "kind": "repository-path",
           "path": "openspec/changes/archive/2026-09-14-lock-clipboard-hdrop-read/tasks.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "docs/agent/POST_CERTIFICATION_PRODUCT_AUDIT_2026-09-05.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "repository-path",
@@ -1351,14 +1173,6 @@
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/POST_CERTIFICATION_PRODUCT_AUDIT_2026-09-05.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
-        },
-        {
-          "kind": "repository-path",
           "path": "openspec/changes/archive/2026-09-14-harden-workspace-state-multi-writer/evidence/implementation-and-validation.md"
         }
       ],
@@ -1380,14 +1194,6 @@
         {
           "kind": "repository-path",
           "path": "openspec/changes/archive/2026-09-14-close-idle-drop-activity-race/tasks.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "docs/agent/POST_CERTIFICATION_PRODUCT_AUDIT_2026-09-05.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "repository-path",
@@ -1415,14 +1221,6 @@
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/POST_CERTIFICATION_PRODUCT_AUDIT_2026-09-05.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
-        },
-        {
-          "kind": "repository-path",
           "path": "openspec/changes/archive/2026-09-14-harden-ipc-trust-boundary-gaps/evidence/implementation-and-validation.md"
         }
       ],
@@ -1435,23 +1233,19 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/structural-cleanup-real-e2e/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-structural-cleanup-real-e2e/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/structural-cleanup-real-e2e/design.md"
+          "path": "openspec/changes/archive/2026-12-19-structural-cleanup-real-e2e/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/structural-cleanup-real-e2e/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-structural-cleanup-real-e2e/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "archive/workstates/docs_agent_WORKSTATE.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "openspec/changes/structural-cleanup-real-e2e/evidence/implementation-and-validation.md"
+          "path": "openspec/changes/archive/2026-12-19-structural-cleanup-real-e2e/evidence/implementation-and-validation.md"
         },
         {
           "kind": "repository-path",
@@ -1547,7 +1341,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "openspec/changes/overnight-truth-audit-and-measured-performance/evidence/explore-findings.md"
+              "path": "openspec/changes/archive/2026-12-19-overnight-truth-audit-and-measured-performance/evidence/explore-findings.md"
             }
           ]
         }
@@ -1559,33 +1353,33 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/scan-generation-integrity-and-residual-certification-closure/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-scan-generation-integrity-and-residual-certification-closure/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/scan-generation-integrity-and-residual-certification-closure/design.md"
+          "path": "openspec/changes/archive/2026-12-19-scan-generation-integrity-and-residual-certification-closure/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/scan-generation-integrity-and-residual-certification-closure/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-scan-generation-integrity-and-residual-certification-closure/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/scan-generation-integrity-and-residual-certification-closure/evidence/explore-findings.md"
+          "path": "openspec/changes/archive/2026-12-19-scan-generation-integrity-and-residual-certification-closure/evidence/explore-findings.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/scan-generation-integrity-and-residual-certification-closure/evidence/apply-baseline.md"
+          "path": "openspec/changes/archive/2026-12-19-scan-generation-integrity-and-residual-certification-closure/evidence/apply-baseline.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/scan-generation-integrity-and-residual-certification-closure/evidence/certification-residuals-and-handoff.md"
+          "path": "openspec/changes/archive/2026-12-19-scan-generation-integrity-and-residual-certification-closure/evidence/certification-residuals-and-handoff.md"
         },
         {
           "kind": "hosted-run",
           "runId": "36414059606",
           "sha": "1f5c267b19b0ef80db5a6112308ea95dfa7e5dae",
-          "record": "openspec/changes/scan-generation-integrity-and-residual-certification-closure/evidence/certification-residuals-and-handoff.md"
+          "record": "openspec/changes/archive/2026-12-19-scan-generation-integrity-and-residual-certification-closure/evidence/certification-residuals-and-handoff.md"
         }
       ],
       "supersededBy": null,
@@ -1597,23 +1391,23 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/retry-ownership-and-focus-escape-closure/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-retry-ownership-and-focus-escape-closure/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/retry-ownership-and-focus-escape-closure/design.md"
+          "path": "openspec/changes/archive/2026-12-19-retry-ownership-and-focus-escape-closure/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/retry-ownership-and-focus-escape-closure/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-retry-ownership-and-focus-escape-closure/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/retry-ownership-and-focus-escape-closure/evidence/explore-findings.md"
+          "path": "openspec/changes/archive/2026-12-19-retry-ownership-and-focus-escape-closure/evidence/explore-findings.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/retry-ownership-and-focus-escape-closure/evidence/apply-and-validation.md"
+          "path": "openspec/changes/archive/2026-12-19-retry-ownership-and-focus-escape-closure/evidence/apply-and-validation.md"
         },
         {
           "kind": "git-commit",
@@ -1631,7 +1425,7 @@
           "kind": "hosted-run",
           "runId": "36490265081",
           "sha": "5c5176e8553b25fbbe007c9b43e1225989b62686",
-          "record": "openspec/changes/retry-ownership-and-focus-escape-closure/evidence/apply-and-validation.md"
+          "record": "openspec/changes/archive/2026-12-19-retry-ownership-and-focus-escape-closure/evidence/apply-and-validation.md"
         }
       ],
       "supersededBy": null,
@@ -1643,39 +1437,39 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/final-product-consolidation-and-integrated-acceptance/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-final-product-consolidation-and-integrated-acceptance/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/final-product-consolidation-and-integrated-acceptance/design.md"
+          "path": "openspec/changes/archive/2026-12-19-final-product-consolidation-and-integrated-acceptance/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/final-product-consolidation-and-integrated-acceptance/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-final-product-consolidation-and-integrated-acceptance/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/final-product-consolidation-and-integrated-acceptance/evidence/explore-findings.md"
+          "path": "openspec/changes/archive/2026-12-19-final-product-consolidation-and-integrated-acceptance/evidence/explore-findings.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/final-product-consolidation-and-integrated-acceptance/evidence/deliverables/index.md"
+          "path": "openspec/changes/archive/2026-12-19-final-product-consolidation-and-integrated-acceptance/evidence/deliverables/index.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/final-product-consolidation-and-integrated-acceptance/evidence/deliverables/owner-handoff.md"
+          "path": "openspec/changes/archive/2026-12-19-final-product-consolidation-and-integrated-acceptance/evidence/deliverables/owner-handoff.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/final-product-consolidation-and-integrated-acceptance/evidence/deliverables/certification-report.md"
+          "path": "openspec/changes/archive/2026-12-19-final-product-consolidation-and-integrated-acceptance/evidence/deliverables/certification-report.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/final-product-consolidation-and-integrated-acceptance/evidence/deliverables/reconciliation-and-review.md"
+          "path": "openspec/changes/archive/2026-12-19-final-product-consolidation-and-integrated-acceptance/evidence/deliverables/reconciliation-and-review.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/final-product-consolidation-and-integrated-acceptance/evidence/local-input-reconciliation.md"
+          "path": "openspec/changes/archive/2026-12-19-final-product-consolidation-and-integrated-acceptance/evidence/local-input-reconciliation.md"
         }
       ],
       "supersededBy": null,
@@ -1691,11 +1485,11 @@
           "evidence": [
             {
               "kind": "repository-path",
-              "path": "openspec/changes/final-product-consolidation-and-integrated-acceptance/evidence/deliverables/native-acceptance-report.md"
+              "path": "openspec/changes/archive/2026-12-19-final-product-consolidation-and-integrated-acceptance/evidence/deliverables/native-acceptance-report.md"
             },
             {
               "kind": "repository-path",
-              "path": "openspec/changes/large-index-lifecycle-and-search-scalability/evidence/uia-explorer-drag-in-investigation.md"
+              "path": "openspec/changes/archive/2026-12-19-large-index-lifecycle-and-search-scalability/evidence/uia-explorer-drag-in-investigation.md"
             }
           ]
         },
@@ -1710,11 +1504,11 @@
           "evidence": [
             {
               "kind": "repository-path",
-              "path": "openspec/changes/final-product-consolidation-and-integrated-acceptance/evidence/deliverables/native-acceptance-report.md"
+              "path": "openspec/changes/archive/2026-12-19-final-product-consolidation-and-integrated-acceptance/evidence/deliverables/native-acceptance-report.md"
             },
             {
               "kind": "repository-path",
-              "path": "openspec/changes/large-index-lifecycle-and-search-scalability/evidence/uia-explorer-drag-in-investigation.md"
+              "path": "openspec/changes/archive/2026-12-19-large-index-lifecycle-and-search-scalability/evidence/uia-explorer-drag-in-investigation.md"
             }
           ]
         }
@@ -1726,25 +1520,25 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/overnight-truth-audit-and-measured-performance/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-overnight-truth-audit-and-measured-performance/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/overnight-truth-audit-and-measured-performance/design.md"
+          "path": "openspec/changes/archive/2026-12-19-overnight-truth-audit-and-measured-performance/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/overnight-truth-audit-and-measured-performance/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-overnight-truth-audit-and-measured-performance/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/overnight-truth-audit-and-measured-performance/evidence/explore-findings.md"
+          "path": "openspec/changes/archive/2026-12-19-overnight-truth-audit-and-measured-performance/evidence/explore-findings.md"
         },
         {
           "kind": "hosted-run",
           "runId": "36588334920",
           "sha": "ea3d64f7c144343ec6faf849143d3f545e6fab36",
-          "record": "openspec/changes/overnight-truth-audit-and-measured-performance/evidence/explore-findings.md"
+          "record": "openspec/changes/archive/2026-12-19-overnight-truth-audit-and-measured-performance/evidence/explore-findings.md"
         }
       ],
       "supersededBy": null,
@@ -1756,19 +1550,19 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/large-index-lifecycle-and-search-scalability/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-large-index-lifecycle-and-search-scalability/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/large-index-lifecycle-and-search-scalability/design.md"
+          "path": "openspec/changes/archive/2026-12-19-large-index-lifecycle-and-search-scalability/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/large-index-lifecycle-and-search-scalability/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-large-index-lifecycle-and-search-scalability/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/large-index-lifecycle-and-search-scalability/evidence/explore-findings.md"
+          "path": "openspec/changes/archive/2026-12-19-large-index-lifecycle-and-search-scalability/evidence/explore-findings.md"
         },
         {
           "kind": "git-commit",
@@ -1776,19 +1570,19 @@
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/large-index-lifecycle-and-search-scalability/evidence/certification-ladder.md"
+          "path": "openspec/changes/archive/2026-12-19-large-index-lifecycle-and-search-scalability/evidence/certification-ladder.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/large-index-lifecycle-and-search-scalability/evidence/equivalence-gate-adversarial-matrix.md"
+          "path": "openspec/changes/archive/2026-12-19-large-index-lifecycle-and-search-scalability/evidence/equivalence-gate-adversarial-matrix.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/large-index-lifecycle-and-search-scalability/evidence/uia-explorer-drag-in-investigation.md"
+          "path": "openspec/changes/archive/2026-12-19-large-index-lifecycle-and-search-scalability/evidence/uia-explorer-drag-in-investigation.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/large-index-lifecycle-and-search-scalability/evidence/hosted-ci-truth-2026-10-21.md"
+          "path": "openspec/changes/archive/2026-12-19-large-index-lifecycle-and-search-scalability/evidence/hosted-ci-truth-2026-10-21.md"
         }
       ],
       "supersededBy": null,
@@ -1805,11 +1599,11 @@
               "kind": "hosted-run",
               "runId": "39600223131",
               "sha": "2f365a52748511420499b5d3459e5560739ea958",
-              "record": "openspec/changes/large-index-lifecycle-and-search-scalability/evidence/hosted-ci-truth-2026-10-21.md"
+              "record": "openspec/changes/archive/2026-12-19-large-index-lifecycle-and-search-scalability/evidence/hosted-ci-truth-2026-10-21.md"
             },
             {
               "kind": "repository-path",
-              "path": "openspec/changes/large-index-lifecycle-and-search-scalability/evidence/hosted-ci-truth-2026-10-21.md"
+              "path": "openspec/changes/archive/2026-12-19-large-index-lifecycle-and-search-scalability/evidence/hosted-ci-truth-2026-10-21.md"
             }
           ]
         }
@@ -1821,23 +1615,23 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/durable-cold-search-index-and-hybrid-residency/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-durable-cold-search-index-and-hybrid-residency/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/durable-cold-search-index-and-hybrid-residency/design.md"
+          "path": "openspec/changes/archive/2026-12-19-durable-cold-search-index-and-hybrid-residency/design.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/durable-cold-search-index-and-hybrid-residency/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-durable-cold-search-index-and-hybrid-residency/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/durable-cold-search-index-and-hybrid-residency/specs/index-engine/spec.md"
+          "path": "openspec/changes/archive/2026-12-19-durable-cold-search-index-and-hybrid-residency/specs/index-engine/spec.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/durable-cold-search-index-and-hybrid-residency/evidence/final-closure/mixed-scale-closure-20261026.md"
+          "path": "openspec/changes/archive/2026-12-19-durable-cold-search-index-and-hybrid-residency/evidence/final-closure/mixed-scale-closure-20261026.md"
         }
       ],
       "supersededBy": null,
@@ -1861,11 +1655,11 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/column-uia-identity-dispatch/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-column-uia-identity-dispatch/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/column-uia-identity-dispatch/evidence/validation.md"
+          "path": "openspec/changes/archive/2026-12-19-column-uia-identity-dispatch/evidence/validation.md"
         },
         {
           "kind": "git-commit",
@@ -1881,7 +1675,7 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/preserve-ui-quit-through-message-drains/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-preserve-ui-quit-through-message-drains/tasks.md"
         }
       ],
       "supersededBy": null,
@@ -1893,7 +1687,7 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/preserve-execution-conflict-consent/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-preserve-execution-conflict-consent/tasks.md"
         }
       ],
       "supersededBy": null,
@@ -1905,7 +1699,7 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/prevent-shortcut-creation-overwrite/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-prevent-shortcut-creation-overwrite/tasks.md"
         }
       ],
       "supersededBy": null,
@@ -1917,7 +1711,7 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/protect-generated-transfer-results/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-protect-generated-transfer-results/tasks.md"
         }
       ],
       "supersededBy": null,
@@ -1929,7 +1723,7 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/preserve-rename-and-creation-destinations/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-preserve-rename-and-creation-destinations/tasks.md"
         }
       ],
       "supersededBy": null,
@@ -1941,7 +1735,7 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/fit-native-command-palette-to-results/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-fit-native-command-palette-to-results/tasks.md"
         }
       ],
       "supersededBy": null,
@@ -1953,11 +1747,11 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/repair-native-ui-verification-fidelity/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-repair-native-ui-verification-fidelity/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/repair-native-ui-verification-fidelity/evidence/qualification.md"
+          "path": "openspec/changes/archive/2026-12-19-repair-native-ui-verification-fidelity/evidence/qualification.md"
         }
       ],
       "supersededBy": null,
@@ -1969,7 +1763,7 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/repair-address-navigation-discovery/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-repair-address-navigation-discovery/tasks.md"
         }
       ],
       "supersededBy": null,
@@ -1981,7 +1775,7 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/preserve-e2e-failure-evidence/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-preserve-e2e-failure-evidence/tasks.md"
         }
       ],
       "supersededBy": null,
@@ -1993,11 +1787,11 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/qualify-external-build-executable-equivalence/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-qualify-external-build-executable-equivalence/tasks.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/qualify-external-build-executable-equivalence/evidence/qualification.md"
+          "path": "openspec/changes/archive/2026-12-19-qualify-external-build-executable-equivalence/evidence/qualification.md"
         },
         {
           "kind": "git-commit",
@@ -2007,7 +1801,7 @@
           "kind": "hosted-run",
           "runId": "44000162097",
           "sha": "c1dba201beba162870c0af677bc75feec364adfe",
-          "record": "openspec/changes/qualify-external-build-executable-equivalence/evidence/qualification.md"
+          "record": "openspec/changes/archive/2026-12-19-qualify-external-build-executable-equivalence/evidence/qualification.md"
         }
       ],
       "supersededBy": null,
@@ -2019,7 +1813,7 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/preserve-rebuild-search-generation-consistency/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-preserve-rebuild-search-generation-consistency/tasks.md"
         }
       ],
       "supersededBy": null,
@@ -2031,11 +1825,11 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/harden-privilege-and-installer-lifecycle/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-harden-privilege-and-installer-lifecycle/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/harden-privilege-and-installer-lifecycle/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-harden-privilege-and-installer-lifecycle/tasks.md"
         }
       ],
       "supersededBy": null,
@@ -2063,11 +1857,11 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/harden-engine-memory-concurrency-and-search-correctness/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-harden-engine-memory-concurrency-and-search-correctness/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/harden-engine-memory-concurrency-and-search-correctness/tasks.md"
+          "path": "openspec/changes/archive/2026-12-19-harden-engine-memory-concurrency-and-search-correctness/tasks.md"
         }
       ],
       "supersededBy": null,
@@ -2079,15 +1873,11 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "openspec/changes/stabilize-native-ui-resources-dpi-and-accessibility/proposal.md"
+          "path": "openspec/changes/archive/2026-12-19-stabilize-native-ui-resources-dpi-and-accessibility/proposal.md"
         },
         {
           "kind": "repository-path",
-          "path": "openspec/changes/stabilize-native-ui-resources-dpi-and-accessibility/tasks.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "docs/agent/LOCAL_PRODUCTION_CLOSURE_PLAN.md"
+          "path": "openspec/changes/archive/2026-12-19-stabilize-native-ui-resources-dpi-and-accessibility/tasks.md"
         }
       ],
       "supersededBy": null,

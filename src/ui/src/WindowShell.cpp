@@ -246,6 +246,19 @@ WindowShell::WindowShell() : previewController_([this](uint64_t requestId, Previ
     }
 }) {}
 
+WindowShell::~WindowShell() {
+    if (windowBgBrush_ != nullptr) {
+        DeleteObject(windowBgBrush_);
+        windowBgBrush_ = nullptr;
+        windowBgBrushColor_ = CLR_INVALID;
+    }
+    if (inlineRenameBgBrush_ != nullptr) {
+        DeleteObject(inlineRenameBgBrush_);
+        inlineRenameBgBrush_ = nullptr;
+        inlineRenameBgBrushColor_ = CLR_INVALID;
+    }
+}
+
 void WindowShell::NavigateWorkspace(const std::wstring& path, const std::wstring& selectName) {
     if (path.empty()) return;
     // quick-access-home 5.4: delegate the model + view sync to the single
@@ -675,6 +688,12 @@ bool WindowShell::InitializeCommands() {
                         clipboardSequenceNumber_ = 0;
                         SyncCutGhost();
                     }
+                }
+                if (!pathsToPaste.empty() && (!cut || (clipboardSequenceNumber_ != 0 && currentClipboardSeq != clipboardSequenceNumber_))) {
+                    clipboardPaths_.clear();
+                    clipboardIsCut_ = false;
+                    clipboardSequenceNumber_ = 0;
+                    SyncCutGhost();
                 }
                 if (!pathsToPaste.empty() && !destination.empty()) {
                     FileOperationRequest request{};
@@ -2107,19 +2126,29 @@ void WindowShell::ApplyTheme() {
     // input stays responsive throughout; the chrome cross-fade below is the only
     // animation and it is gated on the Windows "Show animations" setting.
     ffui::EnableNativeDarkPopupMenus(dark && !highContrast);
-    if (!highContrast) {
-        ffui::ApplyImmersiveDarkTitleBar(hwnd_, dark);
-    }
+    ffui::ApplyImmersiveDarkTitleBar(hwnd_, dark && !highContrast);
     quickLook_.ApplyTheme(dark);
     if (inlineRename_ != nullptr) {
         ffui::ApplyNativeExplorerTheme(inlineRename_, dark && !highContrast, ffui::NativeExplorerTheme::Combo);
         InvalidateRect(inlineRename_, nullptr, TRUE);
     }
-    if (inlineRenameBgBrush_) {
-        DeleteObject(inlineRenameBgBrush_);
-        inlineRenameBgBrush_ = nullptr;
+    const ffui::UiTheme currentTheme = ffui::GetUiTheme(dark);
+    const COLORREF desiredBgColor = highContrast ? GetSysColor(COLOR_WINDOW) : ffui::ToColorRef(currentTheme.background);
+    if (windowBgBrush_ == nullptr || windowBgBrushColor_ != desiredBgColor) {
+        if (windowBgBrush_ != nullptr) {
+            DeleteObject(windowBgBrush_);
+        }
+        windowBgBrush_ = CreateSolidBrush(desiredBgColor);
+        windowBgBrushColor_ = desiredBgColor;
     }
-    inlineRenameBgBrush_ = CreateSolidBrush(ffui::ToColorRef(ffui::GetUiTheme(dark).surfaceElevated));
+    const COLORREF desiredEditColor = highContrast ? GetSysColor(COLOR_WINDOW) : ffui::ToColorRef(currentTheme.surfaceElevated);
+    if (inlineRenameBgBrush_ == nullptr || inlineRenameBgBrushColor_ != desiredEditColor) {
+        if (inlineRenameBgBrush_ != nullptr) {
+            DeleteObject(inlineRenameBgBrush_);
+        }
+        inlineRenameBgBrush_ = CreateSolidBrush(desiredEditColor);
+        inlineRenameBgBrushColor_ = desiredEditColor;
+    }
     MarkDeviceDirty();
     // Win11 Mica backdrop; attribute id is ignored on Windows 10.
     if (!highContrast) {
@@ -2738,7 +2767,8 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
             // beyond an honest one-line explanation.
             const std::wstring title = std::to_wstring(summary.items.size()) + L" items selected";
             context->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), titleFormat,
-                               D2D1::RectF(contentLeft, y, contentRight, y + 24.0f), primary);
+                               D2D1::RectF(contentLeft, y, contentRight, y + 24.0f), primary,
+                               D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             y += 28.0f;
             const auto drawRow = [&](const wchar_t* label, const std::wstring& value) {
                 context->DrawTextW(label, static_cast<UINT32>(wcslen(label)), detailsCaptionFormat_.Get(),
@@ -2746,7 +2776,7 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
                                    secondary);
                 context->DrawTextW(value.c_str(), static_cast<UINT32>(value.size()), detailsTextFormat_.Get(),
                                    D2D1::RectF(contentLeft + labelWidth, y, contentRight, y + rowHeight),
-                                   primary);
+                                   primary, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                 y += rowHeight;
             };
             size_t folderCount = 0;
@@ -2786,7 +2816,7 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
                 if (SUCCEEDED(renderer_.DWriteFactory()->CreateEllipsisTrimmingSign(nameLayout.Get(), &ellipsis)) &&
                     SUCCEEDED(nameLayout->SetTrimming(&trimming, ellipsis.Get()))) {
                     context->DrawTextLayout(D2D1::Point2F(contentLeft, y), nameLayout.Get(), primary,
-                                            D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                 }
             }
             y += nameHeight + 2.0f;
@@ -2799,7 +2829,8 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
             }
             context->DrawTextW(summaryLine.c_str(), static_cast<UINT32>(summaryLine.size()),
                                detailsCaptionFormat_.Get(),
-                               D2D1::RectF(contentLeft, y, contentRight, y + captionHeight), secondary);
+                               D2D1::RectF(contentLeft, y, contentRight, y + captionHeight), secondary,
+                               D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             y += captionHeight + 6.0f;
             if (!highContrast) {
                 context->DrawLine(D2D1::Point2F(contentLeft, y), D2D1::Point2F(contentRight, y),
@@ -2813,7 +2844,7 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
                                    secondary);
                 context->DrawTextW(value.c_str(), static_cast<UINT32>(value.size()), detailsTextFormat_.Get(),
                                    D2D1::RectF(contentLeft + labelWidth, y, contentRight, y + rowHeight),
-                                   primary);
+                                   primary, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                 y += rowHeight;
             };
 
@@ -2944,7 +2975,7 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
                         pathHeight = (std::min)(pathMetrics.height, captionHeight * 3.0f);
                     }
                     context->DrawTextLayout(D2D1::Point2F(contentLeft, y), pathLayout.Get(), secondary,
-                                            D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                 }
             }
             y += pathHeight + 4.0f;
@@ -2952,7 +2983,8 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
             std::wstring advanced = L"Extension: " + (extension.empty() ? std::wstring(L"(none)") : extension);
             advanced += L"  \u2022  Attributes: " + FormatAttributes(selection->attributes);
             context->DrawTextW(advanced.c_str(), static_cast<UINT32>(advanced.size()), detailsCaptionFormat_.Get(),
-                               D2D1::RectF(contentLeft, y, contentRight, y + captionHeight * 2.0f), secondary);
+                               D2D1::RectF(contentLeft, y, contentRight, y + captionHeight * 2.0f), secondary,
+                               D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             y += captionHeight * 2.0f;
         }
 
@@ -3027,7 +3059,8 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
                     detailsPreviewScrollY_ = std::clamp(detailsPreviewScrollY_, 0.0f, detailsPreviewMaxScrollY_);
                     context->PushAxisAlignedClip(textBox, D2D1_ANTIALIAS_MODE_ALIASED);
                     context->DrawTextLayout(D2D1::Point2F(textBox.left, textBox.top - detailsPreviewScrollY_),
-                                            textLayout.Get(), detailsTextBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                            textLayout.Get(), detailsTextBrush_.Get(),
+                                            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                     context->PopAxisAlignedClip();
                 } else {
                     detailsPreviewMaxScrollY_ = 0.0f;
@@ -3035,7 +3068,7 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
                     context->PushAxisAlignedClip(textBox, D2D1_ANTIALIAS_MODE_ALIASED);
                     context->DrawText(text.c_str(), static_cast<UINT32>(text.size()), previewTextFormat_.Get(),
                         D2D1::RectF(textBox.left, textBox.top, textBox.right, textBox.bottom),
-                        detailsTextBrush_.Get());
+                        detailsTextBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                     context->PopAxisAlignedClip();
                 }
             } else {
@@ -3134,7 +3167,7 @@ void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::Details
     }
     if (statusLineLayout_ && statusWidth > 0.0f) {
         context->DrawTextLayout(D2D1::Point2F(statusRect.left, statusRect.top), statusLineLayout_.Get(),
-            detailsTextBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            detailsTextBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     }
 }
 
@@ -3288,6 +3321,7 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 if (root != nullptr) {
                     Microsoft::WRL::ComPtr<IRawElementProviderSimple> simple;
                     if (SUCCEEDED(root.As(&simple)) && simple != nullptr) {
+                        uiaProviderHandedOut_ = true;
                         result = UiaReturnRawElementProvider(hwnd, wParam, lParam, simple.Get());
                     }
                 }
@@ -3480,6 +3514,24 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
             if (commandPalette_.HandleDrawItem(lParam)) return TRUE;
             if (searchPanel_.HandleDrawItem(lParam)) return TRUE;
             return DefWindowProcW(hwnd, message, wParam, lParam);
+
+        case WM_CTLCOLORSTATIC: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            if (ffui::UiSystemHighContrast()) {
+                SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+                SetBkColor(dc, GetSysColor(COLOR_WINDOW));
+                return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+            }
+            const UiTheme theme = GetUiTheme(darkTheme_);
+            SetTextColor(dc, ToColorRef(theme.text));
+            SetBkColor(dc, ToColorRef(theme.background));
+            if (windowBgBrush_ == nullptr) {
+                windowBgBrushColor_ = ToColorRef(theme.background);
+                windowBgBrush_ = CreateSolidBrush(windowBgBrushColor_);
+            }
+            return reinterpret_cast<LRESULT>(windowBgBrush_ != nullptr ? windowBgBrush_
+                                                                       : GetSysColorBrush(COLOR_WINDOW));
+        }
 
         case WM_CTLCOLOREDIT:
         case WM_CTLCOLORLISTBOX: {
@@ -3751,6 +3803,7 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 if (event->clearsCutClipboard && event->kind == FileOperationEventKind::Completed &&
                     event->completed > 0 && event->failures.empty() &&
                     (event->cutClipboardSequence == 0 || GetClipboardSequenceNumber() == event->cutClipboardSequence)) {
+                    WriteClipboardPerformedDropEffect(DROPEFFECT_MOVE, event->cutClipboardSequence);
                     clipboardPaths_.clear();
                     clipboardIsCut_ = false;
                     clipboardSequenceNumber_ = 0;
@@ -4383,6 +4436,7 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
 
         case WM_DESTROY: {
             AppendShutdownPhase(L"wm-destroy", L"begin");
+            uiaReady_ = false;
             const auto preReleaseState = FindPreReleaseState(this);
             if (preReleaseState) {
                 preReleaseState->shuttingDown.store(true, std::memory_order_release);
@@ -4406,9 +4460,15 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
             fileTypeWork_.clear();
             KillTimer(hwnd, kWorkspaceSaveTimer);
             KillTimer(hwnd, kUiScrollAnimTimer);
+            if (windowBgBrush_) {
+                DeleteObject(windowBgBrush_);
+                windowBgBrush_ = nullptr;
+                windowBgBrushColor_ = CLR_INVALID;
+            }
             if (inlineRenameBgBrush_) {
                 DeleteObject(inlineRenameBgBrush_);
                 inlineRenameBgBrush_ = nullptr;
+                inlineRenameBgBrushColor_ = CLR_INVALID;
             }
             if (sidebarAutoCollapsed_) {
                 navigationWorkspace_.State().sidebarCollapsed = false;
@@ -4448,8 +4508,19 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
             // semantic-uia-core-surfaces 2.5: release the app's provider
             // references; client-held elements become safe zombies via the
             // owner-lifetime token before the HWND is destroyed.
+            const bool anyUiaHandedOut =
+                uiaProviderHandedOut_ ||
+                columnView_.HasUiaProvider() ||
+                searchPanel_.HasUiaProvider() ||
+                navigationSidebar_.HasUiaProvider() ||
+                storageAnalysis_.HasUiaProvider();
             columnView_.ReleaseUiaProvider();
             searchPanel_.ReleaseUiaProvider();
+            navigationSidebar_.ReleaseUiaProvider();
+            storageAnalysis_.ReleaseUiaProviders();
+            if (anyUiaHandedOut) {
+                UiaDisconnectAllProviders();
+            }
             AppendShutdownPhase(L"wm-destroy-providers-release", L"end");
             PostQuitMessage(0);
             return 0;

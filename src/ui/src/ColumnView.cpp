@@ -256,7 +256,8 @@ void DrawRowLabel(ID2D1DeviceContext* context, IDWriteFactory* dwriteFactory, ID
     const float textTop = rect.top + (std::max)(0.0f, ((rect.bottom - rect.top) - lineHeight) * 0.5f);
     if (estimatedWidth <= availableWidth) {
         context->DrawTextW(text, textLength, format,
-                           D2D1::RectF(rect.left, textTop, rect.right, textTop + lineHeight), brush);
+                           D2D1::RectF(rect.left, textTop, rect.right, textTop + lineHeight), brush,
+                           D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         return;
     }
     Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
@@ -272,11 +273,11 @@ void DrawRowLabel(ID2D1DeviceContext* context, IDWriteFactory* dwriteFactory, ID
         if (SUCCEEDED(dwriteFactory->CreateEllipsisTrimmingSign(layout.Get(), &ellipsis)) &&
             SUCCEEDED(layout->SetTrimming(&trimming, ellipsis.Get()))) {
             context->DrawTextLayout(D2D1::Point2F(rect.left, textTop), layout.Get(), brush,
-                                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             return;
         }
     }
-    context->DrawTextW(text, textLength, format, rect, brush);
+    context->DrawTextW(text, textLength, format, rect, brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
 }
 
 // ---------------------------------------------------------------------------
@@ -3047,14 +3048,15 @@ bool ColumnView::IsMdl2GlyphMapped(wchar_t glyph) const {
     bool mapped = false;
     HDC dc = GetDC(uiaGeometry_.hwnd);
     if (dc != nullptr) {
+        const wchar_t* iconFont = ffui::ResolveUiIconFontFamily();
         HFONT font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                 CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe MDL2 Assets");
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH, iconFont);
         if (font != nullptr) {
             HFONT oldFont = static_cast<HFONT>(SelectObject(dc, font));
             wchar_t face[64]{};
             GetTextFaceW(dc, static_cast<int>(std::size(face)), face);
-            if (_wcsicmp(face, L"Segoe MDL2 Assets") == 0) {
+            if (_wcsicmp(face, iconFont) == 0) {
                 wchar_t codes[3] = {glyph, L'\uF8FF', L'\0'};
                 WORD indices[2]{0xFFFF, 0xFFFF};
                 const DWORD got = GetGlyphIndicesW(dc, codes, 2, indices, GGI_MARK_NONEXISTING_GLYPHS);
@@ -3117,7 +3119,7 @@ void ColumnView::EnsureCreated(ID2D1DeviceContext* context, IDWriteFactory* dwri
         L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
         ffui::UiTypeSize(ffui::UiTypeRole::Caption), L"", &badgeTextFormat_);
     dwriteFactory->CreateTextFormat(
-        L"Segoe MDL2 Assets", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        ffui::ResolveUiIconFontFamily(dwriteFactory), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL, ffui::UiMetrics::kIconSize, L"", &glyphFormat_);
     if (glyphFormat_) {
         glyphFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -3535,7 +3537,7 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
             context->DrawTextW(compactEngineLabel.c_str(), static_cast<UINT32>(compactEngineLabel.size()),
                                badgeTextFormat_.Get(),
                                D2D1::RectF(dotX + 9.0f, 5.0f, viewportSize.width - 8.0f, kBadgeHeight - 3.0f),
-                               labelBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                               labelBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
     }
 
@@ -3587,7 +3589,8 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
         const std::wstring summary = ActiveStatusSummary();
         context->DrawTextW(summary.c_str(), static_cast<UINT32>(summary.size()), badgeTextFormat_.Get(),
                            D2D1::RectF(12.0f, 5.0f, statusBoundRight, kBadgeHeight - 3.0f),
-                           textSecondaryBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                           textSecondaryBrush_.Get(),
+                           D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     }
 
     if (highContrast) {
@@ -5203,6 +5206,10 @@ void ColumnView::ReleaseUiaProvider() {
             // Detach the treemap event subscription on the UI thread before
             // the tree is dropped (the surface outlives the provider tree).
             provider->SetTreemapSurface(nullptr);
+        }
+        Microsoft::WRL::ComPtr<IRawElementProviderSimple> simple;
+        if (SUCCEEDED(uiaProvider_.As(&simple)) && simple != nullptr) {
+            UiaDisconnectProvider(simple.Get());
         }
     }
     if (uiaState_) {

@@ -179,10 +179,12 @@ struct DialogState {
             if (font) DeleteObject(font);
             font = newFont;
         }
+        ffui::DeferredWindowPosBatch batch(24);
         auto move = [&](HWND ctl, int x, int y, int w, int h) {
             if (!ctl) return;
             if (font) SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
-            SetWindowPos(ctl, nullptr, sc(x), sc(y), sc(w), sc(h), SWP_NOZORDER | SWP_NOACTIVATE);
+            batch.Add(ctl, nullptr, sc(x), sc(y), sc(w), sc(h),
+                      SWP_NOZORDER | SWP_NOACTIVATE);
         };
 
         move(findLabel, 16, 16, 66, 20);
@@ -219,6 +221,7 @@ struct DialogState {
         move(statusLabel, 16, 438, 512, 22);
         move(applyBtn, 544, 434, 92, 30);
         move(cancelBtn, 644, 434, 92, 30);
+        batch.Commit();
         InvalidateRect(hwnd, nullptr, TRUE);
     }
 
@@ -607,7 +610,7 @@ std::vector<std::pair<std::wstring, std::wstring>> ShowBatchRenameDialog(
     if (owner) EnableWindow(owner, FALSE);
     HWND dlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME, kBatchRenameClassName, L"Batch Rename \u2014 FastFiles",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
         x, y, dlgW, dlgH, owner, nullptr, GetModuleHandleW(nullptr), &state);
     if (!dlg) {
         if (owner) EnableWindow(owner, TRUE);

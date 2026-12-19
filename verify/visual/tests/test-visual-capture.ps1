@@ -76,6 +76,30 @@ try {
     Check ($manifest.schema -eq 'fastfiles.visual-capture.v1') 'manifest schema is versioned'
     Check (@($manifest.captures).Count -eq 1) 'manifest contains the recorded scenario'
     Check ((Get-Content -LiteralPath $written.Summary -Raw) -like '*| Scenario | Theme | Width | Pane | DPI | Status | Assertion | Image | Reason |*') 'readable Markdown summary is written'
+
+    Add-Type -AssemblyName System.Drawing
+    $blankBmp = [System.Drawing.Bitmap]::new(64, 64, [System.Drawing.Imaging.PixelFormat]::Format32bppPArgb)
+    try {
+        $gBlank = [System.Drawing.Graphics]::FromImage($blankBmp)
+        try { $gBlank.Clear([System.Drawing.Color]::Black) } finally { $gBlank.Dispose() }
+        $blankVariance = Test-VisualBitmapVariance -Bitmap $blankBmp
+        Check (-not $blankVariance.HasVariance -and $blankVariance.MaxChannelRange -eq 0) 'solid-black bitmap fails pixel variance check'
+    } finally {
+        $blankBmp.Dispose()
+    }
+    $variedBmp = [System.Drawing.Bitmap]::new(64, 64, [System.Drawing.Imaging.PixelFormat]::Format32bppPArgb)
+    try {
+        $gVaried = [System.Drawing.Graphics]::FromImage($variedBmp)
+        try {
+            $gVaried.Clear([System.Drawing.Color]::FromArgb(255, 18, 21, 26))
+            $brush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(255, 79, 147, 255))
+            try { $gVaried.FillRectangle($brush, 8, 8, 32, 32) } finally { $brush.Dispose() }
+        } finally { $gVaried.Dispose() }
+        $variedVariance = Test-VisualBitmapVariance -Bitmap $variedBmp
+        Check ($variedVariance.HasVariance -and $variedVariance.MaxChannelRange -gt 0) 'non-uniform bitmap passes pixel variance check'
+    } finally {
+        $variedBmp.Dispose()
+    }
 } finally {
     if (Test-Path -LiteralPath $root) {
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

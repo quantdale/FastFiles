@@ -302,9 +302,9 @@ void QuickLookWindow::EnsureD2DResources() {
         if (codeFormat_) codeFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
     if (!glyphFormat_) {
-        dwriteFactory_->CreateTextFormat(L"Segoe MDL2 Assets", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                         13.0f, L"", &glyphFormat_);
+        dwriteFactory_->CreateTextFormat(ffui::ResolveUiIconFontFamily(dwriteFactory_.Get()), nullptr,
+                                         DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                         DWRITE_FONT_STRETCH_NORMAL, 13.0f, L"", &glyphFormat_);
         if (glyphFormat_) {
             glyphFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             glyphFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -452,12 +452,12 @@ void QuickLookWindow::Paint() {
         if (titleFormat_) {
             renderTarget_->DrawText(fname.c_str(), static_cast<UINT32>(fname.size()), titleFormat_.Get(),
                                     D2D1::RectF(14.0f, 4.0f, titleRight, 24.0f), textBrush.Get(),
-                                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
         if (captionFormat_) {
             renderTarget_->DrawText(meta.c_str(), static_cast<UINT32>(meta.size()), captionFormat_.Get(),
                                     D2D1::RectF(14.0f, 23.0f, titleRight, 41.0f), secBrush.Get(),
-                                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
     }
 
@@ -516,7 +516,7 @@ void QuickLookWindow::Paint() {
             }
             renderTarget_->DrawText(line.c_str(), static_cast<UINT32>(line.size()), codeFormat_.Get(),
                                     D2D1::RectF(kGutterWidthDip + 12.0f, y, size.width - 14.0f, y + kCodeLineHeightDip),
-                                    lineBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                    lineBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
         // Thin scrollbar
         const float totalH = static_cast<float>(textLines_.size()) * kCodeLineHeightDip + 24.0f;
@@ -539,14 +539,16 @@ void QuickLookWindow::Paint() {
             titleFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             renderTarget_->DrawText(msg.c_str(), static_cast<UINT32>(msg.size()), titleFormat_.Get(),
                                     D2D1::RectF(24.0f, kHeaderHeightDip + (size.height - kHeaderHeightDip) * 0.42f,
-                                                size.width - 24.0f, size.height - 40.0f), secBrush.Get());
+                                                size.width - 24.0f, size.height - 40.0f), secBrush.Get(),
+                                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             titleFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
         if (captionFormat_ && !path.empty()) {
             captionFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             renderTarget_->DrawText(path.c_str(), static_cast<UINT32>(path.size()), captionFormat_.Get(),
                                     D2D1::RectF(24.0f, kHeaderHeightDip + (size.height - kHeaderHeightDip) * 0.52f,
-                                                size.width - 24.0f, size.height - 20.0f), secBrush.Get());
+                                                size.width - 24.0f, size.height - 20.0f), secBrush.Get(),
+                                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             captionFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
     }

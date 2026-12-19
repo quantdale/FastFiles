@@ -179,8 +179,142 @@ private:
 
 Microsoft::WRL::ComPtr<IShellItem> MakeItem(const std::wstring& path) {
     Microsoft::WRL::ComPtr<IShellItem> item;
-    SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item));
+    if (path.empty()) return item;
+    const std::wstring cleanPath = StripExtendedLengthPrefix(path);
+    if (SUCCEEDED(SHCreateItemFromParsingName(cleanPath.c_str(), nullptr, IID_PPV_ARGS(&item))) && item) {
+        return item;
+    }
+    const std::wstring extPath = ExtendedLengthPath(path);
+    if (extPath != cleanPath) {
+        SHCreateItemFromParsingName(extPath.c_str(), nullptr, IID_PPV_ARGS(&item));
+    }
     return item;
+}
+
+std::wstring GetPathFromIdListDynamic(PCIDLIST_ABSOLUTE pidl) {
+    if (pidl == nullptr) return {};
+    constexpr size_t kMaxPathChars = 32768;
+    size_t capacity = MAX_PATH * 4;
+    while (capacity <= kMaxPathChars) {
+        std::wstring buffer(capacity, L'\0');
+        if (SHGetPathFromIDListEx(pidl, buffer.data(), static_cast<DWORD>(buffer.size()), GPFIDL_DEFAULT)) {
+            const size_t len = wcsnlen(buffer.data(), buffer.size());
+            if (len + 1 < buffer.size() || capacity == kMaxPathChars) {
+                buffer.resize(len);
+                return buffer;
+            }
+        } else if (capacity == kMaxPathChars) {
+            break;
+        }
+        capacity = (std::min)(kMaxPathChars, capacity * 2);
+    }
+    return {};
+}
+
+bool IsLongWin32Path(const std::wstring& path) {
+    return StripExtendedLengthPrefix(path).size() >= MAX_PATH;
+}
+
+std::wstring JoinWin32Path(const std::wstring& directory, const std::wstring& leaf) {
+    if (directory.empty()) return leaf;
+    if (directory.back() == L'\\' || directory.back() == L'/') return directory + leaf;
+    return directory + L'\\' + leaf;
+}
+
+std::wstring LeafNameOf(const std::wstring& path) {
+    const std::wstring clean = StripExtendedLengthPrefix(path);
+    const size_t sep = clean.find_last_of(L"\\/");
+    return sep == std::wstring::npos ? clean : clean.substr(sep + 1);
+}
+
+HRESULT DeleteTreeExtended(const std::wstring& path, const std::atomic<bool>& cancelled) {
+    if (cancelled.load()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    const std::wstring ext = ExtendedLengthPath(path);
+    const DWORD attrs = GetFileAttributesW(ext.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return HRESULT_FROM_WIN32(GetLastError());
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        if (!DeleteFileW(ext.c_str())) return HRESULT_FROM_WIN32(GetLastError());
+        return S_OK;
+    }
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        if (!RemoveDirectoryW(ext.c_str())) return HRESULT_FROM_WIN32(GetLastError());
+        return S_OK;
+    }
+    WIN32_FIND_DATAW findData{};
+    const std::wstring pattern = JoinWin32Path(ext, L"*");
+    HANDLE findHandle = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &findData,
+                                         FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (findHandle != INVALID_HANDLE_VALUE) {
+        struct FindCloser {
+            HANDLE handle;
+            ~FindCloser() { FindClose(handle); }
+        } closer{findHandle};
+        do {
+            if (wcscmp(findData.cFileName, L".") == 0 || wcscmp(findData.cFileName, L"..") == 0) continue;
+            const HRESULT childHr = DeleteTreeExtended(JoinWin32Path(ext, findData.cFileName), cancelled);
+            if (FAILED(childHr)) return childHr;
+        } while (FindNextFileW(findHandle, &findData));
+        const DWORD enumErr = GetLastError();
+        if (enumErr != ERROR_NO_MORE_FILES) return HRESULT_FROM_WIN32(enumErr);
+    }
+    if (!RemoveDirectoryW(ext.c_str())) return HRESULT_FROM_WIN32(GetLastError());
+    return S_OK;
+}
+
+HRESULT CopyTreeExtended(const std::wstring& srcPath, const std::wstring& dstPath,
+                         bool replaceExisting, const std::atomic<bool>& cancelled) {
+    if (cancelled.load()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    const std::wstring srcExt = ExtendedLengthPath(srcPath);
+    const std::wstring dstExt = ExtendedLengthPath(dstPath);
+    const DWORD attrs = GetFileAttributesW(srcExt.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return HRESULT_FROM_WIN32(GetLastError());
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        if (!CopyFileW(srcExt.c_str(), dstExt.c_str(), replaceExisting ? FALSE : TRUE)) {
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
+        return S_OK;
+    }
+    if (!CreateDirectoryW(dstExt.c_str(), nullptr)) {
+        const DWORD err = GetLastError();
+        if (err != ERROR_ALREADY_EXISTS) return HRESULT_FROM_WIN32(err);
+    }
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return S_OK;
+    WIN32_FIND_DATAW findData{};
+    const std::wstring pattern = JoinWin32Path(srcExt, L"*");
+    HANDLE findHandle = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &findData,
+                                         FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (findHandle != INVALID_HANDLE_VALUE) {
+        struct FindCloser {
+            HANDLE handle;
+            ~FindCloser() { FindClose(handle); }
+        } closer{findHandle};
+        do {
+            if (wcscmp(findData.cFileName, L".") == 0 || wcscmp(findData.cFileName, L"..") == 0) continue;
+            const HRESULT childHr = CopyTreeExtended(JoinWin32Path(srcExt, findData.cFileName),
+                                                     JoinWin32Path(dstExt, findData.cFileName),
+                                                     replaceExisting, cancelled);
+            if (FAILED(childHr)) return childHr;
+        } while (FindNextFileW(findHandle, &findData));
+        const DWORD enumErr = GetLastError();
+        if (enumErr != ERROR_NO_MORE_FILES) return HRESULT_FROM_WIN32(enumErr);
+    }
+    return S_OK;
+}
+
+HRESULT MoveExtended(const std::wstring& srcPath, const std::wstring& dstPath,
+                     bool replaceExisting, const std::atomic<bool>& cancelled) {
+    if (cancelled.load()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    const std::wstring srcExt = ExtendedLengthPath(srcPath);
+    const std::wstring dstExt = ExtendedLengthPath(dstPath);
+    const DWORD flags = (replaceExisting ? MOVEFILE_REPLACE_EXISTING : 0) | MOVEFILE_COPY_ALLOWED;
+    if (MoveFileExW(srcExt.c_str(), dstExt.c_str(), flags)) return S_OK;
+    const DWORD err = GetLastError();
+    if (err == ERROR_NOT_SAME_DEVICE) {
+        const HRESULT copyHr = CopyTreeExtended(srcExt, dstExt, replaceExisting, cancelled);
+        if (FAILED(copyHr)) return copyHr;
+        return DeleteTreeExtended(srcExt, cancelled);
+    }
+    return HRESULT_FROM_WIN32(err);
 }
 
 Microsoft::WRL::ComPtr<IShellItem> MakeItem(const std::vector<std::byte>& identifier) {
@@ -629,11 +763,10 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
             for (const auto& rp : request.restorePaths) {
                 if (_wcsicmp(rp.originalPath.c_str(), originalPath.c_str()) == 0) {
                     if (!rp.shellItemId.empty()) {
-                        wchar_t recycledBuf[MAX_PATH * 4]{};
-                        if (SHGetPathFromIDListEx(reinterpret_cast<PCIDLIST_ABSOLUTE>(rp.shellItemId.data()),
-                                                  recycledBuf, static_cast<DWORD>(std::size(recycledBuf)),
-                                                  GPFIDL_DEFAULT)) {
-                            return recycledBuf;
+                        const std::wstring recycledPath = GetPathFromIdListDynamic(
+                            reinterpret_cast<PCIDLIST_ABSOLUTE>(rp.shellItemId.data()));
+                        if (!recycledPath.empty()) {
+                            return recycledPath;
                         }
                     }
                     if (!rp.resultingPath.empty()) {
@@ -1018,7 +1151,7 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
         // FOF_SILENT suppresses only the duplicate Shell progress dialog.
         setupResult = operation->SetOperationFlags(baseFlags | (transfer ? FOF_RENAMEONCOLLISION : 0) |
             (request.kind == FileOperationKind::Delete && request.recycle
-                ? (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE) : 0));
+                ? (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD) : 0));
     }
     if (SUCCEEDED(setupResult) && transfer && hasReplacement) {
         setupResult = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&replacementOperation));
@@ -1048,7 +1181,17 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
     std::vector<ReplacementTarget> replacementTargets;
     std::vector<FileOperationFailure> submissionFailures;
     Microsoft::WRL::ComPtr<IShellItem> destination = isBatchedMoveUndo ? nullptr : MakeItem(request.destination);
-    if (SUCCEEDED(submitResult) && !isBatchedMoveUndo && !destination &&
+    struct LongPathFallbackItem {
+        std::wstring sourcePath;
+        std::wstring destinationPath;
+        bool replaceExisting = false;
+    };
+    std::vector<LongPathFallbackItem> longPathFallbacks;
+    const bool longDestinationFallback =
+        !isBatchedMoveUndo && !destination &&
+        (request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move) &&
+        IsLongWin32Path(request.destination) && PathExistsWin32(request.destination);
+    if (SUCCEEDED(submitResult) && !isBatchedMoveUndo && !destination && !longDestinationFallback &&
         (request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move)) {
         // An unparsable destination (e.g. an unsupported long path) must not
         // reach the shell with a null target item.
@@ -1083,18 +1226,32 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
     } else if (SUCCEEDED(submitResult) && (request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move || request.kind == FileOperationKind::Delete)) {
         for (size_t sourceIndex = 0; sourceIndex < request.sources.size(); ++sourceIndex) {
             const auto& sourcePath = request.sources[sourceIndex];
-            auto source = MakeItem(sourcePath);
-            if (!source) {
-                submissionFailures.push_back({sourcePath, HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)});
-                continue;
-            }
-            sink->RegisterRoot(source.Get());
-            HRESULT itemResult = S_OK;
             const wchar_t* destinationName = nullptr;
             if (sourceIndex < request.transferPlan.size() && !request.transferPlan[sourceIndex].destinationName.empty()) {
                 destinationName = request.transferPlan[sourceIndex].destinationName.c_str();
             }
             const bool replace = transfer && sourceIndex < request.transferPlan.size() && request.transferPlan[sourceIndex].replacesExisting;
+            auto source = (request.kind != FileOperationKind::Delete && longDestinationFallback)
+                ? nullptr
+                : MakeItem(sourcePath);
+            if (!source) {
+                const bool eligibleLongFallback =
+                    (request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move ||
+                     (request.kind == FileOperationKind::Delete && !request.recycle)) &&
+                    (longDestinationFallback || IsLongWin32Path(sourcePath) || IsLongWin32Path(request.destination));
+                if (eligibleLongFallback) {
+                    const std::wstring leaf = destinationName != nullptr ? std::wstring(destinationName) : LeafNameOf(sourcePath);
+                    const std::wstring targetPath = request.kind == FileOperationKind::Delete
+                        ? std::wstring{}
+                        : JoinWin32Path(StripExtendedLengthPrefix(request.destination), leaf);
+                    longPathFallbacks.push_back({sourcePath, targetPath, replace});
+                    continue;
+                }
+                submissionFailures.push_back({sourcePath, HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)});
+                continue;
+            }
+            sink->RegisterRoot(source.Get());
+            HRESULT itemResult = S_OK;
             IFileOperation* targetOperation = replace ? replacementOperation.Get() : operation.Get();
             if (request.kind == FileOperationKind::Copy) itemResult = targetOperation->CopyItem(source.Get(), destination.Get(), destinationName, nullptr);
             else if (request.kind == FileOperationKind::Move) itemResult = targetOperation->MoveItem(source.Get(), destination.Get(), destinationName, nullptr);
@@ -1137,13 +1294,18 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
         }
     }
     if (SUCCEEDED(submitResult) && !cancelRequested_.load() && !stopping_.load() &&
-        (ordinarySubmitted || replacementSubmitted) &&
+        (ordinarySubmitted || replacementSubmitted || !longPathFallbacks.empty()) &&
         (request.kind == FileOperationKind::Move || request.kind == FileOperationKind::Delete)) {
         std::vector<std::wstring> preReleasePaths = request.sources;
         if (request.kind == FileOperationKind::Move) {
             for (const auto& target : replacementTargets) {
                 if (!target.destination.empty()) {
                     preReleasePaths.push_back(target.destination);
+                }
+            }
+            for (const auto& item : longPathFallbacks) {
+                if (item.replaceExisting && !item.destinationPath.empty()) {
+                    preReleasePaths.push_back(item.destinationPath);
                 }
             }
         }
@@ -1153,9 +1315,38 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
         }
     }
     BOOL operationsAborted = FALSE;
-    if (SUCCEEDED(submitResult) && (!transfer || ordinarySubmitted)) {
+    if (SUCCEEDED(submitResult) && ordinarySubmitted) {
         submitResult = operation->PerformOperations();
         operation->GetAnyOperationsAborted(&operationsAborted);
+    }
+    unsigned int fallbackCompletedCount = 0;
+    std::vector<ReversiblePath> fallbackCompletedPaths;
+    if (SUCCEEDED(submitResult) && !operationsAborted && !cancelRequested_.load() && !longPathFallbacks.empty()) {
+        const unsigned int totalItems = static_cast<unsigned int>((std::max)(size_t{1}, request.sources.size()));
+        for (const auto& item : longPathFallbacks) {
+            if (cancelRequested_.load() || stopping_.load()) {
+                operationsAborted = TRUE;
+                break;
+            }
+            PostEvent({FileOperationEventKind::Progress, request.kind, item.sourcePath,
+                       sink->Completed() + fallbackCompletedCount, totalItems,
+                       static_cast<unsigned int>((100ull * (sink->Completed() + fallbackCompletedCount)) / totalItems),
+                       {}});
+            HRESULT hr = E_FAIL;
+            if (request.kind == FileOperationKind::Copy) {
+                hr = CopyTreeExtended(item.sourcePath, item.destinationPath, item.replaceExisting, cancelRequested_);
+            } else if (request.kind == FileOperationKind::Move) {
+                hr = MoveExtended(item.sourcePath, item.destinationPath, item.replaceExisting, cancelRequested_);
+            } else if (request.kind == FileOperationKind::Delete) {
+                hr = DeleteTreeExtended(item.sourcePath, cancelRequested_);
+            }
+            if (SUCCEEDED(hr)) {
+                ++fallbackCompletedCount;
+                fallbackCompletedPaths.push_back({item.sourcePath, item.destinationPath, {}});
+            } else if (!IsRequestedCancellationFailure(static_cast<std::int32_t>(hr), cancelRequested_.load())) {
+                submissionFailures.push_back({item.sourcePath, hr});
+            }
+        }
     }
     bool replacementRefused = false;
     bool replacementPerformed = false;
@@ -1190,7 +1381,8 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
     const bool cancelled = cancelRequested_ || operationsAborted || submitResult == HRESULT_FROM_WIN32(ERROR_CANCELLED);
     auto failures = sink->Failures();
     failures.insert(failures.end(), submissionFailures.begin(), submissionFailures.end());
-    const auto allCompletedPaths = sink->CompletedPaths();
+    auto allCompletedPaths = sink->CompletedPaths();
+    allCompletedPaths.insert(allCompletedPaths.end(), fallbackCompletedPaths.begin(), fallbackCompletedPaths.end());
     const std::vector<ReplacementTarget> noUnexecutedReplacements;
     const std::wstring failureDestination = !request.destination.empty()
         ? request.destination
@@ -1214,7 +1406,7 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
         PopulateLockAttribution(failures, extraLockedPaths);
     }
     const unsigned int total = static_cast<unsigned int>((std::max)(size_t{1}, request.sources.size() + rejectedSources.size() + skipped));
-    const unsigned int completed = sink->Completed();
+    const unsigned int completed = sink->Completed() + fallbackCompletedCount;
     // Live progress is byte-based; keep the terminal event consistent with
     // it (full success = 100%) instead of recomputing from item counts.
     const unsigned int percent =

@@ -489,11 +489,13 @@ void TreemapView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFact
                 label += L'\\';
             }
             D2D1_RECT_F textRect = D2D1::RectF(rx + 6, ry + 3, rx + rw - 6, ry + rh - 3);
-            context->DrawText(label.c_str(), static_cast<UINT32>(label.size()), textFormat_.Get(), textRect, textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            context->DrawText(label.c_str(), static_cast<UINT32>(label.size()), textFormat_.Get(), textRect,
+                              textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             if (rw > 96.0f && rh > 42.0f) {
                 const std::wstring size = TreemapLogicalSizeText(*rect.node);
                 const auto sizeRect = D2D1::RectF(rx + 6, ry + 22, rx + rw - 6, ry + 40);
-                context->DrawText(size.c_str(), static_cast<UINT32>(size.size()), textFormat_.Get(), sizeRect, textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                context->DrawText(size.c_str(), static_cast<UINT32>(size.size()), textFormat_.Get(), sizeRect,
+                                  textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             }
         }
     }
@@ -519,13 +521,13 @@ void TreemapView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFact
         const std::wstring& title = hoveredRect->node->name;
         context->DrawText(title.c_str(), static_cast<UINT32>(title.size()), textFormat_.Get(),
                           D2D1::RectF(tx + 10.0f, ty + 6.0f, tx + tipW - 10.0f, ty + 24.0f),
-                          textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                          textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         float ly = ty + 24.0f;
         for (int i = 0; i < lineCount; ++i) {
             const std::wstring& line = hoverInfo.hoverLines[static_cast<size_t>(i)];
             context->DrawText(line.c_str(), static_cast<UINT32>(line.size()), textFormat_.Get(),
                               D2D1::RectF(tx + 10.0f, ly, tx + tipW - 10.0f, ly + 16.0f),
-                              textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                              textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             ly += 16.0f;
         }
     }

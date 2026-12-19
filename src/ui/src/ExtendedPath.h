@@ -26,4 +26,18 @@ inline std::wstring ExtendedLengthPath(const std::wstring& path) {
     return normalized;
 }
 
+// Shell parsing APIs (SHCreateItemFromParsingName / SHParseDisplayName) expect
+// standard Win32 paths rather than \\?\ or \\?\UNC\ extended prefixes.
+inline std::wstring StripExtendedLengthPrefix(const std::wstring& path) {
+    std::wstring normalized = path;
+    std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
+    if (normalized.size() >= 8 && _wcsnicmp(normalized.c_str(), L"\\\\?\\UNC\\", 8) == 0) {
+        return L"\\\\" + normalized.substr(8);
+    }
+    if (normalized.size() >= 4 && normalized.compare(0, 4, L"\\\\?\\") == 0) {
+        return normalized.substr(4);
+    }
+    return normalized;
+}
+
 }

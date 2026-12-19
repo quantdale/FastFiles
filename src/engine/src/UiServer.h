@@ -101,6 +101,12 @@ public:
     // admitted; zero restores the production default for that limit.
     void SetIndexedSearchLimitsForTesting(size_t maxActive, size_t maxQueued);
 
+    // Test seam: overrides ProcessIdToSessionId for the peer PID in
+    // VerifyPeerSession so cross-session rejection is deterministically testable
+    // without spawning a process in a separate Terminal Services session.
+    using ClientSessionLookup = std::function<bool(DWORD clientPid, DWORD* outSessionId)>;
+    void SetClientSessionLookupForTesting(ClientSessionLookup lookup);
+
     // Invoked (from an arbitrary internal thread) on every UI request --
     // used by IdleManager (task 4.10) as the "recent activity" signal.
     std::function<void()> onActivity;
@@ -317,6 +323,7 @@ private:
     void StopWorkers();
     void RemoveSubscribedClient(const ClientConnectionPtr& client);
 
+    bool VerifyPeerSession(HANDLE pipe) const;
     void HandleConnection(HANDLE pipe, const std::shared_ptr<ConnectionGate>& connectionGate);
     void HandleRequestDirectory(const ClientConnectionPtr& client, const std::wstring& path, uint64_t dirEpoch = 0);
     uint32_t HandleReleaseDirectoryWatches(const std::vector<std::wstring>& targetPaths);
@@ -405,6 +412,8 @@ private:
 
     FrameWriter frameWriter_;
     PipeCanceller pipeCanceller_;
+    mutable std::mutex clientSessionLookupMutex_;
+    ClientSessionLookup clientSessionLookupForTesting_;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> engineActive_{false};

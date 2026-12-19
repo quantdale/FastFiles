@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -126,6 +127,11 @@ public:
     // activity burst after an idle drop (task 4.10).
     void RequestReconnect();
 
+    // Parses the executable image path from an SCM lpBinaryPathName command line
+    // (quoted or unquoted, with or without trailing arguments).
+    static std::optional<std::wstring> ParseServiceBinaryPath(std::wstring_view commandLine);
+    static bool IsAllowedServiceStartName(const wchar_t* startName) noexcept;
+
 #ifdef FF_PRIVILEGED_CONNECTION_TESTING
     // Test-only seam (harden-ipc-trust-boundary-gaps 2.2): replaces the
     // production service image-path + pinned-signature check so the Active
@@ -144,6 +150,7 @@ public:
     // decision to the engine's real durable outcome without a live service.
     // Returns false when the frame was rejected as a protocol violation.
     bool DispatchFrameForTesting(const ffipc::ReceivedFrame& frame);
+    bool VerifyServiceIdentityForTesting(HANDLE pipe) const;
 #endif
 
 private:

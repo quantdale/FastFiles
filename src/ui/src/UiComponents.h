@@ -318,11 +318,12 @@ inline float DrawUiStatePanel(ID2D1DeviceContext* ctx, D2D1_RECT_F rect, IDWrite
         if (SUCCEEDED(UiEnsureSolidBrush(ctx, titleColor, &brushes->text))) {
             if (titleLayout) {
                 ctx->DrawTextLayout(D2D1::Point2F(rect.left, y), titleLayout.Get(), brushes->text.Get(),
-                                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             } else {
                 const D2D1_RECT_F layout{rect.left, y, rect.right, (std::min)(rect.bottom, y + titleHeight)};
                 ctx->DrawTextW(title, static_cast<UINT32>(wcslen(title)), titleFormat, layout,
-                               brushes->text.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                               brushes->text.Get(),
+                               D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             }
         }
         y += titleHeight + UiMetrics::kSpaceXs;
@@ -331,11 +332,12 @@ inline float DrawUiStatePanel(ID2D1DeviceContext* ctx, D2D1_RECT_F rect, IDWrite
         if (SUCCEEDED(UiEnsureSolidBrush(ctx, bodyColor, &brushes->text))) {
             if (bodyLayout) {
                 ctx->DrawTextLayout(D2D1::Point2F(rect.left, y), bodyLayout.Get(), brushes->text.Get(),
-                                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             } else {
                 const D2D1_RECT_F layout{rect.left, y, rect.right, (std::min)(rect.bottom, y + bodyHeight)};
                 ctx->DrawTextW(message, static_cast<UINT32>(wcslen(message)), bodyFormat, layout,
-                               brushes->text.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                               brushes->text.Get(),
+                               D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             }
         }
         y += bodyHeight;

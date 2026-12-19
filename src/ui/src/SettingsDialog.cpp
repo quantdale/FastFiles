@@ -138,12 +138,13 @@ void SettingsDialog::LayoutControls() {
     if (dialog_ == nullptr) return;
     const float scale = ffui::UiDpiScaleForWindow(dialog_ ? dialog_ : owner_);
     const SettingsDialogLayout layout = ComputeSettingsLayout(scale);
-    const auto place = [](HWND control, const RECT& r) {
+    ffui::DeferredWindowPosBatch batch(48);
+    const auto place = [&batch](HWND control, const RECT& r) {
         if (control == nullptr) return;
-        SetWindowPos(control, nullptr, r.left, r.top,
-                     (std::max)(0L, r.right - r.left),
-                     (std::max)(0L, r.bottom - r.top),
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+        batch.Add(control, nullptr, r.left, r.top,
+                  (std::max)(0L, r.right - r.left),
+                  (std::max)(0L, r.bottom - r.top),
+                  SWP_NOZORDER | SWP_NOACTIVATE);
     };
 
     place(tabControl_, layout.tabControl);
@@ -218,8 +219,9 @@ void SettingsDialog::LayoutControls() {
 
     // Shortcuts page
     place(shortcutList_, layout.shortcutList);
-    FitShortcutListColumns(shortcutList_, layout.commandColWidth, layout.shortcutColWidth);
     place(resetShortcutsButton_, layout.resetShortcutsButton);
+    batch.Commit();
+    FitShortcutListColumns(shortcutList_, layout.commandColWidth, layout.shortcutColWidth);
 }
 
 void SettingsDialog::OnDpiChanged() {
@@ -271,7 +273,7 @@ bool SettingsDialog::Initialize(HWND owner, ffprotocol::Settings* settings,
     RegisterClassW(&wc);
 
     dialog_ = CreateWindowExW(WS_EX_DLGMODALFRAME, L"FastFilesSettingsDialog", L"FastFiles Settings",
-                              WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                              WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
                               0, 0, Scaled(kDialogWidth), Scaled(kDialogHeight),
                               owner_, nullptr, GetModuleHandleW(nullptr), this);
     if (!dialog_) return false;
@@ -428,8 +430,8 @@ void SettingsDialog::UpdateThemeBrush() {
 }
 
 void SettingsDialog::ApplyDwmDarkTitleBar() {
-    if (!dialog_ || ffui::UiSystemHighContrast()) return;
-    ApplyImmersiveDarkTitleBar(dialog_, darkTheme_);
+    if (!dialog_) return;
+    ApplyImmersiveDarkTitleBar(dialog_, darkTheme_ && !ffui::UiSystemHighContrast());
 }
 
 HBRUSH SettingsDialog::ThemeControlColor(HDC hdc) {
@@ -580,6 +582,10 @@ LRESULT SettingsDialog::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LP
                 }
             }
             break;
+        case WM_THEMECHANGED:
+        case WM_SETTINGCHANGE:
+            SetDarkTheme(darkTheme_);
+            return 0;
         case WM_CLOSE:
             FinishShortcutEdit(false);
             FinishCategoryEdit(false);

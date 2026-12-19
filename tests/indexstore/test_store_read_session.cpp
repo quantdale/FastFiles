@@ -1113,6 +1113,8 @@ void TestCandidateIndexUsableUsesPersistedOsBuild() {
               "os_build tampered fold_signature read session falls back cleanly");
         Check(!decisions.empty() && !decisions.back().routeUsed && hits == 1,
               "CandidateIndexUsable refuses tampered fold_signature even when os_build matches");
+        Check(reader->QueryMmapSize() == 268435456,
+              "StoreReadSession configures PRAGMA mmap_size=268435456");
     }
 }
 

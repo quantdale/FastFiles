@@ -36,7 +36,7 @@ Mutating scenarios MUST use a marked disposable root. After the session, reset i
 | UA-009 | Keyboard-only core workflow | Fixture; visible focus | UIA/SendInput + manual | Core UIA run `20260821-115745`; keyboard/address and selection PASS | PASS-DEGRADED (manual Computer Use blocked) |
 | UA-010 | Accessibility names/roles/value/selection/focus/bounds/invoke/scroll | Interactive desktop and UIA available | Headless UIA + live capability | UIA runs `20260821-115745`, `20260821-115103`, `20260821-115432`, `20260821-115534`; semantic PASS | PASS-DEGRADED |
 | UA-011 | Light/dark, High Contrast, reduced motion, 100/125/150/200% DPI, narrow/wide | Reversible host settings or an already configured test host | Layout tests + live rows where permitted | Existing DPI/layout seams; invasive display/system-setting changes not authorized in this session | BLOCKED-EXTERNAL |
-| UA-012 | 10K/100K/host-bounded large directory, search, scroll, preview, storage, bounded soak | Explicit item/time budget; resource sampling | Benchmarks + bounded runtime sampler | `performance.md`; Medium/Large physical fixture comparisons; 100K indexed repeat; committed 30s UI/engine soak | PARTIAL (large-folder UI latency and interactive preview/storage timing not measured) |
+| UA-012 | 10K/100K/host-bounded large directory, search, scroll, preview, storage, bounded soak | Explicit item/time budget; resource sampling | Benchmarks + bounded runtime sampler | Medium/Large physical fixture comparisons; 100K indexed repeat; committed 30s UI/engine soak | PARTIAL (large-folder UI latency and interactive preview/storage timing not measured) |
 | UA-013 | Fresh install, same/newer upgrade, repair, uninstall, reinstall, app-open/service-running lifecycle | Signed package, elevated clean host, two package versions | Release driver where prerequisites exist | Transaction report and pre/post inventory | BLOCKED-EXTERNAL |
 | UA-014 | UNC/network, removable/disappearing volume, privileged indexed path, clean-host validation | Safe share/media/signed service/clean host | Not available on current baseline | Machine-backed external evidence only | BLOCKED-EXTERNAL |
 
@@ -67,7 +67,7 @@ Mutating scenarios MUST use a marked disposable root. After the session, reset i
 ### UA-011–UA-014: environment and scale
 
 - [ ] Record OS/build, architecture, DPI, theme, High Contrast, animations, monitor topology, service/engine state, fixture profile, and executable hashes.
-- [x] Run bounded performance/soak measurements; compare only like-for-like fixture and build configurations. See `codebase-audit/sessions/2026-08-21-dogfood/performance.md`.
+- [x] Run bounded performance/soak measurements; compare only like-for-like fixture and build configurations (see `docs/benchmarks/` summaries).
 - [ ] Mark signing, elevation, clean-host, VM, network, removable, and unavailable display settings as external rather than inferred.
 
 ## Evidence and finding rules
@@ -82,7 +82,7 @@ Each completed scenario record MUST contain:
 - automation result and named prerequisite skips;
 - finding ID if behavior is incorrect.
 
-Findings belong in `codebase-audit/sessions/2026-08-21-dogfood/`. Severity is P0 data loss/security/destructive corruption, P1 crash/hang/core workflow unusable, P2 significant incorrect behavior/reliability, or P3 polish. Do not add speculative entries.
+Record each finding with severity (P0 data loss/security/destructive corruption, P1 crash/hang/core workflow unusable, P2 significant incorrect behavior/reliability, or P3 polish) and exact reproduction evidence; do not add speculative entries.
 
 ## Current campaign boundary
 

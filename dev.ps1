@@ -7,11 +7,12 @@ test, run, fixture, and diagnostics commands in one place.
 param(
     [ValidateSet('doctor', 'setup', 'bootstrap', 'configure', 'build', 'run',
                  'deploy-local', 'install-local', 'install-local-service', 'uninstall-local-service',
+                 'verify-live-service',
                  'test', 'test-fast', 'test-e2e', 'test-full',
                  'dogfood', 'clean', 'rebuild', 'package', 'logs', 'stop',
                  'fixture', 'fixture-clean')]
     [string] $Command = 'doctor',
-    [ValidateSet('debug', 'debug-diagnostic', 'release', 'release-test', 'analyze', 'asan')]
+    [ValidateSet('debug', 'debug-diagnostic', 'release', 'release-test', 'local-release', 'analyze', 'asan')]
     [string] $Preset = '',
     [string] $Target = '',
     [string] $Filter = '',
@@ -54,7 +55,7 @@ function Initialize-FastFilesToolchain {
         throw ('No complete VC-capable Visual Studio installation with CMake, Ninja, and CTest was found. ' +
                'Install the Desktop development with C++ workload, including CMake tools for Windows.')
     }
-    Enter-DevEnvironment -Toolchain $found -Arch 'x64'
+    Enter-DevEnvironment -Toolchain $found -Arch 'x64' | Out-Null
     $script:toolchain = $found
     return $script:toolchain
 }
@@ -66,7 +67,7 @@ function Invoke-FastFilesTool {
         [Parameter(Mandatory)] [string] $Label
     )
 
-    & $FilePath @Arguments
+    & $FilePath @Arguments | Out-Host
     if ($LASTEXITCODE -ne 0) {
         throw "$Label failed with exit code $LASTEXITCODE."
     }
@@ -99,6 +100,10 @@ function Get-FastFilesBuildDirectory {
 
 function Ensure-FastFilesConfigured {
     param([Parameter(Mandatory)] [string] $BuildPreset)
+    if ($BuildPreset -eq 'local-release') {
+        $null = Invoke-PrepareLocalServiceBuild -ConfigureOnly
+        return
+    }
     $buildDirectory = Get-FastFilesBuildDirectory -BuildPreset $BuildPreset
     if (-not (Test-Path -LiteralPath (Join-Path $buildDirectory 'CMakeCache.txt') -PathType Leaf)) {
         Write-Host "Configuring preset '$BuildPreset'..." -ForegroundColor Yellow
@@ -111,6 +116,15 @@ function Build-FastFiles {
         [Parameter(Mandatory)] [string] $BuildPreset,
         [string] $BuildTarget = ''
     )
+    if ($BuildPreset -eq 'local-release') {
+        $targets = if (-not [string]::IsNullOrWhiteSpace($BuildTarget)) {
+            @($BuildTarget)
+        } else {
+            @('FastFiles', 'FastFilesEngine', 'FastFilesIndexSvc')
+        }
+        $null = Invoke-PrepareLocalServiceBuild -Targets $targets
+        return
+    }
     Ensure-FastFilesConfigured -BuildPreset $BuildPreset
     $arguments = @('--build', '--preset', $BuildPreset)
     if (-not [string]::IsNullOrWhiteSpace($BuildTarget)) {
@@ -129,7 +143,12 @@ function Test-FastFilesBuildTarget {
         [Parameter(Mandatory)] [string] $BuildTarget
     )
     Ensure-FastFilesConfigured -BuildPreset $BuildPreset
-    $help = & $script:toolchain.CMakeExe '--build' '--preset' $BuildPreset '--target' 'help' 2>&1
+    if ($BuildPreset -eq 'local-release') {
+        $buildDirectory = Get-FastFilesBuildDirectory -BuildPreset 'local-release'
+        $help = & $script:toolchain.CMakeExe '--build' $buildDirectory '--target' 'help' 2>&1
+    } else {
+        $help = & $script:toolchain.CMakeExe '--build' '--preset' $BuildPreset '--target' 'help' 2>&1
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "Could not inspect the '$BuildPreset' build targets."
     }
@@ -161,7 +180,7 @@ function Invoke-FastFilesPowerShellScript {
     if ($null -eq $shell) {
         throw 'PowerShell was not found. Install PowerShell 7 from https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows.'
     }
-    & $shell -NoProfile -File $ScriptPath @Arguments
+    & $shell -NoProfile -File $ScriptPath @Arguments | Out-Host
     if ($LASTEXITCODE -ne 0) {
         throw "PowerShell helper '$ScriptPath' failed with exit code $LASTEXITCODE."
     }
@@ -275,7 +294,8 @@ function Stop-FastFilesProcessesInRoots {
     }
     foreach ($process in $processes | Sort-Object -Property Name) {
         Write-Host "Stopping $($process.Name) (PID $($process.ProcessId))..."
-        Stop-Process -Id ([int]$process.ProcessId) -Force -ErrorAction Stop
+        Stop-Process -Id ([int]$process.ProcessId) -Force -ErrorAction Stop | Out-Null
+        Wait-Process -Id ([int]$process.ProcessId) -Timeout 5 -ErrorAction SilentlyContinue | Out-Null
     }
 }
 
@@ -305,6 +325,32 @@ function Get-LocalWorkstationPaths {
     }
 }
 
+function Get-LocalWorkstationPinThumbprint {
+    $paths = Get-LocalWorkstationPaths
+    if (-not (Test-Path -LiteralPath $paths.PinPath -PathType Leaf)) {
+        throw "Workstation pin file is missing at '$($paths.PinPath)'. Run .\dev.ps1 install-local-service -Elevate first."
+    }
+    $pinText = Get-Content -LiteralPath $paths.PinPath -Raw
+    $engineMatch = [regex]::Match($pinText, 'FASTFILES_ENGINE_SIGNATURE_THUMBPRINT\s+"([0-9A-Fa-f]{40})"')
+    $svcMatch = [regex]::Match($pinText, 'FASTFILES_INDEX_SVC_SIGNATURE_THUMBPRINT\s+"([0-9A-Fa-f]{40})"')
+    if (-not $engineMatch.Success -or -not $svcMatch.Success) {
+        throw "Workstation pin file '$($paths.PinPath)' does not contain valid 40-hex thumbprints."
+    }
+    $engineThumb = $engineMatch.Groups[1].Value.ToUpperInvariant()
+    $svcThumb = $svcMatch.Groups[1].Value.ToUpperInvariant()
+    if ($engineThumb -ne $svcThumb) {
+        throw "Workstation pin file '$($paths.PinPath)' has mismatched Engine ($engineThumb) and IndexSvc ($svcThumb) thumbprints."
+    }
+    if (Test-Path -LiteralPath $paths.CerPath -PathType Leaf) {
+        $cerObj = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($paths.CerPath)
+        $cerThumb = $cerObj.Thumbprint.ToUpperInvariant()
+        if ($cerThumb -ne $engineThumb) {
+            throw "Workstation certificate '$($paths.CerPath)' ($cerThumb) does not match pin '$($paths.PinPath)' ($engineThumb)."
+        }
+    }
+    return $engineThumb
+}
+
 function Set-LocalWorkstationBinarySignatures {
     param(
         [Parameter(Mandatory)] $Certificate,
@@ -327,7 +373,47 @@ function Set-LocalWorkstationBinarySignatures {
     }
 }
 
+function Ensure-LocalWorkstationSignedBinaries {
+    param(
+        [Parameter(Mandatory)] [string[]] $Paths,
+        [Parameter(Mandatory)] [string] $ExpectedThumbprint
+    )
+    $needsSign = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($exePath in $Paths) {
+        if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            throw "Expected binary is missing: '$exePath'."
+        }
+        $sig = Get-AuthenticodeSignature -FilePath $exePath
+        if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate -or
+            $sig.SignerCertificate.Thumbprint -ine $ExpectedThumbprint) {
+            $needsSign.Add($exePath)
+        }
+    }
+    if ($needsSign.Count -gt 0) {
+        $signingCert = Get-ChildItem -LiteralPath "Cert:\CurrentUser\My\$ExpectedThumbprint" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Subject -eq 'CN=FastFiles Local Workstation' -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) } |
+            Select-Object -First 1
+        if ($null -eq $signingCert) {
+            throw ("Local workstation signing certificate 'CN=FastFiles Local Workstation' [$ExpectedThumbprint] with private key was not found in Cert:\CurrentUser\My. " +
+                   "Run .\dev.ps1 install-local-service -Elevate or .\dev.ps1 install-local -Preset local-release -Build.")
+        }
+        Set-LocalWorkstationBinarySignatures -Certificate $signingCert -Paths @($needsSign)
+    }
+    foreach ($exePath in $Paths) {
+        $sig = Get-AuthenticodeSignature -FilePath $exePath
+        if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate -or
+            $sig.SignerCertificate.Thumbprint -ine $ExpectedThumbprint) {
+            throw ("Signed binary '$exePath' failed Authenticode trust validation (Status=$($sig.Status)). " +
+                   "Run .\dev.ps1 install-local-service -Elevate to trust the workstation certificate in LocalMachine stores.")
+        }
+    }
+}
+
 function Invoke-PrepareLocalServiceBuild {
+    param(
+        [string[]] $Targets = @('FastFiles', 'FastFilesEngine', 'FastFilesIndexSvc'),
+        [switch] $ConfigureOnly
+    )
     $paths = Get-LocalWorkstationPaths
     if (-not (Test-Path -LiteralPath $paths.LocalDir -PathType Container)) {
         New-Item -ItemType Directory -Path $paths.LocalDir -Force | Out-Null
@@ -339,7 +425,7 @@ function Invoke-PrepareLocalServiceBuild {
         $oldCerts = @(Get-ChildItem -LiteralPath 'Cert:\CurrentUser\My' -ErrorAction SilentlyContinue |
             Where-Object { $_.Subject -eq $certSubject })
         foreach ($oldCert in $oldCerts) {
-            Remove-Item -LiteralPath $oldCert.PSPath -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $oldCert.PSPath -Force -ErrorAction SilentlyContinue | Out-Null
         }
     }
 
@@ -389,7 +475,7 @@ function Invoke-PrepareLocalServiceBuild {
     }
     if ($needsConfigure) {
         if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
-            Remove-Item -LiteralPath $cachePath -Force
+            Remove-Item -LiteralPath $cachePath -Force | Out-Null
         }
         Write-Host "Configuring 'build\local-release' with pinned thumbprint $thumbprint..." -ForegroundColor Yellow
         Invoke-FastFilesCMake -Arguments @(
@@ -401,23 +487,130 @@ function Invoke-PrepareLocalServiceBuild {
         )
     }
 
-    $allBuilt = (Test-Path -LiteralPath $paths.UiExe -PathType Leaf) -and
-                (Test-Path -LiteralPath $paths.EngineExe -PathType Leaf) -and
-                (Test-Path -LiteralPath $paths.ServiceExe -PathType Leaf)
+    if ($ConfigureOnly) {
+        return [pscustomobject]@{
+            Paths      = $paths
+            Thumbprint = $thumbprint
+        }
+    }
+
+    $exeMap = @{
+        'FastFiles'         = $paths.UiExe
+        'FastFilesEngine'   = $paths.EngineExe
+        'FastFilesIndexSvc' = $paths.ServiceExe
+    }
+    $requestedBinaryPaths = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($buildTarget in $Targets) {
+        if ($exeMap.ContainsKey($buildTarget)) {
+            $requestedBinaryPaths.Add($exeMap[$buildTarget])
+        }
+    }
+
+    $allBuilt = $requestedBinaryPaths.Count -gt 0
+    foreach ($requiredExe in $requestedBinaryPaths) {
+        if (-not (Test-Path -LiteralPath $requiredExe -PathType Leaf)) {
+            $allBuilt = $false
+            break
+        }
+    }
+
     if (-not $SkipBuild -or -not $allBuilt) {
         Stop-FastFilesProcessesInRoots -Roots @($paths.LocalReleaseDir) -IncludeServiceExe
-        $buildArgs = @('--build', $paths.LocalReleaseDir, '--target', 'FastFiles', 'FastFilesEngine', 'FastFilesIndexSvc')
+        $buildArgs = @('--build', $paths.LocalReleaseDir, '--target') + $Targets
         if ($Parallel -gt 0) {
             $buildArgs += @('--parallel', [string]$Parallel)
         }
-        Write-Host "Building 'local-release' (FastFiles, FastFilesEngine, FastFilesIndexSvc)..." -ForegroundColor Yellow
+        Write-Host "Building 'local-release' ($($Targets -join ', '))..." -ForegroundColor Yellow
         Invoke-FastFilesCMake -Arguments $buildArgs
     }
 
-    Set-LocalWorkstationBinarySignatures -Certificate $cert -Paths @($paths.UiExe, $paths.EngineExe, $paths.ServiceExe)
+    if ($requestedBinaryPaths.Count -gt 0) {
+        Set-LocalWorkstationBinarySignatures -Certificate $cert -Paths @($requestedBinaryPaths)
+    } else {
+        $existingBins = @($paths.UiExe, $paths.EngineExe, $paths.ServiceExe | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+        if ($existingBins.Count -gt 0) {
+            Set-LocalWorkstationBinarySignatures -Certificate $cert -Paths $existingBins
+        }
+    }
     return [pscustomobject]@{
         Paths      = $paths
         Thumbprint = $thumbprint
+    }
+}
+
+function Stop-FastFilesUserProgramProcesses {
+    $processes = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='FastFiles.exe' OR Name='FastFilesEngine.exe'" |
+        Where-Object {
+            if ([string]::IsNullOrWhiteSpace($_.ExecutablePath)) { return $false }
+            $full = Resolve-NormalizedExecutablePath -ExecutablePath $_.ExecutablePath
+            return $full -match '\\AppData\\Local\\Programs\\FastFiles\\(FastFiles|FastFilesEngine)\.exe$'
+        })
+    foreach ($process in $processes | Sort-Object -Property Name) {
+        Write-Host "Stopping $($process.Name) (PID $($process.ProcessId)) at $($process.ExecutablePath)..."
+        Stop-Process -Id ([int]$process.ProcessId) -Force -ErrorAction Stop | Out-Null
+        Wait-Process -Id ([int]$process.ProcessId) -Timeout 5 -ErrorAction SilentlyContinue | Out-Null
+    }
+}
+
+function Clear-StaleLocalServiceArtifacts {
+    param(
+        [Parameter(Mandatory)] [string] $InstallDir,
+        [Parameter(Mandatory)] [string] $StagedEngineExe
+    )
+    $matrixBackup = Join-Path $InstallDir 'FastFilesIndexSvc.exe.matrix-backup'
+    if (Test-Path -LiteralPath $matrixBackup) {
+        Remove-Item -LiteralPath $matrixBackup -Force | Out-Null
+        Write-Host "Removed stale service backup '$matrixBackup'." -ForegroundColor Yellow
+    }
+    foreach ($extraBackup in @(Get-ChildItem -LiteralPath $InstallDir -Filter '*.matrix-backup' -File -Force -ErrorAction SilentlyContinue)) {
+        Remove-Item -LiteralPath $extraBackup.FullName -Force | Out-Null
+        Write-Host "Removed stale backup '$($extraBackup.FullName)'." -ForegroundColor Yellow
+    }
+
+    if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
+        $task = Get-ScheduledTask -TaskPath '\FastFiles\' -TaskName 'FastFilesEngine' -ErrorAction SilentlyContinue
+        if ($null -ne $task) {
+            $installPrefix = ([IO.Path]::GetFullPath($InstallDir)).TrimEnd('\') + '\'
+            $execPaths = @($task.Actions | Where-Object { $null -ne $_ -and $_.PSObject.Properties['Execute'] } |
+                ForEach-Object { [string]$_.Execute })
+            $isStale = $execPaths.Count -eq 0
+            foreach ($execPath in $execPaths) {
+                $expanded = [Environment]::ExpandEnvironmentVariables($execPath).Trim().Trim('"')
+                if ([string]::IsNullOrWhiteSpace($expanded)) {
+                    $isStale = $true
+                    break
+                }
+                $resolved = [IO.Path]::GetFullPath($expanded)
+                if (-not $resolved.StartsWith($installPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+                    -not $resolved.Equals($StagedEngineExe, [StringComparison]::OrdinalIgnoreCase)) {
+                    $isStale = $true
+                    break
+                }
+            }
+            if ($isStale) {
+                $refreshed = $false
+                try {
+                    $scheduler = New-Object -ComObject 'Schedule.Service'
+                    $scheduler.Connect()
+                    $folder = $scheduler.GetFolder('\FastFiles')
+                    $regTask = $folder.GetTask('FastFilesEngine')
+                    $definition = $regTask.Definition
+                    if ($definition.Actions.Count -eq 1 -and $definition.Actions.Item(1).Type -eq 0) {
+                        $definition.Actions.Item(1).Path = $StagedEngineExe
+                        # 6 = TASK_CREATE_OR_UPDATE, 4 = TASK_LOGON_GROUP
+                        [void]$folder.RegisterTaskDefinition('FastFilesEngine', $definition, 6, $null, $null, 4)
+                        $refreshed = $true
+                        Write-Host "Refreshed stale scheduled task \FastFiles\FastFilesEngine -> '$StagedEngineExe'." -ForegroundColor Yellow
+                    }
+                } catch {
+                    $refreshed = $false
+                }
+                if (-not $refreshed) {
+                    Unregister-ScheduledTask -TaskPath '\FastFiles\' -TaskName 'FastFilesEngine' -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+                    Write-Host 'Removed stale scheduled task \FastFiles\FastFilesEngine pointing outside ProgramFiles.' -ForegroundColor Yellow
+                }
+            }
+        }
     }
 }
 
@@ -447,11 +640,12 @@ function Invoke-ElevatedLocalServiceInstall {
     if ($null -ne $svc) {
         if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
             Write-Host 'Stopping existing FastFilesIndexSvc service...' -ForegroundColor Yellow
-            Stop-Service -Name 'FastFilesIndexSvc' -Force -ErrorAction SilentlyContinue
+            Stop-Service -Name 'FastFilesIndexSvc' -Force -ErrorAction SilentlyContinue | Out-Null
             try { $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30)) } catch { }
         }
     }
     Stop-FastFilesProcessesInRoots -Roots @((Join-Path $repoRoot 'build'), $localAppPrograms, $installDir) -IncludeServiceExe
+    Stop-FastFilesUserProgramProcesses
 
     $hadRootCert = $null -ne (Get-ChildItem -LiteralPath "Cert:\LocalMachine\Root\$thumbprint" -ErrorAction SilentlyContinue)
     $hadPublisherCert = $null -ne (Get-ChildItem -LiteralPath "Cert:\LocalMachine\TrustedPublisher\$thumbprint" -ErrorAction SilentlyContinue)
@@ -489,7 +683,7 @@ function Invoke-ElevatedLocalServiceInstall {
         }
     }
     if (-not $alreadyMember) {
-        Add-LocalGroupMember -Group 'FastFilesUsers' -Member $TargetUser
+        Add-LocalGroupMember -Group 'FastFilesUsers' -Member $TargetUser | Out-Null
         $addedUser = $TargetUser
     }
 
@@ -504,8 +698,9 @@ function Invoke-ElevatedLocalServiceInstall {
 
     $stagedSvcExe = Join-Path $installDir 'FastFilesIndexSvc.exe'
     $stagedEngineExe = Join-Path $installDir 'FastFilesEngine.exe'
-    Copy-Item -LiteralPath $paths.ServiceExe -Destination $stagedSvcExe -Force
-    Copy-Item -LiteralPath $paths.EngineExe -Destination $stagedEngineExe -Force
+    Clear-StaleLocalServiceArtifacts -InstallDir $installDir -StagedEngineExe $stagedEngineExe
+    Copy-Item -LiteralPath $paths.ServiceExe -Destination $stagedSvcExe -Force | Out-Null
+    Copy-Item -LiteralPath $paths.EngineExe -Destination $stagedEngineExe -Force | Out-Null
 
     # Apply protected ACLs matching src/setup/src/InstallDirAcl.cpp:
     # SYSTEM:F, Administrators:F, FastFilesUsers:RX, Users:RX.
@@ -523,7 +718,7 @@ function Invoke-ElevatedLocalServiceInstall {
     $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, $allow))
     $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($groupSidObj, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inherit, $prop, $allow))
     $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($usersSid, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inherit, $prop, $allow))
-    Set-Acl -LiteralPath $installDir -AclObject $acl
+    Set-Acl -LiteralPath $installDir -AclObject $acl | Out-Null
 
     foreach ($stagedBin in @($stagedSvcExe, $stagedEngineExe)) {
         $sig = Get-AuthenticodeSignature -FilePath $stagedBin
@@ -562,7 +757,7 @@ function Invoke-ElevatedLocalServiceInstall {
         'sdset', 'FastFilesIndexSvc', $sddl
     ) -Label 'sc.exe sdset FastFilesIndexSvc'
 
-    Start-Service -Name 'FastFilesIndexSvc'
+    Start-Service -Name 'FastFilesIndexSvc' | Out-Null
     $startedSvc = Get-Service -Name 'FastFilesIndexSvc' -ErrorAction Stop
     try { $startedSvc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(20)) } catch { }
     $startedSvc.Refresh()
@@ -670,7 +865,7 @@ function Invoke-UninstallLocalService {
     $svc = Get-Service -Name 'FastFilesIndexSvc' -ErrorAction SilentlyContinue
     if ($null -ne $svc) {
         if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
-            Stop-Service -Name 'FastFilesIndexSvc' -Force -ErrorAction SilentlyContinue
+            Stop-Service -Name 'FastFilesIndexSvc' -Force -ErrorAction SilentlyContinue | Out-Null
             try { $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30)) } catch { }
         }
         Invoke-FastFilesTool -FilePath 'sc.exe' -Arguments @('delete', 'FastFilesIndexSvc') -Label 'sc.exe delete FastFilesIndexSvc'
@@ -684,6 +879,7 @@ function Invoke-UninstallLocalService {
     $installDir = Join-Path $env:ProgramFiles 'FastFiles'
     $localAppPrograms = Join-Path $env:LOCALAPPDATA 'Programs\FastFiles'
     Stop-FastFilesProcessesInRoots -Roots @((Join-Path $repoRoot 'build'), $localAppPrograms, $installDir) -IncludeServiceExe
+    Stop-FastFilesUserProgramProcesses
 
     if (Get-Command Unregister-ScheduledTask -ErrorAction SilentlyContinue) {
         $task = Get-ScheduledTask -TaskPath '\FastFiles\' -TaskName 'FastFilesEngine' -ErrorAction SilentlyContinue
@@ -746,63 +942,23 @@ function Invoke-UninstallLocalService {
     Write-Host 'Local service uninstall completed.' -ForegroundColor Green
 }
 
-function Invoke-InstallLocalApp {
-    $paths = Get-LocalWorkstationPaths
-    $useLocalRelease = $false
-    if ($Preset -eq 'release-test') {
-        $useLocalRelease = $false
-    } elseif ([string]::IsNullOrWhiteSpace($Preset)) {
-        if ((Test-Path -LiteralPath $paths.PinPath -PathType Leaf) -and
-            (Test-Path -LiteralPath $paths.UiExe -PathType Leaf)) {
-            $useLocalRelease = $true
-        }
-    } else {
-        throw "The install-local workflow supports only 'local-release' (auto-detected) or 'release-test'."
+function Install-LocalAppBinaries {
+    param(
+        [Parameter(Mandatory)] [string] $SourceUi,
+        [Parameter(Mandatory)] [string] $SourceEngine,
+        [Parameter(Mandatory)] [string] $Flavor,
+        [string] $ExpectedThumbprint = ''
+    )
+
+    if (-not (Test-Path -LiteralPath $SourceUi -PathType Leaf)) {
+        throw "FastFiles.exe is missing at '$SourceUi'."
+    }
+    if (-not (Test-Path -LiteralPath $SourceEngine -PathType Leaf)) {
+        throw "FastFilesEngine.exe is missing at '$SourceEngine'."
     }
 
-    if ($useLocalRelease) {
-        $flavor = 'local-release'
-        $sourceUi = $paths.UiExe
-        $sourceEngine = $paths.EngineExe
-        if ($Build -or -not (Test-Path -LiteralPath $sourceUi -PathType Leaf) -or -not (Test-Path -LiteralPath $sourceEngine -PathType Leaf)) {
-            if (-not $SkipBuild) {
-                $null = Initialize-FastFilesToolchain
-                Stop-FastFilesProcessesInRoots -Roots @($paths.LocalReleaseDir)
-                $buildArgs = @('--build', $paths.LocalReleaseDir, '--target', 'FastFiles', 'FastFilesEngine')
-                if ($Parallel -gt 0) { $buildArgs += @('--parallel', [string]$Parallel) }
-                Write-Host "Building 'local-release' (FastFiles, FastFilesEngine)..." -ForegroundColor Yellow
-                Invoke-FastFilesCMake -Arguments $buildArgs
-                $cerObj = if (Test-Path -LiteralPath $paths.CerPath -PathType Leaf) {
-                    [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($paths.CerPath)
-                } else { $null }
-                if ($null -ne $cerObj) {
-                    $signingCert = Get-ChildItem -LiteralPath "Cert:\CurrentUser\My\$($cerObj.Thumbprint)" -ErrorAction SilentlyContinue |
-                        Where-Object { $_.HasPrivateKey } | Select-Object -First 1
-                    if ($null -ne $signingCert) {
-                        Set-LocalWorkstationBinarySignatures -Certificate $signingCert -Paths @($sourceUi, $sourceEngine)
-                    }
-                }
-            }
-        }
-    } else {
-        $flavor = 'release-test'
-        $buildDirectory = Get-FastFilesBuildDirectory -BuildPreset 'release-test'
-        $sourceUi = Join-Path $buildDirectory 'src\ui\FastFiles.exe'
-        $sourceEngine = Join-Path $buildDirectory 'src\engine\FastFilesEngine.exe'
-        if ($Build -or -not (Test-Path -LiteralPath $sourceUi -PathType Leaf) -or -not (Test-Path -LiteralPath $sourceEngine -PathType Leaf)) {
-            if (-not $SkipBuild) {
-                $null = Initialize-FastFilesToolchain
-                Build-FastFiles -BuildPreset 'release-test' -BuildTarget 'FastFiles'
-                Build-FastFiles -BuildPreset 'release-test' -BuildTarget 'FastFilesEngine'
-            }
-        }
-    }
-
-    if (-not (Test-Path -LiteralPath $sourceUi -PathType Leaf)) {
-        throw "FastFiles.exe is missing at '$sourceUi'."
-    }
-    if (-not (Test-Path -LiteralPath $sourceEngine -PathType Leaf)) {
-        throw "FastFilesEngine.exe is missing at '$sourceEngine'."
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedThumbprint)) {
+        Ensure-LocalWorkstationSignedBinaries -Paths @($SourceUi, $SourceEngine) -ExpectedThumbprint $ExpectedThumbprint
     }
 
     $targetDir = Join-Path $env:LOCALAPPDATA 'Programs\FastFiles'
@@ -813,8 +969,18 @@ function Invoke-InstallLocalApp {
     }
     $stagedUi = Join-Path $targetDir 'FastFiles.exe'
     $stagedEngine = Join-Path $targetDir 'FastFilesEngine.exe'
-    Copy-Item -LiteralPath $sourceUi -Destination $stagedUi -Force
-    Copy-Item -LiteralPath $sourceEngine -Destination $stagedEngine -Force
+    Copy-Item -LiteralPath $SourceUi -Destination $stagedUi -Force | Out-Null
+    Copy-Item -LiteralPath $SourceEngine -Destination $stagedEngine -Force | Out-Null
+
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedThumbprint)) {
+        foreach ($stagedBin in @($stagedUi, $stagedEngine)) {
+            $sig = Get-AuthenticodeSignature -FilePath $stagedBin
+            if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate -or
+                $sig.SignerCertificate.Thumbprint -ine $ExpectedThumbprint) {
+                throw "Staged binary '$stagedBin' failed Authenticode verification (Status=$($sig.Status))."
+            }
+        }
+    }
 
     $programsDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
     if (-not (Test-Path -LiteralPath $programsDir -PathType Container)) {
@@ -836,21 +1002,69 @@ function Invoke-InstallLocalApp {
     $svc = Get-Service -Name 'FastFilesIndexSvc' -ErrorAction SilentlyContinue
     $svcStatus = if ($null -ne $svc) { [string]$svc.Status } else { 'Not installed (degraded mode active)' }
 
-    Write-Host "Installed FastFiles ($flavor) out-of-tree." -ForegroundColor Green
+    Write-Host "Installed FastFiles ($Flavor) out-of-tree." -ForegroundColor Green
     Write-Host "  UI:       $stagedUi"
     Write-Host "  Engine:   $stagedEngine"
     Write-Host "  Shortcut: $shortcutPath"
     Write-Host "  Service:  FastFilesIndexSvc = $svcStatus"
 }
 
-function Deploy-FastFilesLocal {
-    if (-not [string]::IsNullOrWhiteSpace($Preset) -and $Preset -ne 'release-test') {
-        throw "The deploy-local workflow is reserved for the 'release-test' preset."
+function Invoke-InstallLocalApp {
+    $paths = Get-LocalWorkstationPaths
+    $useLocalRelease = $false
+    if ($Preset -eq 'release-test') {
+        $useLocalRelease = $false
+    } elseif ($Preset -eq 'local-release') {
+        $useLocalRelease = $true
+    } elseif ([string]::IsNullOrWhiteSpace($Preset)) {
+        if (Test-Path -LiteralPath $paths.PinPath -PathType Leaf) {
+            $useLocalRelease = $true
+        }
+    } else {
+        throw "The install-local workflow supports only 'local-release' or 'release-test'."
     }
-    $localPreset = 'release-test'
-    if (-not $SkipBuild) {
-        Build-FastFiles -BuildPreset $localPreset -BuildTarget 'FastFiles'
-        Build-FastFiles -BuildPreset $localPreset -BuildTarget 'FastFilesEngine'
+
+    if ($useLocalRelease) {
+        $flavor = 'local-release'
+        $sourceUi = $paths.UiExe
+        $sourceEngine = $paths.EngineExe
+        $binariesPresent = (Test-Path -LiteralPath $sourceUi -PathType Leaf) -and
+                           (Test-Path -LiteralPath $sourceEngine -PathType Leaf)
+        if (($Build -or -not $binariesPresent) -and -not $SkipBuild) {
+            $prep = Invoke-PrepareLocalServiceBuild -Targets @('FastFiles', 'FastFilesEngine')
+            $expectedThumbprint = $prep.Thumbprint
+        } else {
+            $expectedThumbprint = Get-LocalWorkstationPinThumbprint
+        }
+        Install-LocalAppBinaries -SourceUi $sourceUi -SourceEngine $sourceEngine -Flavor $flavor -ExpectedThumbprint $expectedThumbprint
+    } else {
+        $flavor = 'release-test'
+        $buildDirectory = Get-FastFilesBuildDirectory -BuildPreset 'release-test'
+        $sourceUi = Join-Path $buildDirectory 'src\ui\FastFiles.exe'
+        $sourceEngine = Join-Path $buildDirectory 'src\engine\FastFilesEngine.exe'
+        if ($Build -or -not (Test-Path -LiteralPath $sourceUi -PathType Leaf) -or -not (Test-Path -LiteralPath $sourceEngine -PathType Leaf)) {
+            if (-not $SkipBuild) {
+                $null = Initialize-FastFilesToolchain
+                Build-FastFiles -BuildPreset 'release-test' -BuildTarget 'FastFiles'
+                Build-FastFiles -BuildPreset 'release-test' -BuildTarget 'FastFilesEngine'
+            }
+        }
+        Install-LocalAppBinaries -SourceUi $sourceUi -SourceEngine $sourceEngine -Flavor $flavor
+    }
+}
+
+function Deploy-FastFilesLocal {
+    if (-not [string]::IsNullOrWhiteSpace($Preset) -and $Preset -notin @('release-test', 'local-release')) {
+        throw "The deploy-local workflow supports only 'release-test' or 'local-release'."
+    }
+    $localPreset = if (-not [string]::IsNullOrWhiteSpace($Preset)) { $Preset } else { 'release-test' }
+    if ($localPreset -eq 'local-release') {
+        $null = Invoke-PrepareLocalServiceBuild -Targets @('FastFiles', 'FastFilesEngine')
+    } else {
+        if (-not $SkipBuild) {
+            Build-FastFiles -BuildPreset $localPreset -BuildTarget 'FastFiles'
+            Build-FastFiles -BuildPreset $localPreset -BuildTarget 'FastFilesEngine'
+        }
     }
     Stop-FastFilesDevelopmentProcesses
     $buildDirectory = Assert-FastFilesBuildTarget -BuildPreset $localPreset
@@ -868,8 +1082,8 @@ function Deploy-FastFilesLocal {
     }
     $stagedUi = Join-Path $stageDir 'FastFiles.exe'
     $stagedEngine = Join-Path $stageDir 'FastFilesEngine.exe'
-    Copy-Item -LiteralPath $uiExe -Destination $stagedUi -Force
-    Copy-Item -LiteralPath $engineExe -Destination $stagedEngine -Force
+    Copy-Item -LiteralPath $uiExe -Destination $stagedUi -Force | Out-Null
+    Copy-Item -LiteralPath $engineExe -Destination $stagedEngine -Force | Out-Null
     return $stagedUi
 }
 
@@ -911,7 +1125,11 @@ try {
         }
         'configure' {
             $null = Initialize-FastFilesToolchain
-            Invoke-FastFilesCMake -Arguments @('--preset', $buildPreset)
+            if ($buildPreset -eq 'local-release') {
+                $null = Invoke-PrepareLocalServiceBuild -ConfigureOnly
+            } else {
+                Invoke-FastFilesCMake -Arguments @('--preset', $buildPreset)
+            }
         }
         'build' {
             $null = Initialize-FastFilesToolchain
@@ -919,26 +1137,37 @@ try {
         }
         'deploy-local' {
             $null = Initialize-FastFilesToolchain
+            $deployedPreset = if (-not [string]::IsNullOrWhiteSpace($Preset)) { $Preset } else { 'release-test' }
             $stagedExe = Deploy-FastFilesLocal
-            Write-Host 'Local release-test deployment staged.' -ForegroundColor Green
+            Write-Host "Local $deployedPreset deployment staged." -ForegroundColor Green
             Write-Host "Executable: $stagedExe"
-            Write-Host 'Launch with: .\dev.ps1 run -Preset release-test'
+            Write-Host "Launch with: .\dev.ps1 run -Preset $deployedPreset"
         }
         'install-local' {
             Invoke-InstallLocalApp
         }
         'install-local-service' {
+            $currentIdentityName = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
             $targetUser = if (-not [string]::IsNullOrWhiteSpace($CallerUser)) {
                 $CallerUser
             } else {
-                [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+                $currentIdentityName
             }
+            $prep = $null
             if (-not $SkipPrep) {
-                $null = Invoke-PrepareLocalServiceBuild
+                $prep = Invoke-PrepareLocalServiceBuild
             }
             if (Test-IsElevatedAdministrator) {
                 Invoke-ElevatedLocalServiceInstall -TargetUser $targetUser
+                if (-not $SkipPrep -and $null -ne $prep -and $targetUser -ieq $currentIdentityName) {
+                    Install-LocalAppBinaries -SourceUi $prep.Paths.UiExe -SourceEngine $prep.Paths.EngineExe `
+                        -Flavor 'local-release' -ExpectedThumbprint $prep.Thumbprint
+                } elseif (-not $SkipPrep -and $targetUser -ine $currentIdentityName) {
+                    Write-Host "Note: Run '.\dev.ps1 install-local -Preset local-release' in '$targetUser''s non-elevated session to stage %LOCALAPPDATA%\Programs\FastFiles." -ForegroundColor Yellow
+                }
             } elseif ($Elevate) {
+                $callerLocalPrograms = Join-Path $env:LOCALAPPDATA 'Programs\FastFiles'
+                Stop-FastFilesProcessesInRoots -Roots @((Join-Path $repoRoot 'build'), $callerLocalPrograms)
                 $shell = Get-FastFilesPowerShell
                 if ($null -eq $shell) {
                     throw 'PowerShell was not found for elevated relaunch.'
@@ -954,7 +1183,10 @@ try {
                 if ($proc.ExitCode -ne 0) {
                     throw "Elevated install-local-service failed with exit code $($proc.ExitCode)."
                 }
-                $paths = Get-LocalWorkstationPaths
+                $paths = if ($null -ne $prep) { $prep.Paths } else { Get-LocalWorkstationPaths }
+                $expectedThumbprint = if ($null -ne $prep) { $prep.Thumbprint } else { Get-LocalWorkstationPinThumbprint }
+                Install-LocalAppBinaries -SourceUi $paths.UiExe -SourceEngine $paths.EngineExe `
+                    -Flavor 'local-release' -ExpectedThumbprint $expectedThumbprint
                 Write-Host 'Local service installation completed.' -ForegroundColor Green
                 if (Test-Path -LiteralPath $paths.StatePath -PathType Leaf) {
                     try {
@@ -977,6 +1209,13 @@ try {
         }
         'uninstall-local-service' {
             Invoke-UninstallLocalService -TargetUser $CallerUser
+        }
+        'verify-live-service' {
+            $scriptPath = Join-Path $repoRoot 'verify/check_live_privileged_service.ps1'
+            if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+                throw "Live privileged service verification script is missing: '$scriptPath'."
+            }
+            Invoke-FastFilesPowerShellScript -ScriptPath $scriptPath -Arguments @('-RepoRoot', $repoRoot)
         }
         'run' {
             $null = Initialize-FastFilesToolchain

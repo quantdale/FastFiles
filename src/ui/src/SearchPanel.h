@@ -380,6 +380,9 @@ public:
     // Order comes from the ffui::SearchTabOrder headless seam.
     void CycleSearchFocus(HWND from, bool forward);
     void ReleaseUiaProvider();
+    bool HasUiaProvider() const noexcept { return uiaHandedOut_; }
+    bool IsUiaClosing() const noexcept { return uiaClosing_.load(std::memory_order_acquire); }
+    void MarkUiaHandedOut() noexcept { uiaHandedOut_ = true; }
     bool HandleUiaListMessage(UINT message, LPARAM payload, LRESULT& result);
 
 private:
@@ -406,9 +409,11 @@ private:
 
     UiaEventRouter uiaEvents_;
     std::atomic<bool> uiaClosing_{false};
+    bool uiaHandedOut_ = false;
     std::mutex uiaPostMutex_;
     UiaOwnerStatePtr uiaState_;
     Microsoft::WRL::ComPtr<IRawElementProviderFragmentRoot> uiaProvider_;
+    std::vector<std::pair<HWND, Microsoft::WRL::ComPtr<IRawElementProviderSimple>>> buttonUiaProviders_;
 };
 
 } // namespace ffui

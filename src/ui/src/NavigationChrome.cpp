@@ -237,7 +237,7 @@ void NavigationChrome::RebuildFonts() {
     const int bodyPx = -Scaled(UiMetrics::kFontSizeBody);
     mdl2Font_ = CreateFontW(bodyPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                            CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe MDL2 Assets");
+                            CLEARTYPE_QUALITY, DEFAULT_PITCH, ffui::ResolveUiIconFontFamily());
     bodyFont_ = CreateFontW(bodyPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                             CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
@@ -254,7 +254,7 @@ bool NavigationChrome::GlyphMapped(HDC dc, wchar_t glyph) const {
     HFONT prevFont = static_cast<HFONT>(SelectObject(dc, mdl2Font_));
     wchar_t face[64]{};
     GetTextFaceW(dc, static_cast<int>(std::size(face)), face);
-    bool mapped = _wcsicmp(face, L"Segoe MDL2 Assets") == 0;
+    bool mapped = _wcsicmp(face, ffui::ResolveUiIconFontFamily()) == 0;
     if (mapped) {
         wchar_t codes[3] = {glyph, L'\uF8FF', L'\0'};
         WORD indices[2]{0xFFFF, 0xFFFF};
@@ -294,24 +294,32 @@ void NavigationChrome::Reposition() {
     // the command family, location region, search affordance, and tab strip
     // can never disagree about the available width.
     const ffui::ChromeLayout layout = CurrentChromeLayout();
+    // window_ is parented to owner_ (WindowShell), whereas all toolbar/tab/edit
+    // controls below are parented to window_; DeferWindowPos requires a single
+    // parent per batch, so position window_ first outside the child batch.
     SetWindowPos(window_, HWND_TOP, 0, 0, width, Scaled(layout.chromeHeight), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    ffui::DeferredWindowPosBatch batch(18);
     // Drives remain in the sidebar product map; the chrome trailing slot is Fast Search.
-    ShowWindow(drives_, SW_HIDE);
-    const auto placeSquare = [this](HWND control, const ffui::ChromeRect& rect) {
+    if (drives_ != nullptr && IsWindowVisible(drives_)) {
+        batch.Add(drives_, nullptr, 0, 0, 0, 0,
+                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+    }
+    const auto placeSquare = [this, &batch](HWND control, const ffui::ChromeRect& rect) {
         if (control == nullptr) return;
-        SetWindowPos(control, HWND_TOP, Scaled(rect.left), Scaled(rect.top), Scaled(rect.Width()),
-                     Scaled(rect.Height()), SWP_NOACTIVATE);
+        batch.Add(control, HWND_TOP, Scaled(rect.left), Scaled(rect.top),
+                  Scaled(rect.Width()), Scaled(rect.Height()), SWP_NOACTIVATE);
     };
     placeSquare(back_, layout.back);
     placeSquare(forward_, layout.forward);
     placeSquare(up_, layout.up);
-    auto placeTool = [this, show = layout.showToolbarActions](HWND control, const ffui::ChromeRect& rect) {
+    auto placeTool = [this, &batch, show = layout.showToolbarActions](HWND control, const ffui::ChromeRect& rect) {
         if (!control) return;
         if (show && rect.Width() > 0.0f) {
-            SetWindowPos(control, HWND_TOP, Scaled(rect.left), Scaled(rect.top),
-                         Scaled(rect.Width()), Scaled(rect.Height()), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            batch.Add(control, HWND_TOP, Scaled(rect.left), Scaled(rect.top),
+                      Scaled(rect.Width()), Scaled(rect.Height()), SWP_NOACTIVATE | SWP_SHOWWINDOW);
         } else if (IsWindowVisible(control)) {
-            ShowWindow(control, SW_HIDE);
+            batch.Add(control, nullptr, 0, 0, 0, 0,
+                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
         }
     };
     placeTool(refresh_, layout.refresh);
@@ -331,10 +339,11 @@ void NavigationChrome::Reposition() {
         const int errorWidth = editing_ ? MeasureAddressErrorWidth(nullptr) : 0;
         const ffui::ChromeLocationRow row =
             ffui::ComputeChromeLocationRow(layout, static_cast<float>(errorWidth) / DpiScale());
-        SetWindowPos(addressEdit_, HWND_TOP, Scaled(row.field.left), Scaled(row.field.top),
-                     (std::max)(1, Scaled(row.field.Width())), Scaled(row.field.Height()), SWP_NOACTIVATE);
+        batch.Add(addressEdit_, HWND_TOP, Scaled(row.field.left), Scaled(row.field.top),
+                  (std::max)(1, Scaled(row.field.Width())), Scaled(row.field.Height()), SWP_NOACTIVATE);
     }
     placeSquare(search_, layout.search);
+    batch.Commit();
     RepositionTabs();
     InvalidateRect(window_, nullptr, FALSE);
 }
@@ -592,30 +601,39 @@ void NavigationChrome::RepositionTabs() {
     const int tabGap = Scaled(layout.tabs.gap);
     const int firstVisible = layout.tabs.visibleFirst;
     const int visibleCount = layout.tabs.visibleCount;
+    ffui::DeferredWindowPosBatch batch(tabButtons_.size() * 2 + 1);
     for (size_t index = 0; index < tabButtons_.size(); ++index) {
         const int visibleIndex = static_cast<int>(index) - firstVisible;
         const bool visible = visibleIndex >= 0 && visibleIndex < visibleCount;
         if (!visible) {
-            if (IsWindowVisible(tabButtons_[index])) ShowWindow(tabButtons_[index], SW_HIDE);
-            if (IsWindowVisible(tabCloseButtons_[index])) ShowWindow(tabCloseButtons_[index], SW_HIDE);
+            if (IsWindowVisible(tabButtons_[index])) {
+                batch.Add(tabButtons_[index], nullptr, 0, 0, 0, 0,
+                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+            }
+            if (IsWindowVisible(tabCloseButtons_[index])) {
+                batch.Add(tabCloseButtons_[index], nullptr, 0, 0, 0, 0,
+                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+            }
             continue;
         }
-        if (!IsWindowVisible(tabButtons_[index])) ShowWindow(tabButtons_[index], SW_SHOWNA);
-        if (!IsWindowVisible(tabCloseButtons_[index])) ShowWindow(tabCloseButtons_[index], SW_SHOWNA);
         const int x = Scaled(layout.tabs.left) + visibleIndex * (tabWidth + tabGap);
-        SetWindowPos(tabButtons_[index], HWND_TOP, x, tabTop, tabWidth, tabHeight, SWP_NOACTIVATE);
-        SetWindowPos(tabCloseButtons_[index], HWND_TOP, x + tabWidth - Scaled(24), tabTop, Scaled(24),
-                     tabHeight, SWP_NOACTIVATE);
+        batch.Add(tabButtons_[index], HWND_TOP, x, tabTop, tabWidth, tabHeight,
+                  SWP_NOACTIVATE | (IsWindowVisible(tabButtons_[index]) ? 0u : SWP_SHOWWINDOW));
+        batch.Add(tabCloseButtons_[index], HWND_TOP, x + tabWidth - Scaled(24), tabTop,
+                  Scaled(24), tabHeight,
+                  SWP_NOACTIVATE | (IsWindowVisible(tabCloseButtons_[index]) ? 0u : SWP_SHOWWINDOW));
     }
     if (overflow_ != nullptr) {
         if (layout.tabs.overflow) {
-            SetWindowPos(overflow_, HWND_TOP, Scaled(layout.tabs.overflowButton.left), tabTop,
-                         Scaled(layout.tabs.overflowButton.size), tabHeight,
-                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            batch.Add(overflow_, HWND_TOP, Scaled(layout.tabs.overflowButton.left), tabTop,
+                      Scaled(layout.tabs.overflowButton.size), tabHeight,
+                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
         } else if (IsWindowVisible(overflow_)) {
-            ShowWindow(overflow_, SW_HIDE);
+            batch.Add(overflow_, nullptr, 0, 0, 0, 0,
+                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
         }
     }
+    batch.Commit();
     // A hidden tab can no longer be hovered or pressed.
     if (hoverItemId_ >= kTabBaseId && hoverItemId_ < kTabBaseId + static_cast<int>(tabButtons_.size())) {
         const size_t index = static_cast<size_t>(hoverItemId_ - kTabBaseId);

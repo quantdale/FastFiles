@@ -26,6 +26,9 @@ std::vector<std::wstring> ReadFilesFromClipboard(HWND owner, bool& cut);
 bool ReadDropHandle(HGLOBAL dropHandle, HGLOBAL preferredEffectHandle,
                     std::vector<std::wstring>& paths, bool& cut);
 bool HasFilesOnClipboard(HWND owner);
+// Writes CFSTR_PERFORMEDDROPEFFECT onto the current OLE clipboard IDataObject
+// (if any) when the clipboard sequence still matches `expectedSequenceNumber`.
+bool WriteClipboardPerformedDropEffect(DWORD effect, DWORD expectedSequenceNumber = 0);
 // A clipboard manager may preserve CF_HDROP but remove Preferred DropEffect.
 // The shell can recover the app's own cut intent only when the clipboard
 // sequence and path list still match the publication made by FastFiles.

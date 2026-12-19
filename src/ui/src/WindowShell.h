@@ -127,6 +127,7 @@ private:
 class WindowShell {
 public:
     WindowShell();
+    ~WindowShell();
     bool Initialize(HINSTANCE instance, int showCommand);
     int RunMessageLoop();
 
@@ -211,6 +212,7 @@ private:
     // publication removes the C++ data race; it does not extend HWND lifetime.
     std::atomic<HWND> hwnd_{nullptr};
     bool uiaReady_ = false;
+    bool uiaProviderHandedOut_ = false;
     Renderer renderer_;
     // Owns the bounded type-icon cache; the column view resolves icons through
     // it (SetIconCache) and the shell repaints on WM_APP_ICON_READY. Created in
@@ -219,7 +221,10 @@ private:
     std::unique_ptr<ffui::ThumbnailCache> thumbnailCache_;
     QuickLookWindow quickLook_;
     std::vector<DriveMetadata> driveMetadata_;
+    HBRUSH windowBgBrush_ = nullptr;
+    COLORREF windowBgBrushColor_ = CLR_INVALID;
     HBRUSH inlineRenameBgBrush_ = nullptr;
+    COLORREF inlineRenameBgBrushColor_ = CLR_INVALID;
     float detailsPreviewScrollY_ = 0.0f;
     float detailsPreviewMaxScrollY_ = 0.0f;
     D2D1_RECT_F statusCancelBtnRect_{};

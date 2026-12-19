@@ -1036,6 +1036,67 @@ void UiServer::SetIndexedSearchLimitsForTesting(const size_t maxActive, const si
     if (coordinator != nullptr) coordinator->SetLimitsForTesting(maxActive, maxQueued);
 }
 
+void UiServer::SetClientSessionLookupForTesting(ClientSessionLookup lookup) {
+    std::lock_guard<std::mutex> lock(clientSessionLookupMutex_);
+    clientSessionLookupForTesting_ = std::move(lookup);
+}
+
+bool UiServer::VerifyPeerSession(HANDLE pipe) const {
+    DWORD serverSessionId = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &serverSessionId)) {
+        const DWORD err = GetLastError();
+        ffprotocol::AppendDiagnostic(ffprotocol::MakeDiagnosticEvent(
+            ffprotocol::DiagnosticCategory::VolumeStateTransition,
+            ffprotocol::DiagnosticCode::FFDIAG_ENGINE_DISCONNECTED,
+            {}, {}, L"ui-pipe-server-session-lookup-failed", err, 0));
+        return false;
+    }
+
+    ULONG clientPid = 0;
+    if (!GetNamedPipeClientProcessId(pipe, &clientPid) || clientPid == 0) {
+        const DWORD err = GetLastError();
+        ffprotocol::AppendDiagnostic(ffprotocol::MakeDiagnosticEvent(
+            ffprotocol::DiagnosticCategory::VolumeStateTransition,
+            ffprotocol::DiagnosticCode::FFDIAG_ENGINE_DISCONNECTED,
+            {}, {}, L"ui-pipe-client-pid-lookup-failed",
+            err != 0 ? err : ERROR_ACCESS_DENIED, 0));
+        return false;
+    }
+
+    ClientSessionLookup lookup;
+    {
+        std::lock_guard<std::mutex> lock(clientSessionLookupMutex_);
+        lookup = clientSessionLookupForTesting_;
+    }
+
+    DWORD clientSessionId = 0;
+    const bool gotClientSession = lookup
+        ? lookup(static_cast<DWORD>(clientPid), &clientSessionId)
+        : (ProcessIdToSessionId(static_cast<DWORD>(clientPid), &clientSessionId) != FALSE);
+    if (!gotClientSession) {
+        const DWORD err = GetLastError();
+        ffprotocol::AppendDiagnostic(ffprotocol::MakeDiagnosticEvent(
+            ffprotocol::DiagnosticCategory::VolumeStateTransition,
+            ffprotocol::DiagnosticCode::FFDIAG_ENGINE_DISCONNECTED,
+            {}, {}, L"ui-pipe-client-session-lookup-failed",
+            err != 0 ? err : ERROR_ACCESS_DENIED, clientPid));
+        return false;
+    }
+
+    if (clientSessionId != serverSessionId) {
+        auto diag = ffprotocol::MakeDiagnosticEvent(
+            ffprotocol::DiagnosticCategory::VolumeStateTransition,
+            ffprotocol::DiagnosticCode::FFDIAG_ENGINE_DISCONNECTED,
+            {}, {}, L"ui-pipe-peer-session-mismatch",
+            ERROR_ACCESS_DENIED, clientSessionId);
+        diag.outcome = L"clientPid=" + std::to_wstring(clientPid) +
+            L",serverSession=" + std::to_wstring(serverSessionId);
+        ffprotocol::AppendDiagnostic(diag);
+        return false;
+    }
+    return true;
+}
+
 void UiServer::RemoveVolumeDirectories(wchar_t driveLetter) {
     if (driveLetter == L'\0') {
         return;
@@ -1423,6 +1484,11 @@ bool UiServer::HandleRequestIndexedSearch(const ClientConnectionPtr& client,
 }
 
 void UiServer::HandleConnection(HANDLE pipe, const std::shared_ptr<ConnectionGate>& connectionGate) {
+    if (!VerifyPeerSession(pipe)) {
+        DisconnectNamedPipe(pipe);
+        CloseHandle(pipe);
+        return;
+    }
     std::shared_ptr<SearchCoordinator> searchCoordinator;
     {
         std::lock_guard<std::mutex> lock(searchCoordinatorMutex_);

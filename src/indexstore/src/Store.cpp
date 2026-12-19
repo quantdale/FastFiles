@@ -266,6 +266,58 @@ bool ExecSql(sqlite3* db, const char* sql) {
     return sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
 }
 
+constexpr char kMmapSizePragmaSql[] = "PRAGMA mmap_size=268435456;";
+constexpr int kMaintenanceProgressOpsPerCheck = 100;
+
+bool IsInMemoryDatabasePath(const std::string& path) noexcept {
+    return path.empty() || path == ":memory:" || path.rfind("file::memory:", 0) == 0 ||
+           path.find("mode=memory") != std::string::npos;
+}
+
+int64_t QuerySqliteMmapSize(sqlite3* db) {
+    if (db == nullptr) return -1;
+    Statement stmt(db, "PRAGMA mmap_size;");
+    if (!stmt.Valid() || sqlite3_step(stmt) != SQLITE_ROW) {
+        return -1;
+    }
+    return sqlite3_column_int64(stmt, 0);
+}
+
+class ProgressHandlerScope {
+public:
+    ProgressHandlerScope(sqlite3* db, const Store::MaintenanceAbortPredicate& shouldAbort) noexcept
+        : db_(db), shouldAbort_(shouldAbort) {
+        if (db_ != nullptr && shouldAbort_) {
+            sqlite3_progress_handler(db_, kMaintenanceProgressOpsPerCheck, &ProgressHandlerScope::Callback, this);
+            installed_ = true;
+        }
+    }
+    ~ProgressHandlerScope() noexcept {
+        if (installed_ && db_ != nullptr) {
+            sqlite3_progress_handler(db_, 0, nullptr, nullptr);
+        }
+    }
+    ProgressHandlerScope(const ProgressHandlerScope&) = delete;
+    ProgressHandlerScope& operator=(const ProgressHandlerScope&) = delete;
+
+private:
+    static int Callback(void* context) noexcept {
+        const auto* self = static_cast<const ProgressHandlerScope*>(context);
+        if (self != nullptr && self->shouldAbort_) {
+            try {
+                return self->shouldAbort_() ? 1 : 0;
+            } catch (...) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    sqlite3* db_ = nullptr;
+    const Store::MaintenanceAbortPredicate& shouldAbort_;
+    bool installed_ = false;
+};
+
 FileId ReadFileId(sqlite3_stmt* stmt, int lowCol, int highCol) {
     FileId id;
     id.low = static_cast<uint64_t>(sqlite3_column_int64(stmt, lowCol));
@@ -912,6 +964,10 @@ bool Store::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed,
     const bool pragmaOk = ExecSql(db_, "PRAGMA journal_mode=WAL;")
         && ExecSql(db_, "PRAGMA synchronous=NORMAL;")
         && ExecSql(db_, "PRAGMA foreign_keys=ON;");
+    if (pragmaOk && !IsInMemoryDatabasePath(dbPathUtf8)) {
+        // Best-effort 256 MiB bounded read-ahead mmap; non-fatal if clamped or unsupported.
+        (void)ExecSql(db_, kMmapSizePragmaSql);
+    }
     if (outTimings != nullptr) {
         outTimings->pragmaConfigMs = ElapsedMs(pragmaStart);
     }
@@ -1198,18 +1254,25 @@ bool Store::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed,
         }
     }
     cachedPageSize_ = 0;
+    openComplete_ = true;
 
     return true;
 }
 
 void Store::Close(const bool truncateWal) {
     if (db_ != nullptr) {
+        if (openComplete_ && !IsInMemoryDatabasePath(dbPathUtf8_)) {
+            // Run best-effort planner optimization on clean writer shutdown
+            // (writer DB only, never on failed opens or StoreReadSession).
+            (void)ExecSql(db_, "PRAGMA optimize;");
+        }
         (void)sqlite3_wal_checkpoint_v2(
             db_, nullptr, truncateWal ? SQLITE_CHECKPOINT_TRUNCATE : SQLITE_CHECKPOINT_PASSIVE,
             nullptr, nullptr);
         sqlite3_close_v2(db_);
         db_ = nullptr;
     }
+    openComplete_ = false;
     dbPathUtf8_.clear();
     lastVacuumTimeSeconds_ = 0;
     lastVacuumSizeBytes_ = 0;
@@ -1275,13 +1338,26 @@ bool Store::CheckpointIfWalExceeds(uint64_t thresholdBytes) {
     return true;
 }
 
-bool Store::Analyze() {
-    return db_ != nullptr && ExecSql(db_, "ANALYZE;");
+int64_t Store::QueryMmapSize() const {
+    return QuerySqliteMmapSize(db_);
+}
+
+bool Store::Analyze(const MaintenanceAbortPredicate& shouldAbort) {
+    if (db_ == nullptr || (shouldAbort && shouldAbort())) return false;
+    ProgressHandlerScope progress(db_, shouldAbort);
+    return ExecSql(db_, "ANALYZE;");
+}
+
+bool Store::Optimize(const MaintenanceAbortPredicate& shouldAbort) {
+    if (db_ == nullptr || (shouldAbort && shouldAbort())) return false;
+    ProgressHandlerScope progress(db_, shouldAbort);
+    return ExecSql(db_, "PRAGMA optimize;");
 }
 
 bool Store::VacuumIfDue(bool userIdle, uint64_t nowEpochSeconds, uint64_t intervalHours,
-                        uint64_t sizeGrowthPercent) {
+                        uint64_t sizeGrowthPercent, const MaintenanceAbortPredicate& shouldAbort) {
     if (db_ == nullptr || !userIdle || dbPathUtf8_.empty()) return false;
+    if (shouldAbort && shouldAbort()) return false;
     constexpr uint64_t kSecondsPerHour = 60 * 60;
     const uint64_t intervalSeconds = intervalHours > std::numeric_limits<uint64_t>::max() / kSecondsPerHour
         ? std::numeric_limits<uint64_t>::max()
@@ -1299,7 +1375,10 @@ bool Store::VacuumIfDue(bool userIdle, uint64_t nowEpochSeconds, uint64_t interv
          growth <= (lastVacuumSizeBytes_ * sizeGrowthPercent) / 100)) {
         return false;
     }
-    if (!ExecSql(db_, "VACUUM;")) return false;
+    {
+        ProgressHandlerScope progress(db_, shouldAbort);
+        if (!ExecSql(db_, "VACUUM;")) return false;
+    }
     lastVacuumTimeSeconds_ = nowEpochSeconds;
     lastVacuumSizeBytes_ = DatabaseFileSize(dbPathUtf8_);
     {
@@ -1320,15 +1399,38 @@ void Store::NoteVacuumCompleted(const uint64_t vacuumTimeSeconds, const uint64_t
     lastVacuumSizeBytes_ = vacuumSizeBytes;
 }
 
-bool Store::AnalyzeDatabaseFile(const std::string& dbPathUtf8) {
-    if (dbPathUtf8.empty()) return false;
+bool Store::AnalyzeDatabaseFile(const std::string& dbPathUtf8,
+                                const MaintenanceAbortPredicate& shouldAbort) {
+    if (dbPathUtf8.empty() || (shouldAbort && shouldAbort())) return false;
     sqlite3* maintDb = nullptr;
     if (sqlite3_open_v2(dbPathUtf8.c_str(), &maintDb, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
         if (maintDb != nullptr) sqlite3_close_v2(maintDb);
         return false;
     }
     sqlite3_busy_timeout(maintDb, 250);
-    const bool ok = ExecSql(maintDb, "ANALYZE;");
+    bool ok = false;
+    {
+        ProgressHandlerScope progress(maintDb, shouldAbort);
+        ok = ExecSql(maintDb, "ANALYZE;");
+    }
+    sqlite3_close_v2(maintDb);
+    return ok;
+}
+
+bool Store::OptimizeDatabaseFile(const std::string& dbPathUtf8,
+                                 const MaintenanceAbortPredicate& shouldAbort) {
+    if (dbPathUtf8.empty() || (shouldAbort && shouldAbort())) return false;
+    sqlite3* maintDb = nullptr;
+    if (sqlite3_open_v2(dbPathUtf8.c_str(), &maintDb, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+        if (maintDb != nullptr) sqlite3_close_v2(maintDb);
+        return false;
+    }
+    sqlite3_busy_timeout(maintDb, 250);
+    bool ok = false;
+    {
+        ProgressHandlerScope progress(maintDb, shouldAbort);
+        ok = ExecSql(maintDb, "PRAGMA optimize;");
+    }
     sqlite3_close_v2(maintDb);
     return ok;
 }
@@ -1336,8 +1438,9 @@ bool Store::AnalyzeDatabaseFile(const std::string& dbPathUtf8) {
 bool Store::VacuumDatabaseFileIfDue(const std::string& dbPathUtf8, const uint64_t nowEpochSeconds,
                                     const uint64_t intervalHours, const uint64_t sizeGrowthPercent,
                                     uint64_t& inOutLastVacuumTimeSeconds,
-                                    uint64_t& inOutLastVacuumSizeBytes) {
-    if (dbPathUtf8.empty()) return false;
+                                    uint64_t& inOutLastVacuumSizeBytes,
+                                    const MaintenanceAbortPredicate& shouldAbort) {
+    if (dbPathUtf8.empty() || (shouldAbort && shouldAbort())) return false;
     constexpr uint64_t kSecondsPerHour = 60 * 60;
     const uint64_t intervalSeconds = intervalHours > std::numeric_limits<uint64_t>::max() / kSecondsPerHour
         ? std::numeric_limits<uint64_t>::max()
@@ -1362,7 +1465,12 @@ bool Store::VacuumDatabaseFileIfDue(const std::string& dbPathUtf8, const uint64_
         return false;
     }
     sqlite3_busy_timeout(maintDb, 250);
-    if (!ExecSql(maintDb, "VACUUM;")) {
+    bool vacuumOk = false;
+    {
+        ProgressHandlerScope progress(maintDb, shouldAbort);
+        vacuumOk = ExecSql(maintDb, "VACUUM;");
+    }
+    if (!vacuumOk) {
         sqlite3_close_v2(maintDb);
         return false;
     }
@@ -1986,6 +2094,9 @@ bool StoreReadSession::Open() {
         Close();
         return false;
     }
+    if (!IsInMemoryDatabasePath(dbPathUtf8_)) {
+        (void)ExecSql(db_, kMmapSizePragmaSql);
+    }
     if (ShouldFail(ReadSessionFaultPoint::BeginSnapshot) || !ExecSql(db_, "BEGIN;")) {
         failed_ = true;
         Close();
@@ -2020,6 +2131,10 @@ void StoreReadSession::Close() noexcept {
     // not reuse the previous connection's cached ready verdict.
     candidateReadinessChecked_ = false;
     candidateIndexUsable_ = false;
+}
+
+int64_t StoreReadSession::QueryMmapSize() const {
+    return QuerySqliteMmapSize(db_);
 }
 
 bool StoreReadSession::ForEachEntryUntil(VolumeRowId volumeRowId,

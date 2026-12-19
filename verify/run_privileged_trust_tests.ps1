@@ -27,8 +27,8 @@
 
     This does NOT exercise production release signing, production pins,
     clean-host validation, or privileged MFT/USN service evidence -- those
-    remain separate, explicitly deferred campaigns (see
-    .agent/execplans/fastfiles-production-validation.md).
+    remain separate, explicitly deferred external gates (see
+    docs/release/README.md).
 
 .PARAMETER BuildRoot
     Build directory to configure/build into. Defaults to build/privileged-trust

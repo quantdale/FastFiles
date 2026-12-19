@@ -1,4 +1,4 @@
-<#
+﻿<#
     Deterministic visual evidence primitives for the Windows UI validation
     capabilities.
 
@@ -637,6 +637,41 @@ function Register-VisualCaptureFile {
     }
 }
 
+function Test-VisualBitmapVariance {
+    param(
+        [Parameter(Mandatory)][System.Drawing.Bitmap] $Bitmap,
+        [int] $GridSteps = 24
+    )
+    $w = $Bitmap.Width
+    $h = $Bitmap.Height
+    if ($w -le 0 -or $h -le 0) {
+        return [pscustomobject]@{ HasVariance = $false; SampleCount = 0; MaxChannelRange = 0 }
+    }
+    $stepsX = [Math]::Min($w, [Math]::Max(1, $GridSteps))
+    $stepsY = [Math]::Min($h, [Math]::Max(1, $GridSteps))
+    $minR = 255; $maxR = 0
+    $minG = 255; $maxG = 0
+    $minB = 255; $maxB = 0
+    $samples = 0
+    for ($iy = 0; $iy -lt $stepsY; $iy++) {
+        $y = if ($stepsY -eq 1) { 0 } else { [int][Math]::Floor(($iy * ($h - 1)) / ($stepsY - 1)) }
+        for ($ix = 0; $ix -lt $stepsX; $ix++) {
+            $x = if ($stepsX -eq 1) { 0 } else { [int][Math]::Floor(($ix * ($w - 1)) / ($stepsX - 1)) }
+            $px = $Bitmap.GetPixel($x, $y)
+            if ($px.R -lt $minR) { $minR = $px.R }; if ($px.R -gt $maxR) { $maxR = $px.R }
+            if ($px.G -lt $minG) { $minG = $px.G }; if ($px.G -gt $maxG) { $maxG = $px.G }
+            if ($px.B -lt $minB) { $minB = $px.B }; if ($px.B -gt $maxB) { $maxB = $px.B }
+            $samples++
+        }
+    }
+    $range = [Math]::Max($maxR - $minR, [Math]::Max($maxG - $minG, $maxB - $minB))
+    return [pscustomobject]@{
+        HasVariance = ($range -gt 0)
+        SampleCount = $samples
+        MaxChannelRange = $range
+    }
+}
+
 function Capture-VisualWindow {
     param(
         [Parameter(Mandatory)] $Run,
@@ -663,6 +698,10 @@ function Capture-VisualWindow {
             $graphics.CopyFromScreen($bounds.X, $bounds.Y, 0, 0,
                 [System.Drawing.Size]::new($bounds.Width, $bounds.Height),
                 [System.Drawing.CopyPixelOperation]::SourceCopy)
+            $variance = Test-VisualBitmapVariance -Bitmap $bitmap
+            if (-not $variance.HasVariance) {
+                throw "visual capture '$ScenarioId' has zero pixel variance (blank, black, or occluded window)"
+            }
             $redactions = [System.Collections.Generic.List[object]]::new()
             $redactionColor = if ($PrivacyTheme -eq 'Light') {
                 [System.Drawing.Color]::FromArgb(255, 255, 255, 255)
@@ -826,4 +865,4 @@ Export-ModuleMember -Function Get-VisualWindowBounds, Get-VisualGitCommit, Get-V
     New-VisualCaptureRun, New-VisualEvidenceV2Record, Test-VisualEvidenceV2Record,
     Add-VisualScenarioResult, Register-VisualCaptureFile, Capture-VisualWindow,
     Write-VisualCaptureRun, Test-VisualDpiMatch, Clear-VisualRunRetention,
-    Compare-VisualScenarioCoverage
+    Compare-VisualScenarioCoverage, Test-VisualBitmapVariance

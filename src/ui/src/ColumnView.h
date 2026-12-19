@@ -507,6 +507,7 @@ public:
     void SetUiaTreemapSurface(TreemapUiaSurface* treemapSurface);
     Microsoft::WRL::ComPtr<IRawElementProviderFragmentRoot> UiaRootProvider(HWND hwnd);
     void ReleaseUiaProvider();
+    bool HasUiaProvider() const noexcept { return uiaProvider_ != nullptr; }
 
 private:
     static Column MakeComputerRootColumn();

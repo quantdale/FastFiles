@@ -16,7 +16,7 @@
 //     a per-user store), but the host's ProtectedRoots ACL/policy must
 //     actually allow that store write -- some hardened/hosted images block
 //     it, in which case this suite fails closed rather than fabricating a
-//     pass (see .agent/workstate/fastfiles-production-validation-state.md);
+//     pass;
 //   - `signtool.exe` (Windows SDK) on PATH or under a discovered SDK bin dir;
 //   - `pwsh.exe` on PATH.
 //

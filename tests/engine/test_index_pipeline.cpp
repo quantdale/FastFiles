@@ -174,9 +174,11 @@ void TestBulkIngestionDefersAnalyzeToMaintenance() {
     // three times over, yet no ANALYZE may run inside the ingestion path.
     Check(applyBatches(pipeline, volume, 1'000, 4, 5'000, u"entry"),
           "20,000 records apply across four ingestion batches");
-    pipeline.Close();
     Check(!HasSqlitePlannerStats(dbPath),
           "sustained bulk ingestion does not run per-batch ANALYZE (deferred to maintenance)");
+    pipeline.Close();
+    Check(HasSqlitePlannerStats(dbPath),
+          "clean writer Close() runs PRAGMA optimize on unanalyzed indexed tables");
 
     // Fresh ingest crossing the threshold, then the maintenance pass the
     // scheduler would run (same process -- the production cadence).
@@ -198,9 +200,42 @@ void TestBulkIngestionDefersAnalyzeToMaintenance() {
     Check(applyBatches(smallPipeline, smallVolume, 1'000, 1, 9'999, u"entry"),
           "9,999 records apply in one ingestion batch");
     smallPipeline.RunStoreMaintenance();
-    smallPipeline.Close();
     Check(!HasSqlitePlannerStats(smallDbPath),
           "ANALYZE is not triggered before 10,000 inserted records");
+    smallPipeline.Close();
+}
+
+void TestMaintenanceInterruptedByUserActivity() {
+    const std::string dbPath = FreshDbPath("engine_test_maint_interrupt.db");
+    IndexPipeline pipeline;
+    Check(pipeline.Open(dbPath), "interruptible maintenance pipeline opens");
+    VolumeKey key;
+    key.serialNumber = 77;
+    const auto volume = pipeline.ResolveVolume(key);
+
+    std::vector<ffprotocol::MftRecordV1> batch;
+    batch.reserve(3000);
+    for (uint64_t i = 0; i < 3000; ++i) {
+        batch.push_back(MakeMftRecord(100 + i, 5, u"maint_item_name.txt", 0, 1024));
+    }
+    Check(pipeline.ApplyMftBatch(volume, batch), "interruptible maintenance batch commits");
+
+    // Trigger user activity mid-maintenance so sqlite3_progress_handler aborts VACUUM/optimize.
+    std::atomic<int> checks{0};
+    pipeline.RunStoreMaintenance(true, 0, 0, [&pipeline, &checks]() -> bool {
+        if (checks.fetch_add(1, std::memory_order_relaxed) == 2) {
+            pipeline.NotifyUserActivity();
+        }
+        return false;
+    });
+    Check(checks.load() >= 3,
+          "IndexPipeline::RunStoreMaintenance observes user-activity interruption via progress handler");
+
+    // Subsequent idle maintenance without activity completes cleanly.
+    pipeline.RunStoreMaintenance(true, 0, 0);
+    pipeline.Close();
+    Check(HasSqlitePlannerStats(dbPath),
+          "IndexPipeline maintenance and close complete cleanly after interruption");
 }
 
 void TestVolumeResolutionIsStable() {
@@ -3184,6 +3219,7 @@ int main() {
     Check(appDataSandbox.IsActive(), "index pipeline test isolates LOCALAPPDATA/APPDATA in temp sandbox");
 
     TestBulkIngestionDefersAnalyzeToMaintenance();
+    TestMaintenanceInterruptedByUserActivity();
     TestVolumeResolutionIsStable();
     TestApplyMftBatchAndExportSnapshot();
     TestMftV2BatchIngestsAllocatedSizeAndExportsToSnapshot();

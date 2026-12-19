@@ -72,6 +72,8 @@ public:
     bool HandleRankingCompletion(LPARAM lParam);
     void StopRanking();
     void DrainPendingMessages();
+    void ReleaseUiaProviders();
+    bool HasUiaProvider() const noexcept { return uiaHandedOut_; }
     bool HandleTreemapCompletion(LPARAM lParam);
     bool HandleTreemapUiaNavigate(LPARAM lParam);
     bool HandleMouseMove(WPARAM wParam, LPARAM lParam);
@@ -166,6 +168,16 @@ private:
                                                UINT_PTR subclassId, DWORD_PTR refData);
     bool SelectRadioFromUia(HWND radio);
     Microsoft::WRL::ComPtr<IRawElementProviderSimple> UiaRadioFixupProvider(HWND radio);
+    Microsoft::WRL::ComPtr<IRawElementProviderSimple> UiaButtonFixupProvider(HWND button);
+    HBRUSH EnsureStatusBgBrush(COLORREF fill);
+    void ReleaseStatusBgBrush();
+
+    std::atomic<bool> uiaClosing_{false};
+    bool uiaHandedOut_ = false;
+    std::vector<std::pair<HWND, Microsoft::WRL::ComPtr<IRawElementProviderSimple>>> buttonUiaProviders_;
+    std::vector<std::pair<HWND, Microsoft::WRL::ComPtr<IRawElementProviderSimple>>> radioUiaProviders_;
+    HBRUSH statusBgBrush_ = nullptr;
+    COLORREF statusBgBrushColor_ = CLR_INVALID;
 
     struct DrillItem {
         std::wstring name;
