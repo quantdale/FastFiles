@@ -360,6 +360,8 @@ void TestCurrentUserPipeDescriptor() {
 }  // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "security descriptors test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     // The installed names are deliberately not consulted here. A unit test
     // must not change behavior based on whether a previous installer run or
     // an unrelated local account happens to exist on the host. The explicit-

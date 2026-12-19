@@ -5,6 +5,7 @@
 #include <dwrite.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -29,8 +30,10 @@ public:
     bool Show(HWND owner, const std::vector<std::wstring>& siblingFiles, size_t initialIndex,
               bool darkTheme, uint64_t previewLimitBytes = 4 * 1024 * 1024);
     void Close();
+    bool CloseIfMatchingPaths(const std::vector<std::wstring>& targetPaths);
     bool IsOpen() const { return hwnd_ != nullptr && IsWindowVisible(hwnd_); }
     HWND Hwnd() const { return hwnd_; }
+    std::wstring CurrentFilePath() const { return currentIndex_ < files_.size() ? files_[currentIndex_] : L""; }
     void ApplyTheme(bool darkTheme);
 
 private:
@@ -53,6 +56,7 @@ private:
     size_t currentIndex_ = 0;
 
     std::unique_ptr<PreviewController> previewController_;
+    std::shared_ptr<std::atomic<bool>> callbackAlive_;
     uint64_t currentRequestId_ = 0;
     PreviewResult preview_{};
     bool loading_ = false;

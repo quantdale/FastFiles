@@ -11,9 +11,20 @@
 
 #pragma once
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <atomic>
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <system_error>
+#include <vector>
 
 namespace fftest {
 
@@ -42,5 +53,96 @@ inline std::string FreshDbPath(const char* name) {
     std::filesystem::remove(path.string() + "-shm");
     return path.string();
 }
+
+// Redirects LOCALAPPDATA and APPDATA for the current process (and any child
+// processes inheriting its environment) to an isolated per-instance directory
+// under TEMP, restoring prior values and cleaning up on destruction.
+class ScopedTestAppDataSandbox {
+public:
+    ScopedTestAppDataSandbox() {
+        static std::atomic<unsigned long long> counter{0};
+        const auto seq = counter.fetch_add(1, std::memory_order_relaxed);
+        const DWORD pid = GetCurrentProcessId();
+
+        wchar_t tempDir[MAX_PATH]{};
+        const DWORD tempLen = GetTempPathW(MAX_PATH, tempDir);
+        if (tempLen == 0 || tempLen >= MAX_PATH) {
+            return;
+        }
+
+        root_ = std::filesystem::path(tempDir) /
+                (L"FastFiles-test-appdata-" + std::to_wstring(pid) + L"-" + std::to_wstring(seq));
+        local_ = root_ / L"Local";
+        roaming_ = root_ / L"Roaming";
+
+        std::error_code ec;
+        std::filesystem::create_directories(local_, ec);
+        if (ec) {
+            root_.clear();
+            local_.clear();
+            roaming_.clear();
+            return;
+        }
+        std::filesystem::create_directories(roaming_, ec);
+        if (ec) {
+            std::filesystem::remove_all(root_, ec);
+            root_.clear();
+            local_.clear();
+            roaming_.clear();
+            return;
+        }
+
+        CaptureEnv(L"LOCALAPPDATA", hadPriorLocal_, priorLocal_);
+        CaptureEnv(L"APPDATA", hadPriorRoaming_, priorRoaming_);
+        SetEnvironmentVariableW(L"LOCALAPPDATA", local_.c_str());
+        SetEnvironmentVariableW(L"APPDATA", roaming_.c_str());
+        active_ = true;
+    }
+
+    ~ScopedTestAppDataSandbox() {
+        if (active_) {
+            SetEnvironmentVariableW(L"LOCALAPPDATA", hadPriorLocal_ ? priorLocal_.c_str() : nullptr);
+            SetEnvironmentVariableW(L"APPDATA", hadPriorRoaming_ ? priorRoaming_.c_str() : nullptr);
+        }
+        if (!root_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(root_, ec);
+        }
+    }
+
+    ScopedTestAppDataSandbox(const ScopedTestAppDataSandbox&) = delete;
+    ScopedTestAppDataSandbox& operator=(const ScopedTestAppDataSandbox&) = delete;
+    ScopedTestAppDataSandbox(ScopedTestAppDataSandbox&&) = delete;
+    ScopedTestAppDataSandbox& operator=(ScopedTestAppDataSandbox&&) = delete;
+
+    bool IsActive() const noexcept { return active_; }
+    const std::filesystem::path& LocalAppData() const noexcept { return local_; }
+    const std::filesystem::path& AppData() const noexcept { return roaming_; }
+
+private:
+    static void CaptureEnv(const wchar_t* name, bool& hadValue, std::wstring& outValue) {
+        hadValue = false;
+        outValue.clear();
+        const DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+        if (needed == 0) {
+            return;
+        }
+        std::vector<wchar_t> buffer(needed);
+        const DWORD written = GetEnvironmentVariableW(name, buffer.data(), needed);
+        if (written > 0 && written < needed) {
+            hadValue = true;
+            outValue.assign(buffer.data(), written);
+        }
+    }
+
+    std::filesystem::path root_;
+    std::filesystem::path local_;
+    std::filesystem::path roaming_;
+    bool hadPriorLocal_{false};
+    bool hadPriorRoaming_{false};
+    std::wstring priorLocal_;
+    std::wstring priorRoaming_;
+    bool active_{false};
+};
 
 }  // namespace fftest

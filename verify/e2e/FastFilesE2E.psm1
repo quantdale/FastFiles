@@ -1646,55 +1646,72 @@ function Invoke-FastFilesE2E {
         return [pscustomobject][ordered]@{ status = 'SKIPPED'; filter = $Filter; results = @($results); passed = 0; failed = 0; skipped = 1; artifactsDir = $ArtifactsDir }
     }
 
-    $commonNames = @('launch', 'navigation', 'search', 'storage', 'preview', 'fileops')
-    $needCommon = $false
-    foreach ($name in $commonNames) { if (& $shouldRun $name) { $needCommon = $true } }
-    if ($needCommon) {
-        $context = $null
-        $fixture = $null
-        try {
-            $context = New-UiaScenarioContext -Exe $Exe -RepoRoot $RepoRoot -ScenarioId 'e2e-common' -InvocationId ([guid]::NewGuid().ToString('N')) -LogFn { param($m) }
-            if ($context) { $fixture = New-E2EFixture -SessionFixtureRoot $context.FixtureRoot; [void]$context.Fixtures.Add($fixture.Root) }
-            if (& $shouldRun 'launch') {
-                $result = Invoke-E2EScenarioSafely -Id 'launch-ready' -Body { Invoke-E2ELaunchScenario -Context $context } -ArtifactRoot $ArtifactsDir -Context $context
-                [void]$results.Add($result)
-            }
-            if (& $shouldRun 'navigation') {
-                $result = Invoke-E2EScenarioSafely -Id 'navigation-browse' -Body { Invoke-E2ENavigationScenario -Context $context -Fixture $fixture } -ArtifactRoot $ArtifactsDir -Context $context
-                [void]$results.Add($result)
-            }
-            if (& $shouldRun 'search') {
-                $result = Invoke-E2EScenarioSafely -Id 'search-user-flow' -Body { Invoke-E2ESearchScenario -Context $context -Fixture $fixture } -ArtifactRoot $ArtifactsDir -Context $context
-                [void]$results.Add($result)
-            }
-            if (& $shouldRun 'storage') {
-                $result = Invoke-E2EScenarioSafely -Id 'storage-terminal-geometry' -Body { Invoke-E2EStorageScenario -Context $context -Fixture $fixture } -ArtifactRoot $ArtifactsDir -Context $context
-                [void]$results.Add($result)
-            }
-            if (& $shouldRun 'preview') {
-                $result = Invoke-E2EScenarioSafely -Id 'preview-terminal-state' -Body { Invoke-E2EPreviewScenario -Context $context -Fixture $fixture } -ArtifactRoot $ArtifactsDir -Context $context
-                [void]$results.Add($result)
-            }
-            if (& $shouldRun 'fileops') {
-                $result = Invoke-E2EScenarioSafely -Id 'file-operations' -Body { Invoke-E2EFileOperationsScenario -Context $context -Fixture $fixture } -ArtifactRoot $ArtifactsDir -Context $context
-                [void]$results.Add($result)
-            }
-        } catch {
-            [void]$results.Add((New-E2EResult -Id 'common-lifecycle' -Status 'FAIL' -Stage 'setup' -Detail $_.Exception.Message))
-        } finally {
-            if ($context -and -not $context.Cleanup) {
-                try {
-                    $cleanup = Remove-UiaScenarioContext -Context $context -LogFn { param($m) } -ArtifactsDir (Join-Path $ArtifactsDir 'common-cleanup')
-                    if (-not $cleanup.Pass) { [void]$results.Add((New-E2EResult -Id 'common-cleanup' -Status 'FAIL' -Stage 'cleanup' -Detail "common context cleanup residue: $(@($cleanup.Residue) -join ',')")) }
-                } catch { [void]$results.Add((New-E2EResult -Id 'common-cleanup' -Status 'FAIL' -Stage 'cleanup-exception' -Detail $_.Exception.Message)) }
+    $profileRoot = Join-Path $ArtifactsDir 'profile'
+    $profileLocalAppData = Join-Path $profileRoot 'LocalAppData'
+    $profileAppData = Join-Path $profileRoot 'RoamingAppData'
+    New-Item -ItemType Directory -Path $profileRoot, $profileLocalAppData, $profileAppData -Force | Out-Null
+    $prevSessionsRoot = $env:FASTFILES_UIA_SESSIONS_ROOT
+    $prevLocalAppData = $env:LOCALAPPDATA
+    $prevAppData = $env:APPDATA
+    try {
+        $env:FASTFILES_UIA_SESSIONS_ROOT = $profileRoot
+        $env:LOCALAPPDATA = $profileLocalAppData
+        $env:APPDATA = $profileAppData
+
+        $commonNames = @('launch', 'navigation', 'search', 'storage', 'preview', 'fileops')
+        $needCommon = $false
+        foreach ($name in $commonNames) { if (& $shouldRun $name) { $needCommon = $true } }
+        if ($needCommon) {
+            $context = $null
+            $fixture = $null
+            try {
+                $context = New-UiaScenarioContext -Exe $Exe -RepoRoot $RepoRoot -ScenarioId 'e2e-common' -InvocationId ([guid]::NewGuid().ToString('N')) -LogFn { param($m) }
+                if ($context) { $fixture = New-E2EFixture -SessionFixtureRoot $context.FixtureRoot; [void]$context.Fixtures.Add($fixture.Root) }
+                if (& $shouldRun 'launch') {
+                    $result = Invoke-E2EScenarioSafely -Id 'launch-ready' -Body { Invoke-E2ELaunchScenario -Context $context } -ArtifactRoot $ArtifactsDir -Context $context
+                    [void]$results.Add($result)
+                }
+                if (& $shouldRun 'navigation') {
+                    $result = Invoke-E2EScenarioSafely -Id 'navigation-browse' -Body { Invoke-E2ENavigationScenario -Context $context -Fixture $fixture } -ArtifactRoot $ArtifactsDir -Context $context
+                    [void]$results.Add($result)
+                }
+                if (& $shouldRun 'search') {
+                    $result = Invoke-E2EScenarioSafely -Id 'search-user-flow' -Body { Invoke-E2ESearchScenario -Context $context -Fixture $fixture } -ArtifactRoot $ArtifactsDir -Context $context
+                    [void]$results.Add($result)
+                }
+                if (& $shouldRun 'storage') {
+                    $result = Invoke-E2EScenarioSafely -Id 'storage-terminal-geometry' -Body { Invoke-E2EStorageScenario -Context $context -Fixture $fixture } -ArtifactRoot $ArtifactsDir -Context $context
+                    [void]$results.Add($result)
+                }
+                if (& $shouldRun 'preview') {
+                    $result = Invoke-E2EScenarioSafely -Id 'preview-terminal-state' -Body { Invoke-E2EPreviewScenario -Context $context -Fixture $fixture } -ArtifactRoot $ArtifactsDir -Context $context
+                    [void]$results.Add($result)
+                }
+                if (& $shouldRun 'fileops') {
+                    $result = Invoke-E2EScenarioSafely -Id 'file-operations' -Body { Invoke-E2EFileOperationsScenario -Context $context -Fixture $fixture } -ArtifactRoot $ArtifactsDir -Context $context
+                    [void]$results.Add($result)
+                }
+            } catch {
+                [void]$results.Add((New-E2EResult -Id 'common-lifecycle' -Status 'FAIL' -Stage 'setup' -Detail $_.Exception.Message))
+            } finally {
+                if ($context -and -not $context.Cleanup) {
+                    try {
+                        $cleanup = Remove-UiaScenarioContext -Context $context -LogFn { param($m) } -ArtifactsDir (Join-Path $ArtifactsDir 'common-cleanup')
+                        if (-not $cleanup.Pass) { [void]$results.Add((New-E2EResult -Id 'common-cleanup' -Status 'FAIL' -Stage 'cleanup' -Detail "common context cleanup residue: $(@($cleanup.Residue) -join ',')")) }
+                    } catch { [void]$results.Add((New-E2EResult -Id 'common-cleanup' -Status 'FAIL' -Stage 'cleanup-exception' -Detail $_.Exception.Message)) }
+                }
             }
         }
-    }
-    if (& $shouldRun 'restore') {
-        [void]$results.Add((Invoke-E2EScenarioSafely -Id 'cold-restore' -Body { Invoke-E2ERestoreScenario -Exe $Exe -RepoRoot $RepoRoot -ArtifactRoot $ArtifactsDir } -ArtifactRoot $ArtifactsDir))
-    }
-    if (& $shouldRun 'lifecycle') {
-        [void]$results.Add((Invoke-E2EScenarioSafely -Id 'process-lifecycle' -Body { Invoke-E2ELifecycleScenario -Exe $Exe -RepoRoot $RepoRoot -ArtifactRoot $ArtifactsDir -Iterations $LifecycleIterations } -ArtifactRoot $ArtifactsDir))
+        if (& $shouldRun 'restore') {
+            [void]$results.Add((Invoke-E2EScenarioSafely -Id 'cold-restore' -Body { Invoke-E2ERestoreScenario -Exe $Exe -RepoRoot $RepoRoot -ArtifactRoot $ArtifactsDir } -ArtifactRoot $ArtifactsDir))
+        }
+        if (& $shouldRun 'lifecycle') {
+            [void]$results.Add((Invoke-E2EScenarioSafely -Id 'process-lifecycle' -Body { Invoke-E2ELifecycleScenario -Exe $Exe -RepoRoot $RepoRoot -ArtifactRoot $ArtifactsDir -Iterations $LifecycleIterations } -ArtifactRoot $ArtifactsDir))
+        }
+    } finally {
+        $env:FASTFILES_UIA_SESSIONS_ROOT = $prevSessionsRoot
+        $env:LOCALAPPDATA = $prevLocalAppData
+        $env:APPDATA = $prevAppData
     }
     $failed = @($results | Where-Object { $_.status -eq 'FAIL' }).Count
     $skipped = @($results | Where-Object { $_.status -eq 'SKIPPED' }).Count

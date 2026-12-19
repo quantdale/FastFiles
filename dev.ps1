@@ -6,9 +6,10 @@ test, run, fixture, and diagnostics commands in one place.
 [CmdletBinding()]
 param(
     [ValidateSet('doctor', 'setup', 'bootstrap', 'configure', 'build', 'run',
-                 'test', 'test-fast', 'test-e2e', 'test-full', 'dogfood',
-                 'clean', 'rebuild', 'package', 'logs', 'stop', 'fixture',
-                 'fixture-clean')]
+                 'deploy-local', 'install-local', 'install-local-service', 'uninstall-local-service',
+                 'test', 'test-fast', 'test-e2e', 'test-full',
+                 'dogfood', 'clean', 'rebuild', 'package', 'logs', 'stop',
+                 'fixture', 'fixture-clean')]
     [string] $Command = 'doctor',
     [ValidateSet('debug', 'debug-diagnostic', 'release', 'release-test', 'analyze', 'asan')]
     [string] $Preset = '',
@@ -17,9 +18,14 @@ param(
     [int] $Parallel = 0,
     [ValidateRange(1, 20)]
     [int] $LifecycleIterations = 2,
+    [switch] $Build,
     [switch] $SkipBuild,
     [switch] $ResetFixture,
-    [switch] $Gallery
+    [switch] $Gallery,
+    [switch] $Elevate,
+    [switch] $ForceRegenerateCert,
+    [switch] $SkipPrep,
+    [string] $CallerUser = ''
 )
 
 Set-StrictMode -Version Latest
@@ -80,7 +86,7 @@ function Get-FastFilesBuildPreset {
     if ($Command -in @('run', 'test-e2e', 'dogfood')) {
         return 'debug-diagnostic'
     }
-    if ($Command -eq 'package') {
+    if ($Command -in @('package', 'deploy-local')) {
         return 'release-test'
     }
     return 'debug'
@@ -225,23 +231,46 @@ function Show-FastFilesDoctor {
     return $ready
 }
 
-function Stop-FastFilesDevelopmentProcesses {
-    $buildRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot 'build')).TrimEnd('\') + '\'
-    $processes = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='FastFiles.exe' OR Name='FastFilesEngine.exe'" |
+function Resolve-NormalizedExecutablePath {
+    param([Parameter(Mandatory)] [string] $ExecutablePath)
+    $path = $ExecutablePath
+    if ($path.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+        $path = '\\' + $path.Substring(8)
+    } elseif ($path.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) {
+        $path = $path.Substring(4)
+    }
+    return [IO.Path]::GetFullPath($path)
+}
+
+function Stop-FastFilesProcessesInRoots {
+    param(
+        [Parameter(Mandatory)] [string[]] $Roots,
+        [switch] $IncludeServiceExe
+    )
+    $normalizedRoots = @($Roots | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object {
+        ([IO.Path]::GetFullPath($_)).TrimEnd('\') + '\'
+    })
+    if ($normalizedRoots.Count -eq 0) {
+        return
+    }
+    $filter = if ($IncludeServiceExe) {
+        "Name='FastFiles.exe' OR Name='FastFilesEngine.exe' OR Name='FastFilesIndexSvc.exe'"
+    } else {
+        "Name='FastFiles.exe' OR Name='FastFilesEngine.exe'"
+    }
+    $processes = @(Get-CimInstance -ClassName Win32_Process -Filter $filter |
         Where-Object {
             if ([string]::IsNullOrWhiteSpace($_.ExecutablePath)) { return $false }
-            $executablePath = $_.ExecutablePath
-            # Win32_Process may expose a repository path with the extended-length
-            # prefix; normalize it before applying the exact build-root fence.
-            if ($executablePath.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
-                $executablePath = '\\' + $executablePath.Substring(8)
-            } elseif ($executablePath.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) {
-                $executablePath = $executablePath.Substring(4)
+            $full = Resolve-NormalizedExecutablePath -ExecutablePath $_.ExecutablePath
+            foreach ($rootPrefix in $normalizedRoots) {
+                if ($full.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    return $true
+                }
             }
-            ([IO.Path]::GetFullPath($executablePath)).StartsWith($buildRoot, [StringComparison]::OrdinalIgnoreCase)
+            return $false
         })
     if ($processes.Count -eq 0) {
-        Write-Host 'No FastFiles development processes are running.'
+        Write-Host 'No matching FastFiles processes are running.'
         return
     }
     foreach ($process in $processes | Sort-Object -Property Name) {
@@ -250,9 +279,612 @@ function Stop-FastFilesDevelopmentProcesses {
     }
 }
 
+function Stop-FastFilesDevelopmentProcesses {
+    $buildRoot = Join-Path $repoRoot 'build'
+    Stop-FastFilesProcessesInRoots -Roots @($buildRoot)
+}
+
+function Test-IsElevatedAdministrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-LocalWorkstationPaths {
+    $localDir = Join-Path $repoRoot '.local'
+    $localReleaseDir = Join-Path $repoRoot 'build\local-release'
+    return [pscustomobject]@{
+        LocalDir        = $localDir
+        CerPath         = Join-Path $localDir 'workstation.cer'
+        PinPath         = Join-Path $localDir 'workstation-pin.cmake'
+        StatePath       = Join-Path $localDir 'workstation-state.json'
+        LocalReleaseDir = $localReleaseDir
+        UiExe           = Join-Path $localReleaseDir 'src\ui\FastFiles.exe'
+        EngineExe       = Join-Path $localReleaseDir 'src\engine\FastFilesEngine.exe'
+        ServiceExe      = Join-Path $localReleaseDir 'src\indexsvc\FastFilesIndexSvc.exe'
+    }
+}
+
+function Set-LocalWorkstationBinarySignatures {
+    param(
+        [Parameter(Mandatory)] $Certificate,
+        [Parameter(Mandatory)] [string[]] $Paths
+    )
+    $expectedThumbprint = $Certificate.Thumbprint.ToUpperInvariant()
+    foreach ($exePath in $Paths) {
+        if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            throw "Expected binary for signing is missing: '$exePath'."
+        }
+        # Offline-safe local workstation signing: no external RFC3161 TSA required.
+        $sig = Set-AuthenticodeSignature -FilePath $exePath -Certificate $Certificate -HashAlgorithm SHA256
+        if ($null -eq $sig -or $null -eq $sig.SignerCertificate -or
+            $sig.SignerCertificate.Thumbprint -ine $expectedThumbprint -or
+            $sig.Status -in @('HashMismatch', 'NotSigned')) {
+            $statusName = if ($null -ne $sig) { $sig.Status } else { 'NullResult' }
+            throw "Failed to sign '$exePath' with local workstation certificate ($statusName)."
+        }
+        Write-Host "Signed (SHA256, offline-safe/untimestamped): $exePath [$expectedThumbprint]" -ForegroundColor Cyan
+    }
+}
+
+function Invoke-PrepareLocalServiceBuild {
+    $paths = Get-LocalWorkstationPaths
+    if (-not (Test-Path -LiteralPath $paths.LocalDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $paths.LocalDir -Force | Out-Null
+    }
+
+    $certSubject = 'CN=FastFiles Local Workstation'
+    $now = Get-Date
+    if ($ForceRegenerateCert) {
+        $oldCerts = @(Get-ChildItem -LiteralPath 'Cert:\CurrentUser\My' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Subject -eq $certSubject })
+        foreach ($oldCert in $oldCerts) {
+            Remove-Item -LiteralPath $oldCert.PSPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $cert = Get-ChildItem -LiteralPath 'Cert:\CurrentUser\My' -CodeSigningCert -ErrorAction SilentlyContinue |
+        Where-Object { $_.Subject -eq $certSubject -and $_.HasPrivateKey -and $_.NotAfter -gt $now } |
+        Sort-Object -Property NotAfter -Descending |
+        Select-Object -First 1
+
+    if ($null -eq $cert) {
+        Write-Host "Creating self-signed Code Signing certificate '$certSubject' in Cert:\CurrentUser\My..." -ForegroundColor Yellow
+        $cert = New-SelfSignedCertificate `
+            -Subject $certSubject `
+            -Type CodeSigningCert `
+            -CertStoreLocation 'Cert:\CurrentUser\My' `
+            -KeyExportPolicy NonExportable `
+            -KeyAlgorithm RSA `
+            -KeyLength 2048 `
+            -HashAlgorithm SHA256 `
+            -NotAfter $now.AddYears(3)
+    } else {
+        Write-Host "Reusing existing Code Signing certificate '$certSubject' [$($cert.Thumbprint)]." -ForegroundColor Cyan
+    }
+
+    $thumbprint = $cert.Thumbprint.ToUpperInvariant()
+    if ($thumbprint -notmatch '^[0-9A-F]{40}$') {
+        throw "Unexpected certificate thumbprint format: '$thumbprint'."
+    }
+
+    # Export public certificate only (.cer); private key stays in CurrentUser\My.
+    Export-Certificate -Cert $cert -FilePath $paths.CerPath -Type CERT -Force | Out-Null
+
+    $pinContent = @(
+        "set(FASTFILES_ENGINE_SIGNATURE_THUMBPRINT `"$thumbprint`" CACHE STRING `"`" FORCE)"
+        "set(FASTFILES_INDEX_SVC_SIGNATURE_THUMBPRINT `"$thumbprint`" CACHE STRING `"`" FORCE)"
+    ) -join "`n"
+    [IO.File]::WriteAllText($paths.PinPath, $pinContent + "`n", [Text.UTF8Encoding]::new($false))
+
+    $null = Initialize-FastFilesToolchain
+    $cachePath = Join-Path $paths.LocalReleaseDir 'CMakeCache.txt'
+    $needsConfigure = -not (Test-Path -LiteralPath $cachePath -PathType Leaf) -or $ForceRegenerateCert
+    if (-not $needsConfigure) {
+        $cacheText = Get-Content -LiteralPath $cachePath -Raw
+        if ($cacheText -notmatch ("FASTFILES_ENGINE_SIGNATURE_THUMBPRINT:STRING=" + [regex]::Escape($thumbprint)) -or
+            $cacheText -notmatch ("FASTFILES_INDEX_SVC_SIGNATURE_THUMBPRINT:STRING=" + [regex]::Escape($thumbprint))) {
+            $needsConfigure = $true
+        }
+    }
+    if ($needsConfigure) {
+        if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
+            Remove-Item -LiteralPath $cachePath -Force
+        }
+        Write-Host "Configuring 'build\local-release' with pinned thumbprint $thumbprint..." -ForegroundColor Yellow
+        Invoke-FastFilesCMake -Arguments @(
+            '-S', $repoRoot,
+            '-B', $paths.LocalReleaseDir,
+            '-G', 'Ninja',
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-C', $paths.PinPath
+        )
+    }
+
+    $allBuilt = (Test-Path -LiteralPath $paths.UiExe -PathType Leaf) -and
+                (Test-Path -LiteralPath $paths.EngineExe -PathType Leaf) -and
+                (Test-Path -LiteralPath $paths.ServiceExe -PathType Leaf)
+    if (-not $SkipBuild -or -not $allBuilt) {
+        Stop-FastFilesProcessesInRoots -Roots @($paths.LocalReleaseDir) -IncludeServiceExe
+        $buildArgs = @('--build', $paths.LocalReleaseDir, '--target', 'FastFiles', 'FastFilesEngine', 'FastFilesIndexSvc')
+        if ($Parallel -gt 0) {
+            $buildArgs += @('--parallel', [string]$Parallel)
+        }
+        Write-Host "Building 'local-release' (FastFiles, FastFilesEngine, FastFilesIndexSvc)..." -ForegroundColor Yellow
+        Invoke-FastFilesCMake -Arguments $buildArgs
+    }
+
+    Set-LocalWorkstationBinarySignatures -Certificate $cert -Paths @($paths.UiExe, $paths.EngineExe, $paths.ServiceExe)
+    return [pscustomobject]@{
+        Paths      = $paths
+        Thumbprint = $thumbprint
+    }
+}
+
+function Invoke-ElevatedLocalServiceInstall {
+    param([Parameter(Mandatory)] [string] $TargetUser)
+    if (-not (Test-IsElevatedAdministrator)) {
+        throw 'Administrator elevation is required for elevated service installation.'
+    }
+    $paths = Get-LocalWorkstationPaths
+    foreach ($required in @($paths.CerPath, $paths.PinPath, $paths.UiExe, $paths.EngineExe, $paths.ServiceExe)) {
+        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+            throw "Required local-release artifact missing: '$required'. Run .\dev.ps1 install-local-service first."
+        }
+    }
+
+    $cerObj = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($paths.CerPath)
+    $thumbprint = $cerObj.Thumbprint.ToUpperInvariant()
+    $pinText = Get-Content -LiteralPath $paths.PinPath -Raw
+    if ($pinText -notmatch [regex]::Escape($thumbprint)) {
+        throw "Workstation pin file '$($paths.PinPath)' does not match certificate thumbprint '$thumbprint'."
+    }
+
+    $installDir = Join-Path $env:ProgramFiles 'FastFiles'
+    $localAppPrograms = Join-Path $env:LOCALAPPDATA 'Programs\FastFiles'
+
+    $svc = Get-Service -Name 'FastFilesIndexSvc' -ErrorAction SilentlyContinue
+    if ($null -ne $svc) {
+        if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+            Write-Host 'Stopping existing FastFilesIndexSvc service...' -ForegroundColor Yellow
+            Stop-Service -Name 'FastFilesIndexSvc' -Force -ErrorAction SilentlyContinue
+            try { $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30)) } catch { }
+        }
+    }
+    Stop-FastFilesProcessesInRoots -Roots @((Join-Path $repoRoot 'build'), $localAppPrograms, $installDir) -IncludeServiceExe
+
+    $hadRootCert = $null -ne (Get-ChildItem -LiteralPath "Cert:\LocalMachine\Root\$thumbprint" -ErrorAction SilentlyContinue)
+    $hadPublisherCert = $null -ne (Get-ChildItem -LiteralPath "Cert:\LocalMachine\TrustedPublisher\$thumbprint" -ErrorAction SilentlyContinue)
+    if (-not $hadRootCert) {
+        Import-Certificate -FilePath $paths.CerPath -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
+    }
+    if (-not $hadPublisherCert) {
+        Import-Certificate -FilePath $paths.CerPath -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null
+    }
+
+    foreach ($exePath in @($paths.UiExe, $paths.EngineExe, $paths.ServiceExe)) {
+        $sig = Get-AuthenticodeSignature -FilePath $exePath
+        if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate -or
+            $sig.SignerCertificate.Thumbprint -ine $thumbprint) {
+            throw "Signed binary '$exePath' failed Authenticode trust validation after store import (Status=$($sig.Status))."
+        }
+    }
+
+    $createdGroup = $false
+    $addedUser = $null
+    $group = Get-LocalGroup -Name 'FastFilesUsers' -ErrorAction SilentlyContinue
+    if ($null -eq $group) {
+        New-LocalGroup -Name 'FastFilesUsers' `
+            -Description "FastFiles: authorized to reach FastFilesIndexSvc's privileged pipes." | Out-Null
+        $createdGroup = $true
+    }
+
+    $targetSid = ([System.Security.Principal.NTAccount]$TargetUser).Translate([System.Security.Principal.SecurityIdentifier]).Value
+    $existingMembers = @(Get-LocalGroupMember -Group 'FastFilesUsers' -ErrorAction SilentlyContinue)
+    $alreadyMember = $false
+    foreach ($member in $existingMembers) {
+        if ($null -ne $member.SID -and $member.SID.Value -eq $targetSid) {
+            $alreadyMember = $true
+            break
+        }
+    }
+    if (-not $alreadyMember) {
+        Add-LocalGroupMember -Group 'FastFilesUsers' -Member $TargetUser
+        $addedUser = $TargetUser
+    }
+
+    if (Test-Path -LiteralPath $installDir) {
+        $dirItem = Get-Item -LiteralPath $installDir -Force
+        if (($dirItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to stage into reparse-point directory '$installDir'."
+        }
+    } else {
+        New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+    }
+
+    $stagedSvcExe = Join-Path $installDir 'FastFilesIndexSvc.exe'
+    $stagedEngineExe = Join-Path $installDir 'FastFilesEngine.exe'
+    Copy-Item -LiteralPath $paths.ServiceExe -Destination $stagedSvcExe -Force
+    Copy-Item -LiteralPath $paths.EngineExe -Destination $stagedEngineExe -Force
+
+    # Apply protected ACLs matching src/setup/src/InstallDirAcl.cpp:
+    # SYSTEM:F, Administrators:F, FastFilesUsers:RX, Users:RX.
+    $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
+               [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $prop = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    $systemSid = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+    $adminSid = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+    $usersSid = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::BuiltinUsersSid, $null)
+    $groupSidObj = ([System.Security.Principal.NTAccount]'FastFilesUsers').Translate([System.Security.Principal.SecurityIdentifier])
+    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, $allow))
+    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, $allow))
+    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($groupSidObj, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inherit, $prop, $allow))
+    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($usersSid, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inherit, $prop, $allow))
+    Set-Acl -LiteralPath $installDir -AclObject $acl
+
+    foreach ($stagedBin in @($stagedSvcExe, $stagedEngineExe)) {
+        $sig = Get-AuthenticodeSignature -FilePath $stagedBin
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ine $thumbprint) {
+            throw "Staged binary '$stagedBin' failed Authenticode verification (Status=$($sig.Status))."
+        }
+    }
+
+    if ($null -ne (Get-Service -Name 'FastFilesIndexSvc' -ErrorAction SilentlyContinue)) {
+        Invoke-FastFilesTool -FilePath 'sc.exe' -Arguments @('delete', 'FastFilesIndexSvc') -Label 'sc.exe delete FastFilesIndexSvc'
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        while ($null -ne (Get-Service -Name 'FastFilesIndexSvc' -ErrorAction SilentlyContinue) -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 250
+        }
+    }
+
+    Invoke-FastFilesTool -FilePath 'sc.exe' -Arguments @(
+        'create', 'FastFilesIndexSvc',
+        'binPath=', "`"$stagedSvcExe`"",
+        'start=', 'auto',
+        'obj=', 'LocalSystem',
+        'DisplayName=', 'FastFiles Index Service'
+    ) -Label 'sc.exe create FastFilesIndexSvc'
+
+    Invoke-FastFilesTool -FilePath 'sc.exe' -Arguments @(
+        'failure', 'FastFilesIndexSvc', 'reset=', '86400', 'actions=', 'restart/5000/restart/30000'
+    ) -Label 'sc.exe failure FastFilesIndexSvc'
+
+    Invoke-FastFilesTool -FilePath 'sc.exe' -Arguments @(
+        'failureflag', 'FastFilesIndexSvc', '1'
+    ) -Label 'sc.exe failureflag FastFilesIndexSvc'
+
+    # Query-only SCM rights (CC=SERVICE_QUERY_CONFIG, LC=SERVICE_QUERY_STATUS) for FastFilesUsers.
+    $sddl = "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLC;;;$($groupSidObj.Value))"
+    Invoke-FastFilesTool -FilePath 'sc.exe' -Arguments @(
+        'sdset', 'FastFilesIndexSvc', $sddl
+    ) -Label 'sc.exe sdset FastFilesIndexSvc'
+
+    Start-Service -Name 'FastFilesIndexSvc'
+    $startedSvc = Get-Service -Name 'FastFilesIndexSvc' -ErrorAction Stop
+    try { $startedSvc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(20)) } catch { }
+    $startedSvc.Refresh()
+    if ($startedSvc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
+        throw "FastFilesIndexSvc failed to reach Running state (status=$($startedSvc.Status))."
+    }
+
+    $state = [ordered]@{
+        thumbprint               = $thumbprint
+        targetUser               = $TargetUser
+        createdGroup             = $createdGroup
+        addedUser                = $addedUser
+        importedRoot             = (-not $hadRootCert)
+        importedTrustedPublisher = (-not $hadPublisherCert)
+        installDir               = $installDir
+        updatedUtc               = [DateTime]::UtcNow.ToString('o')
+    }
+    $state | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $paths.StatePath -Encoding utf8
+
+    Write-Host "FastFilesIndexSvc is Running from '$stagedSvcExe' (pinned thumbprint $thumbprint)." -ForegroundColor Green
+    if ($addedUser) {
+        Write-Host "NOTICE: Added '$addedUser' to local group 'FastFilesUsers'." -ForegroundColor Yellow
+        Write-Host '        Sign out and sign back in (or reboot) so your Windows logon token includes FastFilesUsers for privileged pipe access.' -ForegroundColor Yellow
+    }
+}
+
+function Format-ProcessArgument {
+    param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Value)
+    if ($Value.Length -gt 0 -and $Value -notmatch '[\s"]') {
+        return $Value
+    }
+    $sb = [System.Text.StringBuilder]::new()
+    [void]$sb.Append([char]'"')
+    $backslashes = 0
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq [char]'\') {
+            $backslashes++
+        } elseif ($ch -eq [char]'"') {
+            [void]$sb.Append([char]'\', $backslashes * 2 + 1)
+            [void]$sb.Append([char]'"')
+            $backslashes = 0
+        } else {
+            if ($backslashes -gt 0) {
+                [void]$sb.Append([char]'\', $backslashes)
+                $backslashes = 0
+            }
+            [void]$sb.Append($ch)
+        }
+    }
+    if ($backslashes -gt 0) {
+        [void]$sb.Append([char]'\', $backslashes * 2)
+    }
+    [void]$sb.Append([char]'"')
+    return $sb.ToString()
+}
+
+function Invoke-UninstallLocalService {
+    param([string] $TargetUser = '')
+    if (-not (Test-IsElevatedAdministrator)) {
+        if ($Elevate) {
+            $shell = Get-FastFilesPowerShell
+            if ($null -eq $shell) {
+                throw 'PowerShell was not found for elevated relaunch.'
+            }
+            $userForChild = if (-not [string]::IsNullOrWhiteSpace($TargetUser)) {
+                $TargetUser
+            } else {
+                [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            }
+            $argList = @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                '-File', (Format-ProcessArgument -Value $PSCommandPath),
+                'uninstall-local-service',
+                '-CallerUser', (Format-ProcessArgument -Value $userForChild)
+            ) -join ' '
+            $proc = Start-Process -FilePath $shell -ArgumentList $argList -Verb RunAs -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+                throw "Elevated uninstall-local-service failed with exit code $($proc.ExitCode)."
+            }
+            return
+        }
+        Write-Host 'Elevation is required for uninstall-local-service.' -ForegroundColor Yellow
+        Write-Host 'Run either:' -ForegroundColor Yellow
+        Write-Host '  .\dev.ps1 uninstall-local-service -Elevate'
+        Write-Host 'or from an elevated Administrator PowerShell:'
+        Write-Host "  .\dev.ps1 uninstall-local-service -CallerUser `"$([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)`""
+        exit 1
+    }
+
+    $paths = Get-LocalWorkstationPaths
+    $state = $null
+    if (Test-Path -LiteralPath $paths.StatePath -PathType Leaf) {
+        try { $state = Get-Content -LiteralPath $paths.StatePath -Raw | ConvertFrom-Json } catch { $state = $null }
+    }
+    $thumbprint = $null
+    if ($null -ne $state -and $state.PSObject.Properties['thumbprint'] -and -not [string]::IsNullOrWhiteSpace([string]$state.thumbprint)) {
+        $thumbprint = ([string]$state.thumbprint).ToUpperInvariant()
+    } elseif (Test-Path -LiteralPath $paths.CerPath -PathType Leaf) {
+        try {
+            $cerObj = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($paths.CerPath)
+            $thumbprint = $cerObj.Thumbprint.ToUpperInvariant()
+        } catch { }
+    }
+
+    $svc = Get-Service -Name 'FastFilesIndexSvc' -ErrorAction SilentlyContinue
+    if ($null -ne $svc) {
+        if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+            Stop-Service -Name 'FastFilesIndexSvc' -Force -ErrorAction SilentlyContinue
+            try { $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30)) } catch { }
+        }
+        Invoke-FastFilesTool -FilePath 'sc.exe' -Arguments @('delete', 'FastFilesIndexSvc') -Label 'sc.exe delete FastFilesIndexSvc'
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        while ($null -ne (Get-Service -Name 'FastFilesIndexSvc' -ErrorAction SilentlyContinue) -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 250
+        }
+        Write-Host 'Removed service FastFilesIndexSvc.'
+    }
+
+    $installDir = Join-Path $env:ProgramFiles 'FastFiles'
+    $localAppPrograms = Join-Path $env:LOCALAPPDATA 'Programs\FastFiles'
+    Stop-FastFilesProcessesInRoots -Roots @((Join-Path $repoRoot 'build'), $localAppPrograms, $installDir) -IncludeServiceExe
+
+    if (Get-Command Unregister-ScheduledTask -ErrorAction SilentlyContinue) {
+        $task = Get-ScheduledTask -TaskPath '\FastFiles\' -TaskName 'FastFilesEngine' -ErrorAction SilentlyContinue
+        if ($null -ne $task) {
+            Unregister-ScheduledTask -TaskPath '\FastFiles\' -TaskName 'FastFilesEngine' -Confirm:$false -ErrorAction SilentlyContinue
+            Write-Host 'Removed scheduled task \FastFiles\FastFilesEngine.'
+        }
+    }
+    try {
+        $scheduler = New-Object -ComObject 'Schedule.Service'
+        $scheduler.Connect()
+        $rootFolder = $scheduler.GetFolder('\')
+        $rootFolder.DeleteFolder('FastFiles', 0)
+    } catch { }
+
+    if (Test-Path -LiteralPath $installDir) {
+        $item = Get-Item -LiteralPath $installDir -Force
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+            Remove-Item -LiteralPath $installDir -Recurse -Force
+            Write-Host "Removed '$installDir'."
+        } else {
+            Write-Warning "Skipped removing '$installDir' because it is a reparse point."
+        }
+    }
+
+    if ($thumbprint) {
+        foreach ($storePath in @("Cert:\LocalMachine\Root\$thumbprint", "Cert:\LocalMachine\TrustedPublisher\$thumbprint", "Cert:\CurrentUser\My\$thumbprint")) {
+            if (Test-Path -LiteralPath $storePath) {
+                Remove-Item -LiteralPath $storePath -Force -ErrorAction SilentlyContinue
+                Write-Host "Removed certificate from '$storePath'."
+            }
+        }
+    }
+
+    $group = Get-LocalGroup -Name 'FastFilesUsers' -ErrorAction SilentlyContinue
+    if ($null -ne $group) {
+        if ($null -ne $state -and $state.PSObject.Properties['addedUser'] -and -not [string]::IsNullOrWhiteSpace([string]$state.addedUser)) {
+            Remove-LocalGroupMember -Group 'FastFilesUsers' -Member ([string]$state.addedUser) -ErrorAction SilentlyContinue
+        }
+        if ($null -ne $state -and $state.PSObject.Properties['createdGroup'] -and [bool]$state.createdGroup) {
+            Remove-LocalGroup -Name 'FastFilesUsers' -ErrorAction SilentlyContinue
+            Write-Host "Removed local group 'FastFilesUsers'."
+        }
+    }
+
+    $stagedLocalUi = Join-Path $localAppPrograms 'FastFiles.exe'
+    if ($thumbprint -and (Test-Path -LiteralPath $stagedLocalUi -PathType Leaf)) {
+        try {
+            $uiSig = Get-AuthenticodeSignature -FilePath $stagedLocalUi
+            if ($null -ne $uiSig.SignerCertificate -and $uiSig.SignerCertificate.Thumbprint -ieq $thumbprint) {
+                Write-Warning "'$stagedLocalUi' was staged from local-release with removed workstation pins. Run '.\dev.ps1 install-local' to refresh degraded-mode binaries."
+            }
+        } catch { }
+    }
+
+    if (Test-Path -LiteralPath $paths.LocalDir) {
+        Remove-Item -LiteralPath $paths.LocalDir -Recurse -Force
+        Write-Host "Removed '$($paths.LocalDir)'."
+    }
+    Write-Host 'Local service uninstall completed.' -ForegroundColor Green
+}
+
+function Invoke-InstallLocalApp {
+    $paths = Get-LocalWorkstationPaths
+    $useLocalRelease = $false
+    if ($Preset -eq 'release-test') {
+        $useLocalRelease = $false
+    } elseif ([string]::IsNullOrWhiteSpace($Preset)) {
+        if ((Test-Path -LiteralPath $paths.PinPath -PathType Leaf) -and
+            (Test-Path -LiteralPath $paths.UiExe -PathType Leaf)) {
+            $useLocalRelease = $true
+        }
+    } else {
+        throw "The install-local workflow supports only 'local-release' (auto-detected) or 'release-test'."
+    }
+
+    if ($useLocalRelease) {
+        $flavor = 'local-release'
+        $sourceUi = $paths.UiExe
+        $sourceEngine = $paths.EngineExe
+        if ($Build -or -not (Test-Path -LiteralPath $sourceUi -PathType Leaf) -or -not (Test-Path -LiteralPath $sourceEngine -PathType Leaf)) {
+            if (-not $SkipBuild) {
+                $null = Initialize-FastFilesToolchain
+                Stop-FastFilesProcessesInRoots -Roots @($paths.LocalReleaseDir)
+                $buildArgs = @('--build', $paths.LocalReleaseDir, '--target', 'FastFiles', 'FastFilesEngine')
+                if ($Parallel -gt 0) { $buildArgs += @('--parallel', [string]$Parallel) }
+                Write-Host "Building 'local-release' (FastFiles, FastFilesEngine)..." -ForegroundColor Yellow
+                Invoke-FastFilesCMake -Arguments $buildArgs
+                $cerObj = if (Test-Path -LiteralPath $paths.CerPath -PathType Leaf) {
+                    [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($paths.CerPath)
+                } else { $null }
+                if ($null -ne $cerObj) {
+                    $signingCert = Get-ChildItem -LiteralPath "Cert:\CurrentUser\My\$($cerObj.Thumbprint)" -ErrorAction SilentlyContinue |
+                        Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+                    if ($null -ne $signingCert) {
+                        Set-LocalWorkstationBinarySignatures -Certificate $signingCert -Paths @($sourceUi, $sourceEngine)
+                    }
+                }
+            }
+        }
+    } else {
+        $flavor = 'release-test'
+        $buildDirectory = Get-FastFilesBuildDirectory -BuildPreset 'release-test'
+        $sourceUi = Join-Path $buildDirectory 'src\ui\FastFiles.exe'
+        $sourceEngine = Join-Path $buildDirectory 'src\engine\FastFilesEngine.exe'
+        if ($Build -or -not (Test-Path -LiteralPath $sourceUi -PathType Leaf) -or -not (Test-Path -LiteralPath $sourceEngine -PathType Leaf)) {
+            if (-not $SkipBuild) {
+                $null = Initialize-FastFilesToolchain
+                Build-FastFiles -BuildPreset 'release-test' -BuildTarget 'FastFiles'
+                Build-FastFiles -BuildPreset 'release-test' -BuildTarget 'FastFilesEngine'
+            }
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $sourceUi -PathType Leaf)) {
+        throw "FastFiles.exe is missing at '$sourceUi'."
+    }
+    if (-not (Test-Path -LiteralPath $sourceEngine -PathType Leaf)) {
+        throw "FastFilesEngine.exe is missing at '$sourceEngine'."
+    }
+
+    $targetDir = Join-Path $env:LOCALAPPDATA 'Programs\FastFiles'
+    Stop-FastFilesProcessesInRoots -Roots @((Join-Path $repoRoot 'build'), $targetDir)
+
+    if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+    }
+    $stagedUi = Join-Path $targetDir 'FastFiles.exe'
+    $stagedEngine = Join-Path $targetDir 'FastFilesEngine.exe'
+    Copy-Item -LiteralPath $sourceUi -Destination $stagedUi -Force
+    Copy-Item -LiteralPath $sourceEngine -Destination $stagedEngine -Force
+
+    $programsDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+    if (-not (Test-Path -LiteralPath $programsDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $programsDir -Force | Out-Null
+    }
+    $shortcutPath = Join-Path $programsDir 'FastFiles.lnk'
+    $wsh = New-Object -ComObject WScript.Shell
+    try {
+        $shortcut = $wsh.CreateShortcut($shortcutPath)
+        $shortcut.TargetPath = $stagedUi
+        $shortcut.WorkingDirectory = $targetDir
+        $shortcut.IconLocation = "$stagedUi,0"
+        $shortcut.Description = 'FastFiles'
+        $shortcut.Save()
+    } finally {
+        [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wsh)
+    }
+
+    $svc = Get-Service -Name 'FastFilesIndexSvc' -ErrorAction SilentlyContinue
+    $svcStatus = if ($null -ne $svc) { [string]$svc.Status } else { 'Not installed (degraded mode active)' }
+
+    Write-Host "Installed FastFiles ($flavor) out-of-tree." -ForegroundColor Green
+    Write-Host "  UI:       $stagedUi"
+    Write-Host "  Engine:   $stagedEngine"
+    Write-Host "  Shortcut: $shortcutPath"
+    Write-Host "  Service:  FastFilesIndexSvc = $svcStatus"
+}
+
+function Deploy-FastFilesLocal {
+    if (-not [string]::IsNullOrWhiteSpace($Preset) -and $Preset -ne 'release-test') {
+        throw "The deploy-local workflow is reserved for the 'release-test' preset."
+    }
+    $localPreset = 'release-test'
+    if (-not $SkipBuild) {
+        Build-FastFiles -BuildPreset $localPreset -BuildTarget 'FastFiles'
+        Build-FastFiles -BuildPreset $localPreset -BuildTarget 'FastFilesEngine'
+    }
+    Stop-FastFilesDevelopmentProcesses
+    $buildDirectory = Assert-FastFilesBuildTarget -BuildPreset $localPreset
+    $uiExe = Join-Path $buildDirectory 'src\ui\FastFiles.exe'
+    $engineExe = Join-Path $buildDirectory 'src\engine\FastFilesEngine.exe'
+    if (-not (Test-Path -LiteralPath $uiExe -PathType Leaf)) {
+        throw "FastFiles.exe is missing at '$uiExe'. Run .\dev.ps1 build -Preset $localPreset."
+    }
+    if (-not (Test-Path -LiteralPath $engineExe -PathType Leaf)) {
+        throw "FastFilesEngine.exe is missing at '$engineExe'. Run .\dev.ps1 build -Preset $localPreset."
+    }
+    $stageDir = Join-Path $buildDirectory 'local-app'
+    if (-not (Test-Path -LiteralPath $stageDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+    }
+    $stagedUi = Join-Path $stageDir 'FastFiles.exe'
+    $stagedEngine = Join-Path $stageDir 'FastFilesEngine.exe'
+    Copy-Item -LiteralPath $uiExe -Destination $stagedUi -Force
+    Copy-Item -LiteralPath $engineExe -Destination $stagedEngine -Force
+    return $stagedUi
+}
+
 function Invoke-FastFilesE2E {
-    param([string] $ScenarioFilter = 'all')
-    $e2ePreset = 'debug-diagnostic'
+    param(
+        [string] $ScenarioFilter = 'all',
+        [string] $E2EPreset = ''
+    )
+    $e2ePreset = if (-not [string]::IsNullOrWhiteSpace($E2EPreset)) {
+        $E2EPreset
+    } elseif (-not [string]::IsNullOrWhiteSpace($Preset)) {
+        $Preset
+    } else {
+        'debug-diagnostic'
+    }
     if (-not $SkipBuild) {
         Build-FastFiles -BuildPreset $e2ePreset
     }
@@ -285,14 +917,79 @@ try {
             $null = Initialize-FastFilesToolchain
             Build-FastFiles -BuildPreset $buildPreset -BuildTarget $Target
         }
+        'deploy-local' {
+            $null = Initialize-FastFilesToolchain
+            $stagedExe = Deploy-FastFilesLocal
+            Write-Host 'Local release-test deployment staged.' -ForegroundColor Green
+            Write-Host "Executable: $stagedExe"
+            Write-Host 'Launch with: .\dev.ps1 run -Preset release-test'
+        }
+        'install-local' {
+            Invoke-InstallLocalApp
+        }
+        'install-local-service' {
+            $targetUser = if (-not [string]::IsNullOrWhiteSpace($CallerUser)) {
+                $CallerUser
+            } else {
+                [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            }
+            if (-not $SkipPrep) {
+                $null = Invoke-PrepareLocalServiceBuild
+            }
+            if (Test-IsElevatedAdministrator) {
+                Invoke-ElevatedLocalServiceInstall -TargetUser $targetUser
+            } elseif ($Elevate) {
+                $shell = Get-FastFilesPowerShell
+                if ($null -eq $shell) {
+                    throw 'PowerShell was not found for elevated relaunch.'
+                }
+                $argList = @(
+                    '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                    '-File', (Format-ProcessArgument -Value $PSCommandPath),
+                    'install-local-service',
+                    '-CallerUser', (Format-ProcessArgument -Value $targetUser),
+                    '-SkipPrep'
+                ) -join ' '
+                $proc = Start-Process -FilePath $shell -ArgumentList $argList -Verb RunAs -Wait -PassThru
+                if ($proc.ExitCode -ne 0) {
+                    throw "Elevated install-local-service failed with exit code $($proc.ExitCode)."
+                }
+                $paths = Get-LocalWorkstationPaths
+                Write-Host 'Local service installation completed.' -ForegroundColor Green
+                if (Test-Path -LiteralPath $paths.StatePath -PathType Leaf) {
+                    try {
+                        $state = Get-Content -LiteralPath $paths.StatePath -Raw | ConvertFrom-Json
+                        if ($state.PSObject.Properties['addedUser'] -and -not [string]::IsNullOrWhiteSpace([string]$state.addedUser)) {
+                            Write-Host "NOTICE: Added '$($state.addedUser)' to local group 'FastFilesUsers'." -ForegroundColor Yellow
+                            Write-Host '        Sign out and sign back in (or reboot) so your Windows logon token includes FastFilesUsers for privileged pipe access.' -ForegroundColor Yellow
+                        }
+                    } catch { }
+                }
+            } else {
+                Write-Host "User-scope preparation complete: .local\workstation.cer, .local\workstation-pin.cmake, and signed build\local-release binaries are ready." -ForegroundColor Green
+                Write-Host "Elevation is required to import the certificate into LocalMachine stores, stage into '$env:ProgramFiles\FastFiles', create 'FastFilesUsers', and register 'FastFilesIndexSvc'." -ForegroundColor Yellow
+                Write-Host 'Run either:' -ForegroundColor Yellow
+                Write-Host '  .\dev.ps1 install-local-service -Elevate'
+                Write-Host 'or from an elevated Administrator PowerShell:'
+                Write-Host "  .\dev.ps1 install-local-service -CallerUser `"$targetUser`""
+                exit 1
+            }
+        }
+        'uninstall-local-service' {
+            Invoke-UninstallLocalService -TargetUser $CallerUser
+        }
         'run' {
             $null = Initialize-FastFilesToolchain
-            if (-not $SkipBuild) {
-                Build-FastFiles -BuildPreset $buildPreset
-            }
-            $executable = Join-Path (Get-FastFilesBuildDirectory -BuildPreset $buildPreset) 'src/ui/FastFiles.exe'
-            if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
-                throw "FastFiles.exe is missing at '$executable'. Run .\dev.ps1 build -Preset $buildPreset."
+            if ($buildPreset -eq 'release-test') {
+                $executable = Deploy-FastFilesLocal
+            } else {
+                if (-not $SkipBuild) {
+                    Build-FastFiles -BuildPreset $buildPreset
+                }
+                $executable = Join-Path (Get-FastFilesBuildDirectory -BuildPreset $buildPreset) 'src/ui/FastFiles.exe'
+                if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
+                    throw "FastFiles.exe is missing at '$executable'. Run .\dev.ps1 build -Preset $buildPreset."
+                }
             }
             $workingDirectory = [IO.Path]::GetDirectoryName($executable)
             if ($Gallery) {
@@ -320,12 +1017,13 @@ try {
                 -Arguments @('--test-dir', $testDirectory, '--output-on-failure') `
                 -Label "CTest '$buildPreset'"
             $e2eFilter = if ($Filter) { $Filter } else { 'all' }
-            Invoke-FastFilesE2E -ScenarioFilter $e2eFilter
+            $e2ePreset = if (-not [string]::IsNullOrWhiteSpace($Preset)) { $Preset } else { 'debug-diagnostic' }
+            Invoke-FastFilesE2E -ScenarioFilter $e2eFilter -E2EPreset $e2ePreset
         }
         'test-e2e' {
             $null = Initialize-FastFilesToolchain
             $e2eFilter = if ($Filter) { $Filter } else { 'all' }
-            Invoke-FastFilesE2E -ScenarioFilter $e2eFilter
+            Invoke-FastFilesE2E -ScenarioFilter $e2eFilter -E2EPreset $buildPreset
         }
         'test-fast' {
             $null = Initialize-FastFilesToolchain

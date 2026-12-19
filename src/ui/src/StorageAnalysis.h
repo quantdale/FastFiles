@@ -61,6 +61,8 @@ public:
     void Hide();
     bool Visible() const { return visible_; }
     std::vector<SelectionItem> ActiveSelectionItems() const;
+    bool IsExpectedContextAction(const std::wstring& commandId,
+                                 const std::vector<std::wstring>& paths) const;
     void Reposition(const ShellLayoutRect& surfaceRect);
     bool HandleOwnerCommand(WPARAM wParam, LPARAM lParam);
     bool HandleDrawItem(LPARAM lParam);
@@ -69,6 +71,7 @@ public:
     bool HandleCompletion(LPARAM lParam);
     bool HandleRankingCompletion(LPARAM lParam);
     void StopRanking();
+    void DrainPendingMessages();
     bool HandleTreemapCompletion(LPARAM lParam);
     bool HandleTreemapUiaNavigate(LPARAM lParam);
     bool HandleMouseMove(WPARAM wParam, LPARAM lParam);
@@ -282,6 +285,12 @@ private:
     std::function<void(const std::wstring& path, bool isDirectory)> navigate_;
     std::function<void()> close_;
     std::function<void(const std::wstring& commandId, const std::vector<std::wstring>& paths)> invokeCommand_;
+    struct ExpectedContextAction {
+        bool active = false;
+        std::wstring commandId;
+        std::vector<std::wstring> paths;
+    };
+    ExpectedContextAction expectedContextAction_;
     CategoryEngine categoryEngine_;
     TreemapView treemapView_;
     std::vector<std::wstring> categoryFilterIds_;
@@ -323,6 +332,7 @@ private:
 
     std::vector<PendingRequest> pending_;
     std::mutex pendingMutex_;
+    std::shared_ptr<std::atomic<bool>> aggregateAlive_;
     uint64_t nextRequestId_ = 1;
     uint64_t parentAggregateTotal_ = 0;
     bool parentAggregateKnown_ = false;

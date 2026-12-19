@@ -71,6 +71,28 @@ BOOL CALLBACK SetChildBodyFont(HWND child, LPARAM lParam) {
     return TRUE;
 }
 
+void FitShortcutListColumns(HWND list, int desiredCommandWidth, int desiredShortcutWidth) {
+    if (list == nullptr) return;
+    RECT client{};
+    if (!GetClientRect(list, &client)) return;
+    int available = static_cast<int>(client.right - client.left);
+    if ((GetWindowLongPtrW(list, GWL_STYLE) & WS_VSCROLL) == 0) {
+        available -= GetSystemMetrics(SM_CXVSCROLL);
+    }
+    available = (std::max)(0, available - 4);
+    if (available <= 0) return;
+
+    const int totalDesired = desiredCommandWidth + desiredShortcutWidth;
+    int commandWidth = desiredCommandWidth;
+    int shortcutWidth = desiredShortcutWidth;
+    if (totalDesired > 0 && totalDesired > available) {
+        commandWidth = MulDiv(available, desiredCommandWidth, totalDesired);
+        shortcutWidth = (std::max)(0, available - commandWidth);
+    }
+    ListView_SetColumnWidth(list, 0, commandWidth);
+    ListView_SetColumnWidth(list, 1, shortcutWidth);
+}
+
 } // namespace
 
 SettingsDialog::~SettingsDialog() {
@@ -180,6 +202,10 @@ void SettingsDialog::LayoutControls() {
     place(pauseResumeButton_, layout.pauseResumeButton);
     place(addToIndexingButton_, layout.addToIndexingButton);
     place(excludeRuleCheck_, layout.excludeRuleCheck);
+    place(vacuumIntervalLabel_, layout.vacuumIntervalLabel);
+    place(vacuumIntervalEdit_, layout.vacuumIntervalEdit);
+    place(vacuumGrowthLabel_, layout.vacuumGrowthLabel);
+    place(vacuumGrowthEdit_, layout.vacuumGrowthEdit);
 
     // Storage page
     place(categoryList_, layout.categoryList);
@@ -192,10 +218,7 @@ void SettingsDialog::LayoutControls() {
 
     // Shortcuts page
     place(shortcutList_, layout.shortcutList);
-    if (shortcutList_ != nullptr) {
-        ListView_SetColumnWidth(shortcutList_, 0, layout.commandColWidth);
-        ListView_SetColumnWidth(shortcutList_, 1, layout.shortcutColWidth);
-    }
+    FitShortcutListColumns(shortcutList_, layout.commandColWidth, layout.shortcutColWidth);
     place(resetShortcutsButton_, layout.resetShortcutsButton);
 }
 
@@ -203,6 +226,20 @@ void SettingsDialog::OnDpiChanged() {
     FinishShortcutEdit(false);
     FinishCategoryEdit(false);
     RebuildFonts();
+    if (dialog_ != nullptr) {
+        RECT clientBounds{};
+        RECT windowBounds{};
+        if (GetClientRect(dialog_, &clientBounds) && GetWindowRect(dialog_, &windowBounds)) {
+            const int frameWidth = (windowBounds.right - windowBounds.left) -
+                                   (clientBounds.right - clientBounds.left);
+            const int frameHeight = (windowBounds.bottom - windowBounds.top) -
+                                    (clientBounds.bottom - clientBounds.top);
+            const SettingsDialogLayout layout = ComputeSettingsLayout(ffui::UiDpiScaleForWindow(dialog_));
+            SetWindowPos(dialog_, nullptr, 0, 0, layout.clientWidth + frameWidth,
+                         layout.clientHeight + frameHeight,
+                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
     LayoutControls();
     if (dialog_ != nullptr) {
         RedrawWindow(dialog_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
@@ -300,6 +337,7 @@ void SettingsDialog::Show() {
         PopulateGeneralPage();
         PopulateSearchPage();
         PopulateNavigationPage();
+        PopulateIndexingPage();
         SwitchPage(tabControl_ ? TabCtrl_GetCurSel(tabControl_) : 0);
         ShowWindow(dialog_, SW_SHOW);
         SetForegroundWindow(dialog_);
@@ -351,6 +389,8 @@ void SettingsDialog::ApplyNativeControlThemes() {
     ApplyNativeExplorerTheme(terminalCombo_, dark, NativeExplorerTheme::Combo);
     ApplyNativeExplorerTheme(previewSizeEdit_, dark, NativeExplorerTheme::Combo);
     ApplyNativeExplorerTheme(startupPathEdit_, dark, NativeExplorerTheme::Combo);
+    ApplyNativeExplorerTheme(vacuumIntervalEdit_, dark, NativeExplorerTheme::Combo);
+    ApplyNativeExplorerTheme(vacuumGrowthEdit_, dark, NativeExplorerTheme::Combo);
     ApplyNativeExplorerTheme(shortcutEdit_, dark, NativeExplorerTheme::Combo);
     ApplyNativeExplorerTheme(categoryEdit_, dark, NativeExplorerTheme::Combo);
     for (HWND check : {previewCheck_, retainHistoryCheck_, restoreSessionCheck_, showHiddenCheck_,
@@ -388,7 +428,7 @@ void SettingsDialog::UpdateThemeBrush() {
 }
 
 void SettingsDialog::ApplyDwmDarkTitleBar() {
-    if (!dialog_) return;
+    if (!dialog_ || ffui::UiSystemHighContrast()) return;
     ApplyImmersiveDarkTitleBar(dialog_, darkTheme_);
 }
 
@@ -462,6 +502,7 @@ LRESULT SettingsDialog::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LP
                     PopulateGeneralPage();
                     PopulateSearchPage();
                     PopulateNavigationPage();
+                    PopulateIndexingPage();
                     PopulateStoragePage();
                     PopulateShortcutsPage();
                     return 0;
@@ -648,8 +689,13 @@ LRESULT SettingsDialog::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LP
             // Setting-row helper text is deliberately muted relative to the row
             // title; every other static keeps the primary text color.
             HDC hdc = reinterpret_cast<HDC>(wParam);
-            const UiTheme theme = GetUiTheme(darkTheme_);
             const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lParam));
+            if (ffui::UiSystemHighContrast()) {
+                SetBkColor(hdc, GetSysColor(COLOR_WINDOW));
+                SetTextColor(hdc, GetSysColor(id == kSettingsHelperTextId ? COLOR_GRAYTEXT : COLOR_WINDOWTEXT));
+                return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+            }
+            const UiTheme theme = GetUiTheme(darkTheme_);
             SetBkColor(hdc, ToColorRef(theme.background));
             SetTextColor(hdc, id == kSettingsHelperTextId ? ToColorRef(theme.textSecondary)
                                                           : ToColorRef(theme.text));
@@ -857,10 +903,12 @@ void SettingsDialog::PopulateNavigationPage() {
 }
 
 void SettingsDialog::SwitchPage(int pageIndex) {
+    FinishShortcutEdit(false);
+    FinishCategoryEdit(false);
     // Membership is the headless SettingsPages seam so hide-all cannot drop
     // Indexing rule chrome (rule list + exclude checkbox) or other controls.
-    const std::uint32_t visible = SettingsPageVisibleControls(pageIndex);
-    const auto apply = [visible](HWND hwnd, std::uint32_t flag) {
+    const std::uint64_t visible = SettingsPageVisibleControls(pageIndex);
+    const auto apply = [visible](HWND hwnd, std::uint64_t flag) {
         if (hwnd != nullptr) {
             ShowWindow(hwnd, (visible & flag) != 0 ? SW_SHOW : SW_HIDE);
         }
@@ -869,6 +917,8 @@ void SettingsDialog::SwitchPage(int pageIndex) {
     apply(themeCombo_, kSettingsThemeCombo);
     apply(densityLabel_, kSettingsDensityLabel);
     apply(densityCombo_, kSettingsDensityCombo);
+    apply(viewModeLabel_, kSettingsViewModeLabel);
+    apply(viewModeCombo_, kSettingsViewModeCombo);
     apply(previewCheck_, kSettingsPreviewCheck);
     apply(previewSizeLabel_, kSettingsPreviewSizeLabel);
     apply(previewSizeEdit_, kSettingsPreviewSizeEdit);
@@ -876,11 +926,18 @@ void SettingsDialog::SwitchPage(int pageIndex) {
     apply(appearanceHint_, kSettingsAppearanceHint);
     apply(previewHeader_, kSettingsPreviewHeader);
     apply(previewSizeHint_, kSettingsPreviewSizeHint);
+    apply(searchScopeLabel_, kSettingsSearchScopeLabel);
     apply(searchScopeCombo_, kSettingsSearchScope);
     apply(retainHistoryCheck_, kSettingsRetainHistory);
     apply(startupLabel_, kSettingsStartupLabel);
     apply(startupPathEdit_, kSettingsStartupPath);
+    apply(startupBrowseButton_, kSettingsStartupBrowse);
     apply(restoreSessionCheck_, kSettingsRestoreSession);
+    apply(showHiddenCheck_, kSettingsShowHidden);
+    apply(foldersFirstCheck_, kSettingsFoldersFirst);
+    apply(naturalSortCheck_, kSettingsNaturalSort);
+    apply(terminalLabel_, kSettingsTerminalLabel);
+    apply(terminalCombo_, kSettingsTerminalCombo);
     apply(volumeList_, kSettingsVolumeList);
     apply(ruleList_, kSettingsRuleList);
     apply(statusDetail_, kSettingsStatusDetail);
@@ -892,23 +949,15 @@ void SettingsDialog::SwitchPage(int pageIndex) {
     apply(pauseAllCheck_, kSettingsPauseAll);
     apply(pauseResumeButton_, kSettingsPauseResume);
     apply(addToIndexingButton_, kSettingsAddToIndexing);
+    apply(vacuumIntervalLabel_, kSettingsVacuumIntervalLabel);
+    apply(vacuumIntervalEdit_, kSettingsVacuumIntervalEdit);
+    apply(vacuumGrowthLabel_, kSettingsVacuumGrowthLabel);
+    apply(vacuumGrowthEdit_, kSettingsVacuumGrowthEdit);
     apply(categoryList_, kSettingsCategoryList);
     apply(addCategoryButton_, kSettingsAddCategory);
     apply(removeCategoryButton_, kSettingsRemoveCategory);
     apply(shortcutList_, kSettingsShortcutList);
     apply(resetShortcutsButton_, kSettingsResetShortcuts);
-    const auto showIfPage = [pageIndex](HWND hwnd, int targetPage) {
-        if (hwnd != nullptr) ShowWindow(hwnd, pageIndex == targetPage ? SW_SHOW : SW_HIDE);
-    };
-    showIfPage(viewModeLabel_, 0);
-    showIfPage(viewModeCombo_, 0);
-    showIfPage(searchScopeLabel_, 1);
-    showIfPage(startupBrowseButton_, 2);
-    showIfPage(showHiddenCheck_, 2);
-    showIfPage(foldersFirstCheck_, 2);
-    showIfPage(naturalSortCheck_, 2);
-    showIfPage(terminalLabel_, 2);
-    showIfPage(terminalCombo_, 2);
 
     if (pageIndex == 3) {
         UpdateVolumeList();
@@ -1357,6 +1406,28 @@ void SettingsDialog::PopulateIndexingPage() {
         addToIndexingButton_ = CreateWindowExW(0, L"BUTTON", L"Add to Indexing", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                                                 rightColumnX, Scaled(kPagePadding + 210), rightColumnWidth, Scaled(kControlHeight),
                                                 dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        vacuumIntervalLabel_ = CreateWindowExW(0, L"STATIC", L"Vacuum interval (hrs):", WS_CHILD | WS_VISIBLE,
+                                                 Scaled(kPagePadding), Scaled(439), Scaled(134), Scaled(20),
+                                                 dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        vacuumIntervalEdit_ = CreateWindowExW(0, L"EDIT", L"",
+                                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL,
+                                                Scaled(150), Scaled(434), Scaled(72), Scaled(kControlHeight),
+                                                dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        vacuumGrowthLabel_ = CreateWindowExW(0, L"STATIC", L"Vacuum on growth (%):", WS_CHILD | WS_VISIBLE,
+                                               Scaled(236), Scaled(439), Scaled(166), Scaled(20),
+                                               dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        vacuumGrowthEdit_ = CreateWindowExW(0, L"EDIT", L"",
+                                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL,
+                                              Scaled(406), Scaled(434), Scaled(72), Scaled(kControlHeight),
+                                              dialog_, nullptr, GetModuleHandleW(nullptr), nullptr);
+    }
+    if (settings_) {
+        if (vacuumIntervalEdit_) {
+            SetWindowTextW(vacuumIntervalEdit_, std::to_wstring(settingsDraft_.vacuumIntervalHours).c_str());
+        }
+        if (vacuumGrowthEdit_) {
+            SetWindowTextW(vacuumGrowthEdit_, std::to_wstring(settingsDraft_.vacuumSizeGrowthPercent).c_str());
+        }
     }
     UpdateVolumeList();
     RefreshVolumeStatuses();
@@ -1406,7 +1477,7 @@ void SettingsDialog::PopulateShortcutsPage() {
         InsertColumn(shortcutList_, 1, Scaled(150), L"Shortcut");
         ListView_SetExtendedListViewStyle(shortcutList_, LVS_EX_FULLROWSELECT);
         
-        resetShortcutsButton_ = CreateWindowExW(0, L"BUTTON", L"Reset Defaults", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+        resetShortcutsButton_ = CreateWindowExW(0, L"BUTTON", L"Reset Shortcuts", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                                                   Scaled(kDialogWidth) - Scaled(90), Scaled(kPagePadding + 30), Scaled(80), Scaled(kControlHeight),
                                                   dialog_, reinterpret_cast<HMENU>(40001), GetModuleHandleW(nullptr), nullptr);
     }
@@ -1429,6 +1500,9 @@ void SettingsDialog::PopulateShortcutsPage() {
             ListView_SetItemText(shortcutList_, row, 1, const_cast<wchar_t*>(shortcutText.c_str()));
         }
     }
+    const SettingsDialogLayout layout = ComputeSettingsLayout(
+        ffui::UiDpiScaleForWindow(dialog_ ? dialog_ : owner_));
+    FitShortcutListColumns(shortcutList_, layout.commandColWidth, layout.shortcutColWidth);
 }
 
 void SettingsDialog::BeginShortcutEdit(int row) {
@@ -1447,6 +1521,11 @@ void SettingsDialog::BeginShortcutEdit(int row) {
     if (!shortcutEdit_) return;
     shortcutEditRow_ = row;
     shortcutEditCommand_ = cmdId;
+    SetWindowPos(shortcutEdit_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (bodyFont_ != nullptr) {
+        SendMessageW(shortcutEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(bodyFont_), TRUE);
+    }
+    ApplyNativeExplorerTheme(shortcutEdit_, darkTheme_, NativeExplorerTheme::Combo);
     SetWindowSubclass(shortcutEdit_, ShortcutEditProc, 1, reinterpret_cast<DWORD_PTR>(this));
     SendMessageW(shortcutEdit_, EM_SETSEL, 0, -1);
     SetFocus(shortcutEdit_);
@@ -1618,6 +1697,25 @@ void SettingsDialog::SaveCurrentPage() {
         }
     }
 
+    if (vacuumIntervalEdit_) {
+        const std::wstring intervalText = GetWindowText(vacuumIntervalEdit_);
+        if (!intervalText.empty()) {
+            try {
+                settingsDraft_.vacuumIntervalHours = std::clamp<unsigned long long>(
+                    std::stoull(intervalText), 1ULL, 24ULL * 365ULL);
+            } catch (const std::exception&) {}
+        }
+    }
+    if (vacuumGrowthEdit_) {
+        const std::wstring growthText = GetWindowText(vacuumGrowthEdit_);
+        if (!growthText.empty()) {
+            try {
+                settingsDraft_.vacuumSizeGrowthPercent = std::clamp<unsigned long long>(
+                    std::stoull(growthText), 1ULL, 1000ULL);
+            } catch (const std::exception&) {}
+        }
+    }
+
     if (categoryList_) {
         settingsDraft_.storageCategories.clear();
         const int count = ListView_GetItemCount(categoryList_);
@@ -1652,6 +1750,11 @@ void SettingsDialog::BeginCategoryEdit(int row, int column) {
     if (!categoryEdit_) return;
     categoryEditRow_ = row;
     categoryEditColumn_ = column;
+    SetWindowPos(categoryEdit_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (bodyFont_ != nullptr) {
+        SendMessageW(categoryEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(bodyFont_), TRUE);
+    }
+    ApplyNativeExplorerTheme(categoryEdit_, darkTheme_, NativeExplorerTheme::Combo);
     SetWindowSubclass(categoryEdit_, CategoryEditProc, 2, reinterpret_cast<DWORD_PTR>(this));
     SendMessageW(categoryEdit_, EM_SETSEL, 0, -1);
     SetFocus(categoryEdit_);

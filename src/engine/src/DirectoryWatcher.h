@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
@@ -22,11 +23,23 @@ namespace ffengine {
 // actively browsed paths are never the victim).
 constexpr size_t kMaxWatchedRoots = 32;
 
-// Task 4.6: one ReadDirectoryChangesW watch per directory the user has
-// browsed or explicitly pinned, while in degraded mode. onChanged is
-// invoked (with the watched path) whenever the OS reports a change --
-// callers re-enumerate that path and republish a new snapshot generation
-// (spec "A newly created file appears without manual refresh").
+struct DirectoryChangeEvent {
+    std::wstring directoryPath;
+    std::wstring relativeFileName;
+    DWORD action = 0;
+    DWORD fileAttributes = 0;
+    uint64_t sizeBytes = 0;
+    uint64_t allocatedSizeBytes = 0;
+    bool allocatedSizeKnown = false;
+    bool overflowOrRescan = false;
+};
+
+// Task 4.6: one ReadDirectoryChangesExW/ReadDirectoryChangesW watch per
+// directory the user has browsed or explicitly pinned, while in degraded mode.
+// onChanged is invoked whenever the OS reports a change -- callers either
+// apply incremental metadata updates or re-enumerate that path and republish a
+// new snapshot generation (spec "A newly created file appears without manual
+// refresh").
 class DirectoryWatcher {
 public:
     DirectoryWatcher() = default;
@@ -66,15 +79,23 @@ public:
     ~DirectoryWatcher();
 
     using ChangeCallback = std::function<void(const std::wstring& path)>;
+    using EventCallback = std::function<void(const DirectoryChangeEvent& event)>;
 
     // Idempotent: watching an already-watched path is a no-op (and refreshes
     // its recency). Bounded by kMaxWatchedRoots with LRU eviction.
-    // Returns false when setup failed.  A failed setup still invokes the
-    // callback once after the old entry is stopped, giving callers a final
+    // Returns false when setup failed.  By default, a failed setup still invokes
+    // the callback once after the old entry is stopped, giving callers a final
     // enumeration/publication opportunity instead of leaving a successful
-    // initial listing silently stale.
-    bool Watch(const std::wstring& path, ChangeCallback onChanged);
+    // initial listing silently stale; callers that immediately enumerate on
+    // return can pass invokeCallbackOnSetupFailure = false.
+    bool Watch(const std::wstring& path, ChangeCallback onChanged,
+               bool invokeCallbackOnSetupFailure = true);
+    bool Watch(const std::wstring& path, EventCallback onChanged,
+               bool invokeCallbackOnSetupFailure = true);
+    bool WatchWithEvents(const std::wstring& path, EventCallback onChanged,
+                         bool invokeCallbackOnSetupFailure = true);
     void Unwatch(const std::wstring& path);
+    size_t UnwatchSubtree(const std::wstring& rootPath);
     void UnwatchAll();
 
 private:
@@ -94,9 +115,12 @@ private:
         std::shared_ptr<WatchStartupState> startupState = std::make_shared<WatchStartupState>();
     };
 
+    bool WatchInternal(const std::wstring& path, ChangeCallback changeCallback,
+                       EventCallback eventCallback, bool invokeCallbackOnSetupFailure);
     void StopEntry(WatchEntry& entry);
     static void WatchLoop(HANDLE directoryHandle, HANDLE stopEvent, const std::wstring& path,
-                          const ChangeCallback& callback,
+                          const ChangeCallback& changeCallback,
+                          const EventCallback& eventCallback,
                           const std::shared_ptr<std::atomic_bool>& stopRequested,
                           const std::shared_ptr<std::atomic_bool>& finished,
                           const std::shared_ptr<WatchStartupState>& startupState

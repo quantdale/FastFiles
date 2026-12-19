@@ -9,7 +9,7 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "repository-path",
@@ -33,7 +33,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -51,7 +51,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         }
@@ -67,7 +67,7 @@
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         }
       ],
       "supersededBy": null,
@@ -91,7 +91,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -115,7 +115,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -134,7 +134,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -152,7 +152,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -170,7 +170,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -189,7 +189,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -207,7 +207,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         }
@@ -219,7 +219,7 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "repository-path",
@@ -339,7 +339,7 @@
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         }
       ],
       "supersededBy": null,
@@ -358,7 +358,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -378,7 +378,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -397,7 +397,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         }
@@ -417,7 +417,7 @@
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         }
       ],
       "supersededBy": null,
@@ -437,7 +437,7 @@
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "git-commit",
@@ -463,7 +463,7 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "repository-path",
@@ -490,7 +490,7 @@
           "evidence": [
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         }
@@ -502,7 +502,7 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "repository-path",
@@ -525,7 +525,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -543,7 +543,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -561,7 +561,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         }
@@ -599,7 +599,7 @@
       "evidence": [
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "repository-path",
@@ -831,7 +831,7 @@
           "kind": "hosted-run",
           "runId": "33294518606",
           "sha": "0ad79a8caeab30f6c129c0f285279d1508b62c48",
-          "record": "docs/agent/WORKSTATE.md"
+          "record": "archive/workstates/docs_agent_WORKSTATE.md"
         }
       ],
       "supersededBy": null,
@@ -867,7 +867,7 @@
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "git-commit",
@@ -877,7 +877,7 @@
           "kind": "hosted-run",
           "runId": "33294518606",
           "sha": "0ad79a8caeab30f6c129c0f285279d1508b62c48",
-          "record": "docs/agent/WORKSTATE.md"
+          "record": "archive/workstates/docs_agent_WORKSTATE.md"
         }
       ],
       "supersededBy": null,
@@ -897,7 +897,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -916,7 +916,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -937,7 +937,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         },
@@ -959,7 +959,7 @@
             },
             {
               "kind": "repository-path",
-              "path": "docs/agent/WORKSTATE.md"
+              "path": "archive/workstates/docs_agent_WORKSTATE.md"
             }
           ]
         }
@@ -1141,7 +1141,7 @@
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "repository-path",
@@ -1159,7 +1159,7 @@
           "kind": "hosted-run",
           "runId": "33932827458",
           "sha": "630960bec2051649fe511d02eebb133b846e41ad",
-          "record": "docs/agent/WORKSTATE.md"
+          "record": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "git-commit",
@@ -1177,7 +1177,7 @@
           "kind": "hosted-run",
           "runId": "33897389042",
           "sha": "227902eaecfdcaccd733d328ec6e63bb56c57d82",
-          "record": "docs/agent/WORKSTATE.md"
+          "record": "archive/workstates/docs_agent_WORKSTATE.md"
         }
       ],
       "supersededBy": null,
@@ -1205,7 +1205,7 @@
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "git-commit",
@@ -1231,7 +1231,7 @@
           "kind": "hosted-run",
           "runId": "33941775599",
           "sha": "d7217327ba2f454cce7c66eb65eb0aa8e3a46bc3",
-          "record": "docs/agent/WORKSTATE.md"
+          "record": "archive/workstates/docs_agent_WORKSTATE.md"
         }
       ],
       "supersededBy": null,
@@ -1259,7 +1259,7 @@
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "repository-path",
@@ -1291,7 +1291,7 @@
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "repository-path",
@@ -1323,7 +1323,7 @@
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "repository-path",
@@ -1355,7 +1355,7 @@
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "repository-path",
@@ -1387,7 +1387,7 @@
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "repository-path",
@@ -1419,7 +1419,7 @@
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "repository-path",
@@ -1447,7 +1447,7 @@
         },
         {
           "kind": "repository-path",
-          "path": "docs/agent/WORKSTATE.md"
+          "path": "archive/workstates/docs_agent_WORKSTATE.md"
         },
         {
           "kind": "repository-path",
@@ -2075,7 +2075,7 @@
     },
     {
       "name": "stabilize-native-ui-resources-dpi-and-accessibility",
-      "state": "active",
+      "state": "completed",
       "evidence": [
         {
           "kind": "repository-path",
@@ -2084,6 +2084,10 @@
         {
           "kind": "repository-path",
           "path": "openspec/changes/stabilize-native-ui-resources-dpi-and-accessibility/tasks.md"
+        },
+        {
+          "kind": "repository-path",
+          "path": "docs/agent/LOCAL_PRODUCTION_CLOSURE_PLAN.md"
         }
       ],
       "supersededBy": null,

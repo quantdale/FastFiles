@@ -41,8 +41,15 @@ public:
     UiServer(const UiServer&) = delete;
     UiServer& operator=(const UiServer&) = delete;
 
+    struct StartOptions {
+        std::wstring pipeNameOverride;
+        std::wstring snapshotPrefixOverride;
+    };
+
     bool Start(DWORD sessionId);
+    bool Start(DWORD sessionId, const StartOptions& options);
     void Stop();
+    size_t ActiveClientCount() const;
 
     // Broadcasts the privileged-connection status to every subscribed UI
     // client (task 4.9; spec "Version-Aware Reconnection" / status badge).
@@ -117,6 +124,7 @@ public:
     // letter). The engine acknowledges by updating the state the status
     // report reads; there is no separate ack/outcome message.
     std::function<void(uint8_t scope, bool paused)> onSetIndexingPaused;
+    std::function<void(size_t activeClients)> onClientCountChanged;
 
 private:
     class SearchCoordinator : public std::enable_shared_from_this<SearchCoordinator> {
@@ -231,6 +239,14 @@ private:
 
         bool Write(uint16_t messageType, const void* payload = nullptr, uint32_t payloadSize = 0);
         void Cancel();
+        bool IsClosing() const noexcept;
+        void StartBroadcastWorker(std::function<void(const std::shared_ptr<ClientConnection>&)> onDisconnect);
+        void EnqueueGenerationBroadcast(uint64_t generationId,
+                                        const std::shared_ptr<ClientConnection>& self);
+        void EnqueueEngineStatusBroadcast(ffprotocol::PrivilegedPathStatus status,
+                                          const std::shared_ptr<ClientConnection>& self);
+        void EnqueueDirectoryErrorBroadcast(std::vector<uint8_t> payload,
+                                            const std::shared_ptr<ClientConnection>& self);
         void StartIndexedSearch(const ffprotocol::IndexedSearchRequest& request,
                                 const OnRequestIndexedSearch& handler);
         bool CancelIndexedSearch(uint64_t requestId);
@@ -239,6 +255,7 @@ private:
 
         void CancelIndexedSearches();
         void IndexedSearchWorker();
+        void BroadcastWorker();
 
         struct IndexedSearchTask {
             ffprotocol::IndexedSearchRequest request;
@@ -260,12 +277,49 @@ private:
         uint64_t activeIndexedSearchRequestId_ = 0;
         bool indexedSearchStopping_ = false;
         std::thread indexedSearchThread_;
+
+        // Per-client async broadcast queue (coalesces NewGeneration /
+        // EngineStatus and bounds DirectoryError so one stalled pipe never
+        // head-of-line blocks healthy clients or watcher threads).
+        static constexpr size_t kMaxPendingDirectoryErrorBroadcasts = 64;
+        std::mutex broadcastMutex_;
+        std::condition_variable broadcastCondition_;
+        bool broadcastStopping_ = false;
+        bool hasPendingGeneration_ = false;
+        uint64_t pendingGenerationId_ = 0;
+        bool hasPendingEngineStatus_ = false;
+        ffprotocol::PrivilegedPathStatus pendingEngineStatus_ = ffprotocol::PrivilegedPathStatus::Unavailable;
+        std::deque<std::vector<uint8_t>> pendingDirectoryErrors_;
+        std::function<void(const std::shared_ptr<ClientConnection>&)> onBroadcastDisconnect_;
+        std::weak_ptr<ClientConnection> selfWeak_;
+        std::thread broadcastThread_;
+
+        // Guarded by UiServer::workMutex_ for latest-wins RequestDirectory coalescing.
+        std::optional<std::wstring> pendingDirectoryPath_;
+        uint64_t pendingDirectoryEpoch_ = 0;
+        bool directoryTaskQueued_ = false;
     };
 
     using ClientConnectionPtr = std::shared_ptr<ClientConnection>;
 
+    struct WorkerTask {
+        enum class Kind : uint8_t {
+            Directory,
+            ReloadConfig,
+            FolderAggregate,
+        };
+        Kind kind = Kind::Directory;
+        ClientConnectionPtr client;
+        std::vector<uint8_t> payload;
+    };
+
+    void WorkerLoop();
+    void StopWorkers();
+    void RemoveSubscribedClient(const ClientConnectionPtr& client);
+
     void HandleConnection(HANDLE pipe, const std::shared_ptr<ConnectionGate>& connectionGate);
-    void HandleRequestDirectory(const ClientConnectionPtr& client, const std::wstring& path);
+    void HandleRequestDirectory(const ClientConnectionPtr& client, const std::wstring& path, uint64_t dirEpoch = 0);
+    uint32_t HandleReleaseDirectoryWatches(const std::vector<std::wstring>& targetPaths);
     void HandleRequestFolderAggregate(const ClientConnectionPtr& client, const std::vector<uint8_t>& framePayload);
     bool HandleRequestIndexedSearch(const ClientConnectionPtr& client, const std::vector<uint8_t>& framePayload);
     void OnDirectoryChanged(const std::wstring& path);
@@ -312,18 +366,38 @@ private:
     };
     std::map<std::wstring, PathObservation, ffprotocol::CaseInsensitivePathLess> pathObservations_;
     uint64_t nextObservationEpoch_ = 1;
+    uint64_t lastIndexedMergeEpoch_ = 0;
 
     // memory-bounded-indexed-scale 5.2: retained indexed directories are a
     // bounded working set. When a merge pushes the count past the cap, the
     // lowest-observation-epoch indexed entries are dropped first; degraded
-    // (actively browsed/watched) entries -- volumeRowId == 0 -- are always
-    // retained and never counted against the cap.
+    // (actively browsed/watched) entries -- volumeRowId == 0 -- are bounded
+    // separately so they never exhaust the 256 MiB snapshot cap while staying
+    // immune to indexed-cap eviction.
     static constexpr size_t kDefaultMaxRetainedIndexedDirectories = 16384;
+    static constexpr size_t kDefaultMaxRetainedDegradedDirectories = 1024;
     size_t indexedWorkingSetCap_ = kDefaultMaxRetainedIndexedDirectories;
     uint64_t workingSetEvictions_ = 0;
     void EnforceIndexedWorkingSetCapLocked();
 
-    std::mutex clientsMutex_;
+    static constexpr size_t kWorkerThreadCount = 4;
+    static constexpr size_t kMaxPendingFolderAggregates = 64;
+    struct ReleasedWatchRecord {
+        std::wstring path;
+        uint64_t releasedAtEpoch = 0;
+    };
+    std::mutex watchSyncMutex_;
+    std::mutex workMutex_;
+    std::condition_variable workCondition_;
+    std::deque<WorkerTask> workQueue_;
+    bool workStopping_ = false;
+    bool reloadConfigQueued_ = false;
+    size_t pendingAggregateTasks_ = 0;
+    uint64_t dirRequestEpoch_ = 1;
+    std::deque<ReleasedWatchRecord> releasedSubtrees_;
+    std::vector<std::thread> workerThreads_;
+
+    mutable std::mutex clientsMutex_;
     std::vector<ClientConnectionPtr> subscribedClients_;
     std::shared_ptr<ConnectionGate> connectionGate_;
     mutable std::mutex searchCoordinatorMutex_;

@@ -13,6 +13,8 @@
 using namespace fftest;
 
 int main() {
+    ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "privilege diagnostics test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     using namespace ffindexsvc;
     TokenPrivilegeState absent;
     Check(ClassifyRawVolumeOpen(absent, false, ERROR_ACCESS_DENIED) == RawVolumeOpenOutcome::PrivilegeAbsent,

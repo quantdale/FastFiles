@@ -25,7 +25,7 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, _I
         return 1;
     }
 
-#ifndef _DEBUG
+#if !defined(_DEBUG) && !defined(FASTFILES_RELEASE_TEST_BUILD)
     if (!ffsetup::ArePinnedSignaturesConfigured()) {
         ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::VolumeStateTransition,
                                       ffprotocol::DiagnosticCode::FFDIAG_AUTHENTICODE_PINS_UNCONFIGURED,

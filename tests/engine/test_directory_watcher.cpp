@@ -670,13 +670,213 @@ void TestWatcherConcurrentWritesAndRapidCancelStress() {
     Check(true, "concurrent writes with rapid Watch/Unwatch/LRU-evict complete cleanly");
 }
 
+void TestUnwatchSubtreeAndPrefixIsolation() {
+    const std::filesystem::path root = MakeFixtureRoot();
+    const std::filesystem::path fooDir = root / L"foo";
+    const std::filesystem::path fooChildDir = fooDir / L"child";
+    const std::filesystem::path foobarDir = root / L"foobar";
+    const std::filesystem::path renameDir = root / L"rename-me";
+    std::error_code error;
+    Check(std::filesystem::create_directories(fooChildDir, error), "foo/child fixture created");
+    Check(std::filesystem::create_directories(foobarDir, error), "foobar sibling fixture created");
+    Check(std::filesystem::create_directories(renameDir, error), "rename-me fixture created");
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    int fooNotifications = 0;
+    int foobarNotifications = 0;
+    {
+        ffengine::DirectoryWatcher watcher;
+        Check(watcher.Watch(fooDir.wstring(), [&](const std::wstring&) {
+                  std::lock_guard<std::mutex> lock(mutex);
+                  ++fooNotifications;
+                  cv.notify_all();
+              }),
+              "watch armed on foo");
+        Check(watcher.Watch(fooChildDir.wstring(), [&](const std::wstring&) {
+                  std::lock_guard<std::mutex> lock(mutex);
+                  ++fooNotifications;
+                  cv.notify_all();
+              }),
+              "watch armed on foo/child");
+        Check(watcher.Watch(foobarDir.wstring(), [&](const std::wstring&) {
+                  std::lock_guard<std::mutex> lock(mutex);
+                  ++foobarNotifications;
+                  cv.notify_all();
+              }),
+              "watch armed on foobar");
+        Check(watcher.Watch(renameDir.wstring(), [](const std::wstring&) {}),
+              "watch armed on rename-me");
+
+        // UnwatchSubtree("foo") must detach both foo and foo/child, release
+        // their handles before returning, and leave foobar untouched.
+        std::wstring slashFoo = fooDir.wstring() + L"/";
+        std::replace(slashFoo.begin(), slashFoo.end(), L'\\', L'/');
+        const size_t detachedCount = watcher.UnwatchSubtree(slashFoo);
+        Check(detachedCount == 2,
+              "UnwatchSubtree detaches target directory and nested descendant directory");
+        Check(watcher.UnwatchSubtree(fooDir.wstring()) == 0,
+              "UnwatchSubtree on already-released subtree returns 0");
+
+        std::filesystem::remove_all(fooDir, error);
+        Check(!error && !std::filesystem::exists(fooDir),
+              "released subtree foo and foo/child delete immediately without sharing violation");
+
+        Check(watcher.UnwatchSubtree(renameDir.wstring()) == 1,
+              "UnwatchSubtree detaches single watched directory");
+        const std::filesystem::path renamedTarget = root / L"renamed-ok";
+        Check(MoveFileExW(renameDir.c_str(), renamedTarget.c_str(), 0) != FALSE,
+              "released watched directory renames immediately without sharing violation");
+
+        CreateFileIn(foobarDir, L"still-watched.txt");
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            Check(cv.wait_for(lock, std::chrono::seconds(5), [&] { return foobarNotifications > 0; }),
+                  "sibling prefix foobar remains watched after UnwatchSubtree(foo)");
+            Check(fooNotifications == 0,
+                  "detached foo/child watchers emit no notifications after UnwatchSubtree");
+        }
+        watcher.UnwatchAll();
+    }
+
+    std::filesystem::remove_all(root, error);
+    Check(!std::filesystem::exists(root), "UnwatchSubtree fixture cleanup failed");
+}
+
+void TestWatchWithEventsCapturesAllocationSize() {
+    const std::filesystem::path root = MakeFixtureRoot();
+    const std::filesystem::path targetFile = root / L"alloc-event.bin";
+    std::error_code error;
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<ffengine::DirectoryChangeEvent> events;
+    {
+        ffengine::DirectoryWatcher watcher;
+        Check(watcher.WatchWithEvents(root.wstring(), [&](const ffengine::DirectoryChangeEvent& ev) {
+                  std::lock_guard<std::mutex> lock(mutex);
+                  events.push_back(ev);
+                  cv.notify_all();
+              }),
+              "WatchWithEvents armed on directory");
+
+        // 1. Create + write 8192 bytes -> ReadDirectoryNotifyExtendedInformation
+        //    reports AllocatedLength >= 8192 with allocatedSizeKnown == true.
+        {
+            HANDLE h = CreateFileW(targetFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            Check(h != INVALID_HANDLE_VALUE, "alloc-event.bin created for 8192-byte write");
+            if (h != INVALID_HANDLE_VALUE) {
+                std::vector<char> buf(8192, 'X');
+                DWORD written = 0;
+                WriteFile(h, buf.data(), static_cast<DWORD>(buf.size()), &written, nullptr);
+                FlushFileBuffers(h);
+                CloseHandle(h);
+            }
+        }
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            const bool saw8k = cv.wait_for(lock, std::chrono::seconds(5), [&] {
+                return std::any_of(events.begin(), events.end(), [](const ffengine::DirectoryChangeEvent& ev) {
+                    return ev.relativeFileName == L"alloc-event.bin" &&
+                           ev.action != FILE_ACTION_REMOVED &&
+                           ev.allocatedSizeKnown &&
+                           ev.sizeBytes == 8192 &&
+                           ev.allocatedSizeBytes >= 8192;
+                });
+            });
+            Check(saw8k, "WatchWithEvents reports allocatedSizeKnown=true and allocatedSizeBytes>=8192 on create/write");
+            events.clear();
+        }
+
+        // 2. Extend to 16384 bytes -> extended modification event reports >= 16384.
+        {
+            HANDLE h = CreateFileW(targetFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            Check(h != INVALID_HANDLE_VALUE, "alloc-event.bin reopened for 16384-byte write");
+            if (h != INVALID_HANDLE_VALUE) {
+                std::vector<char> buf(16384, 'Y');
+                DWORD written = 0;
+                WriteFile(h, buf.data(), static_cast<DWORD>(buf.size()), &written, nullptr);
+                FlushFileBuffers(h);
+                CloseHandle(h);
+            }
+        }
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            const bool saw16k = cv.wait_for(lock, std::chrono::seconds(5), [&] {
+                return std::any_of(events.begin(), events.end(), [](const ffengine::DirectoryChangeEvent& ev) {
+                    return ev.relativeFileName == L"alloc-event.bin" &&
+                           ev.action != FILE_ACTION_REMOVED &&
+                           ev.allocatedSizeKnown &&
+                           ev.sizeBytes == 16384 &&
+                           ev.allocatedSizeBytes >= 16384;
+                });
+            });
+            Check(saw16k, "WatchWithEvents reports updated allocatedSizeBytes>=16384 on modification");
+            events.clear();
+        }
+
+        // 3. Remove -> removal event sets allocatedSizeKnown=false and allocatedSizeBytes=0.
+        Check(DeleteFileW(targetFile.c_str()) != FALSE, "alloc-event.bin deleted");
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            const bool sawRemove = cv.wait_for(lock, std::chrono::seconds(5), [&] {
+                return std::any_of(events.begin(), events.end(), [](const ffengine::DirectoryChangeEvent& ev) {
+                    return ev.relativeFileName == L"alloc-event.bin" &&
+                           ev.action == FILE_ACTION_REMOVED &&
+                           !ev.allocatedSizeKnown &&
+                           ev.allocatedSizeBytes == 0;
+                });
+            });
+            Check(sawRemove, "WatchWithEvents clears allocatedSizeKnown on FILE_ACTION_REMOVED");
+        }
+
+        watcher.UnwatchAll();
+    }
+
+#ifdef FF_DIRECTORY_WATCHER_TESTING
+    {
+        auto completions = std::make_shared<std::deque<ffengine::DirectoryWatcher::TestCompletion>>(
+            std::deque<ffengine::DirectoryWatcher::TestCompletion>{{ERROR_NOTIFY_ENUM_DIR, 0}});
+        std::mutex rescanMutex;
+        std::condition_variable rescanCv;
+        bool sawRescan = false;
+        ffengine::DirectoryWatcher watcher([completions] {
+            if (completions->empty()) return std::optional<ffengine::DirectoryWatcher::TestCompletion>{};
+            const auto completion = completions->front();
+            completions->pop_front();
+            return std::optional<ffengine::DirectoryWatcher::TestCompletion>{completion};
+        });
+        watcher.WatchWithEvents(root.wstring(), [&](const ffengine::DirectoryChangeEvent& ev) {
+            if (ev.overflowOrRescan) {
+                std::lock_guard<std::mutex> lock(rescanMutex);
+                sawRescan = true;
+                rescanCv.notify_all();
+            }
+        });
+        std::unique_lock<std::mutex> lock(rescanMutex);
+        Check(rescanCv.wait_for(lock, std::chrono::seconds(5), [&] { return sawRescan; }),
+              "WatchWithEvents surfaces overflowOrRescan=true on buffer overflow");
+        watcher.UnwatchAll();
+    }
+#endif
+
+    std::filesystem::remove_all(root, error);
+    Check(!std::filesystem::exists(root), "WatchWithEvents fixture cleanup failed");
+}
+
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "directory watcher test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestWatcherPublishesAndStops();
     TestCaseVariantPathIsIdempotent();
     TestWatcherEvictsLeastRecentlyUsedRoot();
     TestWatcherConcurrentWritesAndRapidCancelStress();
+    TestUnwatchSubtreeAndPrefixIsolation();
+    TestWatchWithEventsCapturesAllocationSize();
 #ifdef FF_DIRECTORY_WATCHER_TESTING
     TestWatcherTerminalErrorInvokesFinalRefresh();
     TestWatcherShutdownDoesNotFabricateError();

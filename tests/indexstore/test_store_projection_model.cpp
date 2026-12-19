@@ -254,6 +254,8 @@ void RunModel(uint32_t seed, const std::string& path) {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    fftest::Check(appDataSandbox.IsActive(), "store projection model test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     const auto root = std::filesystem::temp_directory_path() /
         ("ff-store-projection-model-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64()));
     if (!std::filesystem::create_directory(root)) return 1;

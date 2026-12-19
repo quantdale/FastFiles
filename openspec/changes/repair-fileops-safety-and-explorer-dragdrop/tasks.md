@@ -16,7 +16,7 @@
 - [x] 3.1 Replace per-item Move Undo loop in `WindowShell.cpp` with a single batched multi-destination undo plan preserving Keep-Both `originalPath` names, request-scoped `applyToAllRemaining`, and atomic preflight Cancel; retain `OperationHistory` entries when Undo is cancelled before mutation.
 - [x] 3.2 Update `ConflictDialog` to show modified timestamps, folder labels (instead of `"Size unknown"`), monitor work-area clamping, and actual incoming recycled-item metadata on Restore conflicts; fix Restore phase-error root path tracking.
 - [x] 3.3 Guard unsigned `soFar >= samples_.front().second` in progress/ETA, keep `fileOpOutstanding_ = fileOperations_.HasOutstandingWork()`, and align error-menu hint with `ShowContextMenu`.
-- [ ] 3.4 Qualify controlled multi-collision Restore/Undo and real multi-item Recycle Bin Undo E2E (satisfying `original-vision-journey-recovery` task `4.11`). *(Headless worker E2E verified via `fffileoperations_e2e_tests`; interactive desktop `SendInput` E2E deferred — blocked in non-interactive session.)*
+- [ ] 3.4 Qualify controlled multi-collision Restore/Undo and real multi-item Recycle Bin Undo E2E (satisfying `original-vision-journey-recovery` task `4.11`). *(Headless worker E2E verified via `fffileoperations_e2e_tests` and in-app `Run-FastFilesE2E.ps1` `file-operations` 8/8 PASS in `release-test` & `debug-diagnostic`; dedicated `Test-FileConflictActions.ps1 -Filter apply-all` and multi-item Recycle Bin Undo E2E not yet run.)*
 
 ## 4. Right-Click Selection, Clipboard Sequence, Paste/New Applicability & Properties (FF-P1-12..14, FF-P1-32, FF-P3-02)
 
@@ -26,4 +26,4 @@
 
 ## 5. Qualification & Verification
 
-- [ ] 5.1 Run `fffileoperations_*`, `ffcommand_tests`, `ffselection_tests`, `ffdrop_*`, `ffquick_actions_tests`, full Debug + `release-test` + `/analyze`, native `Run-FastFilesE2E.ps1`, `Test-FileConflictActions.ps1 -Filter apply-all`, and live single-pane right-half `drag-in-from-explorer` qualification with marker-bound filesystem manifest verification. *(Headless Debug + `release-test` CTests verified 16/16 PASS; interactive desktop `SendInput` E2E scripts deferred — blocked in non-interactive session.)*
+- [ ] 5.1 Run `fffileoperations_*`, `ffcommand_tests`, `ffselection_tests`, `ffdrop_*`, `ffquick_actions_tests`, full Debug + `release-test` + `/analyze`, native `Run-FastFilesE2E.ps1`, `Test-FileConflictActions.ps1 -Filter apply-all`, and live single-pane right-half `drag-in-from-explorer` qualification with marker-bound filesystem manifest verification. *(Phase 5 verified: 155/155 Debug + `release-test` CTests PASS, `/analyze` 0 warnings, and `Run-FastFilesE2E.ps1` 8/8 PASS in `release-test` & `debug-diagnostic`; `Test-FileConflictActions.ps1 -Filter apply-all` and live Explorer `drag-in-from-explorer` remain unexecuted.)*

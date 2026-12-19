@@ -997,8 +997,129 @@ void TestCandidateRungDegradesWhenIndexNotReady() {
           "restored marker: exact sharp union again");
 }
 
+void TestCandidateIndexUsableUsesPersistedOsBuild() {
+    using namespace ffindexstore;
+    const std::string dbPath = FreshDbPath("ffindexstore_read_session_os_build.db");
+    VolumeRowId vol = 0;
+    {
+        Store store;
+        Check(store.Open(dbPath), "os_build readiness store opens");
+        vol = *store.GetOrCreateVolume(MakeVolumeKeyForSuperset(71));
+        Check(store.ApplyBatch(vol, {
+            {EntryChangeKind::Upsert, MakeEntry(5, 5, u".")},
+            {EntryChangeKind::Upsert, MakeEntry(100, 5, u"osbuild_alpha.txt")},
+        }), "os_build readiness fixture commits");
+        store.Close();
+    }
+
+    const auto execSql = [&](const char* sql) {
+        sqlite3* raw = nullptr;
+        const bool ok = sqlite3_open(dbPath.c_str(), &raw) == SQLITE_OK &&
+                        sqlite3_exec(raw, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+        if (raw != nullptr) sqlite3_close(raw);
+        return ok;
+    };
+
+    // 1. Keep both persisted os_build and fold_signature intact: Store::Open
+    // must fast-path via os_build and CandidateIndexUsable must admit the
+    // candidate route.
+    {
+        Store store;
+        Store::OpenPhaseTimings timings;
+        Check(store.Open(dbPath, nullptr, &timings), "os_build store reopens intact");
+        Check(timings.hostFoldSignatureCached, "Store::Open fast-paths via persisted os_build");
+        std::vector<PlannerDecision> decisions;
+        auto reader = store.OpenReadSession(ProbeOptions(decisions));
+        size_t hits = 0;
+        Check(reader != nullptr && reader->ForEachEntryWithAsciiNameUntil(
+                  vol, "osbuild", [&](const EntryRecord&) { ++hits; return true; }),
+              "os_build intact read session streams with matching os_build");
+        Check(!decisions.empty() && decisions.back().routeUsed && hits == 1,
+              "CandidateIndexUsable admits candidate route when os_build and fold_signature match");
+    }
+
+    // 2. Tamper only os_build while keeping the real fold_signature intact:
+    // CandidateIndexUsable must consult persisted os_build and refuse the
+    // candidate route cleanly.
+    const std::string staleOsBuildDbPath =
+        FreshDbPath("ffindexstore_read_session_os_build_stale.db");
+    VolumeRowId staleVol = 0;
+    {
+        Store store;
+        Check(store.Open(staleOsBuildDbPath), "stale os_build store opens");
+        staleVol = *store.GetOrCreateVolume(MakeVolumeKeyForSuperset(72));
+        Check(store.ApplyBatch(staleVol, {
+            {EntryChangeKind::Upsert, MakeEntry(5, 5, u".")},
+            {EntryChangeKind::Upsert, MakeEntry(100, 5, u"osbuild_alpha.txt")},
+        }), "stale os_build fixture commits");
+        store.Close();
+    }
+    const auto execSqlOn = [](const std::string& path, const char* sql) {
+        sqlite3* raw = nullptr;
+        const bool ok = sqlite3_open(path.c_str(), &raw) == SQLITE_OK &&
+                        sqlite3_exec(raw, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+        if (raw != nullptr) sqlite3_close(raw);
+        return ok;
+    };
+    Check(execSqlOn(staleOsBuildDbPath,
+                    "UPDATE entry_name_index_meta SET os_build='0.0.0.0-stale' WHERE volume_id=1;"),
+          "os_build test invalidates os_build while keeping real fold_signature");
+    {
+        Store store;
+        Store::OpenPhaseTimings reopenTimings;
+        Check(store.Open(staleOsBuildDbPath, nullptr, &reopenTimings), "stale os_build store reopens");
+        Check(!reopenTimings.hostFoldSignatureCached,
+              "Store::Open bypasses cached fast path when persisted os_build is stale");
+        std::vector<PlannerDecision> decisions;
+        size_t hits = 0;
+        auto healedReader = store.OpenReadSession(ProbeOptions(decisions));
+        Check(healedReader != nullptr && healedReader->ForEachEntryWithAsciiNameUntil(
+                  staleVol, "osbuild", [&](const EntryRecord&) { ++hits; return true; }),
+              "reopened store heals os_build after HostFoldSignature verification");
+        Check(!decisions.empty() && decisions.back().routeUsed && hits == 1,
+              "CandidateIndexUsable admits candidate route once Store::Open heals os_build");
+
+        // Now mutate os_build while the store is already open so StoreReadSession
+        // itself encounters the stale persisted os_build alongside a valid fold_signature.
+        Check(execSqlOn(staleOsBuildDbPath,
+                        "UPDATE entry_name_index_meta SET os_build='0.0.0.0-stale' WHERE volume_id=1;"),
+              "os_build test writes stale os_build under live store");
+        decisions.clear();
+        hits = 0;
+        auto staleReader = store.OpenReadSession(ProbeOptions(decisions));
+        Check(staleReader != nullptr && staleReader->ForEachEntryWithAsciiNameUntil(
+                  staleVol, "osbuild", [&](const EntryRecord&) { ++hits; return true; }),
+              "os_build stale read session falls back to canonical scan cleanly");
+        Check(!decisions.empty() && !decisions.back().routeUsed && hits == 1,
+              "CandidateIndexUsable rejects stale os_build even with real fold_signature");
+    }
+
+    // 3. Keep persisted os_build intact while replacing fold_signature with a
+    // dummy non-zero sentinel: Store::Open still trusts os_build for its fast
+    // path, while CandidateIndexUsable enforces cached HostFoldSignature() and
+    // refuses the tampered fold_signature.
+    Check(execSql("UPDATE entry_name_index_meta SET fold_signature=123456789 WHERE volume_id=1;"),
+          "os_build test sets dummy fold_signature while preserving os_build");
+    {
+        Store store;
+        Store::OpenPhaseTimings timings;
+        Check(store.Open(dbPath, nullptr, &timings), "os_build store reopens");
+        Check(timings.hostFoldSignatureCached, "Store::Open fast-paths via persisted os_build");
+        std::vector<PlannerDecision> decisions;
+        auto reader = store.OpenReadSession(ProbeOptions(decisions));
+        size_t hits = 0;
+        Check(reader != nullptr && reader->ForEachEntryWithAsciiNameUntil(
+                  vol, "osbuild", [&](const EntryRecord&) { ++hits; return true; }),
+              "os_build tampered fold_signature read session falls back cleanly");
+        Check(!decisions.empty() && !decisions.back().routeUsed && hits == 1,
+              "CandidateIndexUsable refuses tampered fold_signature even when os_build matches");
+    }
+}
+
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "store read session test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestDurableCandidateSupersetAcrossAdversarialNames();
     TestCandidateCapFallsBackToCanonicalScan();
     TestCandidateAdmissionIsVolumeScoped();
@@ -1007,6 +1128,7 @@ int main() {
     TestCandidateStreamFailureIsAtomic();
     TestCandidateStreamCancellationStopsCleanly();
     TestCandidateRungDegradesWhenIndexNotReady();
+    TestCandidateIndexUsableUsesPersistedOsBuild();
     TestIndependentSnapshotOverlapsWriter();
     TestReadSessionFaultsFailClosed();
     TestAsciiNamePrefilterIsConservativeAndPrecise();

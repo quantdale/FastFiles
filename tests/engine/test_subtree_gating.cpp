@@ -261,6 +261,8 @@ void TestUsnMoveIntoExcludedSubtreePrunesAllDescendants() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    fftest::Check(appDataSandbox.IsActive(), "subtree gating test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestExcludeRuleDropsSubtreeFromSnapshot();
     TestLongestMatchWins();
     TestNoRulesIncludesEverything();

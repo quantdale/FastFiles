@@ -600,7 +600,7 @@ std::optional<FilterValue> ParseDateFilter(std::wstring_view value) {
     if (value.starts_with(L"<") && value.size() >= 2 && (value.back() == L'd' || value.back() == L'D')) {
         const auto cutoff = parseRelativeDays(value.substr(1, value.size() - 2));
         if (!cutoff) return std::nullopt;
-        return DateFilter{DateFilter::Op::GreaterThan, *cutoff};
+        return DateFilter{DateFilter::Op::LessThan, *cutoff};
     }
     if (value.starts_with(L">=")) {
         const auto dayLocal = ParseDayLocalMidnight(value.substr(2));

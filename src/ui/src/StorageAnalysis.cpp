@@ -1,3 +1,4 @@
+#include "ExtendedPath.h"
 #include "OwnedMessageDrain.h"
 #include "StorageAnalysis.h"
 
@@ -693,7 +694,7 @@ void StorageAnalysis::NotifyListChanged() {
     }
 }
 StorageAnalysis::~StorageAnalysis() {
-    StopRanking();
+    DrainPendingMessages();
     listEvents_.Clear();
     if (listUiaState_) listUiaState_->alive = false;
     listProvider_.Reset();
@@ -1127,6 +1128,7 @@ bool StorageAnalysis::Initialize(HWND owner, EngineClient* engine,
     // report lists keep system-white backgrounds in dark mode.
     SetDarkTheme(ffui::gUiDarkTheme);
     UpdateNavigationButtonState();
+    aggregateAlive_ = std::make_shared<std::atomic<bool>>(true);
     rankingCallbackState_ = std::make_shared<RankingCallbackState>();
     rankingCallbackState_->owner = owner_;
     rankingWorker_ = std::thread(&StorageAnalysis::RankingWorkerMain, this);
@@ -1142,6 +1144,7 @@ void StorageAnalysis::NavigateFromTreemap(const std::wstring& path, bool isDirec
     if (isDirectory) {
         currentPath_ = path;
         UpdateNavigationButtonState();
+        RefreshData();
         treemapView_.ShowAndFocus(path);
     }
     if (navigate_) navigate_(path, isDirectory);
@@ -1635,21 +1638,51 @@ void StorageAnalysis::RefreshData(bool snapshotRefresh) {
                      items_.end());
     } else if (viewMode_ == ViewMode::ByCategory) {
         std::map<std::wstring, DrillItem> categoryMap;
-        for (const auto& item : items_) {
-            if (item.isDirectory) continue;
-            auto match = categoryEngine_.Match(item.name);
-            std::wstring catName = match.matched ? match.categoryName : L"Other (uncategorized)";
-            const auto categoryId = match.matched ? match.categoryId : categoryEngine_.UncategorizedFilterId();
-            auto& catItem = categoryMap[categoryId];
-            catItem.name = catName;
-            catItem.categoryId = categoryId;
-            catItem.isDirectory = false;
-            catItem.sizeBytes += item.sizeBytes;
-            catItem.totalSizeBytes += item.sizeBytes;
-            catItem.calculating = false;
+        std::set<std::wstring, ffprotocol::CaseInsensitivePathLess> visitedPaths;
+        std::vector<std::wstring> worklist;
+        visitedPaths.insert(targetPath);
+        worklist.push_back(targetPath);
+        bool complete = true;
+        while (!worklist.empty()) {
+            const std::wstring dirPath = std::move(worklist.back());
+            worklist.pop_back();
+            const auto* dirPtr = FindSnapshotDirectory(*snapshot, dirPath);
+            if (dirPtr == nullptr || dirPtr->status != ffprotocol::DirectoryEnumerationStatus::Success) {
+                complete = false;
+                continue;
+            }
+            for (const auto& entry : dirPtr->entries) {
+                if (!entry.isDirectory) {
+                    auto match = categoryEngine_.Match(entry.name);
+                    const std::wstring catName = match.matched ? match.categoryName : L"Other (uncategorized)";
+                    const auto categoryId = match.matched ? match.categoryId : categoryEngine_.UncategorizedFilterId();
+                    auto& catItem = categoryMap[categoryId];
+                    catItem.name = catName;
+                    catItem.categoryId = categoryId;
+                    catItem.isDirectory = false;
+                    catItem.sizeBytes += entry.sizeBytes;
+                    catItem.totalSizeBytes += entry.sizeBytes;
+                    ++catItem.allocatedTotalCount;
+                    if (entry.allocatedSizeKnown) {
+                        catItem.allocatedSizeBytes += entry.allocatedSizeBytes;
+                        catItem.totalAllocatedSizeBytes += entry.allocatedSizeBytes;
+                        ++catItem.allocatedKnownCount;
+                    }
+                    catItem.calculating = false;
+                } else if ((entry.attributes & kSnapshotFileAttributeReparsePoint) == 0) {
+                    std::wstring childPath = ffui::JoinSnapshotPath(dirPath, entry.name);
+                    if (visitedPaths.insert(childPath).second) {
+                        worklist.push_back(std::move(childPath));
+                    }
+                }
+            }
         }
         items_.clear();
-        for (auto& [name, item] : categoryMap) {
+        for (auto& [catId, item] : categoryMap) {
+            (void)catId;
+            item.allocatedSizeKnown = item.allocatedTotalCount > 0 &&
+                item.allocatedKnownCount == item.allocatedTotalCount;
+            item.aggregateFailed = !complete;
             items_.push_back(std::move(item));
         }
     }
@@ -1661,27 +1694,29 @@ void StorageAnalysis::RefreshData(bool snapshotRefresh) {
         ApplyCategoryFilter();
     }
 
-    if (directory.volumeRowId == 0) {
-        const auto aggregate = ffui::AggregateSnapshotDirectory(*snapshot, targetPath);
-        parentAggregateTotal_ = aggregate.totalSizeBytes;
-        parentAggregateKnown_ = aggregate.complete;
-        parentAggregatePending_ = false;
-    } else {
-        RequestAggregateForParent(directory);
-    }
-    ListView_SetItemCountEx(list_, static_cast<int>(items_.size()), LVSICF_NOINVALIDATEALL);
-    InvalidateRect(list_, nullptr, FALSE);
-
-    // Request aggregates for all directories
-    for (size_t i = 0; i < items_.size(); ++i) {
-        if (items_[i].isDirectory && items_[i].volumeRowId != 0) {
-            items_[i].requestId = nextRequestId_++;
-            RequestAggregateForItem(i);
+    if (viewMode_ != ViewMode::Treemap) {
+        if (directory.volumeRowId == 0) {
+            const auto aggregate = ffui::AggregateSnapshotDirectory(*snapshot, targetPath);
+            parentAggregateTotal_ = aggregate.totalSizeBytes;
+            parentAggregateKnown_ = aggregate.complete;
+            parentAggregatePending_ = false;
+        } else {
+            RequestAggregateForParent(directory);
         }
-    }
+        ListView_SetItemCountEx(list_, static_cast<int>(items_.size()), LVSICF_NOINVALIDATEALL);
+        InvalidateRect(list_, nullptr, FALSE);
 
-    SortItems(sortColumn_, sortAscending_);
-    RestoreSelectedItem(selected);
+        // Request aggregates for all directories
+        for (size_t i = 0; i < items_.size(); ++i) {
+            if (items_[i].isDirectory && items_[i].volumeRowId != 0) {
+                items_[i].requestId = nextRequestId_++;
+                RequestAggregateForItem(i);
+            }
+        }
+
+        SortItems(sortColumn_, sortAscending_);
+        RestoreSelectedItem(selected);
+    }
 }
 
 void StorageAnalysis::CancelRanking() {
@@ -1708,6 +1743,25 @@ void StorageAnalysis::StopRanking() {
     if (owner_ != nullptr) {
         DrainOwnedMessages(owner_, WM_APP_STORAGE_RANKING, [](const MSG& message) {
             delete reinterpret_cast<RankingCompletion*>(message.lParam);
+        });
+    }
+}
+
+void StorageAnalysis::DrainPendingMessages() {
+    if (aggregateAlive_) {
+        aggregateAlive_->store(false, std::memory_order_release);
+    }
+    StopRanking();
+    treemapView_.Hide();
+    if (owner_ != nullptr) {
+        DrainOwnedMessages(owner_, WM_APP_STORAGE_AGGREGATE, [](const MSG& message) {
+            delete reinterpret_cast<ffprotocol::FolderAggregateResultV2Payload*>(message.lParam);
+        });
+        DrainOwnedMessages(owner_, WM_APP_TREEMAP_AGGREGATE, [](const MSG& message) {
+            delete reinterpret_cast<TreemapAggregatePayload*>(message.lParam);
+        });
+        DrainOwnedMessages(owner_, WM_APP_TREEMAP_NAVIGATE, [](const MSG& message) {
+            delete reinterpret_cast<TreemapNavigatePayload*>(message.lParam);
         });
     }
 }
@@ -1846,10 +1900,10 @@ void StorageAnalysis::RankingWorkerMain() {
             completion->truncated = ranked.truncated;
             for (auto& result : ranked.results) completion->candidates.push_back(std::move(result.candidate));
         }
-        // In degraded mode, if the snapshot only knew immediate entries, run a fast
-        // cancellable FindFirstFileExW recursive scan (capped at 50k files) so
-        // Largest Files discovers real files inside unexpanded subfolders too!
-        if (completion->candidates.size() < 25 && !work.scope.matchPath.empty() && !cancelled()) {
+        // In degraded mode, run a fast cancellable FindFirstFileExW recursive
+        // scan (capped at 50k files) so Largest Files discovers real files
+        // inside unbrowsed subfolders regardless of immediate-file count.
+        if (!work.scope.matchPath.empty() && !cancelled()) {
             std::vector<std::wstring> dirStack;
             dirStack.push_back(work.scope.matchPath);
             std::vector<ffsearch::Candidate> liveFiles;
@@ -1858,7 +1912,7 @@ void StorageAnalysis::RankingWorkerMain() {
             while (!dirStack.empty() && visited < kMaxScanVisited && !cancelled()) {
                 std::wstring dir = std::move(dirStack.back());
                 dirStack.pop_back();
-                std::wstring pattern = dir;
+                std::wstring pattern = ExtendedLengthPath(dir);
                 if (!pattern.empty() && pattern.back() != L'\\') pattern.push_back(L'\\');
                 pattern.push_back(L'*');
                 WIN32_FIND_DATAW fd{};
@@ -1896,12 +1950,17 @@ void StorageAnalysis::RankingWorkerMain() {
                 } while (FindNextFileW(hFind, &fd));
                 FindClose(hFind);
             }
-            if (!cancelled() && liveFiles.size() > completion->candidates.size()) {
+            if (!cancelled() && !liveFiles.empty()) {
                 std::sort(liveFiles.begin(), liveFiles.end(), [](const ffsearch::Candidate& a, const ffsearch::Candidate& b) {
-                    return a.sizeBytes > b.sizeBytes;
+                    if (a.sizeBytes != b.sizeBytes) return a.sizeBytes > b.sizeBytes;
+                    const int folderCmp = _wcsicmp(a.folder.c_str(), b.folder.c_str());
+                    if (folderCmp != 0) return folderCmp < 0;
+                    return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
                 });
                 if (liveFiles.size() > kStorageRankingLimit) {
                     liveFiles.resize(kStorageRankingLimit);
+                    completion->truncated = true;
+                } else if (visited >= kMaxScanVisited) {
                     completion->truncated = true;
                 }
                 completion->candidates = std::move(liveFiles);
@@ -1969,12 +2028,15 @@ void StorageAnalysis::RequestAggregateForParent(const ffprotocol::SnapshotDirect
     const uint64_t requestId = nextRequestId_++;
     parentRequestId_ = requestId;
     parentAggregatePending_ = true;
+    const HWND targetWindow = owner_;
+    const auto alive = aggregateAlive_;
     engine_->RequestFolderAggregate(
         directory.volumeRowId, directory.directoryIdLow, directory.directoryIdHigh,
-        [this, requestId](uint64_t /*reqId*/, ffprotocol::FolderAggregateStatus status,
+        [targetWindow, alive, requestId](uint64_t /*reqId*/, ffprotocol::FolderAggregateStatus status,
                uint64_t itemCount, uint64_t totalSizeBytes, uint64_t totalAllocatedSizeBytes,
                uint64_t allocatedBytesKnownCount, uint64_t allocatedBytesTotalCount) {
-            ffui::PostFolderAggregateResult(owner_, WM_APP_STORAGE_AGGREGATE,
+            if (alive && !alive->load(std::memory_order_acquire)) return;
+            ffui::PostFolderAggregateResult(targetWindow, WM_APP_STORAGE_AGGREGATE,
                                              requestId, status,
                                              itemCount, totalSizeBytes, totalAllocatedSizeBytes,
                                              allocatedBytesKnownCount, allocatedBytesTotalCount);
@@ -1992,16 +2054,19 @@ void StorageAnalysis::RequestAggregateForItem(size_t index) {
         pending_.push_back({requestId, static_cast<uint32_t>(index)});
     }
 
+    const HWND targetWindow = owner_;
+    const auto alive = aggregateAlive_;
     engine_->RequestFolderAggregate(
         item.volumeRowId, item.fileIdLow, item.fileIdHigh,
-        [this, requestId](uint64_t /*reqId*/, ffprotocol::FolderAggregateStatus status,
+        [targetWindow, alive, requestId](uint64_t /*reqId*/, ffprotocol::FolderAggregateStatus status,
                           uint64_t itemCount, uint64_t totalSizeBytes, uint64_t totalAllocatedSizeBytes,
                           uint64_t allocatedBytesKnownCount, uint64_t allocatedBytesTotalCount) {
+            if (alive && !alive->load(std::memory_order_acquire)) return;
             // EngineClient's callback is already scoped to this request.  The
             // storage view intentionally uses its own compact request IDs for
             // ListView bookkeeping, so comparing the engine's global ID here
             // would discard every aggregate result after the first request.
-            ffui::PostFolderAggregateResult(owner_, WM_APP_STORAGE_AGGREGATE, requestId, status, itemCount,
+            ffui::PostFolderAggregateResult(targetWindow, WM_APP_STORAGE_AGGREGATE, requestId, status, itemCount,
                                             totalSizeBytes, totalAllocatedSizeBytes,
                                             allocatedBytesKnownCount, allocatedBytesTotalCount);
         });
@@ -2195,6 +2260,9 @@ void StorageAnalysis::SortItems(int column, bool ascending) {
                     return {item.isDirectory ? 0 : 1,
                             !item.calculating && !item.aggregateFailed && item.allocatedKnownCount > 0,
                             static_cast<double>(item.totalAllocatedSizeBytes)};
+                }
+                if (!item.categoryId.empty()) {
+                    return {1, item.allocatedKnownCount > 0, static_cast<double>(item.allocatedSizeBytes)};
                 }
                 return {1, item.allocatedSizeKnown, static_cast<double>(item.allocatedSizeBytes)};
             default: return {0, true, 0.0};
@@ -2475,7 +2543,7 @@ bool StorageAnalysis::HandleNotify(LPARAM lParam) {
                 // Unknown is never rendered as 0 B; a partial directory
                 // aggregate is labeled with its known/total qualifier and a
                 // lower-bound marker -- never presented as an exact total.
-                if (item.isDirectory) {
+                if (item.isDirectory || !item.categoryId.empty()) {
                     if (item.calculating) {
                         text = L"Calculating…";
                     } else if (item.allocatedTotalCount == 0) {
@@ -2598,7 +2666,10 @@ void StorageAnalysis::SetDarkTheme(bool dark) {
     treemapView_.SetDarkTheme(dark);
     // ui-v3 hardening: theme the two report lists (they previously kept
     // system-white backgrounds in dark mode) and repaint their headers.
+    const bool highContrast = ffui::UiSystemHighContrast();
     const ffui::UiTheme theme = ffui::GetUiTheme(dark);
+    const COLORREF listBg = highContrast ? GetSysColor(COLOR_WINDOW) : ffui::ToColorRef(theme.background);
+    const COLORREF listFg = highContrast ? GetSysColor(COLOR_WINDOWTEXT) : ffui::ToColorRef(theme.text);
     ApplyNativeExplorerTheme(list_, dark);
     ApplyNativeExplorerTheme(overview_, dark);
     ApplyNativeExplorerTheme(categoryFilter_, dark, NativeExplorerTheme::Combo);
@@ -2608,9 +2679,9 @@ void StorageAnalysis::SetDarkTheme(bool dark) {
     AttachThemedListHeader(overview_);
     for (HWND list : {list_, overview_}) {
         if (list == nullptr) continue;
-        ListView_SetBkColor(list, ffui::ToColorRef(theme.background));
-        ListView_SetTextColor(list, ffui::ToColorRef(theme.text));
-        ListView_SetTextBkColor(list, ffui::ToColorRef(theme.background));
+        ListView_SetBkColor(list, listBg);
+        ListView_SetTextColor(list, listFg);
+        ListView_SetTextBkColor(list, listBg);
         InvalidateRect(list, nullptr, FALSE);
     }
     for (HWND control : {overviewButton_, drillDown_, largestFolders_, largestFiles_, byCategory_, treemap_}) {
@@ -2623,7 +2694,15 @@ void StorageAnalysis::SetDarkTheme(bool dark) {
 }
 
 std::vector<SelectionItem> StorageAnalysis::ActiveSelectionItems() const {
-    if (!visible_ || !StorageRowsAreFiles(viewMode_) || displayedPath_ != currentPath_ ||
+    if (!visible_) return {};
+    if (viewMode_ == ViewMode::Treemap) {
+        if (const auto tile = treemapView_.FocusedTileInfo();
+            tile && !tile->synthetic && !tile->fullPath.empty()) {
+            return {{tile->fullPath, tile->isDirectory}};
+        }
+        return {};
+    }
+    if (!StorageRowsAreFiles(viewMode_) || displayedPath_ != currentPath_ ||
         currentPath_.empty() || list_ == nullptr) return {};
     std::vector<SelectionItem> result;
     int idx = -1;
@@ -2637,33 +2716,195 @@ std::vector<SelectionItem> StorageAnalysis::ActiveSelectionItems() const {
     return result;
 }
 
-bool StorageAnalysis::HandleContextMenu(WPARAM wParam, LPARAM lParam) {
-    if (!visible_ || !invokeCommand_ || reinterpret_cast<HWND>(wParam) != list_) return false;
-    const auto selection = ActiveSelectionItems();
-    if (selection.empty()) return false;
-    const int selected = ListView_GetNextItem(list_, -1, LVNI_SELECTED);
+bool StorageAnalysis::IsExpectedContextAction(const std::wstring& commandId,
+                                              const std::vector<std::wstring>& paths) const {
+    if (!visible_ || !expectedContextAction_.active) return false;
+    return expectedContextAction_.commandId == commandId && expectedContextAction_.paths == paths;
+}
 
+bool StorageAnalysis::HandleContextMenu(WPARAM wParam, LPARAM lParam) {
+    if (!visible_ || !invokeCommand_) return false;
+    const HWND sourceHwnd = reinterpret_cast<HWND>(wParam);
+
+    struct ScopedContextAction {
+        ExpectedContextAction& slot;
+        ~ScopedContextAction() { slot = {}; }
+    };
+    const auto dispatchContextCommand = [&](const std::wstring& commandId,
+                                            const std::vector<std::wstring>& targetPaths) {
+        expectedContextAction_ = {true, commandId, targetPaths};
+        ScopedContextAction guard{expectedContextAction_};
+        invokeCommand_(commandId, targetPaths);
+    };
+
+    if (sourceHwnd == overview_ && viewMode_ == ViewMode::Overview) {
+        const int selected = ListView_GetNextItem(overview_, -1, LVNI_SELECTED);
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return false;
+        const bool hasVol = selected >= 0 && static_cast<size_t>(selected) < volumes_.size();
+        const std::wstring expectedRoot = hasVol ? volumes_[static_cast<size_t>(selected)].rootPath : std::wstring{};
+        if (hasVol) {
+            const VolumeItem& vol = volumes_[static_cast<size_t>(selected)];
+            if (!vol.unavailable) {
+                AppendMenuW(menu, MF_STRING, 1, L"Open");
+                AppendMenuW(menu, MF_STRING, 9, L"Open in File Browser");
+            }
+            AppendMenuW(menu, MF_STRING, 2, L"Copy Path");
+            AppendMenuW(menu, MF_STRING, 7, L"Properties");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        }
+        AppendMenuW(menu, MF_STRING, 8, L"Last operation errors\u2026");
+
+        POINT menuPos{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (lParam == static_cast<LPARAM>(-1)) {
+            RECT itemRect{};
+            if (hasVol && ListView_GetItemRect(overview_, selected, &itemRect, LVIR_BOUNDS)) {
+                menuPos = POINT{itemRect.left, itemRect.bottom};
+                ClientToScreen(overview_, &menuPos);
+            } else {
+                GetCursorPos(&menuPos);
+            }
+        }
+        const int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                         menuPos.x, menuPos.y, owner_, nullptr);
+        DestroyMenu(menu);
+        if (!visible_ || viewMode_ != ViewMode::Overview) return false;
+        if (cmd == 8) {
+            dispatchContextCommand(L"app.last-operation-errors", {});
+            return true;
+        }
+        if (!hasVol) return false;
+        const int currentSelected = ListView_GetNextItem(overview_, -1, LVNI_SELECTED);
+        if (currentSelected < 0 || static_cast<size_t>(currentSelected) >= volumes_.size() ||
+            volumes_[static_cast<size_t>(currentSelected)].rootPath != expectedRoot) {
+            return false;
+        }
+        const VolumeItem vol = volumes_[static_cast<size_t>(currentSelected)];
+        switch (cmd) {
+            case 1:
+                if (!vol.unavailable) {
+                    currentPath_ = vol.rootPath;
+                    UpdateNavigationButtonState();
+                    SetViewMode(ViewMode::DrillDown);
+                    if (navigate_) navigate_(currentPath_, true);
+                }
+                return true;
+            case 9:
+                if (!vol.unavailable) {
+                    if (navigate_) navigate_(vol.rootPath, true);
+                    if (close_) close_();
+                }
+                return true;
+            case 2: dispatchContextCommand(L"item.copy-path", {vol.rootPath}); return true;
+            case 7: dispatchContextCommand(L"item.properties", {vol.rootPath}); return true;
+            default: return false;
+        }
+    }
+
+    if (viewMode_ == ViewMode::Treemap && (sourceHwnd == owner_ || sourceHwnd == nullptr)) {
+        std::optional<TreemapUiaItemInfo> tile;
+        POINT menuPos{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (lParam == static_cast<LPARAM>(-1)) {
+            tile = treemapView_.FocusedTileInfo();
+            D2D1_RECT_F dipRect{};
+            if (tile && treemapView_.ClientDipRectForTile(*tile, dipRect)) {
+                const float scale = UiDpiScaleForWindow(owner_);
+                menuPos.x = static_cast<LONG>(dipRect.left * scale + 0.5f);
+                menuPos.y = static_cast<LONG>(dipRect.bottom * scale + 0.5f);
+                ClientToScreen(owner_, &menuPos);
+            } else {
+                GetCursorPos(&menuPos);
+            }
+        } else {
+            POINT clientPt = menuPos;
+            ScreenToClient(owner_, &clientPt);
+            const float scale = UiDpiScaleForWindow(owner_);
+            tile = treemapView_.HitTestClientDipPoint(
+                static_cast<float>(clientPt.x) / scale,
+                static_cast<float>(clientPt.y) / scale);
+        }
+
+        const bool hasFileTile = tile.has_value() && !tile->synthetic && !tile->fullPath.empty();
+        if (!hasFileTile) return false;
+        const TreemapUiaItemInfo expectedTile = *tile;
+        const std::wstring menuScope = treemapView_.UiaScopePath();
+        const std::vector<std::wstring> paths{expectedTile.fullPath};
+
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return false;
+        AppendMenuW(menu, MF_STRING, 1, L"Open");
+        AppendMenuW(menu, MF_STRING, 5, L"Open containing folder");
+        AppendMenuW(menu, MF_STRING, 2, L"Copy Path");
+        AppendMenuW(menu, MF_STRING, 6, L"Copy");
+        AppendMenuW(menu, MF_STRING, 4, L"Cut");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 3, L"Delete");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 7, L"Properties");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 8, L"Last operation errors\u2026");
+
+        const int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                         menuPos.x, menuPos.y, owner_, nullptr);
+        DestroyMenu(menu);
+        if (!visible_ || viewMode_ != ViewMode::Treemap) return false;
+        if (cmd == 8) {
+            dispatchContextCommand(L"app.last-operation-errors", {});
+            return true;
+        }
+        TreemapUiaItemInfo liveTile{};
+        if (!treemapView_.UiaActive() ||
+            treemapView_.UiaScopePath() != menuScope ||
+            !treemapView_.UiaFindTile(expectedTile.identityHash, liveTile) ||
+            liveTile.synthetic ||
+            liveTile.fullPath != expectedTile.fullPath) {
+            return false;
+        }
+        switch (cmd) {
+            case 1:
+                if (liveTile.isDirectory) NavigateFromTreemap(liveTile.fullPath, true);
+                else dispatchContextCommand(L"item.open", paths);
+                return true;
+            case 2: dispatchContextCommand(L"item.copy-path", paths); return true;
+            case 3: dispatchContextCommand(L"file.delete", paths); return true;
+            case 4: dispatchContextCommand(L"file.cut", paths); return true;
+            case 5: dispatchContextCommand(L"item.open-containing-folder", paths); return true;
+            case 6: dispatchContextCommand(L"file.copy", paths); return true;
+            case 7: dispatchContextCommand(L"item.properties", paths); return true;
+            default: return false;
+        }
+    }
+
+    if (sourceHwnd != list_) return false;
+    const ViewMode expectedViewMode = viewMode_;
+    const std::wstring expectedScope = currentPath_;
+    const auto selection = ActiveSelectionItems();
+    const int selected = ListView_GetNextItem(list_, -1, LVNI_SELECTED);
     const auto paths = SelectionPaths(selection);
 
     HMENU menu = CreatePopupMenu();
     if (!menu) return false;
 
-    if (selection.size() == 1) {
-        AppendMenuW(menu, MF_STRING, 1, L"Open");
-        AppendMenuW(menu, MF_STRING, 5, L"Open containing folder");
+    if (!selection.empty()) {
+        if (selection.size() == 1) {
+            AppendMenuW(menu, MF_STRING, 1, L"Open");
+            AppendMenuW(menu, MF_STRING, 5, L"Open containing folder");
+        }
+        AppendMenuW(menu, MF_STRING, 2, L"Copy Path");
+        AppendMenuW(menu, MF_STRING, 6, L"Copy");
+        AppendMenuW(menu, MF_STRING, 4, L"Cut");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 3, L"Delete");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 7, L"Properties");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
-    AppendMenuW(menu, MF_STRING, 2, L"Copy Path");
-    AppendMenuW(menu, MF_STRING, 6, L"Copy");
-    AppendMenuW(menu, MF_STRING, 4, L"Cut");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 3, L"Delete");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 7, L"Properties");
+    AppendMenuW(menu, MF_STRING, 8, L"Last operation errors\u2026");
 
     POINT menuPos{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
     if (lParam == static_cast<LPARAM>(-1)) {
         RECT itemRect{};
-        if (ListView_GetItemRect(list_, selected, &itemRect, LVIR_BOUNDS)) {
+        if (selected >= 0 && ListView_GetItemRect(list_, selected, &itemRect, LVIR_BOUNDS)) {
             menuPos = POINT{itemRect.left, itemRect.bottom};
             ClientToScreen(list_, &menuPos);
         } else {
@@ -2674,15 +2915,21 @@ bool StorageAnalysis::HandleContextMenu(WPARAM wParam, LPARAM lParam) {
     const int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                       menuPos.x, menuPos.y, owner_, nullptr);
     DestroyMenu(menu);
+    if (!visible_ || viewMode_ != expectedViewMode || currentPath_ != expectedScope) return false;
+    if (cmd == 8) {
+        dispatchContextCommand(L"app.last-operation-errors", {});
+        return true;
+    }
+    if (paths.empty() || paths != SelectionPaths(ActiveSelectionItems())) return false;
 
     switch (cmd) {
-        case 1: invokeCommand_(L"item.open", paths); return true;
-        case 2: invokeCommand_(L"item.copy-path", paths); return true;
-        case 3: invokeCommand_(L"file.delete", paths); return true;
-        case 4: invokeCommand_(L"file.cut", paths); return true;
-        case 5: invokeCommand_(L"item.open-containing-folder", paths); return true;
-        case 6: invokeCommand_(L"file.copy", paths); return true;
-        case 7: invokeCommand_(L"item.properties", paths); return true;
+        case 1: dispatchContextCommand(L"item.open", paths); return true;
+        case 2: dispatchContextCommand(L"item.copy-path", paths); return true;
+        case 3: dispatchContextCommand(L"file.delete", paths); return true;
+        case 4: dispatchContextCommand(L"file.cut", paths); return true;
+        case 5: dispatchContextCommand(L"item.open-containing-folder", paths); return true;
+        case 6: dispatchContextCommand(L"file.copy", paths); return true;
+        case 7: dispatchContextCommand(L"item.properties", paths); return true;
     }
     return false;
 }

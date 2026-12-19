@@ -37,14 +37,12 @@ pwsh ./verify/intake.ps1 status [-RunId <id>]      # machine-readable status (JS
 pwsh ./verify/intake.ps1 archive-gate [-RunId <id>] # re-resolve the terminal archive gate
 ```
 
-## The `.opencode/opencode-loop/` goal loop (historical)
+## Legacy goal-loop notes (historical)
 
-A separate OpenCode goal-loop ran on 2026-08-03 and drove a slice of the same
-change-completion work. Its state and logs live in `.opencode/opencode-loop/`
-(`loop.log` plus `ses_*.json` session files). Those files are execution evidence —
-untracked, not product source — and carry no verification authority.
+A separate OpenCode goal-loop ran on 2026-08-03 and drove a slice of earlier
+change-completion work. That legacy tool directory has been retired;
 `verify/intake.ps1` remains the **single supported entry point** for autonomous
-engineering per this document; the `.opencode` goal loop is not one.
+engineering per this document.
 
 ## Exit codes (deterministic)
 

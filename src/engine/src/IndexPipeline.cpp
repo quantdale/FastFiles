@@ -5,6 +5,7 @@
 #include <cwctype>
 #include <limits>
 #include <new>
+#include <thread>
 #include <utility>
 #ifdef FF_INGESTION_PROFILE
 #include <cstdio>
@@ -470,8 +471,14 @@ bool IndexPipeline::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed
 
 void IndexPipeline::Close() {
     lifecycleEpoch_.fetch_add(1, std::memory_order_acq_rel);
+    const auto drainDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (activeMaintenanceOps_.load(std::memory_order_acquire) > 0 &&
+           std::chrono::steady_clock::now() < drainDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     std::lock_guard<std::mutex> lock(mutex_);
-    store_.Close();
+    const bool truncateWal = activeDurableReaders_.load(std::memory_order_acquire) == 0;
+    store_.Close(truncateWal);
     projection_ = ffindexstore::Projection{};
     reconciliationSeen_.clear();
     volumeRules_.clear();
@@ -559,17 +566,61 @@ void IndexPipeline::SetBulkScanActive(const bool active) {
 
 void IndexPipeline::RunStoreMaintenance(bool userIdle, uint64_t vacuumIntervalHours,
                                          uint64_t vacuumSizeGrowthPercent) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    struct MaintLease {
+        std::atomic<size_t>& active;
+        explicit MaintLease(std::atomic<size_t>& counter) noexcept : active(counter) {
+            active.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~MaintLease() noexcept { active.fetch_sub(1, std::memory_order_acq_rel); }
+    };
+
+    std::unique_lock<std::mutex> lock(mutex_);
     if (!store_.IsOpen()) {
         return;
     }
     store_.CheckpointPassive();
     store_.CheckpointIfWalExceeds(kWalForceCheckpointThresholdBytes);
-    FlushPendingPlannerStatsLocked();
-    if (userIdle) {
-        const uint64_t nowEpochSeconds = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count());
-        store_.VacuumIfDue(true, nowEpochSeconds, vacuumIntervalHours, vacuumSizeGrowthPercent);
+    const std::string dbPath = store_.DatabasePathUtf8();
+    const bool isInMemory = dbPath.empty() || dbPath == ":memory:" || dbPath.rfind("file::memory:", 0) == 0;
+    const uint64_t nowEpochSeconds = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+    if (isInMemory) {
+        FlushPendingPlannerStatsLocked();
+        if (userIdle) {
+            store_.VacuumIfDue(true, nowEpochSeconds, vacuumIntervalHours, vacuumSizeGrowthPercent);
+        }
+        RecordMetadataOnlyUpdateLocked();
+        return;
+    }
+
+    const bool shouldAnalyze = recordsSinceAnalyze_ >= kAnalyzeRecordThreshold;
+    uint64_t lastVacuumTime = store_.LastVacuumTimeSeconds();
+    uint64_t lastVacuumSize = store_.LastVacuumSizeBytes();
+    const uint64_t maintEpoch = lifecycleEpoch_.load(std::memory_order_acquire);
+    MaintLease maintLease(activeMaintenanceOps_);
+    (void)maintLease;
+    lock.unlock();
+
+    bool analyzedOk = false;
+    if (shouldAnalyze && lifecycleEpoch_.load(std::memory_order_acquire) == maintEpoch) {
+        analyzedOk = ffindexstore::Store::AnalyzeDatabaseFile(dbPath);
+    }
+    bool vacuumedOk = false;
+    if (userIdle && lifecycleEpoch_.load(std::memory_order_acquire) == maintEpoch) {
+        vacuumedOk = ffindexstore::Store::VacuumDatabaseFileIfDue(
+            dbPath, nowEpochSeconds, vacuumIntervalHours, vacuumSizeGrowthPercent,
+            lastVacuumTime, lastVacuumSize);
+    }
+
+    lock.lock();
+    if (!store_.IsOpen() || lifecycleEpoch_.load(std::memory_order_acquire) != maintEpoch) {
+        return;
+    }
+    if (analyzedOk) {
+        recordsSinceAnalyze_ = 0;
+    }
+    if (vacuumedOk) {
+        store_.NoteVacuumCompleted(lastVacuumTime, lastVacuumSize);
     }
     RecordMetadataOnlyUpdateLocked();
 }
@@ -1333,17 +1384,125 @@ ffprotocol::PooledSnapshotMap IndexPipeline::ExportDirectorySnapshotBoundedPoole
     // std::wstring allocations; the owning exports below are converting
     // wrappers so the traversal and the bounded-eviction semantics exist
     // exactly once.
-    std::lock_guard<std::mutex> lock(mutex_);
-    // large-index-lifecycle-and-search-scalability review-lane D P1-1: the
-    // reload (and its trailing enforcement) is a structural change -- bump
-    // residency epochs so in-flight searches re-capture instead of reading a
-    // replaced layout.
-    const bool wasCold = projection_.NeedsReload(id);
-    const bool reloaded = projection_.ReloadEvictedVolume(store_, id);
-    if (wasCold) {
-        AdvanceResidencyEpochsForStructuralChangeLocked();
+    if (maxDirectories == 0) {
+        return {};
     }
-    if (!reloaded) return {};
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (projection_.NeedsReload(id)) {
+        const size_t lowWatermark = projection_.LowWatermarkBytes();
+        const size_t currentBytes = projection_.EstimatedMemoryBytes();
+        constexpr size_t kMinBytesPerEntry =
+            sizeof(ffindexstore::ProjectionEntry) + sizeof(uint64_t) +
+            sizeof(ffindexstore::EntryKey) + sizeof(uint32_t) + 16;
+        const uint64_t maxExtraRows = currentBytes < lowWatermark
+            ? static_cast<uint64_t>((lowWatermark - currentBytes) / kMinBytesPerEntry)
+            : 0;
+        bool reloaded = false;
+        if (maxExtraRows > 0) {
+            const uint64_t entryCount = store_.CountEntriesUpTo(id, maxExtraRows + 1);
+            if (entryCount <= maxExtraRows && projection_.CanReloadVolumeWithinBudget(entryCount)) {
+                reloaded = projection_.ReloadEvictedVolume(store_, id);
+                AdvanceResidencyEpochsForStructuralChangeLocked();
+            }
+        }
+        if (!reloaded) {
+            // Serve the bounded directory snapshot directly from a WAL read
+            // snapshot without mutating or thrashing Projection when the
+            // evicted volume exceeds budget.
+            auto reader = store_.OpenReadSession({readSessionFaultInjector_});
+            if (!reader) {
+                return {};
+            }
+            const uint64_t snapEpoch = lifecycleEpoch_.load(std::memory_order_acquire);
+            CounterLease readerLease(activeDurableReaders_, peakDurableReaders_);
+            (void)readerLease;
+            lock.unlock();
+
+            if (lifecycleEpoch_.load(std::memory_order_acquire) != snapEpoch) {
+                return {};
+            }
+            struct DirNode {
+                ffindexstore::FileId frn;
+                ffindexstore::FileId parentFrn;
+            };
+            struct FileIdHash {
+                size_t operator()(const ffindexstore::FileId& f) const noexcept {
+                    return std::hash<uint64_t>{}(f.low) ^ (std::hash<uint64_t>{}(f.high) * 0x9e3779b97f4a7c15ULL);
+                }
+            };
+            std::map<std::wstring, DirNode> frontier;
+            std::unordered_set<ffindexstore::FileId, FileIdHash> visitedDirs;
+            if (!reader->ForEachRootDirectory(id, [&](const ffindexstore::EntryRecord& root) {
+                    if (frontier.size() < maxDirectories || rootPathPrefix < std::prev(frontier.end())->first) {
+                        frontier.emplace(rootPathPrefix, DirNode{root.id, root.parentId});
+                        if (frontier.size() > maxDirectories) {
+                            frontier.erase(std::prev(frontier.end()));
+                        }
+                    }
+                    return true;
+                })) {
+                return {};
+            }
+
+            ffprotocol::PooledSnapshotMap coldResult;
+            while (!frontier.empty() && coldResult.size() < maxDirectories) {
+                if (lifecycleEpoch_.load(std::memory_order_acquire) != snapEpoch) {
+                    return {};
+                }
+                auto first = frontier.begin();
+                std::wstring dirPath = std::move(first->first);
+                const DirNode dir = first->second;
+                frontier.erase(first);
+                if (!visitedDirs.insert(dir.frn).second) {
+                    continue;
+                }
+
+                ffprotocol::PooledSnapshotDirectoryBuilder builder;
+                builder.SetStatus(ffprotocol::DirectoryEnumerationStatus::Success);
+                builder.SetIdentity(id, dir.frn.low, dir.frn.high, dir.parentFrn.low, dir.parentFrn.high);
+                const size_t remainingBudget = maxDirectories - coldResult.size();
+                const size_t frontierCap = remainingBudget > 1 ? remainingBudget - 1 : 0;
+
+                if (!reader->ForEachDirectChildUntil(id, dir.frn, [&](const ffindexstore::EntryRecord& child) {
+                        if (child.id == dir.frn) {
+                            return true;
+                        }
+                        const bool isDir = (child.attributes & kFileAttributeDirectory) != 0;
+                        builder.AddEntry(
+                            child.name,
+                            isDir,
+                            child.sizeBytes,
+                            child.allocatedSizeBytes,
+                            child.allocatedSizeKnown,
+                            child.attributes,
+                            child.creationTime,
+                            child.lastModifiedTime,
+                            id,
+                            child.id.low,
+                            child.id.high,
+                            child.parentId.low,
+                            child.parentId.high);
+                        if (isDir && frontierCap > 0 && !(child.id == dir.frn) &&
+                            visitedDirs.find(child.id) == visitedDirs.end() && !child.name.empty()) {
+                            std::wstring childPath = dirPath;
+                            childPath.push_back(L'\\');
+                            childPath.append(reinterpret_cast<const wchar_t*>(child.name.data()), child.name.size());
+                            if (frontier.size() < frontierCap || childPath < std::prev(frontier.end())->first) {
+                                frontier.emplace(std::move(childPath), DirNode{child.id, child.parentId});
+                                if (frontier.size() > frontierCap) {
+                                    frontier.erase(std::prev(frontier.end()));
+                                }
+                            }
+                        }
+                        return true;
+                    })) {
+                    return {};
+                }
+                coldResult.emplace(std::move(dirPath), std::move(builder).Build());
+            }
+            return coldResult;
+        }
+    }
     ffprotocol::PooledSnapshotMap result;
     // accelerate-startup-and-indexed-search-workloads D4: single parent-chain
     // walk per directory (reusing one segment scratch vector) plus early
@@ -1515,9 +1674,13 @@ std::map<std::wstring, ffprotocol::SnapshotDirectory> IndexPipeline::ExportDirec
 }
 
 std::optional<ffindexstore::Projection::FolderAggregate> IndexPipeline::GetFolderAggregate(ffindexstore::VolumeRowId volumeId, ffindexstore::FileId parentFrn) {
+    const uint64_t aggregateLifecycleEpoch = lifecycleEpoch_.load(std::memory_order_acquire);
     std::unique_ptr<ffindexstore::StoreReadSession> reader;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (lifecycleEpoch_.load(std::memory_order_acquire) != aggregateLifecycleEpoch || !store_.IsOpen()) {
+            return std::nullopt;
+        }
         if (!projection_.NeedsReload(volumeId)) {
             return projection_.GetFolderAggregate(volumeId, parentFrn);
         }
@@ -1532,13 +1695,19 @@ std::optional<ffindexstore::Projection::FolderAggregate> IndexPipeline::GetFolde
     }
     CounterLease aggregateReaderLease(activeDurableReaders_, peakDurableReaders_);
     (void)aggregateReaderLease;
+    if (lifecycleEpoch_.load(std::memory_order_acquire) != aggregateLifecycleEpoch) {
+        return std::nullopt;
+    }
     if (!reader->FindEntry(volumeId, parentFrn).has_value()) {
         if (reader->Failed()) readerFailures_.fetch_add(1, std::memory_order_relaxed);
         return std::nullopt;
     }
+    if (lifecycleEpoch_.load(std::memory_order_acquire) != aggregateLifecycleEpoch) {
+        return std::nullopt;
+    }
     const auto durable = reader->GetFolderAggregate(volumeId, parentFrn);
-    if (reader->Failed()) {
-        readerFailures_.fetch_add(1, std::memory_order_relaxed);
+    if (reader->Failed() || lifecycleEpoch_.load(std::memory_order_acquire) != aggregateLifecycleEpoch) {
+        if (reader->Failed()) readerFailures_.fetch_add(1, std::memory_order_relaxed);
         return std::nullopt;
     }
     ffindexstore::Projection::FolderAggregate result;

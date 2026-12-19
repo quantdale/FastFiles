@@ -140,9 +140,12 @@ private:
     // True once the user changes persistent state in this session; a failed
     // load may only be replaced after this is set (D1).
     bool userStateMutated_ = false;
-    // Session tombstones for bookmarks the user removed: a concurrent writer's
-    // copy of that path is not resurrected by the merge on flush (D3).
+    // Session tombstones for bookmarks, closed tabs, and deleted saved searches:
+    // a concurrent writer's stale copy is not resurrected by the merge on flush (D3).
     std::vector<std::wstring> removedBookmarkPaths_;
+    std::vector<std::wstring> removedTabIds_;
+    std::vector<std::wstring> removedSavedSearchQueries_;
+    std::vector<std::wstring> persistedSavedSearches_;
     // Exact JSON text read from (or last written to) the workspace file. A
     // flush merges with the on-disk document only when it changed since load,
     // so a single writer's state is never polluted by stale disk content.
@@ -166,7 +169,9 @@ bool DeserializeState(const std::wstring& json, WorkspaceState& out);
 // scalar flags and the last location come from the writer. Bookmark paths
 // removed in this session are authoritative and are not resurrected.
 WorkspaceState MergeWorkspaceStateForWrite(const WorkspaceState& onDisk, const WorkspaceState& writer,
-                                           const std::vector<std::wstring>& removedBookmarkPaths);
+                                           const std::vector<std::wstring>& removedBookmarkPaths,
+                                           const std::vector<std::wstring>& removedTabIds = {},
+                                           const std::vector<std::wstring>& removedSavedSearchQueries = {});
 
 struct ParsedPath { std::wstring path; std::wstring error; };
 ParsedPath ParseNavigationPath(const std::wstring& input);

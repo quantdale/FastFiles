@@ -42,6 +42,9 @@ private:
     void ExecuteSelected();
     void ApplyDensityMetrics();
     void RebuildFonts();
+    bool GlyphMapped(HDC dc, wchar_t glyph) const;
+    static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                                             UINT_PTR subclassId, DWORD_PTR referenceData);
     int Scaled(int dipValue) const;
 
     HWND owner_ = nullptr;

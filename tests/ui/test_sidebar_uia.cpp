@@ -95,6 +95,8 @@ HWND CreateHostWindow() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "sidebar uia test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     HWND host = CreateHostWindow();

@@ -1,4 +1,7 @@
+#include "ExtendedPath.h"
+#include "OwnedMessageDrain.h"
 #include "QuickLookWindow.h"
+#include "ffprotocol/WindowsPath.h"
 
 #include <windowsx.h>
 
@@ -108,18 +111,21 @@ bool QuickLookWindow::Show(HWND owner, const std::vector<std::wstring>& siblingF
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             x, y, w, h, owner, nullptr, GetModuleHandleW(nullptr), this);
         if (!hwnd_) return false;
-        ApplyImmersiveDarkTitleBar(hwnd_, darkTheme_);
+        ApplyImmersiveDarkTitleBar(hwnd_, darkTheme_ && !UiSystemHighContrast());
 
+        callbackAlive_ = std::make_shared<std::atomic<bool>>(true);
+        const HWND targetHwnd = hwnd_;
+        const auto alive = callbackAlive_;
         previewController_ = std::make_unique<PreviewController>(
-            [this](uint64_t requestId, PreviewResult result) {
-                if (!hwnd_ || !IsWindow(hwnd_)) return;
+            [targetHwnd, alive](uint64_t requestId, PreviewResult result) {
+                if (!alive->load(std::memory_order_acquire) || !targetHwnd || !IsWindow(targetHwnd)) return;
                 auto* payload = new std::pair<uint64_t, PreviewResult>(requestId, std::move(result));
-                if (!PostMessageW(hwnd_, kMsgPreviewReady, 0, reinterpret_cast<LPARAM>(payload))) {
+                if (!PostMessageW(targetHwnd, kMsgPreviewReady, 0, reinterpret_cast<LPARAM>(payload))) {
                     delete payload;
                 }
             });
     } else {
-        ApplyImmersiveDarkTitleBar(hwnd_, darkTheme_);
+        ApplyImmersiveDarkTitleBar(hwnd_, darkTheme_ && !UiSystemHighContrast());
     }
 
     ShowWindow(hwnd_, SW_SHOW);
@@ -130,8 +136,16 @@ bool QuickLookWindow::Show(HWND owner, const std::vector<std::wstring>& siblingF
 }
 
 void QuickLookWindow::Close() {
+    if (callbackAlive_) {
+        callbackAlive_->store(false, std::memory_order_release);
+    }
     if (previewController_) {
         previewController_->Clear();
+    }
+    if (hwnd_ && IsWindow(hwnd_)) {
+        DrainOwnedMessages(hwnd_, kMsgPreviewReady, [](const MSG& pending) {
+            delete reinterpret_cast<std::pair<uint64_t, PreviewResult>*>(pending.lParam);
+        });
     }
     DiscardD2DResources();
     if (hwnd_ && IsWindow(hwnd_)) {
@@ -139,16 +153,34 @@ void QuickLookWindow::Close() {
     }
     hwnd_ = nullptr;
     previewController_.reset();
-    if (owner_ && IsWindow(owner_)) {
+    callbackAlive_.reset();
+    if (owner_ && IsWindow(owner_) && IsWindowVisible(owner_)) {
         SetForegroundWindow(owner_);
         SetFocus(owner_);
     }
 }
 
+bool QuickLookWindow::CloseIfMatchingPaths(const std::vector<std::wstring>& targetPaths) {
+    if (!IsOpen() || targetPaths.empty()) {
+        return false;
+    }
+    const std::wstring current = CurrentFilePath();
+    if (current.empty()) {
+        return false;
+    }
+    for (const auto& target : targetPaths) {
+        if (ffprotocol::IsSameOrDescendantWindowsPath(current, target)) {
+            Close();
+            return true;
+        }
+    }
+    return false;
+}
+
 void QuickLookWindow::ApplyTheme(bool darkTheme) {
     darkTheme_ = darkTheme;
     if (hwnd_ && IsWindow(hwnd_)) {
-        ApplyImmersiveDarkTitleBar(hwnd_, darkTheme_);
+        ApplyImmersiveDarkTitleBar(hwnd_, darkTheme_ && !UiSystemHighContrast());
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
@@ -170,7 +202,7 @@ void QuickLookWindow::LoadCurrentFile() {
 
     WIN32_FILE_ATTRIBUTE_DATA attrs{};
     DWORD fileAttrs = 0;
-    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attrs)) {
+    if (GetFileAttributesExW(ExtendedLengthPath(path).c_str(), GetFileExInfoStandard, &attrs)) {
         fileAttrs = attrs.dwFileAttributes;
         currentIsDir_ = (fileAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
         ULARGE_INTEGER sz{};
@@ -182,7 +214,15 @@ void QuickLookWindow::LoadCurrentFile() {
     const std::wstring title = FileNameOf(path) + L" \u2014 Quick Look";
     if (hwnd_) SetWindowTextW(hwnd_, title.c_str());
 
-    if (previewController_ && !currentIsDir_) {
+    if (!currentIsDir_ && (IsCloudPlaceholderAttributes(fileAttrs) || IsDehydratedCloudPlaceholderPath(path))) {
+        preview_.kind = PreviewKind::None;
+        preview_.state = PreviewState::CloudPlaceholder;
+        loading_ = false;
+    } else if (!currentIsDir_ && previewLimitBytes_ > 0 && currentFileSize_ > previewLimitBytes_) {
+        preview_.kind = PreviewKind::None;
+        preview_.state = PreviewState::TooLarge;
+        loading_ = false;
+    } else if (previewController_ && !currentIsDir_) {
         FileDescriptor desc;
         desc.path = path;
         desc.sizeBytes = currentFileSize_;
@@ -242,29 +282,29 @@ void QuickLookWindow::EnsureD2DResources() {
     if (!titleFormat_) {
         dwriteFactory_->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                          DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                         14.0f, L"en-us", &titleFormat_);
+                                         14.0f, L"", &titleFormat_);
         if (titleFormat_) titleFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
     if (!captionFormat_) {
         dwriteFactory_->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                          DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                         12.0f, L"en-us", &captionFormat_);
+                                         12.0f, L"", &captionFormat_);
         if (captionFormat_) captionFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
     if (!codeFormat_) {
         if (FAILED(dwriteFactory_->CreateTextFormat(L"Cascadia Mono", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                    12.5f, L"en-us", &codeFormat_)) || !codeFormat_) {
+                                                    12.5f, L"", &codeFormat_)) || !codeFormat_) {
             dwriteFactory_->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                              DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                             12.5f, L"en-us", &codeFormat_);
+                                             12.5f, L"", &codeFormat_);
         }
         if (codeFormat_) codeFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
     if (!glyphFormat_) {
         dwriteFactory_->CreateTextFormat(L"Segoe MDL2 Assets", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                          DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                         13.0f, L"en-us", &glyphFormat_);
+                                         13.0f, L"", &glyphFormat_);
         if (glyphFormat_) {
             glyphFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             glyphFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -303,11 +343,12 @@ void QuickLookWindow::Paint() {
     EnsureD2DResources();
     if (!renderTarget_) return;
 
+    const bool highContrast = UiSystemHighContrast();
     const UiTheme theme = GetUiTheme(darkTheme_);
     const D2D1_SIZE_F size = renderTarget_->GetSize();
 
     renderTarget_->BeginDraw();
-    renderTarget_->Clear(theme.background);
+    renderTarget_->Clear(highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOW)) : theme.background);
 
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> surfaceBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> borderBrush;
@@ -315,24 +356,29 @@ void QuickLookWindow::Paint() {
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> secBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> accentBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hoverBrush;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hoverTextBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> commentBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> keywordBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> stringBrush;
 
-    renderTarget_->CreateSolidColorBrush(theme.surfaceElevated, &surfaceBrush);
-    renderTarget_->CreateSolidColorBrush(theme.dividerSubtle, &borderBrush);
-    renderTarget_->CreateSolidColorBrush(theme.text, &textBrush);
-    renderTarget_->CreateSolidColorBrush(theme.textSecondary, &secBrush);
-    renderTarget_->CreateSolidColorBrush(theme.accent, &accentBrush);
-    renderTarget_->CreateSolidColorBrush(theme.hoverOverlay, &hoverBrush);
+    renderTarget_->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_BTNFACE)) : theme.surfaceElevated, &surfaceBrush);
+    renderTarget_->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.dividerSubtle, &borderBrush);
+    renderTarget_->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.text, &textBrush);
+    renderTarget_->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.textSecondary, &secBrush);
+    renderTarget_->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_HIGHLIGHT)) : theme.accent, &accentBrush);
+    renderTarget_->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_HIGHLIGHT)) : theme.hoverOverlay, &hoverBrush);
+    renderTarget_->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_HIGHLIGHTTEXT)) : theme.text, &hoverTextBrush);
     renderTarget_->CreateSolidColorBrush(
-        darkTheme_ ? D2D1::ColorF(0.45f, 0.72f, 0.45f, 1.0f) : D2D1::ColorF(0.10f, 0.48f, 0.16f, 1.0f),
+        highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT))
+                     : (darkTheme_ ? D2D1::ColorF(0.45f, 0.72f, 0.45f, 1.0f) : D2D1::ColorF(0.10f, 0.48f, 0.16f, 1.0f)),
         &commentBrush);
     renderTarget_->CreateSolidColorBrush(
-        darkTheme_ ? D2D1::ColorF(0.42f, 0.68f, 0.98f, 1.0f) : D2D1::ColorF(0.05f, 0.30f, 0.72f, 1.0f),
+        highContrast ? ToD2DColor(GetSysColor(COLOR_HIGHLIGHT))
+                     : (darkTheme_ ? D2D1::ColorF(0.42f, 0.68f, 0.98f, 1.0f) : D2D1::ColorF(0.05f, 0.30f, 0.72f, 1.0f)),
         &keywordBrush);
     renderTarget_->CreateSolidColorBrush(
-        darkTheme_ ? D2D1::ColorF(0.86f, 0.64f, 0.44f, 1.0f) : D2D1::ColorF(0.62f, 0.24f, 0.08f, 1.0f),
+        highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT))
+                     : (darkTheme_ ? D2D1::ColorF(0.86f, 0.64f, 0.44f, 1.0f) : D2D1::ColorF(0.62f, 0.24f, 0.08f, 1.0f)),
         &stringBrush);
 
     // Header bar
@@ -365,7 +411,7 @@ void QuickLookWindow::Paint() {
         D2D1_ROUNDED_RECT rr{r, 5.0f, 5.0f};
         if (i == hoveredBtn_) {
             renderTarget_->FillRoundedRectangle(&rr, hoverBrush.Get());
-        } else if (i == 2) {
+        } else if (i == 2 && !highContrast) {
             D2D1_COLOR_F accentSoft = theme.accent;
             accentSoft.a = 0.20f;
             Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> ab;
@@ -379,8 +425,10 @@ void QuickLookWindow::Paint() {
             DWRITE_TEXT_ALIGNMENT prev = fmt->GetTextAlignment();
             fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            renderTarget_->DrawText(kBtnLabels[i], static_cast<UINT32>(wcslen(kBtnLabels[i])), fmt, r,
-                                    (i == 2) ? accentBrush.Get() : textBrush.Get());
+            ID2D1SolidColorBrush* btnText = (i == hoveredBtn_ && highContrast)
+                ? hoverTextBrush.Get()
+                : ((i == 2) ? accentBrush.Get() : textBrush.Get());
+            renderTarget_->DrawText(kBtnLabels[i], static_cast<UINT32>(wcslen(kBtnLabels[i])), fmt, r, btnText);
             fmt->SetTextAlignment(prev);
         }
     }
@@ -483,7 +531,7 @@ void QuickLookWindow::Paint() {
         // Metadata fallback card
         const std::wstring path = currentIndex_ < files_.size() ? files_[currentIndex_] : L"";
         const std::wstring msg = preview_.state == PreviewState::CloudPlaceholder
-            ? L"Cloud-only file (OneDrive placeholder). Open to hydrate."
+            ? std::wstring(ResolvePreviewStatePresentation(PreviewState::CloudPlaceholder).message)
             : (preview_.state == PreviewState::TooLarge
                 ? L"File exceeds Quick Look preview size limit. Click Open to view."
                 : (currentIsDir_ ? L"Folder \u2014 press Enter in FastFiles to browse." : L"No inline preview available for this file type."));
@@ -537,6 +585,27 @@ LRESULT QuickLookWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, L
             }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
+        case WM_DPICHANGED: {
+            const UINT dpi = HIWORD(wParam);
+            if (renderTarget_ && dpi > 0) {
+                const float fDpi = static_cast<float>(dpi);
+                renderTarget_->SetDpi(fDpi, fDpi);
+            }
+            if (lParam != 0) {
+                const auto* suggested = reinterpret_cast<const RECT*>(lParam);
+                SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                             suggested->right - suggested->left,
+                             suggested->bottom - suggested->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_THEMECHANGED:
+        case WM_SETTINGCHANGE:
+            ApplyImmersiveDarkTitleBar(hwnd, darkTheme_ && !UiSystemHighContrast());
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
         case kMsgPreviewReady: {
             std::unique_ptr<std::pair<uint64_t, PreviewResult>> payload(
                 reinterpret_cast<std::pair<uint64_t, PreviewResult>*>(lParam));
@@ -554,11 +623,11 @@ LRESULT QuickLookWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, L
                 Close();
                 return 0;
             }
-            if (wParam == VK_LEFT || wParam == VK_UP && preview_.kind != PreviewKind::Text) {
+            if (wParam == VK_LEFT || (wParam == VK_UP && preview_.kind != PreviewKind::Text)) {
                 StepFile(-1);
                 return 0;
             }
-            if (wParam == VK_RIGHT || wParam == VK_DOWN && preview_.kind != PreviewKind::Text) {
+            if (wParam == VK_RIGHT || (wParam == VK_DOWN && preview_.kind != PreviewKind::Text)) {
                 StepFile(1);
                 return 0;
             }
@@ -676,7 +745,19 @@ LRESULT QuickLookWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, L
             Close();
             return 0;
         case WM_DESTROY:
+            if (callbackAlive_) {
+                callbackAlive_->store(false, std::memory_order_release);
+            }
+            if (previewController_) {
+                previewController_->Clear();
+            }
+            DrainOwnedMessages(hwnd, kMsgPreviewReady, [](const MSG& pending) {
+                delete reinterpret_cast<std::pair<uint64_t, PreviewResult>*>(pending.lParam);
+            });
+            DiscardD2DResources();
             hwnd_ = nullptr;
+            previewController_.reset();
+            callbackAlive_.reset();
             return 0;
     }
     return DefWindowProcW(hwnd, message, wParam, lParam);

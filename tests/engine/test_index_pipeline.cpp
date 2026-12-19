@@ -3180,6 +3180,8 @@ void TestNonReconciliationOomColdFallbackRespectsVolumeRules() {
 }
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "index pipeline test isolates LOCALAPPDATA/APPDATA in temp sandbox");
 
     TestBulkIngestionDefersAnalyzeToMaintenance();
     TestVolumeResolutionIsStable();

@@ -37,6 +37,9 @@ void DeleteBrush(HBRUSH& brush) {
 }
 
 CommandPalette::~CommandPalette() {
+    if (list_ != nullptr && IsWindow(list_) != FALSE) {
+        RemoveWindowSubclass(list_, ListSubclassProc, 1);
+    }
     DeleteBrush(ctlEditBrush_);
     DeleteBrush(ctlListBrush_);
     DeleteBrush(ctlAccentBrush_);
@@ -59,10 +62,56 @@ bool CommandPalette::Initialize(HWND owner, const CommandRegistry* registry, con
     if (edit_ == nullptr || list_ == nullptr) return false;
     RebuildFonts();
     ApplyDensityMetrics();
+    SetWindowSubclass(list_, ListSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
     SendMessageW(edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Type a command\u2026"));
     ApplyNativeExplorerTheme(edit_, ffui::gUiDarkTheme, NativeExplorerTheme::Combo);
     ApplyNativeExplorerTheme(list_, ffui::gUiDarkTheme);
     return true;
+}
+
+LRESULT CALLBACK CommandPalette::ListSubclassProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                                                  UINT_PTR, DWORD_PTR referenceData) {
+    auto* self = reinterpret_cast<CommandPalette*>(referenceData);
+    if (self != nullptr && self->edit_ != nullptr && IsWindow(self->edit_) != FALSE) {
+        if (message == WM_NCDESTROY) {
+            RemoveWindowSubclass(hwnd, ListSubclassProc, 1);
+            return DefSubclassProc(hwnd, message, wParam, lParam);
+        }
+        if (message == WM_LBUTTONDOWN) {
+            const LRESULT res = DefSubclassProc(hwnd, message, wParam, lParam);
+            if (self->visible_ && GetFocus() != self->edit_) {
+                SetFocus(self->edit_);
+            }
+            return res;
+        }
+        if (message == WM_CHAR && (wParam == L'\b' || wParam >= 0x20)) {
+            SetFocus(self->edit_);
+            return SendMessageW(self->edit_, message, wParam, lParam);
+        }
+        if (message == WM_KEYDOWN &&
+            (wParam == VK_BACK || wParam == VK_DELETE || wParam == VK_LEFT ||
+             wParam == VK_RIGHT || wParam == VK_HOME || wParam == VK_END)) {
+            SetFocus(self->edit_);
+            return SendMessageW(self->edit_, message, wParam, lParam);
+        }
+    }
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
+bool CommandPalette::GlyphMapped(HDC dc, wchar_t glyph) const {
+    if (dc == nullptr || glyphFont_ == nullptr || glyph == L'\0') return false;
+    HFONT prevFont = static_cast<HFONT>(SelectObject(dc, glyphFont_));
+    wchar_t face[64]{};
+    GetTextFaceW(dc, static_cast<int>(std::size(face)), face);
+    bool mapped = _wcsicmp(face, L"Segoe MDL2 Assets") == 0;
+    if (mapped) {
+        wchar_t codes[3] = {glyph, L'\uF8FF', L'\0'};
+        WORD indices[2]{0xFFFF, 0xFFFF};
+        const DWORD got = GetGlyphIndicesW(dc, codes, 2, indices, GGI_MARK_NONEXISTING_GLYPHS);
+        mapped = (got == 2 && indices[0] != 0xFFFF && indices[0] != 0 && indices[0] != indices[1]);
+    }
+    SelectObject(dc, prevFont);
+    return mapped;
 }
 
 int CommandPalette::Scaled(int dipValue) const {
@@ -286,18 +335,16 @@ bool CommandPalette::HandleOwnerCommand(WPARAM wParam, LPARAM lParam) {
 
 void CommandPalette::SetDarkTheme(bool dark) {
     ApplyDensityMetrics();
-    if (darkTheme_ == dark) {
-        if (visible_) Reposition();
-        return;
+    if (darkTheme_ != dark) {
+        darkTheme_ = dark;
+        DeleteBrush(ctlEditBrush_);
+        DeleteBrush(ctlListBrush_);
+        DeleteBrush(ctlAccentBrush_);
     }
-    darkTheme_ = dark;
-    DeleteBrush(ctlEditBrush_);
-    DeleteBrush(ctlListBrush_);
-    DeleteBrush(ctlAccentBrush_);
     ApplyNativeExplorerTheme(edit_, dark, NativeExplorerTheme::Combo);
     ApplyNativeExplorerTheme(list_, dark);
-    if (edit_ != nullptr) InvalidateRect(edit_, nullptr, FALSE);
-    if (list_ != nullptr) InvalidateRect(list_, nullptr, FALSE);
+    if (edit_ != nullptr) InvalidateRect(edit_, nullptr, TRUE);
+    if (list_ != nullptr) InvalidateRect(list_, nullptr, TRUE);
     if (visible_) Reposition();
 }
 
@@ -337,15 +384,34 @@ bool CommandPalette::HandleDrawItem(LPARAM lParam) {
 
     // Render canonical MDL2 command glyph in left 28-DIP gutter.
     const wchar_t* glyph = haveResult ? CommandDisplayGlyph(results_[item->itemID].command->commandId) : L"";
-    if (glyph != nullptr && glyph[0] != L'\0' && glyphFont_ != nullptr) {
-        HFONT prevFont = static_cast<HFONT>(SelectObject(dc, glyphFont_));
-        RECT glyphRect{item->rcItem.left + Scaled(10), item->rcItem.top,
-                       item->rcItem.left + Scaled(32), item->rcItem.bottom};
-        SetTextColor(dc, highContrast
-                             ? GetSysColor(!enabled ? COLOR_GRAYTEXT : selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT)
-                             : ffui::ToColorRef(!enabled ? theme.textDisabled : emphasized ? theme.textOnAccent : theme.textSecondary));
-        DrawTextW(dc, glyph, 1, &glyphRect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
-        SelectObject(dc, prevFont);
+    if (glyph != nullptr && glyph[0] != L'\0') {
+        const RECT glyphRect{item->rcItem.left + Scaled(10), item->rcItem.top,
+                             item->rcItem.left + Scaled(32), item->rcItem.bottom};
+        const COLORREF glyphColor = highContrast
+            ? GetSysColor(!enabled ? COLOR_GRAYTEXT : selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT)
+            : ffui::ToColorRef(!enabled ? theme.textDisabled : emphasized ? theme.textOnAccent : theme.textSecondary);
+        if (glyphFont_ != nullptr && GlyphMapped(dc, glyph[0])) {
+            HFONT prevFont = static_cast<HFONT>(SelectObject(dc, glyphFont_));
+            SetTextColor(dc, glyphColor);
+            RECT r = glyphRect;
+            DrawTextW(dc, glyph, 1, &r, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+            SelectObject(dc, prevFont);
+        } else {
+            const int r = (std::max)(2, Scaled(2));
+            const int cx = (glyphRect.left + glyphRect.right) / 2;
+            const int cy = (glyphRect.top + glyphRect.bottom) / 2;
+            HBRUSH dotBrush = CreateSolidBrush(glyphColor);
+            HPEN dotPen = CreatePen(PS_SOLID, 1, glyphColor);
+            if (dotBrush != nullptr && dotPen != nullptr) {
+                HGDIOBJ oldB = SelectObject(dc, dotBrush);
+                HGDIOBJ oldP = SelectObject(dc, dotPen);
+                Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
+                SelectObject(dc, oldB);
+                SelectObject(dc, oldP);
+            }
+            if (dotBrush != nullptr) DeleteObject(dotBrush);
+            if (dotPen != nullptr) DeleteObject(dotPen);
+        }
     }
 
     // Restore primary text color for command name.
@@ -354,47 +420,76 @@ bool CommandPalette::HandleDrawItem(LPARAM lParam) {
                          ? GetSysColor(!enabled ? COLOR_GRAYTEXT : selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT)
                          : ffui::ToColorRef(!enabled ? theme.textDisabled : !haveResult ? theme.textSecondary : emphasized ? theme.textOnAccent : theme.text));
 
-    RECT textRect = item->rcItem;
-    textRect.left += Scaled(36);
-    textRect.right -= Scaled(12);
+    const int leftEdge = item->rcItem.left + Scaled(36);
     const int rightEdge = item->rcItem.right - Scaled(12);
-    RECT nameRect = textRect;
-    if (shortcut != nullptr && !shortcut->empty()) {
-        nameRect.right = (std::max)(static_cast<int>(nameRect.left), rightEdge - Scaled(168));
+    int contentRight = rightEdge;
+    bool hasShortcut = false;
+    SIZE scSize{};
+    const int pillPadX = Scaled(7);
+    int pillW = 0;
+    if (enabled && shortcut != nullptr && !shortcut->empty()) {
+        HFONT prevFont = badgeFont_ ? static_cast<HFONT>(SelectObject(dc, badgeFont_)) : nullptr;
+        GetTextExtentPoint32W(dc, shortcut->c_str(), static_cast<int>(shortcut->size()), &scSize);
+        if (prevFont) SelectObject(dc, prevFont);
+        pillW = (std::min)((std::max)(0, rightEdge - leftEdge), static_cast<int>(scSize.cx) + pillPadX * 2);
+        if (pillW > 0) {
+            hasShortcut = true;
+            contentRight = (std::max)(leftEdge, rightEdge - pillW - Scaled(8));
+        }
     }
+
+    int catReserve = 0;
+    if (enabled && category != nullptr && category[0] != L'\0') {
+        HFONT prevFont = badgeFont_ ? static_cast<HFONT>(SelectObject(dc, badgeFont_)) : nullptr;
+        SIZE catSize{};
+        GetTextExtentPoint32W(dc, category, static_cast<int>(wcslen(category)), &catSize);
+        if (prevFont) SelectObject(dc, prevFont);
+        const int catW = (std::min)(static_cast<int>(catSize.cx), Scaled(96));
+        const int needed = catW + Scaled(10);
+        if (contentRight - leftEdge > needed + Scaled(90)) {
+            catReserve = needed;
+        }
+    }
+
+    RECT nameRect{leftEdge, item->rcItem.top,
+                  enabled ? (std::max)(leftEdge, contentRight - catReserve)
+                          : (std::max)(leftEdge, rightEdge - Scaled(96)),
+                  item->rcItem.bottom};
     DrawTextW(dc, text, -1, &nameRect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     int nameWidth = 0;
     SIZE measured{};
     const int textLength = static_cast<int>(wcslen(text));
     if (GetTextExtentPoint32W(dc, text, textLength, &measured)) {
-        nameWidth = (std::min)(measured.cx, nameRect.right - nameRect.left);
+        nameWidth = (std::min)(static_cast<int>(measured.cx),
+                               (std::max)(0, static_cast<int>(nameRect.right - nameRect.left)));
     }
     if (!enabled) {
-        RECT unavailableRect{textRect.left + nameWidth + Scaled(8), item->rcItem.top,
+        RECT unavailableRect{leftEdge + nameWidth + Scaled(8), item->rcItem.top,
                              rightEdge, item->rcItem.bottom};
-        SetTextColor(dc, highContrast ? GetSysColor(COLOR_GRAYTEXT) : ffui::ToColorRef(theme.textTertiary));
-        DrawTextW(dc, L"(unavailable)", -1, &unavailableRect,
-                  DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-    } else {
-        if (category != nullptr && category[0] != L'\0') {
-            HFONT prevFont = badgeFont_ ? static_cast<HFONT>(SelectObject(dc, badgeFont_)) : nullptr;
-            RECT categoryRect{textRect.left + nameWidth + Scaled(10),
-                              item->rcItem.top, nameRect.right, item->rcItem.bottom};
-            SetTextColor(dc, highContrast
-                                 ? GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_GRAYTEXT)
-                                 : ffui::ToColorRef(emphasized ? theme.textOnAccent : theme.textTertiary));
-            DrawTextW(dc, category, -1, &categoryRect,
+        if (unavailableRect.left < unavailableRect.right) {
+            SetTextColor(dc, highContrast ? GetSysColor(COLOR_GRAYTEXT) : ffui::ToColorRef(theme.textTertiary));
+            DrawTextW(dc, L"(unavailable)", -1, &unavailableRect,
                       DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+    } else {
+        if (catReserve > 0 && category != nullptr && category[0] != L'\0') {
+            HFONT prevFont = badgeFont_ ? static_cast<HFONT>(SelectObject(dc, badgeFont_)) : nullptr;
+            RECT categoryRect{leftEdge + nameWidth + Scaled(10),
+                              item->rcItem.top, contentRight, item->rcItem.bottom};
+            if (categoryRect.left < categoryRect.right) {
+                SetTextColor(dc, highContrast
+                                     ? GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_GRAYTEXT)
+                                     : ffui::ToColorRef(emphasized ? theme.textOnAccent : theme.textTertiary));
+                DrawTextW(dc, category, -1, &categoryRect,
+                          DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            }
             if (prevFont) SelectObject(dc, prevFont);
         }
-        if (shortcut != nullptr && !shortcut->empty()) {
+        if (hasShortcut) {
             HFONT prevFont = badgeFont_ ? static_cast<HFONT>(SelectObject(dc, badgeFont_)) : nullptr;
-            SIZE scSize{};
-            GetTextExtentPoint32W(dc, shortcut->c_str(), static_cast<int>(shortcut->size()), &scSize);
-            const int pillPadX = Scaled(7);
             const int pillH = Scaled(20);
             const int pillY = item->rcItem.top + ((item->rcItem.bottom - item->rcItem.top) - pillH) / 2;
-            const int pillLeft = (std::max)(nameRect.right + Scaled(4), rightEdge - scSize.cx - pillPadX * 2);
+            const int pillLeft = (std::max)(contentRight + Scaled(8), rightEdge - pillW);
             RECT pillRect{pillLeft, pillY, rightEdge, pillY + pillH};
             if (!highContrast) {
                 HBRUSH pillBg = CreateSolidBrush(ffui::ToColorRef(emphasized ? theme.accentHover : theme.surfaceElevated));

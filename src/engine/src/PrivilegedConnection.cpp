@@ -21,6 +21,7 @@ using ffprotocol::MessageType;
 
 constexpr std::chrono::milliseconds kHandshakeReplyTimeout{5000};
 constexpr std::chrono::milliseconds kHeartbeatInterval{20000};
+constexpr std::chrono::milliseconds kRevalidationInterval{20000};
 constexpr std::chrono::milliseconds kHeartbeatAckTimeout{10000};
 constexpr std::chrono::milliseconds kInitialBackoff{1000};
 constexpr std::chrono::milliseconds kMaxBackoff{60000};
@@ -175,7 +176,7 @@ bool PrivilegedConnection::SendRequest(uint16_t messageType, const void* payload
         return false;
     }
     return ffipc::WriteFrameOverlapped(
-        pipe->handle, messageType, payload, payloadSize,
+        pipe->handle, messageType, payload, payloadSize, shutdownEvent_,
         std::chrono::steady_clock::now() + std::chrono::seconds(5));
 }
 
@@ -242,10 +243,31 @@ PrivilegedConnection::PipePtr PrivilegedConnection::ConnectVerifyAndHandshake() 
             SetState(ConnectionState::Disconnected, UnavailableReason::ServiceNotRunning);
             return nullptr;
         }
-        // Bounded by running_ so Stop() can't be blocked indefinitely
-        // under sustained pipe contention (unlike every other wait in
-        // this class, WaitNamedPipeW itself has no cancellation hook).
-        if (!WaitNamedPipeW(controlPipeName.c_str(), 2000)) {
+        // Bounded, interruptible WaitNamedPipeW polling so Stop()/DropForIdle()
+        // never stalls up to 2 s under sustained pipe contention.
+        const auto waitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        bool pipeReady = false;
+        while (running_.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < waitDeadline) {
+            if (WaitNamedPipeW(controlPipeName.c_str(), 50)) {
+                pipeReady = true;
+                break;
+            }
+            const DWORD waitErr = GetLastError();
+            if (waitErr != ERROR_SEM_TIMEOUT && waitErr != ERROR_PIPE_BUSY) {
+                break;
+            }
+            if (shutdownEvent_ != nullptr) {
+                if (WaitForSingleObject(shutdownEvent_, 20) == WAIT_OBJECT_0) {
+                    break;
+                }
+            } else {
+                Sleep(20);
+            }
+        }
+        if (!running_.load(std::memory_order_acquire)) {
+            break;
+        }
+        if (!pipeReady) {
             SetState(ConnectionState::Disconnected, UnavailableReason::ServiceNotRunning);
             return nullptr;
         }
@@ -692,6 +714,7 @@ void PrivilegedConnection::ActiveLoop(const PipePtr& pipe) {
             }
         }
     });
+    auto lastVerifiedAt = std::chrono::steady_clock::now();
     while (running_ && !idleDropped_ && !protocolViolation.load()) {
         {
             std::lock_guard<std::mutex> lock(ackMutex);
@@ -701,7 +724,7 @@ void PrivilegedConnection::ActiveLoop(const PipePtr& pipe) {
         {
             std::lock_guard<std::mutex> lock(writeMutex_);
             sendOk = ffipc::WriteFrameOverlapped(
-                pipe->handle, static_cast<uint16_t>(MessageType::Heartbeat), nullptr, 0,
+                pipe->handle, static_cast<uint16_t>(MessageType::Heartbeat), nullptr, 0, shutdownEvent,
                 std::chrono::steady_clock::now() + kHeartbeatAckTimeout);
         }
         if (!sendOk) {
@@ -719,20 +742,23 @@ void PrivilegedConnection::ActiveLoop(const PipePtr& pipe) {
             break;
         }
 
-        // harden-ipc-trust-boundary-gaps D2: D4 requires symmetric mutual
-        // authentication to be re-checked periodically on long-lived
-        // connections. The engine re-runs the service image-path + pin
-        // verification on the heartbeat cadence; a failure is treated exactly
-        // like a heartbeat timeout (off Active into degraded mode).
+        // harden-ipc-trust-boundary-gaps D2 (PA-034): D4 requires symmetric mutual
+        // authentication to be re-checked periodically on a bounded 20 s wall-clock
+        // cadence matching ServiceConnection; failure transitions back to degraded mode.
         if (!VerifyServiceIdentity(pipe->handle)) {
             ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::VolumeStateTransition,
                                           ffprotocol::DiagnosticCode::FFDIAG_ENGINE_DISCONNECTED,
                                           {}, {}, L"heartbeat-service-identity-revalidation", ERROR_INVALID_DATA, 0});
             break;
         }
+        lastVerifiedAt = std::chrono::steady_clock::now();
+        const auto nextDeadline = lastVerifiedAt + kRevalidationInterval;
+        const auto remaining = nextDeadline > lastVerifiedAt
+            ? std::chrono::duration_cast<std::chrono::milliseconds>(nextDeadline - lastVerifiedAt)
+            : std::chrono::milliseconds(0);
 
         std::unique_lock<std::mutex> wakeLock(wakeMutex_);
-        wakeCv_.wait_for(wakeLock, kHeartbeatInterval,
+        wakeCv_.wait_for(wakeLock, (std::min)(kHeartbeatInterval, remaining),
                           [this, &protocolViolation] { return wakeRequested_ || !running_ || protocolViolation.load(); });
         wakeRequested_ = false;
     }

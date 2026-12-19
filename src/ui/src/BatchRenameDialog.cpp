@@ -7,24 +7,15 @@
 #include <filesystem>
 #include <regex>
 #include <unordered_map>
+#include <unordered_set>
 
+#include "ExtendedPath.h"
+#include "FileOperationPolicy.h"
 #include "NativeChrome.h"
 #include "UITheme.h"
 
 namespace ffui {
 namespace {
-
-bool IsInvalidWin32Name(const std::wstring& name) {
-    if (name.empty() || name == L"." || name == L"..") return true;
-    if (name.back() == L' ' || name.back() == L'.') return true;
-    for (wchar_t ch : name) {
-        if (ch < 32 || ch == L'<' || ch == L'>' || ch == L':' || ch == L'"' ||
-            ch == L'/' || ch == L'\\' || ch == L'|' || ch == L'?' || ch == L'*') {
-            return true;
-        }
-    }
-    return false;
-}
 
 std::wstring LowerWide(std::wstring s) {
     std::transform(s.begin(), s.end(), s.begin(),
@@ -72,10 +63,15 @@ std::wstring ReplaceAllLiteral(const std::wstring& input, const std::wstring& fi
 }
 
 std::wstring PadNumber(int value, int width) {
-    std::wstring s = std::to_wstring(value);
+    const bool negative = value < 0;
+    const unsigned long long absVal = negative
+        ? static_cast<unsigned long long>(-(static_cast<long long>(value)))
+        : static_cast<unsigned long long>(value);
+    std::wstring s = std::to_wstring(absVal);
     if (width > 0 && static_cast<int>(s.size()) < width) {
         s.insert(0, static_cast<size_t>(width) - s.size(), L'0');
     }
+    if (negative) s.insert(s.begin(), L'-');
     return s;
 }
 
@@ -95,6 +91,7 @@ constexpr int kIdList = 112;
 constexpr int kIdApply = 113;
 constexpr int kIdCancel = 114;
 constexpr int kIdStatus = 115;
+constexpr int kIdStepNum = 116;
 
 struct DialogState {
     std::vector<std::wstring> sources;
@@ -106,16 +103,26 @@ struct DialogState {
     HFONT font = nullptr;
     HBRUSH bgBrush = nullptr;
     HBRUSH editBrush = nullptr;
+    HWND findLabel = nullptr;
     HWND findEdit = nullptr;
+    HWND replaceLabel = nullptr;
     HWND replaceEdit = nullptr;
     HWND regexCheck = nullptr;
     HWND caseSensCheck = nullptr;
+    HWND prefixLabel = nullptr;
     HWND prefixEdit = nullptr;
+    HWND suffixLabel = nullptr;
     HWND suffixEdit = nullptr;
     HWND counterCheck = nullptr;
+    HWND startLabel = nullptr;
     HWND startEdit = nullptr;
+    HWND stepLabel = nullptr;
+    HWND stepEdit = nullptr;
+    HWND padLabel = nullptr;
     HWND padEdit = nullptr;
+    HWND caseLabel = nullptr;
     HWND caseCombo = nullptr;
+    HWND extLabel = nullptr;
     HWND extEdit = nullptr;
     HWND listView = nullptr;
     HWND statusLabel = nullptr;
@@ -130,6 +137,91 @@ struct DialogState {
         return s;
     }
 
+    void ApplyThemeResources(HWND hwnd) {
+        if (bgBrush) {
+            DeleteObject(bgBrush);
+            bgBrush = nullptr;
+        }
+        if (editBrush) {
+            DeleteObject(editBrush);
+            editBrush = nullptr;
+        }
+        const bool hc = UiSystemHighContrast();
+        const UiTheme theme = GetUiTheme(darkTheme);
+        bgBrush = CreateSolidBrush(hc ? GetSysColor(COLOR_WINDOW) : ToColorRef(theme.background));
+        editBrush = CreateSolidBrush(hc ? GetSysColor(COLOR_WINDOW) : ToColorRef(theme.surfaceElevated));
+        ApplyImmersiveDarkTitleBar(hwnd, darkTheme && !hc);
+
+        const bool useDarkNative = darkTheme && !hc;
+        for (HWND ctl : {findEdit, replaceEdit, prefixEdit, suffixEdit, startEdit, stepEdit, padEdit, extEdit, caseCombo}) {
+            if (ctl) ApplyNativeExplorerTheme(ctl, useDarkNative, NativeExplorerTheme::Combo);
+        }
+        for (HWND ctl : {regexCheck, caseSensCheck, counterCheck, listView, applyBtn, cancelBtn}) {
+            if (ctl) ApplyNativeExplorerTheme(ctl, useDarkNative);
+        }
+        if (listView) {
+            ListView_SetBkColor(listView, hc ? GetSysColor(COLOR_WINDOW) : ToColorRef(theme.surfaceElevated));
+            ListView_SetTextBkColor(listView, hc ? GetSysColor(COLOR_WINDOW) : ToColorRef(theme.surfaceElevated));
+            ListView_SetTextColor(listView, hc ? GetSysColor(COLOR_WINDOWTEXT) : ToColorRef(theme.text));
+            AttachThemedListHeader(listView);
+        }
+        InvalidateRect(hwnd, nullptr, TRUE);
+    }
+
+    void LayoutControls(HWND hwnd) {
+        const float dpi = ffui::UiDpiScaleForWindow(hwnd);
+        auto sc = [dpi](int dip) -> int { return static_cast<int>(static_cast<float>(dip) * dpi + 0.5f); };
+
+        HFONT newFont = CreateFontW(-sc(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                    CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        if (newFont) {
+            if (font) DeleteObject(font);
+            font = newFont;
+        }
+        auto move = [&](HWND ctl, int x, int y, int w, int h) {
+            if (!ctl) return;
+            if (font) SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+            SetWindowPos(ctl, nullptr, sc(x), sc(y), sc(w), sc(h), SWP_NOZORDER | SWP_NOACTIVATE);
+        };
+
+        move(findLabel, 16, 16, 66, 20);
+        move(findEdit, 86, 14, 190, 24);
+        move(replaceLabel, 292, 16, 62, 20);
+        move(replaceEdit, 358, 14, 190, 24);
+        move(regexCheck, 564, 16, 70, 20);
+        move(caseSensCheck, 638, 16, 98, 20);
+
+        move(prefixLabel, 16, 48, 66, 20);
+        move(prefixEdit, 86, 46, 190, 24);
+        move(suffixLabel, 292, 48, 62, 20);
+        move(suffixEdit, 358, 46, 190, 24);
+        move(counterCheck, 564, 48, 100, 20);
+
+        move(caseLabel, 16, 80, 66, 20);
+        move(caseCombo, 86, 78, 124, 120);
+        move(extLabel, 222, 80, 70, 20);
+        move(extEdit, 296, 78, 80, 24);
+        move(startLabel, 390, 80, 40, 20);
+        move(startEdit, 432, 78, 46, 24);
+        move(stepLabel, 490, 80, 36, 20);
+        move(stepEdit, 528, 78, 46, 24);
+        move(padLabel, 586, 80, 32, 20);
+        move(padEdit, 620, 78, 42, 24);
+
+        move(listView, 16, 114, 720, 310);
+        if (listView) {
+            ListView_SetColumnWidth(listView, 0, sc(260));
+            ListView_SetColumnWidth(listView, 1, sc(280));
+            ListView_SetColumnWidth(listView, 2, sc(160));
+        }
+
+        move(statusLabel, 16, 438, 512, 22);
+        move(applyBtn, 544, 434, 92, 30);
+        move(cancelBtn, 644, 434, 92, 30);
+        InvalidateRect(hwnd, nullptr, TRUE);
+    }
+
     void RefreshPreview() {
         BatchRenameOptions opts;
         opts.findText = ReadEdit(findEdit);
@@ -140,6 +232,8 @@ struct DialogState {
         opts.suffix = ReadEdit(suffixEdit);
         opts.addCounter = SendMessageW(counterCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
         opts.startNumber = _wtoi(ReadEdit(startEdit).c_str());
+        const int rawStep = _wtoi(ReadEdit(stepEdit).c_str());
+        opts.stepNumber = rawStep == 0 ? 1 : rawStep;
         opts.zeroPad = std::clamp(_wtoi(ReadEdit(padEdit).c_str()), 1, 6);
         const int caseSel = static_cast<int>(SendMessageW(caseCombo, CB_GETCURSEL, 0, 0));
         if (caseSel == 1) opts.caseTransform = BatchRenameCase::Lowercase;
@@ -147,7 +241,9 @@ struct DialogState {
         else if (caseSel == 3) opts.caseTransform = BatchRenameCase::TitleCase;
         opts.newExtension = ReadEdit(extEdit);
 
-        plan = ComputeBatchRenamePlan(sources, opts);
+        plan = ComputeBatchRenamePlan(sources, opts, [](const std::wstring& path) {
+            return GetFileAttributesW(ExtendedLengthPath(path).c_str()) != INVALID_FILE_ATTRIBUTES;
+        });
 
         ListView_DeleteAllItems(listView);
         int changedCount = 0;
@@ -183,117 +279,112 @@ LRESULT CALLBACK BatchRenameProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         case WM_CREATE: {
             state = reinterpret_cast<DialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
             if (!state) return -1;
-            const UiTheme theme = GetUiTheme(state->darkTheme);
-            const float dpi = ffui::UiDpiScaleForWindow(hwnd);
-            auto sc = [dpi](int dip) -> int { return static_cast<int>(static_cast<float>(dip) * dpi + 0.5f); };
-            state->bgBrush = CreateSolidBrush(ToColorRef(theme.background));
-            state->editBrush = CreateSolidBrush(ToColorRef(theme.surfaceElevated));
-            state->font = CreateFontW(-sc(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                      CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-            ApplyImmersiveDarkTitleBar(hwnd, state->darkTheme);
 
-            auto addLabel = [&](const wchar_t* text, int x, int y, int w, int h) -> HWND {
-                HWND ctl = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
-                                           sc(x), sc(y), sc(w), sc(h), hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
-                SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), TRUE);
-                return ctl;
+            auto addLabel = [&](const wchar_t* text) -> HWND {
+                return CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+                                       0, 0, 10, 10, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
             };
-            auto addEdit = [&](int id, const wchar_t* init, int x, int y, int w, int h) -> HWND {
-                HWND ctl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", init,
-                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                           sc(x), sc(y), sc(w), sc(h), hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-                                           GetModuleHandleW(nullptr), nullptr);
-                SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), TRUE);
-                ApplyNativeExplorerTheme(ctl, state->darkTheme, NativeExplorerTheme::Combo);
-                return ctl;
+            auto addEdit = [&](int id, const wchar_t* init) -> HWND {
+                return CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", init,
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                       0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                                       GetModuleHandleW(nullptr), nullptr);
             };
-            auto addCheck = [&](int id, const wchar_t* text, int x, int y, int w, int h) -> HWND {
-                HWND ctl = CreateWindowExW(0, L"BUTTON", text,
-                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                           sc(x), sc(y), sc(w), sc(h), hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-                                           GetModuleHandleW(nullptr), nullptr);
-                SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), TRUE);
-                ApplyNativeExplorerTheme(ctl, state->darkTheme);
-                return ctl;
+            auto addCheck = [&](int id, const wchar_t* text) -> HWND {
+                return CreateWindowExW(0, L"BUTTON", text,
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                       0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                                       GetModuleHandleW(nullptr), nullptr);
             };
 
-            addLabel(L"Find:", 16, 16, 66, 20);
-            state->findEdit = addEdit(kIdFind, L"", 86, 14, 190, 24);
-            addLabel(L"Replace:", 292, 16, 62, 20);
-            state->replaceEdit = addEdit(kIdReplace, L"", 358, 14, 190, 24);
-            state->regexCheck = addCheck(kIdRegex, L"Regex", 564, 16, 70, 20);
-            state->caseSensCheck = addCheck(kIdCaseSens, L"Match case", 638, 16, 98, 20);
+            state->findLabel = addLabel(L"Find:");
+            state->findEdit = addEdit(kIdFind, L"");
+            state->replaceLabel = addLabel(L"Replace:");
+            state->replaceEdit = addEdit(kIdReplace, L"");
+            state->regexCheck = addCheck(kIdRegex, L"Regex");
+            state->caseSensCheck = addCheck(kIdCaseSens, L"Match case");
 
-            addLabel(L"Prefix:", 16, 48, 66, 20);
-            state->prefixEdit = addEdit(kIdPrefix, L"", 86, 46, 190, 24);
-            addLabel(L"Suffix:", 292, 48, 62, 20);
-            state->suffixEdit = addEdit(kIdSuffix, L"", 358, 46, 190, 24);
-            state->counterCheck = addCheck(kIdCounter, L"Number", 564, 48, 76, 20);
-            state->startEdit = addEdit(kIdStartNum, L"1", 644, 46, 40, 24);
-            state->padEdit = addEdit(kIdPadNum, L"3", 690, 46, 36, 24);
+            state->prefixLabel = addLabel(L"Prefix:");
+            state->prefixEdit = addEdit(kIdPrefix, L"");
+            state->suffixLabel = addLabel(L"Suffix:");
+            state->suffixEdit = addEdit(kIdSuffix, L"");
+            state->counterCheck = addCheck(kIdCounter, L"Number");
 
-            addLabel(L"Case:", 16, 80, 66, 20);
+            state->caseLabel = addLabel(L"Case:");
             state->caseCombo = CreateWindowExW(0, L"COMBOBOX", L"",
                                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                               sc(86), sc(78), sc(190), sc(120), hwnd,
+                                               0, 0, 10, 10, hwnd,
                                                reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdCaseCombo)),
                                                GetModuleHandleW(nullptr), nullptr);
-            SendMessageW(state->caseCombo, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), TRUE);
-            ApplyNativeExplorerTheme(state->caseCombo, state->darkTheme, NativeExplorerTheme::Combo);
             SendMessageW(state->caseCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Unchanged"));
             SendMessageW(state->caseCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"lowercase"));
             SendMessageW(state->caseCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"UPPERCASE"));
             SendMessageW(state->caseCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Title Case"));
             SendMessageW(state->caseCombo, CB_SETCURSEL, 0, 0);
 
-            addLabel(L"Extension:", 292, 80, 66, 20);
-            state->extEdit = addEdit(kIdExtEdit, L"", 358, 78, 120, 24);
-            addLabel(L"(optional, e.g. txt)", 486, 80, 180, 20);
+            state->extLabel = addLabel(L"Extension:");
+            state->extEdit = addEdit(kIdExtEdit, L"");
+            state->startLabel = addLabel(L"Start:");
+            state->startEdit = addEdit(kIdStartNum, L"1");
+            state->stepLabel = addLabel(L"Step:");
+            state->stepEdit = addEdit(kIdStepNum, L"1");
+            state->padLabel = addLabel(L"Pad:");
+            state->padEdit = addEdit(kIdPadNum, L"3");
 
             state->listView = CreateWindowExW(
                 WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                 WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER,
-                sc(16), sc(114), sc(720), sc(310), hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdList)),
+                0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdList)),
                 GetModuleHandleW(nullptr), nullptr);
             ListView_SetExtendedListViewStyle(state->listView, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-            SendMessageW(state->listView, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), TRUE);
-            ApplyNativeExplorerTheme(state->listView, state->darkTheme);
-            ListView_SetBkColor(state->listView, ToColorRef(theme.surfaceElevated));
-            ListView_SetTextBkColor(state->listView, ToColorRef(theme.surfaceElevated));
-            ListView_SetTextColor(state->listView, ToColorRef(theme.text));
 
             LVCOLUMNW col{};
             col.mask = LVCF_TEXT | LVCF_WIDTH;
             col.pszText = const_cast<wchar_t*>(L"Original Name");
-            col.cx = sc(260);
+            col.cx = 260;
             ListView_InsertColumn(state->listView, 0, &col);
             col.pszText = const_cast<wchar_t*>(L"New Name");
-            col.cx = sc(280);
+            col.cx = 280;
             ListView_InsertColumn(state->listView, 1, &col);
             col.pszText = const_cast<wchar_t*>(L"Status");
-            col.cx = sc(160);
+            col.cx = 160;
             ListView_InsertColumn(state->listView, 2, &col);
-            AttachThemedListHeader(state->listView);
 
-            state->statusLabel = addLabel(L"", 16, 438, 480, 22);
+            state->statusLabel = addLabel(L"");
             state->applyBtn = CreateWindowExW(
                 0, L"BUTTON", L"Rename", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                sc(544), sc(434), sc(92), sc(30), hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdApply)),
+                0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdApply)),
                 GetModuleHandleW(nullptr), nullptr);
-            SendMessageW(state->applyBtn, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), TRUE);
-            ApplyNativeExplorerTheme(state->applyBtn, state->darkTheme);
             state->cancelBtn = CreateWindowExW(
                 0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                sc(644), sc(434), sc(92), sc(30), hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdCancel)),
+                0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdCancel)),
                 GetModuleHandleW(nullptr), nullptr);
-            SendMessageW(state->cancelBtn, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), TRUE);
-            ApplyNativeExplorerTheme(state->cancelBtn, state->darkTheme);
 
+            state->LayoutControls(hwnd);
+            state->ApplyThemeResources(hwnd);
             state->RefreshPreview();
             SetFocus(state->findEdit);
             return 0;
         }
+        case WM_DPICHANGED: {
+            if (state) {
+                if (lParam != 0) {
+                    const auto* suggested = reinterpret_cast<const RECT*>(lParam);
+                    SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                                 suggested->right - suggested->left,
+                                 suggested->bottom - suggested->top,
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                state->LayoutControls(hwnd);
+            }
+            return 0;
+        }
+        case WM_THEMECHANGED:
+        case WM_SETTINGCHANGE:
+            if (state) {
+                state->ApplyThemeResources(hwnd);
+            }
+            return 0;
         case WM_ERASEBKGND:
             if (state && state->bgBrush) {
                 RECT rc{};
@@ -305,20 +396,22 @@ LRESULT CALLBACK BatchRenameProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         case WM_CTLCOLORSTATIC:
         case WM_CTLCOLORBTN:
             if (state) {
+                const bool hc = UiSystemHighContrast();
                 const UiTheme theme = GetUiTheme(state->darkTheme);
                 HDC dc = reinterpret_cast<HDC>(wParam);
-                SetTextColor(dc, ToColorRef(theme.text));
-                SetBkColor(dc, ToColorRef(theme.background));
+                SetTextColor(dc, hc ? GetSysColor(COLOR_WINDOWTEXT) : ToColorRef(theme.text));
+                SetBkColor(dc, hc ? GetSysColor(COLOR_WINDOW) : ToColorRef(theme.background));
                 return reinterpret_cast<LRESULT>(state->bgBrush);
             }
             break;
         case WM_CTLCOLOREDIT:
         case WM_CTLCOLORLISTBOX:
             if (state) {
+                const bool hc = UiSystemHighContrast();
                 const UiTheme theme = GetUiTheme(state->darkTheme);
                 HDC dc = reinterpret_cast<HDC>(wParam);
-                SetTextColor(dc, ToColorRef(theme.text));
-                SetBkColor(dc, ToColorRef(theme.surfaceElevated));
+                SetTextColor(dc, hc ? GetSysColor(COLOR_WINDOWTEXT) : ToColorRef(theme.text));
+                SetBkColor(dc, hc ? GetSysColor(COLOR_WINDOW) : ToColorRef(theme.surfaceElevated));
                 return reinterpret_cast<LRESULT>(state->editBrush);
             }
             break;
@@ -372,6 +465,13 @@ LRESULT CALLBACK BatchRenameProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
 std::vector<BatchRenameEntry> ComputeBatchRenamePlan(const std::vector<std::wstring>& sourcePaths,
                                                      const BatchRenameOptions& options) {
+    return ComputeBatchRenamePlan(sourcePaths, options, nullptr);
+}
+
+std::vector<BatchRenameEntry> ComputeBatchRenamePlan(
+    const std::vector<std::wstring>& sourcePaths,
+    const BatchRenameOptions& options,
+    const std::function<bool(const std::wstring&)>& pathExists) {
     std::vector<BatchRenameEntry> entries;
     entries.reserve(sourcePaths.size());
 
@@ -387,6 +487,12 @@ std::vector<BatchRenameEntry> ComputeBatchRenamePlan(const std::vector<std::wstr
         }
     }
 
+    std::unordered_set<std::wstring> sourceKeys;
+    sourceKeys.reserve(sourcePaths.size());
+    for (const auto& sp : sourcePaths) {
+        sourceKeys.insert(LowerWide(std::filesystem::path(sp).lexically_normal().wstring()));
+    }
+
     int counter = options.startNumber;
     const int step = options.stepNumber == 0 ? 1 : options.stepNumber;
     std::unordered_map<std::wstring, std::vector<size_t>> targetCounts;
@@ -396,7 +502,8 @@ std::vector<BatchRenameEntry> ComputeBatchRenamePlan(const std::vector<std::wstr
         BatchRenameEntry entry;
         entry.sourcePath = sourcePaths[i];
         entry.originalName = p.filename().wstring();
-        const bool isDir = std::filesystem::is_directory(p);
+        std::error_code ec;
+        const bool isDir = std::filesystem::is_directory(p, ec);
         std::wstring stem = isDir ? entry.originalName : p.stem().wstring();
         std::wstring ext = isDir ? L"" : p.extension().wstring();
 
@@ -443,14 +550,22 @@ std::vector<BatchRenameEntry> ComputeBatchRenamePlan(const std::vector<std::wstr
 
         entry.proposedName = stem + ext;
         entry.changed = entry.proposedName != entry.originalName;
-        if (!entry.hasError && IsInvalidWin32Name(entry.proposedName)) {
+        std::wstring invalidReason;
+        if (!entry.hasError && !IsValidFileName(entry.proposedName, &invalidReason)) {
             entry.hasError = true;
-            entry.errorReason = L"Invalid filename";
+            entry.errorReason = invalidReason.empty() ? L"Invalid filename" : invalidReason;
         }
 
-        const std::wstring parentLower = LowerWide(p.parent_path().wstring());
-        const std::wstring key = parentLower + L"\\" + LowerWide(entry.proposedName);
-        targetCounts[key].push_back(i);
+        const std::filesystem::path targetPath = p.parent_path() / entry.proposedName;
+        const std::wstring targetKey = LowerWide(targetPath.lexically_normal().wstring());
+        targetCounts[targetKey].push_back(i);
+
+        if (!entry.hasError && entry.changed && pathExists &&
+            !sourceKeys.contains(targetKey) && pathExists(targetPath.wstring())) {
+            entry.hasError = true;
+            entry.errorReason = L"Name already exists";
+        }
+
         entries.push_back(std::move(entry));
     }
 

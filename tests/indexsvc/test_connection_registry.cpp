@@ -9,6 +9,8 @@ using namespace fftest;
 
 
 int main() {
+    ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "connection registry test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     using ffindexsvc::ConnectionRegistry;
     using ffprotocol::VolumeId;
 

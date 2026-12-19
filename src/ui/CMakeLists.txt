@@ -86,6 +86,8 @@ set(FF_UI_FILE_OPERATION_SOURCES
   src/BatchRenameDialog.h
   src/ArchiveOperations.cpp
   src/ArchiveOperations.h
+  src/RestartManagerAttribution.cpp
+  src/RestartManagerAttribution.h
 )
 
 set(FF_UI_PREVIEW_SOURCES
@@ -212,9 +214,11 @@ target_link_libraries(FastFiles PRIVATE
   dwrite
   dcomp
   windowscodecs
+  cldapi
   shell32
   ole32
   comctl32
   comdlg32
+  rstrtmgr
   uiautomationcore
 )

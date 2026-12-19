@@ -90,6 +90,7 @@ public:
                                   bool descending, uint32_t maxResults,
                                   IndexedSearchCallback callback);
     void CancelIndexedSearch(uint64_t requestId);
+    uint32_t ReleaseDirectoryWatches(const std::vector<std::wstring>& paths, uint32_t timeoutMs = 1000);
     uint64_t LastRequestId() const { return lastRequestId_.load(); }
 
     // Reads the most recently published snapshot directly out of the
@@ -137,6 +138,7 @@ private:
     void FailFolderAggregateCallbacks();
     // Fails any stranded volume/status callbacks when the control pipe drops.
     void FailVolumeAndStatusCallbacks();
+    void FailReleaseWatchAcks();
     bool MapSnapshotGeneration(const std::wstring& sectionPrefix, uint64_t generation);
     void UnmapSnapshotSection();
     void LaunchEngineIfNotRunning(const std::wstring& pipeName);
@@ -144,6 +146,11 @@ private:
     // Waits the reconnect cadence, interruptible by RetryConnect()/Stop().
     // Returns false when the client is stopping (caller should exit).
     bool WaitForRetryDelay();
+
+    // Replays any pending config reload and pause overrides after reconnect.
+    void ReplayPendingConfiguration();
+
+    static constexpr size_t kMaxInvalidationQueueSize = 64;
 
     std::wstring enginePipeName_;
     std::mutex pipeStateMutex_;
@@ -181,18 +188,43 @@ private:
     StatusCallback onStatus_;
     DirectoryErrorCallback onDirectoryError_;
     std::mutex volumeCallbackMutex_;
-    UnavailableVolumesCallback onUnavailableVolumes_;
-    ForgetUnavailableVolumeCallback onForgetUnavailableVolume_;
-    int64_t pendingForgetVolumeRowId_ = 0;
+    struct PendingUnavailableVolumes {
+        uint64_t token = 0;
+        UnavailableVolumesCallback callback;
+    };
+    struct PendingForgetUnavailableVolume {
+        uint64_t token = 0;
+        int64_t volumeRowId = 0;
+        ForgetUnavailableVolumeCallback callback;
+    };
+    std::deque<PendingUnavailableVolumes> unavailableVolumesCallbacks_;
+    std::deque<PendingForgetUnavailableVolume> forgetUnavailableVolumeCallbacks_;
+    uint64_t nextVolumeCallbackToken_ = 1;
     std::mutex aggregateCallbackMutex_;
     // Storage-analysis issues overlapping subtree requests concurrently; the
     // callback for each in-flight request is keyed by its request id so a
     // later request no longer overwrites an earlier one's callback.
     std::map<uint64_t, FolderAggregateCallback> aggregateCallbacks_;
     std::mutex volumeStatusCallbackMutex_;
-    VolumeStatusCallback onVolumeStatus_;
+    struct PendingVolumeStatus {
+        uint64_t token = 0;
+        VolumeStatusCallback callback;
+    };
+    std::deque<PendingVolumeStatus> volumeStatusCallbacks_;
+    uint64_t nextVolumeStatusToken_ = 1;
+    std::mutex replayConfigMutex_;
+    bool pendingConfigReload_ = false;
+    bool hasConfigReloaded_ = false;
+    std::map<uint8_t, bool> desiredPausedStates_;
     std::mutex indexedSearchCallbackMutex_;
     std::map<uint64_t, IndexedSearchCallback> indexedSearchCallbacks_;
+    struct PendingReleaseAck {
+        uint32_t releasedCount = 0;
+        bool completed = false;
+    };
+    std::mutex releaseAckMutex_;
+    std::condition_variable releaseAckCv_;
+    std::map<uint64_t, std::shared_ptr<PendingReleaseAck>> releaseAckWaiters_;
 };
 
 } // namespace ffui

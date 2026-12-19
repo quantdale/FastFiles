@@ -722,6 +722,8 @@ void TestSelectionArrayOwnsResultsAcrossCacheInvalidation() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "search uia test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestSemanticStorageListConfiguration();
     TestExpectedIdentitySurvivesActionDispatch();
     TestSelectionArrayOwnsResultsAcrossCacheInvalidation();

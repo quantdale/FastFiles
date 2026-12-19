@@ -1,4 +1,4 @@
-<#
+﻿<#
     Deterministic UI-v3 visual catalog.
 
     Every PASS image is preceded by a semantic UIA assertion. A failed action
@@ -97,46 +97,46 @@ function New-VisualFixtures {
 }
 
 function Backup-VisualProductState {
-    $stateRoot = Join-Path $env:LOCALAPPDATA 'FastFiles'
-    $backupRoot = Join-Path ([IO.Path]::GetTempPath()) ('ffviz-state-' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
-    # Search history is also rendered by Home. Back it up with the workspace
-    # state so committed visual evidence cannot inherit prior user queries.
-    $files = @('workspace-state.json', 'settings.json', 'shortcuts.json', 'search-history.txt')
-    $entries = [System.Collections.Generic.List[object]]::new()
-    foreach ($name in $files) {
-        $source = Join-Path $stateRoot $name
-        $backup = Join-Path $backupRoot $name
-        $exists = Test-Path -LiteralPath $source
-        if ($exists) { Copy-Item -LiteralPath $source -Destination $backup -Force }
-        [void]$entries.Add([pscustomobject]@{ Source = $source; Backup = $backup; Exists = $exists })
-        if ($exists) { Remove-Item -LiteralPath $source -Force }
+    param([string] $ProfileRoot = '')
+    $managedByTemp = [string]::IsNullOrWhiteSpace($ProfileRoot)
+    $sandboxRoot = if ($managedByTemp) {
+        Join-Path ([IO.Path]::GetTempPath()) ('ffviz-profile-' + [guid]::NewGuid().ToString('N'))
+    } else {
+        [IO.Path]::GetFullPath($ProfileRoot)
     }
-    return [pscustomobject]@{ Root = $stateRoot; BackupRoot = $backupRoot; Entries = @($entries) }
+    $localAppData = Join-Path $sandboxRoot 'LocalAppData'
+    $appData = Join-Path $sandboxRoot 'RoamingAppData'
+    $stateRoot = Join-Path $localAppData 'FastFiles'
+    New-Item -ItemType Directory -Path $localAppData, $appData, $stateRoot -Force | Out-Null
+    return [pscustomobject]@{
+        SandboxRoot = $sandboxRoot
+        LocalAppData = $localAppData
+        RoamingAppData = $appData
+        StateRoot = $stateRoot
+        ManagedByTemp = $managedByTemp
+        Environment = @{
+            LOCALAPPDATA = $localAppData
+            APPDATA = $appData
+        }
+    }
 }
 
 function Restore-VisualProductState {
     param($Backup)
     if (-not $Backup) { return }
-    foreach ($entry in $Backup.Entries) {
-        if (Test-Path -LiteralPath $entry.Source) { Remove-Item -LiteralPath $entry.Source -Force -ErrorAction SilentlyContinue }
-        if ($entry.Exists -and (Test-Path -LiteralPath $entry.Backup)) {
-            New-Item -ItemType Directory -Path (Split-Path $entry.Source -Parent) -Force | Out-Null
-            Copy-Item -LiteralPath $entry.Backup -Destination $entry.Source -Force
-        }
-    }
-    if (Test-Path -LiteralPath $Backup.BackupRoot) {
-        Remove-Item -LiteralPath $Backup.BackupRoot -Recurse -Force -ErrorAction SilentlyContinue
+    if ($Backup.ManagedByTemp -and $Backup.SandboxRoot -and (Test-Path -LiteralPath $Backup.SandboxRoot)) {
+        Remove-Item -LiteralPath $Backup.SandboxRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
 function Reset-VisualProductStateForScenario {
     param($Backup)
-    if (-not $Backup) { return }
-    foreach ($entry in $Backup.Entries) {
-        if (Test-Path -LiteralPath $entry.Source) {
-            Remove-Item -LiteralPath $entry.Source -Force -ErrorAction SilentlyContinue
-        }
+    if (-not $Backup -or -not $Backup.StateRoot) { return }
+    if (Test-Path -LiteralPath $Backup.StateRoot) {
+        Get-ChildItem -LiteralPath $Backup.StateRoot -Force -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    } else {
+        New-Item -ItemType Directory -Path $Backup.StateRoot -Force | Out-Null
     }
 }
 
@@ -267,7 +267,7 @@ function New-VisualActionResult {
 }
 
 function Start-VisualContext {
-    param([string] $Exe, [string] $RepoRoot, [string] $FixtureRoot)
+    param([string] $Exe, [string] $RepoRoot, [string] $FixtureRoot, [hashtable] $Environment = @{})
     $driver = New-UiaDriver -TimeoutMs 5000 -PollIntervalMs 100 -MaxTreeDepth 24 -MaxTreeWidth 160
     $existingEngineIds = @(
         Get-Process -Name FastFilesEngine -ErrorAction SilentlyContinue |
@@ -276,7 +276,18 @@ function Start-VisualContext {
     $process = $null
     $main = $null
     try {
-        $process = Start-Process -FilePath $Exe -WorkingDirectory (Split-Path $Exe -Parent) -PassThru
+        $startArgs = @{
+            FilePath = $Exe
+            WorkingDirectory = (Split-Path $Exe -Parent)
+            PassThru = $true
+        }
+        if ($Environment -and $Environment.Count -gt 0) {
+            $merged = @{}
+            Get-ChildItem Env: | ForEach-Object { $merged[$_.Name] = $_.Value }
+            foreach ($key in $Environment.Keys) { $merged[[string]$key] = [string]$Environment[$key] }
+            $startArgs.Environment = $merged
+        }
+        $process = Start-Process @startArgs
         $main = Wait-VisualMainWindow -Driver $driver -ProcessId $process.Id -TimeoutMs 25000
         if (-not $main) {
             throw 'FastFiles main window was not discoverable within 25 seconds'
@@ -1132,7 +1143,7 @@ function Invoke-UiVisualValidationCapability {
     $overallReason = $null
     try {
         if (-not (Test-Path -LiteralPath $exe)) { throw "visual executable not found: $exe" }
-        $backup = Backup-VisualProductState
+        $backup = Backup-VisualProductState -ProfileRoot (Join-Path $ArtifactsDir 'profile')
         $fixtureMapping = New-VisualFixtureDrive -PhysicalRoot $fixturePhysicalRoot
         $fixtureRoot = $fixtureMapping.Root
         $fixtures = New-VisualFixtures -Root $fixtureRoot
@@ -1174,7 +1185,7 @@ function Invoke-UiVisualValidationCapability {
                 # one-time run-level reset is insufficient for a deterministic
                 # catalog.
                 Reset-VisualProductStateForScenario -Backup $backup
-                $context = Start-VisualContext -Exe $exe -RepoRoot $repoRoot -FixtureRoot $fixtureRoot
+                $context = Start-VisualContext -Exe $exe -RepoRoot $repoRoot -FixtureRoot $fixtureRoot -Environment $backup.Environment
                 $themeResult = Set-VisualTheme -Context $context -Theme ([string]$scenario.Theme)
                 if (-not $themeResult.Pass) { throw "theme precondition failed: $($themeResult.Reason)" }
                 $sizeResult = Set-VisualWindowSize -Context $context -Width ([int]$scenario.Width)

@@ -148,4 +148,23 @@ bool VerifyPinnedSignature(const std::wstring& filePath, const Thumbprint& expec
 #endif
 }
 
+bool VerifyPinnedSignature(HANDLE fileHandle, const std::wstring& canonicalPath,
+                           const Thumbprint& expected) noexcept {
+#ifdef FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED
+    // Compile-time-only escape hatch for a disposable local diagnostic build.
+    // Never enable this in a shipped binary: production mutual authentication
+    // must continue to fail closed when pins are not configured.
+    (void)fileHandle;
+    (void)canonicalPath;
+    (void)expected;
+    return true;
+#else
+    if (IsPlaceholderThumbprint(expected)) {
+        return false; // fail closed: pin not yet configured
+    }
+    auto actual = VerifyAuthenticodeAndGetThumbprint(fileHandle, canonicalPath);
+    return actual.has_value() && ConstantTimeThumbprintEqual(*actual, expected);
+#endif
+}
+
 } // namespace ffsetup

@@ -1,8 +1,12 @@
+#include "ExtendedPath.h"
 #include "ThumbnailCache.h"
 
 #include "Preview.h"
 #include "ShutdownDiagnostics.h"
+#include "ffprotocol/WindowsPath.h"
 
+#include <algorithm>
+#include <chrono>
 #include <shobjidl.h>
 
 namespace ffui {
@@ -21,6 +25,7 @@ ThumbnailCache::~ThumbnailCache() {
         queuedSet_.clear();
     }
     workAvailable_.notify_all();
+    idleCv_.notify_all();
     if (worker_.joinable()) {
         AppendShutdownPhase(L"thumbnail-worker-join", L"begin");
         worker_.join();
@@ -42,7 +47,6 @@ std::wstring ThumbnailCache::MakeCacheKey(const std::wstring& path, UINT targetP
 
 void ThumbnailCache::Prefetch(const std::wstring& path, UINT targetPx, uint32_t attributes) {
     if (path.empty() || targetPx == 0) return;
-    if (IsCloudPlaceholderAttributes(attributes)) return;
     const std::wstring key = MakeCacheKey(path, targetPx);
     std::lock_guard<std::mutex> lock(mutex_);
     if (stopping_.load()) return;
@@ -78,14 +82,36 @@ void ThumbnailCache::WorkerLoop() {
             req = std::move(queue_.back());
             queue_.pop_back();
             queuedSet_.erase(req.key);
+            inFlightPath_ = req.path;
+            inFlightCancelled_ = false;
         }
+
+        struct InFlightGuard {
+            ThumbnailCache* self;
+            bool committed = false;
+            ~InFlightGuard() {
+                if (!committed) {
+                    std::lock_guard<std::mutex> lock(self->mutex_);
+                    self->inFlightPath_.clear();
+                    self->inFlightCancelled_ = false;
+                    self->idleCv_.notify_all();
+                }
+            }
+        } guard{this};
 
         HBITMAP bmp = ResolveThumbnail(req.path, req.targetPx, req.attributes);
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (stopping_.load()) {
+            inFlightPath_.clear();
+            const bool cancelled = inFlightCancelled_;
+            inFlightCancelled_ = false;
+            guard.committed = true;
+            idleCv_.notify_all();
+
+            if (stopping_.load() || cancelled) {
                 if (bmp != nullptr) DeleteObject(bmp);
-                return;
+                if (stopping_.load()) return;
+                continue;
             }
             if (bmp == nullptr) {
                 if (failedSet_.size() >= 1024) failedSet_.clear();
@@ -105,17 +131,30 @@ void ThumbnailCache::WorkerLoop() {
 }
 
 HBITMAP ThumbnailCache::ResolveThumbnail(const std::wstring& path, UINT targetPx, uint32_t attributes) {
-    if (IsCloudPlaceholderAttributes(attributes)) return nullptr;
-    if (attributes == 0) {
-        const DWORD diskAttrs = GetFileAttributesW(path.c_str());
-        if (diskAttrs == INVALID_FILE_ATTRIBUTES || IsCloudPlaceholderAttributes(diskAttrs)) {
+    if (path.empty() || targetPx == 0) return nullptr;
+    const std::wstring extPath = ExtendedLengthPath(path);
+    DWORD effectiveAttrs = attributes;
+    if (effectiveAttrs == 0) {
+        const DWORD diskAttrs = GetFileAttributesW(extPath.c_str());
+        if (diskAttrs == INVALID_FILE_ATTRIBUTES) {
             return nullptr;
         }
+        effectiveAttrs = diskAttrs;
     }
+    const bool dehydrated =
+        IsCloudPlaceholderAttributes(effectiveAttrs) || IsDehydratedCloudPlaceholderPath(path);
+    const bool cacheOnly =
+        dehydrated ||
+        (effectiveAttrs != INVALID_FILE_ATTRIBUTES &&
+         (effectiveAttrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_UNPINNED |
+                            kCloudPlaceholderAttributes)) != 0);
 
     ComPtr<IShellItem> item;
     if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) || !item) {
-        return nullptr;
+        if (extPath == path ||
+            FAILED(SHCreateItemFromParsingName(extPath.c_str(), nullptr, IID_PPV_ARGS(&item))) || !item) {
+            return nullptr;
+        }
     }
     ComPtr<IShellItemImageFactory> factory;
     if (FAILED(item.As(&factory)) || !factory) {
@@ -123,10 +162,16 @@ HBITMAP ThumbnailCache::ResolveThumbnail(const std::wstring& path, UINT targetPx
     }
     SIZE size{static_cast<LONG>(targetPx), static_cast<LONG>(targetPx)};
     HBITMAP hbitmap = nullptr;
+    const SIIGBF thumbFlags = cacheOnly
+        ? (SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK | SIIGBF_INCACHEONLY)
+        : (SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK);
+    const SIIGBF iconFlags = cacheOnly
+        ? (SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK | SIIGBF_INCACHEONLY)
+        : (SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK);
     // Prefer real cached/extracted thumbnails without hydrating online-only files.
-    HRESULT hr = factory->GetImage(size, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK, &hbitmap);
+    HRESULT hr = factory->GetImage(size, thumbFlags, &hbitmap);
     if (FAILED(hr) || hbitmap == nullptr) {
-        hr = factory->GetImage(size, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hbitmap);
+        hr = factory->GetImage(size, iconFlags, &hbitmap);
     }
     if (FAILED(hr)) return nullptr;
     return hbitmap;
@@ -178,6 +223,64 @@ void ThumbnailCache::Flush() {
     bitmaps_.clear();
     lru_.Clear();
     failedSet_.clear();
+}
+
+void ThumbnailCache::ReleaseMatchingPaths(const std::vector<std::wstring>& targetPaths, uint32_t timeoutMs) {
+    if (targetPaths.empty()) {
+        return;
+    }
+    const auto matchesAny = [&targetPaths](const std::wstring& candidate) {
+        if (candidate.empty()) {
+            return false;
+        }
+        return std::any_of(targetPaths.begin(), targetPaths.end(), [&candidate](const std::wstring& target) {
+            return ffprotocol::IsSameOrDescendantWindowsPath(candidate, target);
+        });
+    };
+    const auto pathFromKey = [](const std::wstring& key) -> std::wstring {
+        const size_t sep = key.find(L'|');
+        return sep == std::wstring::npos ? std::wstring{} : key.substr(sep + 1);
+    };
+
+    std::unique_lock<std::mutex> lock(mutex_);
+    for (auto it = queue_.begin(); it != queue_.end();) {
+        if (matchesAny(it->path)) {
+            queuedSet_.erase(it->key);
+            it = queue_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = failedSet_.begin(); it != failedSet_.end();) {
+        if (matchesAny(pathFromKey(*it))) {
+            it = failedSet_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = pendingBitmaps_.begin(); it != pendingBitmaps_.end();) {
+        if (matchesAny(pathFromKey(it->first))) {
+            if (it->second != nullptr) {
+                DeleteObject(it->second);
+            }
+            it = pendingBitmaps_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = bitmaps_.begin(); it != bitmaps_.end();) {
+        if (matchesAny(pathFromKey(it->first))) {
+            it = bitmaps_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (!inFlightPath_.empty() && matchesAny(inFlightPath_)) {
+        inFlightCancelled_ = true;
+        idleCv_.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&] {
+            return stopping_.load() || inFlightPath_.empty() || !matchesAny(inFlightPath_);
+        });
+    }
 }
 
 HRESULT ThumbnailCache::EnsureWicFactory() {

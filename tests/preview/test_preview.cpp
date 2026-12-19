@@ -14,7 +14,11 @@
 #include <stdexcept>
 #include <vector>
 #include <windows.h>
+#include <winternl.h>
+#include <cfapi.h>
 #include <objbase.h>
+#include <winioctl.h>
+#include "ffprotocol/WindowsPath.h"
 #include "../TestSupport.h"
 
 using namespace fftest;
@@ -415,6 +419,234 @@ void TestCloudPlaceholderZeroByteAndBoundedText() {
     Check(!error, "c4 preview fixture cleanup failed");
 }
 
+void WriteMinimalBmp(const std::filesystem::path& path) {
+    // 1x1 24-bpp BMP (54-byte header + 4-byte padded pixel row = 58 bytes).
+    const unsigned char bmp[58] = {
+        'B', 'M',
+        58, 0, 0, 0,
+        0, 0, 0, 0,
+        54, 0, 0, 0,
+        40, 0, 0, 0,
+        1, 0, 0, 0,
+        1, 0, 0, 0,
+        1, 0,
+        24, 0,
+        0, 0, 0, 0,
+        4, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0x10, 0x80, 0xFF, 0x00,
+    };
+    std::ofstream output(path, std::ios::binary);
+    output.write(reinterpret_cast<const char*>(bmp), sizeof(bmp));
+}
+
+void WriteMinimalZip(const std::filesystem::path& path) {
+    // Minimal ZIP with 1 local entry ("a.txt", 0 bytes) + 1 central directory
+    // record (51 bytes) + EOCD (22 bytes).
+    const char name[] = {'a', '.', 't', 'x', 't'};
+    std::vector<uint8_t> zip;
+    auto pushU16 = [&](uint16_t v) {
+        zip.push_back(static_cast<uint8_t>(v & 0xFF));
+        zip.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    };
+    auto pushU32 = [&](uint32_t v) {
+        zip.push_back(static_cast<uint8_t>(v & 0xFF));
+        zip.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+        zip.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+        zip.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+    };
+    // Local file header (30 + 5 = 35 bytes)
+    pushU32(0x04034b50u);
+    pushU16(20); pushU16(0); pushU16(0); pushU16(0); pushU16(0);
+    pushU32(0); pushU32(0); pushU32(0);
+    pushU16(5); pushU16(0);
+    zip.insert(zip.end(), name, name + 5);
+    const uint32_t cdOffset = static_cast<uint32_t>(zip.size());
+    // Central directory header (46 + 5 = 51 bytes)
+    pushU32(0x02014b50u);
+    pushU16(20); pushU16(20); pushU16(0); pushU16(0); pushU16(0); pushU16(0);
+    pushU32(0); pushU32(0); pushU32(0);
+    pushU16(5); pushU16(0); pushU16(0); pushU16(0); pushU16(0);
+    pushU32(0); pushU32(0);
+    zip.insert(zip.end(), name, name + 5);
+    const uint32_t cdSize = static_cast<uint32_t>(zip.size()) - cdOffset;
+    // EOCD (22 bytes)
+    pushU32(0x06054b50u);
+    pushU16(0); pushU16(0); pushU16(1); pushU16(1);
+    pushU32(cdSize); pushU32(cdOffset); pushU16(0);
+
+    std::ofstream output(path, std::ios::binary);
+    output.write(reinterpret_cast<const char*>(zip.data()), static_cast<std::streamsize>(zip.size()));
+}
+
+void TestDehydratedCloudPlaceholderDetectionAndNoRecallReaders() {
+    using namespace ffui;
+
+    // 1. Attribute & reparse tag classification
+    Check(IsDehydratedCloudPlaceholder(FILE_ATTRIBUTE_OFFLINE, 0),
+          "FILE_ATTRIBUTE_OFFLINE classifies as dehydrated cloud placeholder");
+    Check(IsDehydratedCloudPlaceholder(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, 0),
+          "FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS classifies as dehydrated cloud placeholder");
+    Check(IsDehydratedCloudPlaceholder(FILE_ATTRIBUTE_RECALL_ON_OPEN, 0),
+          "FILE_ATTRIBUTE_RECALL_ON_OPEN classifies as dehydrated cloud placeholder");
+    Check(!IsDehydratedCloudPlaceholder(FILE_ATTRIBUTE_UNPINNED, 0),
+          "FILE_ATTRIBUTE_UNPINNED alone does not classify as dehydrated");
+    Check(!IsDehydratedCloudPlaceholder(FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_UNPINNED, 0),
+          "normal unpinned archive file remains previewable");
+    Check(!IsDehydratedCloudPlaceholder(INVALID_FILE_ATTRIBUTES, 0),
+          "INVALID_FILE_ATTRIBUTES does not classify as dehydrated");
+    Check(!IsDehydratedCloudPlaceholder(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE, 0),
+          "directory attributes are excluded even if FILE_ATTRIBUTE_OFFLINE is set");
+    Check(!IsDehydratedCloudPlaceholder(
+              FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_UNPINNED,
+              IO_REPARSE_TAG_CLOUD),
+          "cloud directory reparse points are excluded from file dehydration");
+    Check(!IsDehydratedCloudPlaceholder(FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_SYMLINK),
+          "non-cloud symlink reparse point is not a cloud placeholder");
+    Check(!IsDehydratedCloudPlaceholder(FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_CLOUD_6),
+          "hydrated IN_SYNC cloud placeholder without partial/recall bits is previewable");
+    Check(!IsDehydratedCloudPlaceholder(FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_UNPINNED,
+                                        IO_REPARSE_TAG_CLOUD_6),
+          "hydrated IN_SYNC unpinned cloud placeholder remains previewable");
+    Check(IsDehydratedCloudPlaceholder(FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_CLOUD),
+          "partially-on-disk cloud placeholder reparse point classifies as dehydrated");
+    Check(IsDehydratedCloudPlaceholder(FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_UNPINNED,
+                                       IO_REPARSE_TAG_CLOUD_2),
+          "not-in-sync unpinned cloud placeholder reparse point classifies as dehydrated");
+
+    // Partial/sparse cloud reparse tag via CfGetPlaceholderStateFromAttributeTag
+    const DWORD partialAttrs = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_UNPINNED;
+    const CF_PLACEHOLDER_STATE partialState =
+        CfGetPlaceholderStateFromAttributeTag(partialAttrs, IO_REPARSE_TAG_CLOUD);
+    if (partialState != CF_PLACEHOLDER_STATE_INVALID &&
+        (partialState & CF_PLACEHOLDER_STATE_PLACEHOLDER) != 0 &&
+        (partialState & (CF_PLACEHOLDER_STATE_PARTIAL | CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK)) != 0) {
+        Check(IsDehydratedCloudPlaceholder(partialAttrs, IO_REPARSE_TAG_CLOUD),
+              "partial cloud placeholder reparse point classifies as dehydrated");
+    }
+
+    const DWORD unpinnedCloudAttrs = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_UNPINNED;
+    const CF_PLACEHOLDER_STATE unpinnedState =
+        CfGetPlaceholderStateFromAttributeTag(unpinnedCloudAttrs, IO_REPARSE_TAG_CLOUD);
+    const bool expectedUnpinnedResult =
+        unpinnedState != CF_PLACEHOLDER_STATE_INVALID &&
+        (unpinnedState & CF_PLACEHOLDER_STATE_PLACEHOLDER) != 0 &&
+        ((unpinnedState & (CF_PLACEHOLDER_STATE_PARTIAL | CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK)) != 0 ||
+         (unpinnedState & CF_PLACEHOLDER_STATE_IN_SYNC) == 0);
+    Check(IsDehydratedCloudPlaceholder(unpinnedCloudAttrs, IO_REPARSE_TAG_CLOUD) == expectedUnpinnedResult,
+          "REPARSE_POINT | UNPINNED with IO_REPARSE_TAG_CLOUD matches CfGetPlaceholderStateFromAttributeTag");
+
+    // 2. Exact CloudPlaceholder status presentation text
+    const auto cloudPresentation = ResolvePreviewStatePresentation(PreviewState::CloudPlaceholder);
+    Check(cloudPresentation.message != nullptr &&
+              std::wstring(cloudPresentation.message) == L"Cloud file (online-only) \u2014 open to download",
+          "CloudPlaceholder presentation uses exact expected copy");
+
+    // 3. Real temp files: path check + Image/Text/Archive CreatePreview with
+    //    FILE_FLAG_OPEN_NO_RECALL and clean handle closure (immediate deletion succeeds).
+    wchar_t temp[MAX_PATH]{};
+    Check(GetTempPathW(MAX_PATH, temp) != 0, "temporary path unavailable");
+    const auto root = std::filesystem::path(temp) /
+        (L"FastFiles-preview-cloud-" + std::to_wstring(GetCurrentProcessId()));
+    std::filesystem::create_directories(root);
+
+    Check(!IsDehydratedCloudPlaceholderPath(L""), "empty path is not a dehydrated placeholder");
+    Check(!IsDehydratedCloudPlaceholderPath(root.wstring()), "directory path is not a dehydrated placeholder");
+
+    const auto bmpPath = root / L"tiny.bmp";
+    const auto txtPath = root / L"note.txt";
+    const auto zipPath = root / L"bundle.zip";
+    WriteMinimalBmp(bmpPath);
+    { std::ofstream out(txtPath, std::ios::binary); out << "hello no-recall"; }
+    WriteMinimalZip(zipPath);
+
+    Check(!IsDehydratedCloudPlaceholderPath(bmpPath.wstring()),
+          "normal local image is not a dehydrated placeholder");
+
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    CancellationToken token(cancelled);
+    PreviewProviderRegistry registry;
+    registry.Register(CreateImagePreviewProvider());
+    registry.Register(CreateArchivePreviewProvider());
+    registry.Register(CreateTextPreviewProvider());
+
+    const auto imgRes = registry.CreatePreview({bmpPath.wstring(), 58, 0, false}, token);
+    Check(imgRes.kind == PreviewKind::Image && imgRes.state == PreviewState::Ready &&
+              imgRes.width == 1 && imgRes.height == 1 && imgRes.pixels.size() == 4,
+          "ImagePreviewProvider decodes BMP via FILE_FLAG_OPEN_NO_RECALL and keeps handle valid through CopyPixels");
+
+    const auto txtRes = registry.CreatePreview({txtPath.wstring(), 15, 0, false}, token);
+    Check(txtRes.kind == PreviewKind::Text && txtRes.state == PreviewState::Ready &&
+              txtRes.text == L"hello no-recall",
+          "TextPreviewProvider reads text via FILE_FLAG_OPEN_NO_RECALL");
+
+    const auto zipRes = registry.CreatePreview({zipPath.wstring(), 108, 0, false}, token);
+    Check(zipRes.kind == PreviewKind::Text && zipRes.state == PreviewState::Ready &&
+              zipRes.isArchiveListing && zipRes.text.find(L"a.txt") != std::wstring::npos,
+          "ArchivePreviewProvider reads ZIP via FILE_FLAG_OPEN_NO_RECALL");
+
+    std::error_code error;
+    Check(std::filesystem::remove(bmpPath, error) && !error,
+          "ImagePreviewProvider closes its WIC file handle cleanly before returning");
+    std::filesystem::remove_all(root, error);
+    Check(!error, "cloud/no-recall preview fixture cleanup failed");
+}
+
+void TestPreviewControllerCancelAndWaitForPaths() {
+    using namespace ffui;
+    wchar_t temp[MAX_PATH]{};
+    Check(GetTempPathW(MAX_PATH, temp) != 0, "temporary path unavailable");
+    const auto root = std::filesystem::path(temp) /
+        (L"FastFiles-preview-prerelease-" + std::to_wstring(GetCurrentProcessId()));
+    const auto targetDir = root / L"foo";
+    const auto nestedDir = targetDir / L"sub";
+    const auto siblingDir = root / L"foobar";
+    std::filesystem::create_directories(nestedDir);
+    std::filesystem::create_directories(siblingDir);
+
+    const auto targetFile = nestedDir / L"previewed.txt";
+    const auto siblingFile = siblingDir / L"untouched.txt";
+    { std::ofstream out(targetFile, std::ios::binary); out << "target-body"; }
+    { std::ofstream out(siblingFile, std::ios::binary); out << "sibling-body"; }
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<std::pair<uint64_t, std::wstring>> completions;
+    PreviewController controller([&](uint64_t id, PreviewResult result) {
+        std::lock_guard<std::mutex> lock(mutex);
+        completions.emplace_back(id, std::move(result.text));
+        cv.notify_all();
+    });
+
+    // Sibling path ("foobar") must NOT be cancelled when cancelling "foo".
+    const uint64_t siblingId = controller.Request({siblingFile.wstring(), 12, 0, false});
+    controller.CancelAndWaitForPaths({targetDir.wstring()}, 1000);
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        const bool siblingDone = cv.wait_for(lock, std::chrono::seconds(5), [&] {
+            return std::any_of(completions.begin(), completions.end(),
+                               [siblingId](const auto& item) { return item.first == siblingId; });
+        });
+        Check(siblingDone, "CancelAndWaitForPaths(foo) does not cancel sibling prefix foobar");
+    }
+
+    // Request inside targetDir, then immediately CancelAndWaitForPaths({targetDir})
+    // and delete the entire targetDir tree.
+    controller.Request({targetFile.wstring(), 11, 0, false});
+    controller.CancelAndWaitForPaths({targetDir.wstring()}, 1000);
+    std::error_code error;
+    std::filesystem::remove_all(targetDir, error);
+    Check(!error && !std::filesystem::exists(targetDir),
+          "CancelAndWaitForPaths releases descendant preview handles so target directory deletes cleanly");
+
+    controller.Clear();
+    std::filesystem::remove_all(root, error);
+    Check(!error, "preview pre-release fixture cleanup failed");
+}
+
 } // namespace
 
 int main() {
@@ -428,6 +660,8 @@ int main() {
     TestPreviewSelectionIdentity();
     TestPreviewLimitControlsTextTruncation();
     TestCloudPlaceholderZeroByteAndBoundedText();
+    TestDehydratedCloudPlaceholderDetectionAndNoRecallReaders();
+    TestPreviewControllerCancelAndWaitForPaths();
     CoUninitialize();
     return fftest::FailureCount();
 }

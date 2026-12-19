@@ -1521,6 +1521,8 @@ void TestSubtreeEvictionDoesNotUnlinkDoomedSiblings() {
 }
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "projection test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestSubtreeEvictionDoesNotUnlinkDoomedSiblings();
     TestWholeVolumeEvictionDoesNotUnlinkDoomedSiblings();
     TestTinyVictimsCannotSustainAnOverBudgetProjection();

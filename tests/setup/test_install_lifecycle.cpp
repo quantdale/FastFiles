@@ -203,6 +203,8 @@ void TestBackupLayoutAndUtf8LogReader() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    fftest::Check(appDataSandbox.IsActive(), "install lifecycle test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestStartupTokenVerdicts();
     TestSameFileLocation();
     TestFreshInstallRollbackPlan();

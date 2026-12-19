@@ -15,6 +15,7 @@
 #include "ffprotocol/SnapshotFormat.h"
 #include "ffprotocol/UiProtocol.h"
 #include "ffprotocol/Version.h"
+#include "ffprotocol/WindowsPath.h"
 #include "../TestSupport.h"
 
 using namespace fftest;
@@ -476,8 +477,16 @@ void TestUiVolumeLifecycleMessagesAreClosedAndFixedSize() {
           "FolderAggregateResultV2 (the additive allocated-size aggregate) round-trips");
     Check(ToUiMessageType(static_cast<uint16_t>(UiMessageType::IndexedSearchResultV2)).has_value(),
           "IndexedSearchResultV2 (the additive allocated-size indexed search) round-trips");
-    Check(!ToUiMessageType(static_cast<uint16_t>(UiMessageType::IndexedSearchResultV2) + 1).has_value(),
-          "the first unassigned UI message after IndexedSearchResultV2 is rejected");
+    Check(ToUiMessageType(static_cast<uint16_t>(UiMessageType::ReleaseDirectoryWatches)).has_value(),
+          "ReleaseDirectoryWatches (22) is part of the closed UI command surface");
+    Check(ToUiMessageType(static_cast<uint16_t>(UiMessageType::ReleaseDirectoryWatchesAck)).has_value(),
+          "ReleaseDirectoryWatchesAck (23) is part of the closed UI response surface");
+    Check(!ToUiMessageType(static_cast<uint16_t>(UiMessageType::ReleaseDirectoryWatchesAck) + 1).has_value(),
+          "the first unassigned UI message after ReleaseDirectoryWatchesAck (24) is rejected");
+    Check(sizeof(ReleaseDirectoryWatchesHeader) == sizeof(uint64_t) + sizeof(uint32_t),
+          "ReleaseDirectoryWatchesHeader carries fixed requestId + pathCount");
+    Check(sizeof(ReleaseDirectoryWatchesAckPayload) == sizeof(uint64_t) + sizeof(uint32_t),
+          "ReleaseDirectoryWatchesAckPayload carries fixed requestId + releasedCount");
     Check(sizeof(SetIndexingPausedPayload) == sizeof(uint8_t) + sizeof(uint8_t),
           "pause/resume request carries only a scope and a pause flag");
     Check(sizeof(ForgetUnavailableVolumePayload) == sizeof(int64_t),
@@ -1091,9 +1100,117 @@ void TestIndexedSearchV2Malformed() {
           "ParseIndexedSearchResponseV2 rejects oversized count before reserve");
 }
 
+void TestReleaseDirectoryWatchesWireBoundsAndRoundTrip() {
+    // Round-trip: empty path list, single path, and multiple Unicode paths.
+    {
+        const auto payload = SerializeReleaseDirectoryWatchesRequest(100, {});
+        const auto parsed = ParseReleaseDirectoryWatchesRequest(payload.data(), payload.size());
+        Check(parsed.has_value() && parsed->requestId == 100 && parsed->paths.empty(),
+              "ReleaseDirectoryWatches round-trips zero paths");
+    }
+    {
+        const std::vector<std::wstring> paths = {L"C:\\Work\\foo", L"D:\\\u6587\u4ef6\\bar"};
+        const auto payload = SerializeReleaseDirectoryWatchesRequest(4242, paths);
+        const auto parsed = ParseReleaseDirectoryWatchesRequest(payload.data(), payload.size());
+        Check(parsed.has_value() && parsed->requestId == 4242 && parsed->paths == paths,
+              "ReleaseDirectoryWatches round-trips multiple Unicode paths");
+
+        // Truncated frame rejected at every byte boundary.
+        for (size_t cut = 0; cut < payload.size(); ++cut) {
+            Check(!ParseReleaseDirectoryWatchesRequest(payload.data(), cut).has_value(),
+                  "truncated ReleaseDirectoryWatches frame is rejected");
+        }
+
+        // Trailing bytes rejected.
+        auto trailing = payload;
+        trailing.push_back(0x00);
+        Check(!ParseReleaseDirectoryWatchesRequest(trailing.data(), trailing.size()).has_value(),
+              "ReleaseDirectoryWatches rejects trailing unread bytes");
+    }
+
+    // Null buffer and oversized frame rejected before allocation.
+    Check(!ParseReleaseDirectoryWatchesRequest(nullptr, sizeof(ReleaseDirectoryWatchesHeader)).has_value(),
+          "null ReleaseDirectoryWatches buffer is rejected");
+    {
+        std::vector<uint8_t> oversized(kMaxFrameSize - sizeof(FrameHeader) + 1, 0);
+        Check(!ParseReleaseDirectoryWatchesRequest(oversized.data(), oversized.size()).has_value(),
+              "ReleaseDirectoryWatches exceeding kMaxFrameSize payload budget is rejected");
+    }
+
+    // pathCount > kMaxReleaseWatchPaths rejected.
+    {
+        ReleaseDirectoryWatchesHeader hdr{77, kMaxReleaseWatchPaths + 1};
+        std::vector<uint8_t> payload(sizeof(hdr), 0);
+        std::memcpy(payload.data(), &hdr, sizeof(hdr));
+        Check(!ParseReleaseDirectoryWatchesRequest(payload.data(), payload.size()).has_value(),
+              "ReleaseDirectoryWatches rejects pathCount > kMaxReleaseWatchPaths");
+
+        std::vector<std::wstring> tooMany(kMaxReleaseWatchPaths + 1, L"C:\\a");
+        Check(SerializeReleaseDirectoryWatchesRequest(77, tooMany).empty(),
+              "SerializeReleaseDirectoryWatchesRequest rejects > kMaxReleaseWatchPaths");
+    }
+
+    // pathLengthChars == 0 and pathLengthChars > kMaxPathLengthChars rejected.
+    {
+        ReleaseDirectoryWatchesHeader hdr{88, 1};
+        uint16_t zeroLen = 0;
+        std::vector<uint8_t> payload(sizeof(hdr) + sizeof(zeroLen), 0);
+        std::memcpy(payload.data(), &hdr, sizeof(hdr));
+        std::memcpy(payload.data() + sizeof(hdr), &zeroLen, sizeof(zeroLen));
+        Check(!ParseReleaseDirectoryWatchesRequest(payload.data(), payload.size()).has_value(),
+              "ReleaseDirectoryWatches rejects zero pathLengthChars");
+
+        uint16_t overLen = kMaxPathLengthChars + 1;
+        std::vector<uint8_t> overPayload(sizeof(hdr) + sizeof(overLen) + static_cast<size_t>(overLen) * sizeof(wchar_t), 0);
+        std::memcpy(overPayload.data(), &hdr, sizeof(hdr));
+        std::memcpy(overPayload.data() + sizeof(hdr), &overLen, sizeof(overLen));
+        Check(!ParseReleaseDirectoryWatchesRequest(overPayload.data(), overPayload.size()).has_value(),
+              "ReleaseDirectoryWatches rejects pathLengthChars > kMaxPathLengthChars");
+
+        Check(SerializeReleaseDirectoryWatchesRequest(88, {L""}).empty(),
+              "SerializeReleaseDirectoryWatchesRequest rejects empty path");
+    }
+}
+
+void TestWindowsPathPrefixNormalizationAndMatching() {
+    Check(NormalizeWindowsPathForPrefixMatch(L"").empty(),
+          "NormalizeWindowsPathForPrefixMatch maps empty path to empty");
+    Check(NormalizeWindowsPathForPrefixMatch(L"C:/foo//bar/") == L"C:\\foo\\bar",
+          "NormalizeWindowsPathForPrefixMatch converts slashes, collapses duplicates, and strips trailing slash");
+    Check(NormalizeWindowsPathForPrefixMatch(L"C:\\") == L"C:\\",
+          "NormalizeWindowsPathForPrefixMatch preserves drive root trailing backslash");
+    Check(NormalizeWindowsPathForPrefixMatch(L"\\\\?\\C:\\foo\\") == L"C:\\foo",
+          "NormalizeWindowsPathForPrefixMatch strips \\\\?\\ drive prefix");
+    Check(NormalizeWindowsPathForPrefixMatch(L"\\\\?\\UNC\\server\\share\\dir\\") == L"\\\\server\\share\\dir",
+          "NormalizeWindowsPathForPrefixMatch maps \\\\?\\UNC\\ to \\\\server\\share");
+    Check(NormalizeWindowsPathForPrefixMatch(L"\\\\server\\share\\") == L"\\\\server\\share",
+          "NormalizeWindowsPathForPrefixMatch strips trailing backslash on UNC share root");
+
+    Check(IsSameOrDescendantWindowsPath(L"C:\\foo", L"C:\\foo"),
+          "IsSameOrDescendantWindowsPath matches identical paths");
+    Check(IsSameOrDescendantWindowsPath(L"c:/FOO/sub/file.txt", L"\\\\?\\C:\\foo\\"),
+          "IsSameOrDescendantWindowsPath matches case-insensitively across slashes and \\\\?\\ prefix");
+    Check(IsSameOrDescendantWindowsPath(L"\\\\?\\UNC\\Server\\Share\\sub\\file.txt", L"\\\\server\\share"),
+          "IsSameOrDescendantWindowsPath matches UNC device prefix descendants");
+    Check(IsSameOrDescendantWindowsPath(L"C:\\foo\\bar.txt", L"C:\\"),
+          "IsSameOrDescendantWindowsPath matches descendants under drive root");
+    Check(!IsSameOrDescendantWindowsPath(L"C:\\foobar", L"C:\\foo"),
+          "IsSameOrDescendantWindowsPath does not match sibling directory C:\\foobar against C:\\foo");
+    Check(!IsSameOrDescendantWindowsPath(L"C:\\foobar\\a.txt", L"C:\\foo"),
+          "IsSameOrDescendantWindowsPath does not match descendant of sibling C:\\foobar against C:\\foo");
+    Check(!IsSameOrDescendantWindowsPath(L"", L"C:\\foo"),
+          "IsSameOrDescendantWindowsPath rejects empty candidate");
+    Check(!IsSameOrDescendantWindowsPath(L"C:\\foo", L""),
+          "IsSameOrDescendantWindowsPath rejects empty root");
+    Check(!IsSameOrDescendantWindowsPath(L"", L""),
+          "IsSameOrDescendantWindowsPath rejects two empty strings");
+}
+
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    fftest::Check(appDataSandbox.IsActive(), "protocol test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestOversizedFrameRejectedBeforeAllocation();
     TestUnrecognizedMessageTypeRejected();
     TestUnsupportedStructVersionRejected();
@@ -1103,6 +1220,8 @@ int main() {
     TestIndexedSearchLegacyAllocatedUnknown();
     TestIndexedSearchV2RoundTrips();
     TestIndexedSearchV2Malformed();
+    TestReleaseDirectoryWatchesWireBoundsAndRoundTrip();
+    TestWindowsPathPrefixNormalizationAndMatching();
     TestRecordCountPayloadMismatchRejected();
     TestOutOfRangeLengthPrefixedFieldRejectsWholeRecord();
     TestUsnV2PresenceMaskRoundTripAndMalformedMask();

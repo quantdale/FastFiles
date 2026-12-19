@@ -1,5 +1,6 @@
 #include "ShellContextMenu.h"
 
+#include <commctrl.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -12,25 +13,35 @@ namespace {
 
 constexpr UINT kShellCmdFirst = 1;
 constexpr UINT kShellCmdLast = 0x7FFF;
+constexpr UINT_PTR kShellMenuSubclassId = 0x46534D31; // 'FSM1'
 
-IContextMenu2* gActiveMenu2 = nullptr;
-IContextMenu3* gActiveMenu3 = nullptr;
-WNDPROC gPrevOwnerProc = nullptr;
+struct ShellMenuSubclassState {
+    IContextMenu2* menu2 = nullptr;
+    IContextMenu3* menu3 = nullptr;
+};
 
-LRESULT CALLBACK ShellMenuSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (gActiveMenu3 != nullptr) {
-        LRESULT lr = 0;
-        if (SUCCEEDED(gActiveMenu3->HandleMenuMsg2(msg, wParam, lParam, &lr))) {
-            return lr;
-        }
-    } else if (gActiveMenu2 != nullptr) {
-        if (msg == WM_INITMENUPOPUP || msg == WM_DRAWITEM || msg == WM_MEASUREITEM) {
-            if (SUCCEEDED(gActiveMenu2->HandleMenuMsg(msg, wParam, lParam))) {
-                return (msg == WM_INITMENUPOPUP) ? 0 : TRUE;
+LRESULT CALLBACK ShellMenuSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                       UINT_PTR subclassId, DWORD_PTR refData) {
+    auto* state = reinterpret_cast<ShellMenuSubclassState*>(refData);
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, ShellMenuSubclassProc, subclassId);
+        return DefSubclassProc(hwnd, msg, wParam, lParam);
+    }
+    if (state != nullptr) {
+        if (state->menu3 != nullptr) {
+            LRESULT lr = 0;
+            if (SUCCEEDED(state->menu3->HandleMenuMsg2(msg, wParam, lParam, &lr))) {
+                return lr;
+            }
+        } else if (state->menu2 != nullptr) {
+            if (msg == WM_INITMENUPOPUP || msg == WM_DRAWITEM || msg == WM_MEASUREITEM) {
+                if (SUCCEEDED(state->menu2->HandleMenuMsg(msg, wParam, lParam))) {
+                    return (msg == WM_INITMENUPOPUP) ? 0 : TRUE;
+                }
             }
         }
     }
-    return CallWindowProcW(gPrevOwnerProc, hwnd, msg, wParam, lParam);
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
 } // namespace
@@ -38,39 +49,44 @@ LRESULT CALLBACK ShellMenuSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 bool ShowNativeShellContextMenu(HWND owner, const std::vector<std::wstring>& paths, POINT pt) {
     if (!owner || paths.empty()) return false;
 
-    std::vector<PIDLIST_ABSOLUTE> fullPidls;
-    fullPidls.reserve(paths.size());
+    struct ParsedMenuPath {
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        std::wstring path;
+    };
+    std::vector<ParsedMenuPath> parsed;
+    parsed.reserve(paths.size());
     for (const auto& p : paths) {
         PIDLIST_ABSOLUTE pidl = nullptr;
         if (SUCCEEDED(SHParseDisplayName(p.c_str(), nullptr, &pidl, 0, nullptr)) && pidl != nullptr) {
-            fullPidls.push_back(pidl);
+            parsed.push_back({pidl, p});
         }
     }
-    if (fullPidls.empty()) return false;
+    if (parsed.empty()) return false;
 
     auto freeAll = [&]() {
-        for (PIDLIST_ABSOLUTE pidl : fullPidls) {
-            CoTaskMemFree(pidl);
+        for (const auto& item : parsed) {
+            CoTaskMemFree(item.pidl);
         }
     };
 
     Microsoft::WRL::ComPtr<IShellFolder> parentFolder;
     std::vector<PCUITEMID_CHILD> childPidls;
-    childPidls.reserve(fullPidls.size());
-    for (size_t i = 0; i < fullPidls.size(); ++i) {
+    childPidls.reserve(parsed.size());
+    std::filesystem::path firstParent;
+    for (size_t i = 0; i < parsed.size(); ++i) {
         PCUITEMID_CHILD child = nullptr;
         Microsoft::WRL::ComPtr<IShellFolder> folder;
-        if (FAILED(SHBindToParent(fullPidls[i], IID_PPV_ARGS(&folder), &child)) || !folder || !child) {
+        if (FAILED(SHBindToParent(parsed[i].pidl, IID_PPV_ARGS(&folder), &child)) || !folder || !child) {
             continue;
         }
-        if (i == 0) {
+        if (!parentFolder) {
             parentFolder = folder;
+            firstParent = std::filesystem::path(parsed[i].path).parent_path();
             childPidls.push_back(child);
         } else {
             // Verify same parent directory before grouping into a multi-item shell menu.
-            const std::filesystem::path p0 = std::filesystem::path(paths[0]).parent_path();
-            const std::filesystem::path pi = std::filesystem::path(paths[i]).parent_path();
-            if (_wcsicmp(p0.c_str(), pi.c_str()) == 0) {
+            const std::filesystem::path pi = std::filesystem::path(parsed[i].path).parent_path();
+            if (_wcsicmp(firstParent.c_str(), pi.c_str()) == 0) {
                 childPidls.push_back(child);
             }
         }
@@ -106,18 +122,16 @@ bool ShowNativeShellContextMenu(HWND owner, const std::vector<std::wstring>& pat
     ctxMenu.As(&ctxMenu2);
     ctxMenu.As(&ctxMenu3);
 
-    gActiveMenu2 = ctxMenu2.Get();
-    gActiveMenu3 = ctxMenu3.Get();
-    gPrevOwnerProc = reinterpret_cast<WNDPROC>(
-        SetWindowLongPtrW(owner, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&ShellMenuSubclassProc)));
+    ShellMenuSubclassState subclassState{ctxMenu2.Get(), ctxMenu3.Get()};
+    const BOOL subclassed = SetWindowSubclass(
+        owner, ShellMenuSubclassProc, kShellMenuSubclassId, reinterpret_cast<DWORD_PTR>(&subclassState));
 
     const UINT cmd = static_cast<UINT>(TrackPopupMenuEx(
         hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, owner, nullptr));
 
-    SetWindowLongPtrW(owner, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(gPrevOwnerProc));
-    gPrevOwnerProc = nullptr;
-    gActiveMenu2 = nullptr;
-    gActiveMenu3 = nullptr;
+    if (subclassed) {
+        RemoveWindowSubclass(owner, ShellMenuSubclassProc, kShellMenuSubclassId);
+    }
 
     if (cmd >= kShellCmdFirst && cmd <= kShellCmdLast) {
         CMINVOKECOMMANDINFOEX ici{};

@@ -127,7 +127,8 @@ Use production Release only in the authorized release workflow with real signing
 ## FastFiles closure priorities
 
 Local verification follows the lifecycle-active campaign recorded in
-docs/agent/WORKSTATE.md and openspec/lifecycle.json. The NTFS observer,
+`openspec/lifecycle.json` (with historical workstates archived at
+`archive/workstates/docs_agent_WORKSTATE.md`). The NTFS observer,
 visual-matrix, and soak-gate closure work described there is complete
 locally; the remaining frontier is external-only (elevated NTFS,
 physical display/DPI, provider/guest, production signing, clean-host).

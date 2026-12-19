@@ -31,6 +31,8 @@ std::optional<UiMessageType> ToUiMessageType(uint16_t raw) noexcept {
         case UiMessageType::CancelIndexedSearch:
         case UiMessageType::FolderAggregateResultV2:
         case UiMessageType::IndexedSearchResultV2:
+        case UiMessageType::ReleaseDirectoryWatches:
+        case UiMessageType::ReleaseDirectoryWatchesAck:
             return static_cast<UiMessageType>(raw);
         default:
             return std::nullopt;
@@ -530,6 +532,88 @@ UiFrameValidationResult ValidateUiFrame(const FrameHeader& header) noexcept {
         return UiFrameValidationResult::RejectedUnsupportedStructVersion;
     }
     return UiFrameValidationResult::Valid;
+}
+
+std::optional<ReleaseDirectoryWatchesRequest> ParseReleaseDirectoryWatchesRequest(
+    const uint8_t* payload, size_t payloadSize) {
+    if (payload == nullptr || payloadSize < sizeof(ReleaseDirectoryWatchesHeader) ||
+        payloadSize > kMaxFrameSize - sizeof(FrameHeader)) {
+        return std::nullopt;
+    }
+
+    ReleaseDirectoryWatchesHeader header{};
+    std::memcpy(&header, payload, sizeof(header));
+    if (header.pathCount > kMaxReleaseWatchPaths) {
+        return std::nullopt;
+    }
+
+    const size_t bodyBytes = payloadSize - sizeof(header);
+    constexpr size_t kMinEntryBytes = sizeof(uint16_t) + sizeof(wchar_t);
+    if (static_cast<uint64_t>(header.pathCount) * kMinEntryBytes > bodyBytes) {
+        return std::nullopt;
+    }
+
+    ReleaseDirectoryWatchesRequest result;
+    result.requestId = header.requestId;
+    result.paths.reserve(header.pathCount);
+
+    size_t offset = sizeof(header);
+    for (uint32_t index = 0; index < header.pathCount; ++index) {
+        size_t lenEnd = 0;
+        if (!AddBytes(offset, sizeof(uint16_t), &lenEnd) || lenEnd > payloadSize) {
+            return std::nullopt;
+        }
+        uint16_t pathLengthChars = 0;
+        std::memcpy(&pathLengthChars, payload + offset, sizeof(pathLengthChars));
+        if (!IsUiPathLengthValid(pathLengthChars)) {
+            return std::nullopt;
+        }
+        size_t pathBytes = 0;
+        if (!LengthBytes(pathLengthChars, &pathBytes)) {
+            return std::nullopt;
+        }
+        size_t entryEnd = 0;
+        if (!AddBytes(lenEnd, pathBytes, &entryEnd) || entryEnd > payloadSize) {
+            return std::nullopt;
+        }
+        std::wstring path(pathLengthChars, L'\0');
+        std::memcpy(path.data(), payload + lenEnd, pathBytes);
+        result.paths.push_back(std::move(path));
+        offset = entryEnd;
+    }
+    if (offset != payloadSize) {
+        return std::nullopt;
+    }
+    return result;
+}
+
+std::vector<uint8_t> SerializeReleaseDirectoryWatchesRequest(
+    uint64_t requestId, const std::vector<std::wstring>& paths) {
+    if (paths.size() > kMaxReleaseWatchPaths) {
+        return {};
+    }
+    constexpr size_t kMaxPayload = kMaxFrameSize - sizeof(FrameHeader);
+    std::vector<uint8_t> payload(sizeof(ReleaseDirectoryWatchesHeader));
+    ReleaseDirectoryWatchesHeader header{};
+    header.requestId = requestId;
+    header.pathCount = static_cast<uint32_t>(paths.size());
+    std::memcpy(payload.data(), &header, sizeof(header));
+
+    for (const auto& path : paths) {
+        if (path.empty() || path.size() > kMaxPathLengthChars) {
+            return {};
+        }
+        const uint16_t lenChars = static_cast<uint16_t>(path.size());
+        size_t pathBytes = 0;
+        if (!LengthBytes(lenChars, &pathBytes)) {
+            return {};
+        }
+        if (!AppendBytes(payload, &lenChars, sizeof(lenChars), kMaxPayload) ||
+            !AppendBytes(payload, path.data(), pathBytes, kMaxPayload)) {
+            return {};
+        }
+    }
+    return payload;
 }
 
 } // namespace ffprotocol

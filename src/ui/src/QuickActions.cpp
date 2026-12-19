@@ -46,13 +46,13 @@ LRESULT CALLBACK NamePromptProc(HWND window, UINT message, WPARAM wParam, LPARAM
                                               window, nullptr, nullptr, nullptr);
             if (font != nullptr) SendMessageW(nameStatic, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
             state->edit = CreateWindowExW(0, L"EDIT", state->initialValue.c_str(),
-                                          WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                                           scaled(72), scaled(10), scaled(310), scaled(25), window,
                                           reinterpret_cast<HMENU>(static_cast<INT_PTR>(100)), nullptr, nullptr);
-            HWND okButton = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+            HWND okButton = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
                                             scaled(220), scaled(50), scaled(75), scaled(26), window,
                                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), nullptr, nullptr);
-            HWND cancelButton = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE,
+            HWND cancelButton = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                                                 scaled(307), scaled(50), scaled(75), scaled(26), window,
                                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), nullptr, nullptr);
             if (font != nullptr) {
@@ -87,16 +87,18 @@ LRESULT CALLBACK NamePromptProc(HWND window, UINT message, WPARAM wParam, LPARAM
         case WM_CTLCOLORDLG:
         case WM_CTLCOLORSTATIC: {
             HDC dc = reinterpret_cast<HDC>(wParam);
+            const bool hc = UiSystemHighContrast();
             const UiTheme theme = GetUiTheme(gUiDarkTheme);
-            SetTextColor(dc, ToColorRef(theme.text));
-            SetBkColor(dc, ToColorRef(theme.background));
+            SetTextColor(dc, hc ? GetSysColor(COLOR_WINDOWTEXT) : ToColorRef(theme.text));
+            SetBkColor(dc, hc ? GetSysColor(COLOR_WINDOW) : ToColorRef(theme.background));
             return reinterpret_cast<LRESULT>(state->themeBrush);
         }
         case WM_CTLCOLOREDIT: {
             HDC dc = reinterpret_cast<HDC>(wParam);
+            const bool hc = UiSystemHighContrast();
             const UiTheme theme = GetUiTheme(gUiDarkTheme);
-            SetTextColor(dc, ToColorRef(theme.searchText));
-            SetBkColor(dc, ToColorRef(theme.surfaceElevated));
+            SetTextColor(dc, hc ? GetSysColor(COLOR_WINDOWTEXT) : ToColorRef(theme.searchText));
+            SetBkColor(dc, hc ? GetSysColor(COLOR_WINDOW) : ToColorRef(theme.surfaceElevated));
             return reinterpret_cast<LRESULT>(state->editBrush != nullptr ? state->editBrush : state->themeBrush);
         }
         case WM_DESTROY:
@@ -316,9 +318,45 @@ bool ShowOpenWithPicker(HWND owner, const std::wstring& path) {
     return ShellExecuteExW(&execute) != FALSE;
 }
 
+bool RevealInExplorer(HWND owner, const std::wstring& path) {
+    if (path.empty()) return false;
+    std::wstring cleanPath = path;
+    if (cleanPath.size() >= 8 && _wcsnicmp(cleanPath.c_str(), L"\\\\?\\UNC\\", 8) == 0) {
+        cleanPath = L"\\\\" + cleanPath.substr(8);
+    } else if (cleanPath.starts_with(L"\\\\?\\")) {
+        cleanPath.erase(0, 4);
+    }
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    if (SUCCEEDED(SHParseDisplayName(cleanPath.c_str(), nullptr, &pidl, 0, nullptr)) && pidl != nullptr) {
+        const HRESULT hr = SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+        CoTaskMemFree(pidl);
+        if (SUCCEEDED(hr)) return true;
+    }
+    const std::wstring args = L"/select,\"" + cleanPath + L"\"";
+    const auto result = reinterpret_cast<INT_PTR>(
+        ShellExecuteW(owner, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL));
+    return result > 32;
+}
+
 ProcessLaunchSpec BuildTerminalLaunchSpec(const std::wstring& targetDirectory,
                                           const std::wstring& preferredShell) {
     return {preferredShell, preferredShell, targetDirectory};
+}
+
+std::wstring BuildWindowsTerminalCommandLine(const std::wstring& targetDirectory) {
+    std::wstring wtDir = targetDirectory;
+    while (wtDir.size() > 3 && wtDir.back() == L'\\') wtDir.pop_back();
+    std::wstring cmd = L"wt.exe";
+    if (!wtDir.empty()) {
+        // Escape trailing backslashes so a drive root like C:\ becomes
+        // -d "C:\\" rather than -d "C:\" where \" escapes the closing quote.
+        size_t trailing = 0;
+        for (auto it = wtDir.rbegin(); it != wtDir.rend() && *it == L'\\'; ++it) {
+            ++trailing;
+        }
+        cmd += L" -d \"" + wtDir + std::wstring(trailing, L'\\') + L"\"";
+    }
+    return cmd;
 }
 
 bool LaunchTerminalHere(HWND owner, const std::wstring& targetDirectory,
@@ -339,22 +377,19 @@ bool LaunchTerminalHere(HWND owner, const std::wstring& targetDirectory,
         return false;
     };
     auto tryWt = [&]() -> bool {
-        std::wstring wtDir = targetDirectory;
-        while (wtDir.size() > 3 && wtDir.back() == L'\\') wtDir.pop_back();
-        std::wstring cmd = L"wt.exe";
-        if (!wtDir.empty()) cmd += L" -d \"" + wtDir + L"\"";
-        return tryLaunch(cmd, 0);
+        return tryLaunch(BuildWindowsTerminalCommandLine(targetDirectory), 0);
     };
     const bool prefAuto = preferredTerminal.empty() || _wcsicmp(preferredTerminal.c_str(), L"Auto") == 0;
+    const bool prefPowerShell = _wcsicmp(preferredTerminal.c_str(), L"PowerShell") == 0;
     if (prefAuto || _wcsicmp(preferredTerminal.c_str(), L"Windows Terminal") == 0 ||
         _wcsicmp(preferredTerminal.c_str(), L"wt.exe") == 0) {
         if (tryWt()) return true;
     }
-    if (prefAuto || _wcsicmp(preferredTerminal.c_str(), L"PowerShell 7") == 0 ||
+    if (prefAuto || prefPowerShell || _wcsicmp(preferredTerminal.c_str(), L"PowerShell 7") == 0 ||
         _wcsicmp(preferredTerminal.c_str(), L"pwsh.exe") == 0) {
         if (tryLaunch(L"pwsh.exe", CREATE_NEW_CONSOLE)) return true;
     }
-    if (prefAuto || _wcsicmp(preferredTerminal.c_str(), L"Windows PowerShell") == 0 ||
+    if (prefAuto || prefPowerShell || _wcsicmp(preferredTerminal.c_str(), L"Windows PowerShell") == 0 ||
         _wcsicmp(preferredTerminal.c_str(), L"powershell.exe") == 0) {
         if (tryLaunch(L"powershell.exe", CREATE_NEW_CONSOLE)) return true;
     }
@@ -379,9 +414,10 @@ std::optional<std::wstring> PromptForLeafName(HWND owner, const std::wstring& ti
     NamePromptState state{owner, nullptr, initialValue, std::nullopt, false, nullptr, nullptr, nullptr};
     // ui-v3 secondary surfaces: themed resources live for the dialog's
     // lifetime and are freed after the modal loop.
+    const bool hc = UiSystemHighContrast();
     const UiTheme promptTheme = GetUiTheme(gUiDarkTheme);
-    state.themeBrush = CreateSolidBrush(ToColorRef(promptTheme.background));
-    state.editBrush = CreateSolidBrush(ToColorRef(promptTheme.surfaceElevated));
+    state.themeBrush = CreateSolidBrush(hc ? GetSysColor(COLOR_WINDOW) : ToColorRef(promptTheme.background));
+    state.editBrush = CreateSolidBrush(hc ? GetSysColor(COLOR_WINDOW) : ToColorRef(promptTheme.surfaceElevated));
     const int bodyHeight = -static_cast<int>(UiScale(UiMetrics::kFontSizeBody));
     state.bodyFont = CreateFontW(bodyHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -405,7 +441,7 @@ std::optional<std::wstring> PromptForLeafName(HWND owner, const std::wstring& ti
         using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
         auto dwmSetAttribute = reinterpret_cast<DwmSetWindowAttributeFn>(GetProcAddress(dwmapi, "DwmSetWindowAttribute"));
         if (dwmSetAttribute != nullptr) {
-            const BOOL useDark = gUiDarkTheme ? TRUE : FALSE;
+            const BOOL useDark = (gUiDarkTheme && !hc) ? TRUE : FALSE;
             dwmSetAttribute(prompt, 20, &useDark, sizeof(useDark));  // DWMWA_USE_IMMERSIVE_DARK_MODE (20)
         }
     }
@@ -413,18 +449,14 @@ std::optional<std::wstring> PromptForLeafName(HWND owner, const std::wstring& ti
     ShowWindow(prompt, SW_SHOW);
     MSG message{};
     while (!state.done && GetMessageW(&message, nullptr, 0, 0) > 0) {
-        if (message.message == WM_KEYDOWN && message.hwnd == state.edit) {
-            if (message.wParam == VK_RETURN) {
-                SendMessageW(prompt, WM_COMMAND, IDOK, 0);
-                continue;
-            }
-            if (message.wParam == VK_ESCAPE) {
-                SendMessageW(prompt, WM_COMMAND, IDCANCEL, 0);
-                continue;
-            }
+        if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE) {
+            SendMessageW(prompt, WM_COMMAND, IDCANCEL, 0);
+            continue;
         }
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
+        if (!IsDialogMessageW(prompt, &message)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
     }
     EnableWindow(owner, TRUE);
     SetForegroundWindow(owner);

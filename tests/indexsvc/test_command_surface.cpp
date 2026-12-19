@@ -9,6 +9,8 @@ using namespace fftest;
 
 
 int main() {
+    ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "command surface test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     using namespace ffindexsvc;
     using ffprotocol::MessageType;
 

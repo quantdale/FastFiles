@@ -455,6 +455,7 @@ private:
     std::atomic<size_t> peakSearches_{0};
     std::atomic<size_t> activeDurableReaders_{0};
     std::atomic<size_t> peakDurableReaders_{0};
+    std::atomic<size_t> activeMaintenanceOps_{0};
     std::atomic<uint64_t> completedSearches_{0};
     std::atomic<uint64_t> cancelledSearches_{0};
     std::atomic<uint64_t> unavailableSearches_{0};

@@ -124,6 +124,8 @@ void TestPerWindowDpiScaleHelper() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "ui resource stability test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "COM init succeeds");
     TestIconCacheComRefcountStabilityAcross1000Repaints();
     TestImageListComRefcountStability();

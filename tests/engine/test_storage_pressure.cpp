@@ -637,6 +637,8 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 5 && std::wstring(argv[1]) == L"--child") {
         return Child(std::filesystem::path(argv[2]).string(), argv[3], _wtoi(argv[4]));
     }
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "storage pressure test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     const auto dir = std::filesystem::temp_directory_path() /
         ("ff-owned-storage-pressure-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64()));
     if (!std::filesystem::create_directory(dir)) return 2;

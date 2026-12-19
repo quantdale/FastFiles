@@ -394,6 +394,8 @@ void TestToolWorkspaceRetiresHome() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "home uia test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestHomeHierarchy();
     TestDisabledKnownFolder();
     TestHomeFocusParity();

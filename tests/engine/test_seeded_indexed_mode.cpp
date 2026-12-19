@@ -75,6 +75,8 @@ ffprotocol::IndexedSearchRequest Query(uint64_t requestId, const std::wstring& t
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "seeded indexed mode test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     // Seeded fixture layout (FRN -> meaning):
     //   5 root "C:" | 10 docs | 11 media | 12 docs\nested
     //   1000..1299 docs\doc-N.txt        (N = frn - 1000)
@@ -300,6 +302,37 @@ int main() {
     auto finalColdInsert = restarted.SearchIndexed(Query(25, L"cold-insert"));
     Check(finalColdInsert.candidates.size() == 1,
           "terminal state retains post-eviction inserts");
+
+    // --- Cold-volume ExportDirectorySnapshotBoundedPooled does not thrash/return empty. ---
+    {
+        restarted.SetProjectionMemoryBudget(ffindexstore::Projection::kDefaultMaximumMemoryBytes);
+        IndexPipeline reloaded;
+        Check(reloaded.Open(dbPath), "cold-export verification pipeline opens");
+        reloaded.RebuildAll([](ffindexstore::VolumeRowId) {});
+        const auto hotExport = reloaded.ExportDirectorySnapshotBoundedPooled(volume, L"C:", 3);
+        Check(hotExport.size() == 3, "hot bounded export returns requested directory cap");
+
+        // Force volume cold under a tight budget so ReloadEvictedVolume cannot fit.
+        reloaded.SetProjectionMemoryBudget(1);
+        Check(reloaded.IsVolumeEvicted(volume), "tight budget keeps volume evicted");
+        const auto diagBefore = reloaded.GetProjectionMemoryDiagnostics();
+        const auto coldExport = reloaded.ExportDirectorySnapshotBoundedPooled(volume, L"C:", 3);
+        const auto diagAfter = reloaded.GetProjectionMemoryDiagnostics();
+        Check(!coldExport.empty() && coldExport.size() == hotExport.size(),
+              "cold-volume ExportDirectorySnapshotBoundedPooled serves non-empty bounded snapshot from Store");
+        Check(reloaded.IsVolumeEvicted(volume) && diagAfter.coldReloadCount == diagBefore.coldReloadCount,
+              "cold-volume bounded export does not reload/thrash Projection");
+        bool keysMatch = true;
+        for (const auto& [dirPath, hotDir] : hotExport) {
+            const auto it = coldExport.find(dirPath);
+            if (it == coldExport.end() || it->second.entries.size() != hotDir.entries.size()) {
+                keysMatch = false;
+                break;
+            }
+        }
+        Check(keysMatch, "cold-volume bounded export matches hot bounded export directory keys and entry counts");
+        reloaded.Close();
+    }
 
     if (FailureCount() > 0) {
         std::fprintf(stderr, "%d test(s) failed\n", FailureCount());

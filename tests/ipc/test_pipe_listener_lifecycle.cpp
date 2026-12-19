@@ -278,6 +278,8 @@ void TestConnectionCapAndThrowingCallbackIsolation() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "pipe listener lifecycle test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestImmediateStopDuringPendingAccept();
     TestConcurrentListenerLifecycle();
     TestFinishedConnectionThreadsAreReaped();

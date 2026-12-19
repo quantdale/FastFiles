@@ -1,4 +1,4 @@
-<#
+﻿<#
     Tier-2 UIA validation capability (zero-touch-autonomous-engineering tasks 3.1-3.12).
 
     Drives FastFiles with the uia-driver module: launches the UI, navigates,
@@ -1579,10 +1579,10 @@ function Position-UiaExplorerBesideFastFiles {
 # browsed chain small and keeps personal temp contents out of the evidence.
 function Get-UiaSessionsRoot {
     if ($env:FASTFILES_UIA_SESSIONS_ROOT) {
-        return [IO.Path]::GetFullPath($env:FASTFILES_UIA_SESSIONS_ROOT).TrimEnd('')
+        return [IO.Path]::GetFullPath($env:FASTFILES_UIA_SESSIONS_ROOT).TrimEnd('\')
     }
-    $base = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [IO.Path]::GetTempPath() }
-    return [IO.Path]::GetFullPath((Join-Path $base 'FastFilesUiaSessions')).TrimEnd('')
+    $base = [IO.Path]::GetTempPath()
+    return [IO.Path]::GetFullPath((Join-Path $base 'FastFilesUiaSessions')).TrimEnd('\')
 }
 
 function New-UiaSessionSandbox {

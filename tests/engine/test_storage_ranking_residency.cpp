@@ -244,6 +244,8 @@ void RunRankingQualification(const std::string& dbPath) {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    fftest::Check(appDataSandbox.IsActive(), "storage ranking residency test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     const std::string name = "ff_storage_ranking_residency_" + std::to_string(GetCurrentProcessId()) + ".db";
     const std::string dbPath = fftest::FreshDbPath(name.c_str());
     RunRankingQualification(dbPath);

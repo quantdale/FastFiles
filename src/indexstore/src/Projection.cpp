@@ -518,41 +518,50 @@ void Projection::MarkVolumeCold(const VolumeRowId volumeRowId) noexcept {
 }
 
 void Projection::CompactStorage() {
-    // Free the optional accelerator before allocating replacement projection
-    // tables. Keeping old postings alive until the end of this copy can make
-    // memory pressure compaction briefly require several times the bounded
-    // projection budget; canonical search remains correct while invalidated.
+    // Free derived/accelerator structures before building replacement buffers
+    // so memory-pressure compaction avoids holding ~2x live containers
+    // simultaneously.
     InvalidateFilenameIndex();
-    std::vector<ProjectionEntry> compacted;
-    compacted.reserve(idToIndex_.size());
-    std::vector<uint64_t> compactedAccessTimes;
-    compactedAccessTimes.reserve(idToIndex_.size());
-    FlatHashMap<EntryKey, uint32_t, EntryKeyHash> compactedIds;
-    compactedIds.reserve(idToIndex_.size());
-    FlatChildrenMap compactedChildren;
-    NamePool compactedNames;
+    std::vector<uint32_t>().swap(freeList_);
+    parentToChildren_ = FlatChildrenMap{};
 
-    idToIndex_.ForEach([&](const EntryKey& key, const uint32_t oldIndex) {
-        ProjectionEntry entry = entries_[oldIndex];
-        entry.nameId = compactedNames.Intern(namePool_.Get(entry.nameId));
-        const uint32_t newIndex = static_cast<uint32_t>(compacted.size());
-        compacted.push_back(entry);
+    const size_t liveCount = idToIndex_.size();
+    std::vector<ProjectionEntry> compacted;
+    compacted.reserve(liveCount);
+    std::vector<uint64_t> compactedAccessTimes;
+    compactedAccessTimes.reserve(liveCount);
+
+    idToIndex_.ForEach([&](const EntryKey&, const uint32_t oldIndex) {
+        compacted.push_back(entries_[oldIndex]);
         compactedAccessTimes.push_back(oldIndex < lastAccessTimes_.size()
             ? lastAccessTimes_[oldIndex] : 0);
-        compactedIds.insert(key, newIndex);
-        if (entry.parentFrn != entry.frn) {
-            compactedChildren.insert(EntryKey{entry.volumeRowId, entry.parentFrn}, newIndex);
-        }
     });
+
+    // Release old row storage and hash map before compacting names and
+    // rebuilding lookup/children indices.
+    std::vector<ProjectionEntry>().swap(entries_);
+    std::vector<uint64_t>().swap(lastAccessTimes_);
+    idToIndex_ = FlatHashMap<EntryKey, uint32_t, EntryKeyHash>{};
 
     entries_ = std::move(compacted);
     lastAccessTimes_ = std::move(compactedAccessTimes);
-    // All slots were repacked: retained free-list capacity is unused and
-    // can itself exceed a small budget after full-volume eviction.
-    std::vector<uint32_t>().swap(freeList_);
-    idToIndex_ = std::move(compactedIds);
-    parentToChildren_ = std::move(compactedChildren);
-    namePool_ = std::move(compactedNames);
+
+    {
+        NamePool compactedNames;
+        for (ProjectionEntry& entry : entries_) {
+            entry.nameId = compactedNames.Intern(namePool_.Get(entry.nameId));
+        }
+        namePool_ = std::move(compactedNames);
+    }
+
+    idToIndex_.reserve(entries_.size());
+    for (uint32_t newIndex = 0; newIndex < static_cast<uint32_t>(entries_.size()); ++newIndex) {
+        const ProjectionEntry& entry = entries_[newIndex];
+        idToIndex_.insert(EntryKey{entry.volumeRowId, entry.frn}, newIndex);
+        if (entry.parentFrn != entry.frn) {
+            parentToChildren_.insert(EntryKey{entry.volumeRowId, entry.parentFrn}, newIndex);
+        }
+    }
     denseIterationOrderValid_ = true;
     ++structuralMutationCounter_;
 }
@@ -1401,6 +1410,21 @@ bool Projection::RebuildVolumeFromStore(Store& store, VolumeRowId volumeRowId, u
         return false;
     }
     return !NeedsReload(volumeRowId);
+}
+
+bool Projection::CanReloadVolumeWithinBudget(const uint64_t expectedEntryCount) const noexcept {
+    const size_t lowWatermark = LowWatermarkBytes();
+    const size_t currentBytes = EstimatedMemoryBytes();
+    if (currentBytes >= lowWatermark) {
+        return false;
+    }
+    if (expectedEntryCount == 0) {
+        return true;
+    }
+    constexpr size_t kMinBytesPerEntry =
+        sizeof(ProjectionEntry) + sizeof(uint64_t) + sizeof(EntryKey) + sizeof(uint32_t) + 16;
+    const size_t headroom = lowWatermark - currentBytes;
+    return expectedEntryCount <= static_cast<uint64_t>(headroom / kMinBytesPerEntry);
 }
 
 void Projection::ShrinkBulkRebuildCapacity() {

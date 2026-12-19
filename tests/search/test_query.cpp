@@ -8,6 +8,12 @@
 using namespace fftest;
 
 static int TestDateBoundariesAndDiagnostics(const ffsearch::FilterRegistry& registry);
+static void TestRichSearchOperators(const ffsearch::FilterRegistry& registry,
+                                    uint64_t noonTime, uint64_t yesterdayTime);
+static void TestRichPathRegexAndDateOperators(const ffsearch::FilterRegistry& registry,
+                                              uint64_t noonTime, uint64_t yesterdayTime);
+static void TestModifiedLessThanFilter(const ffsearch::FilterRegistry& registry,
+                                       uint64_t noonTime, uint64_t sixDaysTime, uint64_t eightDaysTime);
 
 
 int main() {
@@ -157,6 +163,7 @@ static int TestDateBoundariesAndDiagnostics(const ffsearch::FilterRegistry& regi
     const auto lastWeek = ffsearch::ParseQuery(L"modified:>7d", registry);
     Check(lastWeek.Matches(sixDaysAgo), "modified:>7d includes six local days ago");
     Check(!lastWeek.Matches(eightDaysAgo), "modified:>7d excludes eight local days ago");
+    TestModifiedLessThanFilter(registry, noonToday.modifiedTime, sixDaysAgo.modifiedTime, eightDaysAgo.modifiedTime);
 
     // kind:<file-category> must exclude directories even if the directory name
     // ends with a matching extension, and name: must populate primaryTerm.
@@ -179,11 +186,17 @@ static int TestDateBoundariesAndDiagnostics(const ffsearch::FilterRegistry& regi
     Check(mixedUnknown.unrecognizedKeys.size() == 1 && mixedUnknown.unrecognizedKeys.front() == L"owner",
           "unknown filter keys are surfaced alongside normal execution");
 
-    // Rich search operators: OR / |, -negation, path:, drive paths, multi-ext,
-    // decimal/shorthand sizes, date:/created:, regex:, is:empty, kind:code.
-    const ffsearch::Candidate cppFile{L"WindowShell.cpp", L"D:\\src\\ui", 1572864, noonToday.modifiedTime, false, noonToday.modifiedTime};
+    TestRichSearchOperators(registry, noonToday.modifiedTime, lastTickYesterday.modifiedTime);
+    TestRichPathRegexAndDateOperators(registry, noonToday.modifiedTime, lastTickYesterday.modifiedTime);
+    return fftest::FailureCount() == 0 ? 0 : 1;
+}
+
+static void TestRichSearchOperators(const ffsearch::FilterRegistry& registry,
+                                    uint64_t noonTime, uint64_t yesterdayTime) {
+    static const ffsearch::Candidate plainReport{L"report.pdf", L"C:\\docs", 1, 0, false};
+    const ffsearch::Candidate cppFile{L"WindowShell.cpp", L"D:\\src\\ui", 1572864, noonTime, false, noonTime};
     const ffsearch::CandidateView cppView{u"WindowShell.cpp", cppFile.folder, cppFile.sizeBytes, cppFile.modifiedTime, false, cppFile.createdTime};
-    const ffsearch::Candidate draftDoc{L"report_draft.pdf", L"D:\\docs", 0, lastTickYesterday.modifiedTime, false, lastTickYesterday.modifiedTime};
+    const ffsearch::Candidate draftDoc{L"report_draft.pdf", L"D:\\docs", 0, yesterdayTime, false, yesterdayTime};
     const ffsearch::CandidateView draftView{u"report_draft.pdf", draftDoc.folder, draftDoc.sizeBytes, draftDoc.modifiedTime, false, draftDoc.createdTime};
 
     const auto orQuery = ffsearch::ParseQuery(L"ext:cpp OR ext:pdf", registry);
@@ -204,6 +217,16 @@ static int TestDateBoundariesAndDiagnostics(const ffsearch::FilterRegistry& regi
     const auto decimalSize = ffsearch::ParseQuery(L"size:>=1.5m size:<2g", registry);
     Check(decimalSize.invalidFilters.empty() && decimalSize.Matches(cppFile) && !decimalSize.Matches(draftDoc),
           "decimal and shorthand size units parse and evaluate accurately");
+}
+
+static void TestRichPathRegexAndDateOperators(const ffsearch::FilterRegistry& registry,
+                                              uint64_t noonTime, uint64_t yesterdayTime) {
+    static const ffsearch::Candidate plainReport{L"report.pdf", L"C:\\docs", 1, 0, false};
+    const ffsearch::Candidate cppFile{L"WindowShell.cpp", L"D:\\src\\ui", 1572864, noonTime, false, noonTime};
+    const ffsearch::CandidateView cppView{u"WindowShell.cpp", cppFile.folder, cppFile.sizeBytes, cppFile.modifiedTime, false, cppFile.createdTime};
+    const ffsearch::Candidate draftDoc{L"report_draft.pdf", L"D:\\docs", 0, yesterdayTime, false, yesterdayTime};
+    const ffsearch::CandidateView draftView{u"report_draft.pdf", draftDoc.folder, draftDoc.sizeBytes, draftDoc.modifiedTime, false, draftDoc.createdTime};
+    (void)draftView;
     const auto pathQuery = ffsearch::ParseQuery(L"path:src\\ui\\window", registry);
     Check(pathQuery.Matches(cppFile) && pathQuery.MatchesView(cppView) && !pathQuery.Matches(draftDoc),
           "path: matches across folder and filename boundary");
@@ -226,5 +249,44 @@ static int TestDateBoundariesAndDiagnostics(const ffsearch::FilterRegistry& regi
     const auto createdToday = ffsearch::ParseQuery(L"created:today", registry);
     Check(createdToday.invalidFilters.empty() && createdToday.Matches(cppFile) && !createdToday.Matches(draftDoc),
           "created: filters on creation timestamp");
-    return fftest::FailureCount() == 0 ? 0 : 1;
+}
+
+static void TestModifiedLessThanFilter(const ffsearch::FilterRegistry& registry,
+                                       uint64_t noonTime, uint64_t sixDaysTime, uint64_t eightDaysTime) {
+    const ffsearch::Candidate noonToday{L"today.txt", L"C:\\dates", 1, noonTime, false};
+    const ffsearch::Candidate sixDaysAgo{L"six.txt", L"C:\\dates", 1, sixDaysTime, false};
+    const ffsearch::Candidate eightDaysAgo{L"eight.txt", L"C:\\dates", 1, eightDaysTime, false};
+
+    const auto* modDef = registry.Find(L"modified");
+    Check(modDef != nullptr, "modified filter definition is registered");
+    if (modDef != nullptr) {
+        const auto parsedLt = modDef->parseValue(L"<7d");
+        const auto parsedGt = modDef->parseValue(L">7d");
+        Check(parsedLt.has_value() && std::holds_alternative<ffsearch::DateFilter>(*parsedLt) &&
+                  std::get<ffsearch::DateFilter>(*parsedLt).op == ffsearch::DateFilter::Op::LessThan,
+              "modified:<7d parses as DateFilter::Op::LessThan");
+        Check(parsedGt.has_value() && std::holds_alternative<ffsearch::DateFilter>(*parsedGt) &&
+                  std::get<ffsearch::DateFilter>(*parsedGt).op == ffsearch::DateFilter::Op::GreaterThan,
+              "modified:>7d parses as DateFilter::Op::GreaterThan");
+        if (parsedLt && parsedGt) {
+            Check(std::get<ffsearch::DateFilter>(*parsedLt).first ==
+                      std::get<ffsearch::DateFilter>(*parsedGt).first,
+                  "modified:<7d and modified:>7d share the exact local calendar cutoff");
+        }
+    }
+    const auto olderThanWeek = ffsearch::ParseQuery(L"modified:<7d", registry);
+    const auto olderThanWeekUpper = ffsearch::ParseQuery(L"modified:<7D", registry);
+    Check(olderThanWeek.invalidFilters.empty() && olderThanWeekUpper.invalidFilters.empty(),
+          "modified:<7d and modified:<7D are valid queries");
+    Check(!olderThanWeek.Matches(noonToday) && !olderThanWeek.Matches(sixDaysAgo) &&
+              olderThanWeek.Matches(eightDaysAgo) && olderThanWeekUpper.Matches(eightDaysAgo),
+          "modified:<7d matches eight days ago and excludes recent files (opposite to >7d)");
+    const ffsearch::CandidateView sixDaysView{u"six.txt", sixDaysAgo.folder, 1, sixDaysAgo.modifiedTime, false};
+    const ffsearch::CandidateView eightDaysView{u"eight.txt", eightDaysAgo.folder, 1, eightDaysAgo.modifiedTime, false};
+    Check(!olderThanWeek.MatchesView(sixDaysView) && olderThanWeek.MatchesView(eightDaysView),
+          "modified:<7d MatchesView agrees with owning matcher");
+    Check(!ffsearch::ParseQuery(L"modified:<d", registry).invalidFilters.empty(),
+          "empty relative modified:<d offset is rejected");
+    Check(!ffsearch::ParseQuery(L"modified:<999999999999999999d", registry).invalidFilters.empty(),
+          "overflowing modified:<Nd offset is rejected");
 }

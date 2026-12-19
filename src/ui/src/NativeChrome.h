@@ -66,22 +66,37 @@ inline void PaintThemedListHeader(HWND header, HDC dc) {
     const NativeHeaderPalette palette = ResolveNativeHeaderPalette(gUiDarkTheme, UiSystemHighContrast());
     RECT client{};
     GetClientRect(header, &client);
-    FillSolid(dc, client, palette.background);
+    const int width = (std::max)(0L, client.right - client.left);
+    const int height = (std::max)(0L, client.bottom - client.top);
+    if (width == 0 || height == 0) {
+        return;
+    }
+
+    HDC targetDc = dc;
+    HDC memDc = CreateCompatibleDC(dc);
+    HBITMAP backBuffer = memDc != nullptr ? CreateCompatibleBitmap(dc, width, height) : nullptr;
+    HBITMAP oldBitmap = nullptr;
+    if (memDc != nullptr && backBuffer != nullptr) {
+        oldBitmap = static_cast<HBITMAP>(SelectObject(memDc, backBuffer));
+        targetDc = memDc;
+    }
+
+    FillSolid(targetDc, client, palette.background);
 
     const int count = Header_GetItemCount(header);
     HFONT font = reinterpret_cast<HFONT>(SendMessageW(header, WM_GETFONT, 0, 0));
     if (font == nullptr) {
         font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
     }
-    HFONT oldFont = static_cast<HFONT>(SelectObject(dc, font));
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, palette.text);
+    HFONT oldFont = static_cast<HFONT>(SelectObject(targetDc, font));
+    SetBkMode(targetDc, TRANSPARENT);
+    SetTextColor(targetDc, palette.text);
     for (int i = 0; i < count; ++i) {
         RECT item{};
         if (Header_GetItemRect(header, i, &item) == FALSE) {
             continue;
         }
-        FillSolid(dc, item, palette.background);
+        FillSolid(targetDc, item, palette.background);
         wchar_t text[160]{};
         HDITEMW column{};
         column.mask = HDI_TEXT | HDI_FORMAT;
@@ -94,15 +109,26 @@ inline void PaintThemedListHeader(HWND header, HDC dc) {
         textRect.left += 8;
         if (sortUp || sortDown) {
             textRect.right -= 16;
-            DrawHeaderSortGlyph(dc, item, sortUp, palette.sortGlyph);
+            DrawHeaderSortGlyph(targetDc, item, sortUp, palette.sortGlyph);
         }
-        DrawTextW(dc, text, -1, &textRect,
+        DrawTextW(targetDc, text, -1, &textRect,
                   DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | DT_LEFT);
         RECT divider = item;
         divider.left = (std::max)(item.left, item.right - static_cast<LONG>(1));
-        FillSolid(dc, divider, palette.divider);
+        FillSolid(targetDc, divider, palette.divider);
     }
-    SelectObject(dc, oldFont);
+    SelectObject(targetDc, oldFont);
+
+    if (targetDc == memDc) {
+        BitBlt(dc, 0, 0, width, height, memDc, 0, 0, SRCCOPY);
+        SelectObject(memDc, oldBitmap);
+    }
+    if (backBuffer != nullptr) {
+        DeleteObject(backBuffer);
+    }
+    if (memDc != nullptr) {
+        DeleteDC(memDc);
+    }
 }
 
 inline void PaintThemedTabControl(HWND tab, HDC dc) {
@@ -112,7 +138,22 @@ inline void PaintThemedTabControl(HWND tab, HDC dc) {
     const NativeTabPalette palette = ResolveNativeTabPalette(gUiDarkTheme, UiSystemHighContrast());
     RECT client{};
     GetClientRect(tab, &client);
-    FillSolid(dc, client, palette.stripBackground);
+    const int width = (std::max)(0L, client.right - client.left);
+    const int height = (std::max)(0L, client.bottom - client.top);
+    if (width == 0 || height == 0) {
+        return;
+    }
+
+    HDC targetDc = dc;
+    HDC memDc = CreateCompatibleDC(dc);
+    HBITMAP backBuffer = memDc != nullptr ? CreateCompatibleBitmap(dc, width, height) : nullptr;
+    HBITMAP oldBitmap = nullptr;
+    if (memDc != nullptr && backBuffer != nullptr) {
+        oldBitmap = static_cast<HBITMAP>(SelectObject(memDc, backBuffer));
+        targetDc = memDc;
+    }
+
+    FillSolid(targetDc, client, palette.stripBackground);
 
     const int count = TabCtrl_GetItemCount(tab);
     const int selected = TabCtrl_GetCurSel(tab);
@@ -121,8 +162,8 @@ inline void PaintThemedTabControl(HWND tab, HDC dc) {
     if (font == nullptr) {
         font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
     }
-    HFONT oldFont = static_cast<HFONT>(SelectObject(dc, font));
-    SetBkMode(dc, TRANSPARENT);
+    HFONT oldFont = static_cast<HFONT>(SelectObject(targetDc, font));
+    SetBkMode(targetDc, TRANSPARENT);
     for (int i = 0; i < count; ++i) {
         RECT item{};
         if (TabCtrl_GetItemRect(tab, i, &item) == FALSE) {
@@ -136,32 +177,57 @@ inline void PaintThemedTabControl(HWND tab, HDC dc) {
         TabCtrl_GetItem(tab, i, &info);
         const bool isSelected = i == selected;
         if (isSelected) {
-            FillSolid(dc, item, palette.selectedFill);
+            FillSolid(targetDc, item, palette.selectedFill);
             RECT bar = item;
             bar.top = (std::max)(item.top, item.bottom - static_cast<LONG>(2));
-            FillSolid(dc, bar, palette.accentBar);
-            SetTextColor(dc, palette.selectedText);
+            FillSolid(targetDc, bar, palette.accentBar);
+            SetTextColor(targetDc, palette.selectedText);
             if (focused) {
                 RECT ring = item;
                 InflateRect(&ring, -2, -2);
                 HBRUSH frame = CreateSolidBrush(palette.focusStroke);
                 if (frame != nullptr) {
-                    FrameRect(dc, &ring, frame);
+                    FrameRect(targetDc, &ring, frame);
                     DeleteObject(frame);
                 }
             }
         } else {
-            SetTextColor(dc, palette.unselectedText);
+            SetTextColor(targetDc, palette.unselectedText);
         }
-        DrawTextW(dc, text, -1, &item,
+        DrawTextW(targetDc, text, -1, &item,
                   DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
-    SelectObject(dc, oldFont);
+    SelectObject(targetDc, oldFont);
+
+    if (targetDc == memDc) {
+        BitBlt(dc, 0, 0, width, height, memDc, 0, 0, SRCCOPY);
+        SelectObject(memDc, oldBitmap);
+    }
+    if (backBuffer != nullptr) {
+        DeleteObject(backBuffer);
+    }
+    if (memDc != nullptr) {
+        DeleteDC(memDc);
+    }
 }
 
 inline LRESULT CALLBACK ThemedHeaderSubclassProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
                                                  UINT_PTR subclassId, DWORD_PTR /*refData*/) {
     if (subclassId != kThemedHeaderSubclassId) {
+        return DefSubclassProc(hwnd, message, wParam, lParam);
+    }
+    if (message == WM_THEMECHANGED) {
+        static thread_local int themeDepth = 0;
+        if (themeDepth == 0) {
+            ++themeDepth;
+            if (UiSystemHighContrast()) {
+                ApplyNativeExplorerTheme(hwnd, gUiDarkTheme);
+            } else {
+                DisableNativeWindowTheme(hwnd);
+            }
+            InvalidateRect(hwnd, nullptr, TRUE);
+            --themeDepth;
+        }
         return DefSubclassProc(hwnd, message, wParam, lParam);
     }
     if (UiSystemHighContrast()) {
@@ -181,16 +247,26 @@ inline LRESULT CALLBACK ThemedHeaderSubclassProc(HWND hwnd, UINT message, WPARAM
         PaintThemedListHeader(hwnd, reinterpret_cast<HDC>(wParam));
         return 0;
     }
-    if (message == WM_THEMECHANGED) {
-        DisableNativeWindowTheme(hwnd);
-        InvalidateRect(hwnd, nullptr, TRUE);
-    }
     return DefSubclassProc(hwnd, message, wParam, lParam);
 }
 
 inline LRESULT CALLBACK ThemedTabSubclassProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
                                               UINT_PTR subclassId, DWORD_PTR /*refData*/) {
     if (subclassId != kThemedTabSubclassId) {
+        return DefSubclassProc(hwnd, message, wParam, lParam);
+    }
+    if (message == WM_THEMECHANGED) {
+        static thread_local int themeDepth = 0;
+        if (themeDepth == 0) {
+            ++themeDepth;
+            if (UiSystemHighContrast()) {
+                ApplyNativeExplorerTheme(hwnd, gUiDarkTheme);
+            } else {
+                DisableNativeWindowTheme(hwnd);
+            }
+            InvalidateRect(hwnd, nullptr, TRUE);
+            --themeDepth;
+        }
         return DefSubclassProc(hwnd, message, wParam, lParam);
     }
     if (UiSystemHighContrast()) {
@@ -213,10 +289,6 @@ inline LRESULT CALLBACK ThemedTabSubclassProc(HWND hwnd, UINT message, WPARAM wP
     if (message == WM_SETFOCUS || message == WM_KILLFOCUS) {
         InvalidateRect(hwnd, nullptr, FALSE);
     }
-    if (message == WM_THEMECHANGED) {
-        DisableNativeWindowTheme(hwnd);
-        InvalidateRect(hwnd, nullptr, TRUE);
-    }
     return DefSubclassProc(hwnd, message, wParam, lParam);
 }
 
@@ -228,12 +300,12 @@ inline void AttachThemedListHeader(HWND list) {
     if (header == nullptr || !IsWindow(header)) {
         return;
     }
+    SetWindowSubclass(header, ThemedHeaderSubclassProc, kThemedHeaderSubclassId, 0);
     if (UiSystemHighContrast()) {
         ApplyNativeExplorerTheme(header, gUiDarkTheme);
-        return;
+    } else {
+        DisableNativeWindowTheme(header);
     }
-    DisableNativeWindowTheme(header);
-    SetWindowSubclass(header, ThemedHeaderSubclassProc, kThemedHeaderSubclassId, 0);
     InvalidateRect(header, nullptr, TRUE);
 }
 
@@ -241,12 +313,12 @@ inline void AttachThemedTabControl(HWND tab) {
     if (tab == nullptr || !IsWindow(tab)) {
         return;
     }
+    SetWindowSubclass(tab, ThemedTabSubclassProc, kThemedTabSubclassId, 0);
     if (UiSystemHighContrast()) {
         ApplyNativeExplorerTheme(tab, gUiDarkTheme);
-        return;
+    } else {
+        DisableNativeWindowTheme(tab);
     }
-    DisableNativeWindowTheme(tab);
-    SetWindowSubclass(tab, ThemedTabSubclassProc, kThemedTabSubclassId, 0);
     InvalidateRect(tab, nullptr, TRUE);
 }
 

@@ -282,6 +282,40 @@ void FuzzIndexedSearchRequest(std::mt19937& rng) {
     }
 }
 
+void FuzzReleaseDirectoryWatchesRequest(std::mt19937& rng) {
+    std::uniform_int_distribution<size_t> sizeDist(0, 4096);
+    for (int i = 0; i < kIterationsPerFuzzer; ++i) {
+        const std::vector<uint8_t> payload = RandomBytes(rng, sizeDist(rng));
+        const auto parsed = ffprotocol::ParseReleaseDirectoryWatchesRequest(payload.data(), payload.size());
+        if (parsed.has_value()) {
+            Check(parsed->paths.size() <= ffprotocol::kMaxReleaseWatchPaths,
+                  "accepted ReleaseDirectoryWatches path count is within kMaxReleaseWatchPaths");
+            for (const auto& path : parsed->paths) {
+                Check(!path.empty() && path.size() <= ffprotocol::kMaxPathLengthChars,
+                      "accepted ReleaseDirectoryWatches path length is within [1, kMaxPathLengthChars]");
+            }
+        }
+    }
+
+    const auto baseline = ffprotocol::SerializeReleaseDirectoryWatchesRequest(
+        99, {L"C:\\Work\\foo", L"D:\\Temp\\bar"});
+    std::uniform_int_distribution<size_t> byteIndexDist(0, baseline.size() - 1);
+    std::uniform_int_distribution<int> byteValueDist(0, 255);
+    for (int i = 0; i < kIterationsPerFuzzer / 4; ++i) {
+        auto mutated = baseline;
+        mutated[byteIndexDist(rng)] = static_cast<uint8_t>(byteValueDist(rng));
+        const auto parsed = ffprotocol::ParseReleaseDirectoryWatchesRequest(mutated.data(), mutated.size());
+        if (parsed.has_value()) {
+            Check(parsed->paths.size() <= ffprotocol::kMaxReleaseWatchPaths,
+                  "mutated ReleaseDirectoryWatches path count is bounded");
+            for (const auto& path : parsed->paths) {
+                Check(!path.empty() && path.size() <= ffprotocol::kMaxPathLengthChars,
+                      "mutated ReleaseDirectoryWatches path length is bounded");
+            }
+        }
+    }
+}
+
 void FuzzSettingsJsonReader(std::mt19937& rng) {
     // Adversarial/fuzz coverage for SettingsJsonReader: random UTF-16 payloads,
     // deeply nested objects/arrays, broken escapes, and oversized numbers.
@@ -322,6 +356,8 @@ void FuzzSettingsJsonReader(std::mt19937& rng) {
 } // namespace
 
 int main(int argc, char** argv) {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    fftest::Check(appDataSandbox.IsActive(), "protocol fuzz test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     uint32_t seed = kSeed;
     if (argc > 1) {
         seed = static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 0));
@@ -337,6 +373,7 @@ int main(int argc, char** argv) {
     FuzzIndexedSearchResponseV2(rng);
     FuzzIndexedSearchResponseLegacy(rng);
     FuzzIndexedSearchRequest(rng);
+    FuzzReleaseDirectoryWatchesRequest(rng);
     FuzzSettingsJsonReader(rng);
 
     if (fftest::FailureCount() > 0) {

@@ -415,7 +415,8 @@ tests/          Plain C++ test executables mirroring components (see tests/READM
 verify/         PowerShell runtime-verification harness (verify.ps1)
 openspec/       OpenSpec design proposals, specs, and task tracking
 third_party/    Vendored code (SQLite amalgamation) — avoid incidental edits
-docs/           Release procedure, quality matrix, benchmarks, agent workstate
+docs/           Release procedure, quality matrix, benchmarks, agent docs
+archive/        Archived historical workstates and point-in-time reports
 ```
 
 Public headers live in each component's `include/ff*` directory; implementation files live in `src/`. Tests mirror components under `tests/`; benchmarks use `bench_<behavior>.cpp`.
@@ -437,4 +438,4 @@ Commit history favors imperative, outcome-oriented subjects; PRs should summariz
 - `verify/README.md` — verification harness verbs, tiers, exit codes, and capability contract.
 - `docs/release/README.md` — release-candidate and production-signing procedure.
 - `docs/quality/SUPPORT_MATRIX.md` — supported vs. externally validated platform matrix.
-- `docs/agent/WORKSTATE.md` — durable engineering workstate / resume checkpoint.
+- `archive/workstates/docs_agent_WORKSTATE.md` — archived historical engineering workstates.

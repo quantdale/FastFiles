@@ -80,6 +80,10 @@ struct SettingsDialogLayout {
     RECT pauseResumeButton{};
     RECT addToIndexingButton{};
     RECT excludeRuleCheck{};
+    RECT vacuumIntervalLabel{};
+    RECT vacuumIntervalEdit{};
+    RECT vacuumGrowthLabel{};
+    RECT vacuumGrowthEdit{};
 
     // Storage page
     RECT categoryList{};
@@ -159,7 +163,7 @@ inline SettingsDialogLayout ComputeSettingsLayout(float dpiScale) {
     out.statusColWidth = s(124);
     out.statusDetail = rect(kPad, 228, kIndexLeftW, 44);
     out.pauseAllCheck = rect(kPad, 276, 220, 22);
-    out.ruleList = rect(kPad, 304, kIndexLeftW, 152);
+    out.ruleList = rect(kPad, 304, kIndexLeftW, 124);
     out.ruleColWidth = s(70);
     out.pathColWidth = s(394);
     out.addRuleButton = rect(kIndexRightX, 50, kIndexRightW, kCtrlH);
@@ -169,6 +173,10 @@ inline SettingsDialogLayout ComputeSettingsLayout(float dpiScale) {
     out.pauseResumeButton = rect(kIndexRightX, 194, kIndexRightW, kCtrlH);
     out.addToIndexingButton = rect(kIndexRightX, 230, kIndexRightW, kCtrlH);
     out.excludeRuleCheck = rect(kIndexRightX, 276, kIndexRightW, 22);
+    out.vacuumIntervalLabel = rect(kPad, 439, 134, 20);
+    out.vacuumIntervalEdit = rect(150, 434, 72, kCtrlH);
+    out.vacuumGrowthLabel = rect(236, 439, 166, 20);
+    out.vacuumGrowthEdit = rect(406, 434, 72, kCtrlH);
 
     // Storage page
     constexpr int kListW = 476;
@@ -332,6 +340,10 @@ private:
     HWND pauseAllCheck_ = nullptr;   // §9.1: global pause/resume
     HWND pauseResumeButton_ = nullptr; // §9.1: per-volume pause/resume
     HWND addToIndexingButton_ = nullptr; // §9.3: add pending volume to the selection
+    HWND vacuumIntervalLabel_ = nullptr;
+    HWND vacuumIntervalEdit_ = nullptr;
+    HWND vacuumGrowthLabel_ = nullptr;
+    HWND vacuumGrowthEdit_ = nullptr;
     std::vector<VolumeToggle> volumes_;
     // drive letter ('C', ...) -> engine-reported condition flags
     std::map<uint8_t, uint8_t> volumeStatusFlags_;

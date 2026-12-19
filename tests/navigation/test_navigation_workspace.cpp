@@ -751,9 +751,74 @@ void TestWorkspaceMultiWriterHardening() {
     if (oldLength == 0) SetEnvironmentVariableW(L"LOCALAPPDATA", nullptr);
     else SetEnvironmentVariableW(L"LOCALAPPDATA", oldValue.c_str());
 }
+
+void TestRegexBracesSavedSearchesTombstonesAndHomeCommit() {
+    using namespace ffui;
+    // 1. DeserializeState with ']' and '}' inside savedSearches regexes & paths
+    WorkspaceState src{};
+    src.savedSearches = {
+        L"regex:foo[0-9]{1,3}]}.txt",
+        L"path:\"C:\\Users\\a}b\\]c\"",
+    };
+    src.openTabs = {
+        NavigationLocation::Home(),
+        NavigationLocation::FromPath(L"C:\\Work\\dir}with]brackets"),
+    };
+    const std::wstring json = SerializeState(src);
+    WorkspaceState decoded{};
+    Check(DeserializeState(json, decoded) &&
+              decoded.savedSearches == src.savedSearches &&
+              decoded.openTabs == src.openTabs,
+          "DeserializeState preserves ']' and '}' inside savedSearches regexes and openTabs paths");
+
+    // 2. openTabs & savedSearches tombstone merge across concurrent states
+    WorkspaceState onDisk{};
+    onDisk.openTabs = {
+        NavigationLocation::Home(),
+        NavigationLocation::FromPath(L"D:\\KeepTab"),
+        NavigationLocation::FromPath(L"D:\\ClosedTab"),
+    };
+    onDisk.savedSearches = {L"keep_query", L"deleted_query"};
+
+    WorkspaceState writer{};
+    writer.openTabs = {
+        NavigationLocation::FromPath(L"D:\\KeepTab"),
+        NavigationLocation::FromPath(L"D:\\WriterAddedTab"),
+    };
+    writer.savedSearches = {L"keep_query", L"writer_query"};
+
+    const WorkspaceState merged = MergeWorkspaceStateForWrite(
+        onDisk, writer,
+        /*removedBookmarkPaths=*/{},
+        /*removedTabIds=*/{L"home", L"fs:D:\\ClosedTab"},
+        /*removedSavedSearchQueries=*/{L"deleted_query"});
+    Check(merged.openTabs.size() == 2 &&
+              merged.openTabs[0] == NavigationLocation::FromPath(L"D:\\KeepTab") &&
+              merged.openTabs[1] == NavigationLocation::FromPath(L"D:\\WriterAddedTab"),
+          "MergeWorkspaceStateForWrite honors openTabs tombstones and prevents resurrection");
+    Check(merged.savedSearches.size() == 2 &&
+              merged.savedSearches[0] == L"keep_query" &&
+              merged.savedSearches[1] == L"writer_query",
+          "MergeWorkspaceStateForWrite honors savedSearches tombstones and prevents resurrection");
+
+    // 3. "Home" address commit stays on NavigationLocation::Home()
+    NavigationWorkspace ws(L"C:\\Windows");
+    Check(!ws.ActiveContext().isHomeLocation, "workspace starts on filesystem location");
+    Check(CommitAddressBarPath(ws, L"Home") == PathCommitResult::Navigated &&
+              ws.ActiveContext().isHomeLocation &&
+              ws.ActiveContext().currentPath.empty(),
+          "committing 'Home' in address bar navigates to NavigationLocation::Home()");
+    ws.Navigate(L"C:\\Windows");
+    Check(CommitAddressBarPath(ws, L"  home  ") == PathCommitResult::Navigated &&
+              ws.ActiveContext().isHomeLocation &&
+              ws.ActiveContext().currentPath.empty(),
+          "committing trimmed case-insensitive '  home  ' stays on Home");
+}
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    fftest::Check(appDataSandbox.IsActive(), "navigation workspace test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestPathParsing(); TestParentNavigationPath(); TestSyntheticRootContext(); TestIndependentContextsAndHistory(); TestDualPaneAndClosedTabs();
     TestBreadcrumbAndEditableAddressBar(); TestWorkspacePersistenceFallback(); TestInitialNavigationFallback(); TestCopyRelativePathBaseResolution();
     TestPerTabPaneContexts();
@@ -770,6 +835,7 @@ int main() {
     TestTabActiveIdentitySeam();
     TestExtendedPrefixNormalizedInLocations();
     TestHomeSessionRestoreRoundTrip();
+    TestRegexBracesSavedSearchesTombstonesAndHomeCommit();
     RunHomeLocationTests();
     RunRecentFoldersTests();
     return fftest::FailureCount() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

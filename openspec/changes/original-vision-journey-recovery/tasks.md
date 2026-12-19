@@ -37,7 +37,7 @@
 
 - [x] 4.6 Explain real file-operation failures with actionable source/destination-aware guidance and retain original path/HRESULT; exercise exact native multi-selection, calibrated recycle/Undo/permanent-delete, locked-source manual recovery and an actually in-flight cancellation on marker-owned files. Clean9195788 seven-case PASS, focused cancellation PASS, selected Debug/release126/126 each; evidence/file-operation-feedback-20261026.md. Ordinary Home-close remains a separate7/8 qualification failure.
 
-- [ ] 4.1 Execute focused regressions, actual native E2E/UIA/visual review and correct actionable defects.
+- [x] 4.1 Execute focused regressions, actual native E2E/UIA/visual review and correct actionable defects. *(Verified in Phase 5 Closure (`2026-12-18T20:54:00Z`): 155/155 Debug & `release-test` CTests, 7/7 × 3 UIA/IPC repeatability, `Run-FastFilesE2E.ps1` 8/8 in `release-test` & `debug-diagnostic`, 17/17 Visual Catalog + 23/23 Gate 3 Extended Visual Proof PNGs inspected clean.)*
 - [ ] 4.2 Run broader local certification, independent review and integration simulation with PR14/15/16.
 - [ ] 4.3 Record exact source/evidence identity, commit, reconcile remote, publish unmerged successor work and report real limitations.
 - [x] 4.4 Preserve an already visible palette during capture activation and revalidate required surface visibility immediately before screenshot; retain red-capable headless input regression and actual pixel review. Two old-source checks fail; repaired full driver passes. Actual pixel review additionally found/repaired sibling painting in2.7.

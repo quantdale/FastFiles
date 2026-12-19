@@ -433,6 +433,8 @@ void TestPublisherSerializationFailurePreservesLastKnownGood() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "snapshot publisher test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestPublisherUsesImmutableGenerations();
     TestPublisherUnderThreadContention();
     TestCaseVariantSnapshotKeysCoalesce();

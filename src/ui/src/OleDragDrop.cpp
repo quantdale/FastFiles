@@ -301,7 +301,18 @@ public:
         const DWORD chosen = DetermineDropEffect(keys, *effect, paths, destination);
         *effect = chosen;
         NotifyFeedback(false, point, chosen);
-        if (chosen != DROPEFFECT_NONE && !paths.empty()) handler_(std::move(paths), chosen, destination);
+        if (chosen != DROPEFFECT_NONE && !paths.empty()) {
+            handler_(std::move(paths), chosen, destination);
+            if (chosen == DROPEFFECT_MOVE) {
+                // Optimized / async move: FastFiles executes the move
+                // asynchronously via FileOperations. Tell the drag source not
+                // to delete the still-in-flight source files.
+                SetPerformedDropEffect(object, DROPEFFECT_NONE, DROPEFFECT_MOVE);
+                *effect = DROPEFFECT_NONE;
+            } else {
+                SetPerformedDropEffect(object, chosen);
+            }
+        }
         paths_.clear();
         return S_OK;
     }
@@ -385,6 +396,27 @@ std::optional<DWORD> PerformedDropEffectFromDataObject(IDataObject* object) {
     }
     static const UINT logicalFormat = RegisterClipboardFormatW(CFSTR_LOGICALPERFORMEDDROPEFFECT);
     return readDwordFormat(logicalFormat);
+}
+
+bool SetPerformedDropEffect(IDataObject* object, DWORD performedEffect, DWORD logicalEffect) {
+    if (object == nullptr) return false;
+    auto writeFormat = [object](UINT format, DWORD value) -> bool {
+        if (format == 0) return false;
+        FORMATETC targetFormat{static_cast<CLIPFORMAT>(format), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        STGMEDIUM medium{};
+        if (FAILED(StoreDwordMedium(value, &medium))) return false;
+        const HRESULT hr = object->SetData(&targetFormat, &medium, TRUE);
+        if (FAILED(hr)) {
+            ReleaseStgMedium(&medium);
+            return false;
+        }
+        return true;
+    };
+    const bool ok = writeFormat(PerformedDropEffectFormat(), performedEffect);
+    if (logicalEffect != DROPEFFECT_NONE) {
+        writeFormat(LogicalPerformedDropEffectFormat(), logicalEffect);
+    }
+    return ok;
 }
 
 std::vector<std::wstring> SourcePathsToDeleteAfterDrag(DWORD effect, const std::vector<std::wstring>& sourcePaths,

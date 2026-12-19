@@ -855,6 +855,8 @@ void TestStrandedVolumeAndStatusCallbacksFailOnStop() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "handshake test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestEngineClientUiServerHandshake();
     TestFilesystemMutationConvergesThroughPublishedSnapshot();
     TestFolderAggregateCallbacksFailOnDisconnect();

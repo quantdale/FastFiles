@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -40,13 +41,14 @@ struct FileOperationConflictQuestion {
 // it (close-file-ops-conflict-lifetime-and-outcome-truth D1).
 using FileOperationConflictQuestionRef = std::shared_ptr<FileOperationConflictQuestion>;
 
-enum class FileOperationKind { Copy, Move, Rename, CreateFolder, CreateFile, Delete, Restore, Link };
+enum class FileOperationKind { Copy, Move, Rename, BatchRename, CreateFolder, CreateFile, Delete, Restore, Link };
 enum class FileOperationEventKind { Queued, Started, Progress, Completed, Cancelled };
 
 struct FileOperationFailure {
     std::wstring path;
     HRESULT error = S_OK;
     HRESULT cleanupError = S_OK;
+    std::wstring details;
 };
 
 // preserve-rename-and-creation-destinations: native same-volume rename with
@@ -82,6 +84,8 @@ struct FileOperationEvent {
     bool clearsCutClipboard = false;
     DWORD cutClipboardSequence = 0;
     uint64_t undoToken = 0;
+    std::wstring destinationDirectory;
+    bool preservePriorFailures = false;
 };
 
 struct FileOperationRequest {
@@ -100,16 +104,23 @@ struct FileOperationRequest {
     bool clearsCutClipboard = false;
     DWORD cutClipboardSequence = 0;
     uint64_t undoToken = 0;
+    std::vector<std::pair<std::wstring, std::wstring>> batchRenamePairs;
 };
 
 class FileOperations {
 public:
+    using PreMutationHook = std::function<void(const std::vector<std::wstring>& paths)>;
+
     FileOperations() = default;
     ~FileOperations();
 
     bool Start(HWND eventWindow);
     void Stop();
+    void SetPreMutationHook(PreMutationHook hook);
     void Enqueue(FileOperationRequest request);
+    void EnqueueBatchRename(std::vector<std::pair<std::wstring, std::wstring>> pairs,
+                            bool recordHistory = true,
+                            uint64_t undoToken = 0);
     void CancelCurrent();
     bool HasOutstandingWork() const;
 
@@ -120,10 +131,13 @@ public:
 private:
     void WorkerMain();
     void Execute(const FileOperationRequest& request, bool cancelBeforeStart);
+    void InvokePreMutationHook(const std::vector<std::wstring>& paths) const;
     ConflictDecision RequestConflictDecision(const std::wstring& source, const std::wstring& destination);
     HWND eventWindow_ = nullptr;
     std::atomic<DWORD> workerThreadId_{0};
     std::thread worker_;
+    mutable std::mutex hookMutex_;
+    PreMutationHook preMutationHook_;
     mutable std::mutex queueMutex_;
     std::deque<FileOperationRequest> queue_;
     // Guarded by queueMutex_: true while a dequeued request is executing.
@@ -142,6 +156,8 @@ private:
 // Cancelled) events carry the authoritative per-item failure list; Progress
 // ticks never clear a recorded list. WindowShell calls this for every event.
 void RetainLastOperationFailures(std::vector<FileOperationFailure>& retained, const FileOperationEvent& event);
+void RetainLastOperationFailures(std::vector<FileOperationFailure>& retained, const FileOperationEvent& event,
+                                 bool aggregateWithExisting);
 
 // Human-readable recovery guidance followed by the original diagnostic code.
 // Presentation only: never changes failure classification or retries work.

@@ -3750,6 +3750,8 @@ void TestUsnOomDuringReconciliationDefersFinalizationUntilCleanPass() {
 }
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    fftest::Check(appDataSandbox.IsActive(), "volume session manager test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestProductionClientUsesDataOnlyPipeAccess();
     TestMatchingJournalResumesWithoutReconciliation();
     TestChangedJournalTriggersReconciliation();

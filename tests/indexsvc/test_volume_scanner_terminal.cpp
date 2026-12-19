@@ -1126,6 +1126,8 @@ void TestJournalWorkerStopUsesTheSameBoundedRequest() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    fftest::Check(appDataSandbox.IsActive(), "volume scanner terminal test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     // {2,2}: the additive ScanFailed terminal replaces the false ScanComplete.
     RunDeliveredFailureTerminalCase(ffprotocol::ProtocolVersion{2, 2},
                                     static_cast<uint16_t>(ffprotocol::MessageType::ScanFailed),

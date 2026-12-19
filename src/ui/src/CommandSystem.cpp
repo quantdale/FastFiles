@@ -272,6 +272,7 @@ bool RegisterFileOperationCommands(CommandRegistry& registry, const BaselineHand
     ok = RegisterOne(registry, handlers, L"file.new-folder", L"New Folder", L"File", kAnySelection, ShortcutScope::ActiveView, KeyChord{'N', static_cast<uint8_t>(ModifierControl | ModifierShift)}, {}, L"Requires a browsable folder") && ok;
     ok = RegisterOne(registry, handlers, L"file.new-file", L"New File", L"File", kAnySelection, ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a browsable folder") && ok;
     ok = RegisterOne(registry, handlers, L"file.copy", L"Copy", L"File", kAnyItem, ShortcutScope::ActiveView, KeyChord{'C', ModifierControl}, {}, L"Requires a selection") && ok;
+    ok = RegisterOne(registry, handlers, L"file.duplicate", L"Duplicate", L"File", kAnyItem, ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a selection") && ok;
     ok = RegisterOne(registry, handlers, L"file.cut", L"Cut", L"File", kAnyItem, ShortcutScope::ActiveView, KeyChord{'X', ModifierControl}, {}, L"Requires a selection") && ok;
     ok = RegisterOne(registry, handlers, L"file.paste", L"Paste", L"File", kAnySelection, ShortcutScope::ActiveView, KeyChord{'V', ModifierControl}, [](const CommandContext& c) { return c.clipboardCompatible; }, L"No compatible files on the Clipboard") && ok;
     ok = RegisterOne(registry, handlers, L"file.rename", L"Rename", L"File", kSingleItem, ShortcutScope::ActiveView, KeyChord{VK_F2, ModifierNone}, {}, L"Requires a single selected item") && ok;
@@ -342,6 +343,7 @@ bool RegisterShellCommands(CommandRegistry& registry, const BaselineHandlers& ha
     ok = RegisterOne(registry, handlers, L"item.copy-path", L"Copy Path", L"Item", kAnyItem, ShortcutScope::ActiveView, KeyChord{'C', static_cast<uint8_t>(ModifierControl | ModifierShift)}, {}, L"Requires a selection") && ok;
     ok = RegisterOne(registry, handlers, L"item.copy-relative-path", L"Copy Relative Path", L"Item", kAnyItem, ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a selection") && ok;
     ok = RegisterOne(registry, handlers, L"item.open-containing-folder", L"Open Containing Folder", L"Item", kSingleItem, ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a single selected item") && ok;
+    ok = RegisterOne(registry, handlers, L"item.reveal-in-explorer", L"Reveal in File Explorer", L"Item", kSingleItem, ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a single selected item") && ok;
     ok = RegisterOne(registry, handlers, L"item.open-terminal", L"Open Terminal Here", L"Item", SelectionKind::Empty | SelectionKind::SingleFolder, ShortcutScope::ActiveView, std::nullopt, {}, L"Requires a folder or an empty location") && ok;
     ok = RegisterOne(registry, handlers, L"app.toggle-theme", L"Toggle Dark / Light Theme", L"Application", kAnySelection, ShortcutScope::Global, KeyChord{VK_F9, ModifierNone}) && ok;
     ok = RegisterOne(registry, handlers, L"app.settings", L"Settings", L"Application", kAnySelection, ShortcutScope::Global, KeyChord{VK_OEM_COMMA, ModifierControl}) && ok;
@@ -376,8 +378,19 @@ const ShortcutBinding* ShortcutMap::FindByCommand(const std::wstring& commandId)
 }
 
 const ShortcutBinding* ShortcutMap::FindByChord(KeyChord chord, ShortcutScope scope) const {
-    for (const auto& binding : EffectiveBindings()) {
+    const auto effective = EffectiveBindings();
+    for (const auto& binding : effective) {
         if (binding.chord == chord && binding.scope == scope) return FindByCommand(binding.commandId);
+    }
+    if (scope == ShortcutScope::Global && chord.virtualKey == 'P' && chord.modifiers == ModifierControl) {
+        const bool claimedElsewhere = std::any_of(effective.begin(), effective.end(), [chord](const ShortcutBinding& b) {
+            return b.chord == chord;
+        });
+        if (!claimedElsewhere) {
+            if (const auto* palette = FindByCommand(L"app.command-palette")) {
+                return palette;
+            }
+        }
     }
     return nullptr;
 }
@@ -704,6 +717,7 @@ const wchar_t* CommandDisplayGlyph(const std::wstring& commandId) {
         {L"file.new-folder", L"\uE8F4"},             // NewFolder
         {L"file.new-file", L"\uE8A5"},               // Document
         {L"file.copy", L"\uE8C8"},                   // Copy
+        {L"file.duplicate", L"\uE8C8"},              // Copy
         {L"file.cut", L"\uE8C6"},                    // Cut
         {L"file.paste", L"\uE77F"},                  // Paste
         {L"file.rename", L"\uE70F"},                 // Edit
@@ -715,6 +729,7 @@ const wchar_t* CommandDisplayGlyph(const std::wstring& commandId) {
         {L"file.undo", L"\uE7A7"},                   // Undo
         {L"item.open", L"\uE8E5"},                   // OpenFile
         {L"item.open-containing-folder", L"\uE8B7"}, // FolderOpen
+        {L"item.reveal-in-explorer", L"\uE8B7"},     // FolderOpen
         {L"item.open-terminal", L"\uE756"},          // CommandPrompt
         {L"item.properties", L"\uE946"},             // Info
     };

@@ -18,6 +18,7 @@
 
 #include "EngineClient.h"
 #include "UiServer.h"
+#include "../TestSupport.h"
 #include "ffprotocol/SnapshotFormat.h"
 #include "ffsearch/Search.h"
 #include "ffsetup/Identifiers.h"
@@ -358,6 +359,11 @@ bool RunSoak(std::chrono::seconds duration, uint64_t seed) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    if (!appDataSandbox.IsActive()) {
+        std::wcerr << L"FAIL: appdata-sandbox-init\n";
+        return 1;
+    }
     uint64_t seed = 0xA17E5EEDULL;
     std::chrono::seconds duration = kDefaultSoakDuration;
     for (int index = 1; index < argc; ++index) {

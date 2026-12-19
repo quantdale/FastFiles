@@ -94,6 +94,13 @@ bool WriteFrameOverlapped(HANDLE pipeHandle, uint16_t messageType, const void* p
 bool WriteFrameOverlapped(HANDLE pipeHandle, uint16_t messageType, const void* payload, uint32_t payloadSize,
                           std::chrono::steady_clock::time_point deadline) noexcept;
 
+bool WriteFrameOverlapped(HANDLE pipeHandle, uint16_t messageType, const void* payload, uint32_t payloadSize,
+                          HANDLE shutdownEvent,
+                          std::chrono::steady_clock::time_point deadline) noexcept;
+
+bool WriteFrameOverlapped(HANDLE pipeHandle, uint16_t messageType, HANDLE shutdownEvent,
+                          std::chrono::steady_clock::time_point deadline) noexcept;
+
 bool WriteFrameOverlapped(HANDLE pipeHandle, uint16_t messageType) noexcept;
 
 #if defined(FF_IPC_TESTING)

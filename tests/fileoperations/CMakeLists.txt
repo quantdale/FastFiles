@@ -13,9 +13,10 @@ add_executable(fffileoperations_e2e_tests
   ../../src/ui/src/FileOperations.cpp
   ../../src/ui/src/NewFileWriter.cpp
   ../../src/ui/src/FileOperationPolicy.cpp
+  ../../src/ui/src/RestartManagerAttribution.cpp
 )
 target_include_directories(fffileoperations_e2e_tests PRIVATE ../../src/ui/src ../../src/protocol/include)
-target_link_libraries(fffileoperations_e2e_tests PRIVATE shell32 ole32 advapi32)
+target_link_libraries(fffileoperations_e2e_tests PRIVATE shell32 ole32 advapi32 rstrtmgr)
 add_test(NAME fffileoperations_e2e_tests COMMAND fffileoperations_e2e_tests)
 
 add_executable(ffcreation_collision_tests
@@ -23,9 +24,10 @@ add_executable(ffcreation_collision_tests
   ../../src/ui/src/FileOperations.cpp
   ../../src/ui/src/NewFileWriter.cpp
   ../../src/ui/src/FileOperationPolicy.cpp
+  ../../src/ui/src/RestartManagerAttribution.cpp
 )
 target_include_directories(ffcreation_collision_tests PRIVATE ../../src/ui/src ../../src/protocol/include)
-target_link_libraries(ffcreation_collision_tests PRIVATE shell32 ole32 advapi32)
+target_link_libraries(ffcreation_collision_tests PRIVATE shell32 ole32 advapi32 rstrtmgr)
 add_test(NAME ffcreation_collision_tests COMMAND ffcreation_collision_tests)
 set_tests_properties(ffcreation_collision_tests PROPERTIES TIMEOUT 60)
 

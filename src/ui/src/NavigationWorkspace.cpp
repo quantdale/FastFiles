@@ -9,6 +9,7 @@
 #include <shlobj.h>
 #include <windows.h>
 
+#include "ExtendedPath.h"
 #include "RecentFolders.h"
 #include "ffui/DisplayPath.h"
 
@@ -88,58 +89,143 @@ std::wstring UnescapeJson(const std::wstring& value) {
     return result;
 }
 
-bool ReadBoolean(const std::wstring& json, const wchar_t* name) {
-    const std::wstring marker = std::wstring(L"\"") + name + L"\"";
-    const size_t key = json.find(marker);
-    if (key == std::wstring::npos) return false;
-    const size_t colon = json.find(L':', key + marker.size());
-    if (colon == std::wstring::npos) return false;
-    const size_t value = json.find_first_not_of(L" \t\r\n", colon + 1);
-    return value != std::wstring::npos && json.compare(value, 4, L"true") == 0;
+size_t SkipJsonString(const std::wstring& json, size_t quotePos) {
+    if (quotePos >= json.size() || json[quotePos] != L'"') return std::wstring::npos;
+    size_t i = quotePos + 1;
+    while (i < json.size()) {
+        if (json[i] == L'\\') {
+            if (i + 1 >= json.size()) return std::wstring::npos;
+            i += 2;
+            continue;
+        }
+        if (json[i] == L'"') return i + 1;
+        ++i;
+    }
+    return std::wstring::npos;
 }
 
-bool HasSupportedVersion(const std::wstring& json) {
-    const std::wstring marker = L"\"version\"";
-    const size_t key = json.find(marker);
-    if (key == std::wstring::npos) return false;
-    const size_t colon = json.find(L':', key + marker.size());
-    if (colon == std::wstring::npos) return false;
-    const size_t value = json.find_first_not_of(L" \t\r\n", colon + 1);
-    if (value == std::wstring::npos || json[value] != L'1') return false;
-    const size_t after = value + 1;
-    return after == json.size() || std::iswspace(json[after]) ||
-           json[after] == L',' || json[after] == L'}';
+size_t FindMatchingDelimiter(const std::wstring& json, size_t openPos, wchar_t openCh, wchar_t closeCh) {
+    if (openPos >= json.size() || json[openPos] != openCh) return std::wstring::npos;
+    size_t depth = 1;
+    size_t i = openPos + 1;
+    while (i < json.size()) {
+        const wchar_t ch = json[i];
+        if (ch == L'"') {
+            i = SkipJsonString(json, i);
+            if (i == std::wstring::npos) return std::wstring::npos;
+            continue;
+        }
+        if (ch == openCh) {
+            ++depth;
+        } else if (ch == closeCh) {
+            --depth;
+            if (depth == 0) return i;
+        }
+        ++i;
+    }
+    return std::wstring::npos;
 }
 
 bool ParseQuoted(const std::wstring& json, size_t quote, std::wstring& value, size_t& next) {
     if (quote >= json.size() || json[quote] != L'"') return false;
-    size_t end = quote + 1;
-    while (end < json.size()) {
-        if (json[end] == L'"') {
-            size_t slashCount = 0;
-            for (size_t cursor = end; cursor > quote && json[cursor - 1] == L'\\'; --cursor) {
-                ++slashCount;
-            }
-            if ((slashCount % 2) == 0) break;
-        }
-        ++end;
-    }
-    if (end >= json.size()) return false;
-    value = UnescapeJson(json.substr(quote + 1, end - quote - 1));
-    next = end + 1;
+    const size_t after = SkipJsonString(json, quote);
+    if (after == std::wstring::npos) return false;
+    value = UnescapeJson(json.substr(quote + 1, after - quote - 2));
+    next = after;
     return true;
 }
 
-bool ExtractJsonString(const std::wstring& json, const wchar_t* name, size_t from,
-                       std::wstring& value, size_t& next) {
-    const std::wstring marker = std::wstring(L"\"") + name + L"\"";
-    const size_t key = json.find(marker, from);
-    if (key == std::wstring::npos) return false;
-    const size_t colon = json.find(L':', key + marker.size());
-    if (colon == std::wstring::npos) return false;
-    const size_t quote = json.find(L'"', colon + 1);
-    return quote != std::wstring::npos && ParseQuoted(json, quote, value, next);
+bool FindJsonObjectValue(const std::wstring& json, size_t objOpen, size_t objClose,
+                         const wchar_t* name, size_t& valueStart) {
+    if (objOpen >= objClose || objClose >= json.size() || json[objOpen] != L'{') return false;
+    size_t i = objOpen + 1;
+    while (i < objClose) {
+        while (i < objClose && (std::iswspace(json[i]) != 0 || json[i] == L',')) ++i;
+        if (i >= objClose || json[i] != L'"') break;
+        std::wstring key;
+        size_t afterKey = i;
+        if (!ParseQuoted(json, i, key, afterKey)) break;
+        i = afterKey;
+        while (i < objClose && std::iswspace(json[i]) != 0) ++i;
+        if (i >= objClose || json[i] != L':') break;
+        ++i;
+        while (i < objClose && std::iswspace(json[i]) != 0) ++i;
+        if (i >= objClose) break;
+        if (key == name) {
+            valueStart = i;
+            return true;
+        }
+        const wchar_t ch = json[i];
+        if (ch == L'"') {
+            i = SkipJsonString(json, i);
+        } else if (ch == L'{') {
+            const size_t match = FindMatchingDelimiter(json, i, L'{', L'}');
+            i = match == std::wstring::npos ? std::wstring::npos : match + 1;
+        } else if (ch == L'[') {
+            const size_t match = FindMatchingDelimiter(json, i, L'[', L']');
+            i = match == std::wstring::npos ? std::wstring::npos : match + 1;
+        } else {
+            while (i < objClose && json[i] != L',' && json[i] != L'}') ++i;
+        }
+        if (i == std::wstring::npos) break;
+    }
+    return false;
 }
+
+bool ReadBooleanInObject(const std::wstring& json, size_t objOpen, size_t objClose, const wchar_t* name) {
+    size_t value = 0;
+    if (!FindJsonObjectValue(json, objOpen, objClose, name, value)) return false;
+    return value + 4 <= objClose && json.compare(value, 4, L"true") == 0;
+}
+
+bool HasSupportedVersion(const std::wstring& json) {
+    const size_t objOpen = json.find_first_not_of(L" \t\r\n");
+    if (objOpen == std::wstring::npos || json[objOpen] != L'{') return false;
+    const size_t objClose = FindMatchingDelimiter(json, objOpen, L'{', L'}');
+    if (objClose == std::wstring::npos) return false;
+    size_t value = 0;
+    if (!FindJsonObjectValue(json, objOpen, objClose, L"version", value)) return false;
+    if (value >= objClose || json[value] != L'1') return false;
+    const size_t after = value + 1;
+    return after == json.size() || std::iswspace(json[after]) != 0 ||
+           json[after] == L',' || json[after] == L'}';
+}
+
+std::wstring TabTombstoneKey(const NavigationLocation& location) {
+    if (location.IsHome()) return L"home";
+    if (location.path.empty()) return L"thispc";
+    return location.path;
+}
+
+class ScopedWorkspaceMutex {
+public:
+    explicit ScopedWorkspaceMutex(const std::wstring& stateFilePath) {
+        if (stateFilePath.empty()) return;
+        std::wstring normalized = stateFilePath;
+        for (wchar_t& ch : normalized) {
+            ch = static_cast<wchar_t>(std::towlower(static_cast<wint_t>(ch)));
+        }
+        const size_t hash = std::hash<std::wstring>{}(normalized);
+        const std::wstring mutexName = L"Local\\FastFilesWorkspaceState_" + std::to_wstring(hash);
+        mutex_ = CreateMutexW(nullptr, FALSE, mutexName.c_str());
+        if (mutex_ != nullptr) {
+            const DWORD waitResult = WaitForSingleObject(mutex_, 5000);
+            locked_ = (waitResult == WAIT_OBJECT_0 || waitResult == WAIT_ABANDONED);
+        }
+    }
+    ~ScopedWorkspaceMutex() {
+        if (mutex_ != nullptr) {
+            if (locked_) ReleaseMutex(mutex_);
+            CloseHandle(mutex_);
+        }
+    }
+    ScopedWorkspaceMutex(const ScopedWorkspaceMutex&) = delete;
+    ScopedWorkspaceMutex& operator=(const ScopedWorkspaceMutex&) = delete;
+
+private:
+    HANDLE mutex_ = nullptr;
+    bool locked_ = false;
+};
 
 } // namespace
 
@@ -157,10 +243,12 @@ NavigationWorkspace::NavigationWorkspace(std::wstring defaultPath) : defaultPath
     auto parsed = ReadStateFile(failed, &persistedDocument_);
     if (parsed) {
         state_ = std::move(*parsed);
+        persistedSavedSearches_ = state_.savedSearches;
         loadStatus_ = WorkspaceLoadStatus::Ok;
     } else {
         loadStatus_ = failed ? WorkspaceLoadStatus::Failed : WorkspaceLoadStatus::Missing;
         persistedDocument_.clear();
+        persistedSavedSearches_.clear();
     }
 }
 
@@ -434,6 +522,10 @@ void NavigationWorkspace::OpenTab() {
 void NavigationWorkspace::OpenTab(const NavigationLocation& location) {
     // quick-access-home hardening (HOME-POST-01/04): tabs are created from the
     // typed location with a fresh {location} history.
+    const std::wstring key = TabTombstoneKey(location);
+    std::erase_if(removedTabIds_, [&](const std::wstring& removed) {
+        return _wcsicmp(removed.c_str(), key.c_str()) == 0;
+    });
     tabs_.push_back({{MakeContext(location)}, 0});
     activeTab_ = tabs_.size() - 1;
 }
@@ -450,9 +542,24 @@ bool NavigationWorkspace::CloseTab(size_t index) {
     if (tabs_.size() <= 1 || index >= tabs_.size()) return false;
     const auto& closingTab = tabs_[index];
     const auto& closingCtx = closingTab.panes[closingTab.activePane];
-    state_.recentlyClosedTabs.push_front(LocationOf(closingCtx));
+    const NavigationLocation closedLoc = LocationOf(closingCtx);
+    state_.recentlyClosedTabs.push_front(closedLoc);
     if (state_.recentlyClosedTabs.size() > kMaxRecentlyClosedTabs) state_.recentlyClosedTabs.pop_back();
     tabs_.erase(tabs_.begin() + static_cast<std::ptrdiff_t>(index));
+    const bool stillOpen = std::any_of(tabs_.begin(), tabs_.end(), [&](const Tab& tab) {
+        const auto& ctx = tab.panes[tab.activePane];
+        const NavigationLocation loc = LocationOf(ctx);
+        if (loc.kind != closedLoc.kind) return false;
+        return loc.IsHome() || _wcsicmp(loc.path.c_str(), closedLoc.path.c_str()) == 0;
+    });
+    if (!stillOpen) {
+        const std::wstring key = TabTombstoneKey(closedLoc);
+        if (std::none_of(removedTabIds_.begin(), removedTabIds_.end(), [&](const std::wstring& existing) {
+                return _wcsicmp(existing.c_str(), key.c_str()) == 0;
+            })) {
+            removedTabIds_.push_back(key);
+        }
+    }
     if (index < activeTab_) {
         --activeTab_;
     } else if (activeTab_ >= tabs_.size()) {
@@ -482,11 +589,23 @@ bool NavigationWorkspace::DuplicateTab(size_t index) {
 bool NavigationWorkspace::CloseOtherTabs(size_t keepIndex) {
     if (tabs_.size() <= 1 || keepIndex >= tabs_.size()) return false;
     Tab kept = std::move(tabs_[keepIndex]);
+    const NavigationLocation keptLoc = LocationOf(kept.panes[kept.activePane]);
     for (size_t i = 0; i < tabs_.size(); ++i) {
         if (i == keepIndex) continue;
         const auto& ctx = tabs_[i].panes[tabs_[i].activePane];
-        state_.recentlyClosedTabs.push_front(LocationOf(ctx));
+        const NavigationLocation closedLoc = LocationOf(ctx);
+        state_.recentlyClosedTabs.push_front(closedLoc);
         if (state_.recentlyClosedTabs.size() > kMaxRecentlyClosedTabs) state_.recentlyClosedTabs.pop_back();
+        const bool sameAsKept = closedLoc.kind == keptLoc.kind &&
+            (closedLoc.IsHome() || _wcsicmp(closedLoc.path.c_str(), keptLoc.path.c_str()) == 0);
+        if (!sameAsKept) {
+            const std::wstring key = TabTombstoneKey(closedLoc);
+            if (std::none_of(removedTabIds_.begin(), removedTabIds_.end(), [&](const std::wstring& existing) {
+                    return _wcsicmp(existing.c_str(), key.c_str()) == 0;
+                })) {
+                removedTabIds_.push_back(key);
+            }
+        }
     }
     tabs_.clear();
     tabs_.push_back(std::move(kept));
@@ -500,8 +619,23 @@ bool NavigationWorkspace::CloseTabsToRight(size_t index) {
     if (index + 1 >= tabs_.size()) return false;
     for (size_t i = tabs_.size(); i-- > index + 1;) {
         const auto& ctx = tabs_[i].panes[tabs_[i].activePane];
-        state_.recentlyClosedTabs.push_front(LocationOf(ctx));
+        const NavigationLocation closedLoc = LocationOf(ctx);
+        state_.recentlyClosedTabs.push_front(closedLoc);
         if (state_.recentlyClosedTabs.size() > kMaxRecentlyClosedTabs) state_.recentlyClosedTabs.pop_back();
+        const bool stillOpenLeft = std::any_of(tabs_.begin(), tabs_.begin() + static_cast<std::ptrdiff_t>(index + 1),
+            [&](const Tab& tab) {
+                const NavigationLocation loc = LocationOf(tab.panes[tab.activePane]);
+                return loc.kind == closedLoc.kind &&
+                       (loc.IsHome() || _wcsicmp(loc.path.c_str(), closedLoc.path.c_str()) == 0);
+            });
+        if (!stillOpenLeft) {
+            const std::wstring key = TabTombstoneKey(closedLoc);
+            if (std::none_of(removedTabIds_.begin(), removedTabIds_.end(), [&](const std::wstring& existing) {
+                    return _wcsicmp(existing.c_str(), key.c_str()) == 0;
+                })) {
+                removedTabIds_.push_back(key);
+            }
+        }
     }
     tabs_.resize(index + 1);
     if (activeTab_ >= tabs_.size()) activeTab_ = tabs_.size() - 1;
@@ -684,22 +818,28 @@ WorkspaceLoadStatus NavigationWorkspace::LoadState(WorkspaceState& state) {
 
 bool DeserializeState(const std::wstring& json, WorkspaceState& out) {
     out = {};
-    out.sidebarCollapsed = ReadBoolean(json, L"sidebarCollapsed");
-    out.drivesCollapsed = ReadBoolean(json, L"drivesCollapsed");
-    out.knownFoldersCollapsed = ReadBoolean(json, L"knownFoldersCollapsed");
-    out.bookmarksCollapsed = ReadBoolean(json, L"bookmarksCollapsed");
-    size_t lastLocationCursor = 0;
-    ExtractJsonString(json, L"lastLocation", 0, out.lastLocation, lastLocationCursor);
-    out.lastLocationIsHome = ReadBoolean(json, L"lastLocationIsHome");
+    const size_t rootOpen = json.find_first_not_of(L" \t\r\n");
+    if (rootOpen == std::wstring::npos || json[rootOpen] != L'{') return false;
+    const size_t rootClose = FindMatchingDelimiter(json, rootOpen, L'{', L'}');
+    if (rootClose == std::wstring::npos) return false;
+
+    out.sidebarCollapsed = ReadBooleanInObject(json, rootOpen, rootClose, L"sidebarCollapsed");
+    out.drivesCollapsed = ReadBooleanInObject(json, rootOpen, rootClose, L"drivesCollapsed");
+    out.knownFoldersCollapsed = ReadBooleanInObject(json, rootOpen, rootClose, L"knownFoldersCollapsed");
+    out.bookmarksCollapsed = ReadBooleanInObject(json, rootOpen, rootClose, L"bookmarksCollapsed");
+    {
+        size_t valStart = 0;
+        size_t next = 0;
+        if (FindJsonObjectValue(json, rootOpen, rootClose, L"lastLocation", valStart) &&
+            valStart < rootClose && json[valStart] == L'"') {
+            ParseQuoted(json, valStart, out.lastLocation, next);
+        }
+    }
+    out.lastLocationIsHome = ReadBooleanInObject(json, rootOpen, rootClose, L"lastLocationIsHome");
 
     auto readIntField = [&](const wchar_t* key, int& target) -> bool {
-        const std::wstring needle = std::wstring(L"\"") + key + L"\"";
-        const size_t pos = json.find(needle);
-        if (pos == std::wstring::npos) return false;
-        const size_t colon = json.find(L':', pos + needle.size());
-        if (colon == std::wstring::npos) return false;
-        const size_t start = json.find_first_not_of(L" \t\r\n", colon + 1);
-        if (start == std::wstring::npos) return false;
+        size_t start = 0;
+        if (!FindJsonObjectValue(json, rootOpen, rootClose, key, start)) return false;
         wchar_t* endPtr = nullptr;
         const long val = std::wcstol(json.c_str() + start, &endPtr, 10);
         if (endPtr == json.c_str() + start) return false;
@@ -717,40 +857,76 @@ bool DeserializeState(const std::wstring& json, WorkspaceState& out) {
         out.windowWidth = wWidth;
         out.windowHeight = wHeight;
     }
-    out.windowMaximized = ReadBoolean(json, L"windowMaximized");
+    out.windowMaximized = ReadBooleanInObject(json, rootOpen, rootClose, L"windowMaximized");
     int savedTab = 0;
     if (readIntField(L"savedActiveTab", savedTab) && savedTab >= 0) {
         out.savedActiveTab = static_cast<size_t>(savedTab);
     }
 
-    // Scope bookmark extraction to the "bookmarks" array so future object arrays
-    // containing "path" fields (like openTabs) cannot be mistaken for bookmarks.
-    const size_t bmKey = json.find(L"\"bookmarks\"");
-    const size_t bmOpen = bmKey == std::wstring::npos ? std::wstring::npos : json.find(L'[', bmKey);
-    const size_t bmClose = bmOpen == std::wstring::npos ? std::wstring::npos : json.find(L']', bmOpen + 1);
-    if (bmOpen != std::wstring::npos && bmClose != std::wstring::npos) {
-        const std::wstring bmSlice = json.substr(bmOpen, bmClose - bmOpen + 1);
-        size_t cursor = 0;
-        std::wstring path;
-        while (ExtractJsonString(bmSlice, L"path", cursor, path, cursor)) {
-            std::wstring displayName;
-            size_t displayCursor = cursor;
-            if (!ExtractJsonString(bmSlice, L"displayName", displayCursor, displayName, displayCursor)) break;
-            out.bookmarks.push_back({std::move(path), std::move(displayName)});
-            cursor = displayCursor;
+    auto skipArrayElement = [&](size_t cursor, size_t arrayClose) -> size_t {
+        if (cursor >= arrayClose) return arrayClose;
+        const wchar_t ch = json[cursor];
+        if (ch == L'"') {
+            const size_t after = SkipJsonString(json, cursor);
+            return after == std::wstring::npos ? arrayClose : after;
+        }
+        if (ch == L'{') {
+            const size_t after = FindMatchingDelimiter(json, cursor, L'{', L'}');
+            return after == std::wstring::npos ? arrayClose : after + 1;
+        }
+        if (ch == L'[') {
+            const size_t after = FindMatchingDelimiter(json, cursor, L'[', L']');
+            return after == std::wstring::npos ? arrayClose : after + 1;
+        }
+        while (cursor < arrayClose && json[cursor] != L',') ++cursor;
+        return cursor;
+    };
+
+    // Scope bookmark extraction to the "bookmarks" array using string-aware and
+    // container-depth-aware scanning.
+    size_t bmOpen = 0;
+    if (FindJsonObjectValue(json, rootOpen, rootClose, L"bookmarks", bmOpen) &&
+        bmOpen < rootClose && json[bmOpen] == L'[') {
+        const size_t bmClose = FindMatchingDelimiter(json, bmOpen, L'[', L']');
+        if (bmClose != std::wstring::npos && bmClose < rootClose) {
+            size_t cursor = bmOpen + 1;
+            while (cursor < bmClose) {
+                while (cursor < bmClose && (std::iswspace(json[cursor]) != 0 || json[cursor] == L',')) ++cursor;
+                if (cursor >= bmClose) break;
+                if (json[cursor] == L'{') {
+                    const size_t objClose = FindMatchingDelimiter(json, cursor, L'{', L'}');
+                    if (objClose == std::wstring::npos || objClose > bmClose) break;
+                    size_t pathStart = 0;
+                    size_t nameStart = 0;
+                    std::wstring path;
+                    std::wstring displayName;
+                    size_t next = 0;
+                    if (FindJsonObjectValue(json, cursor, objClose, L"path", pathStart) &&
+                        ParseQuoted(json, pathStart, path, next) &&
+                        FindJsonObjectValue(json, cursor, objClose, L"displayName", nameStart) &&
+                        ParseQuoted(json, nameStart, displayName, next)) {
+                        out.bookmarks.push_back({std::move(path), std::move(displayName)});
+                    }
+                    cursor = objClose + 1;
+                } else {
+                    cursor = skipArrayElement(cursor, bmClose);
+                }
+            }
         }
     }
 
     auto readLocationArray = [&](const wchar_t* arrayKey, auto& dest, size_t maxCount) {
-        const std::wstring keyStr = std::wstring(L"\"") + arrayKey + L"\"";
-        const size_t keyPos = json.find(keyStr);
-        const size_t open = keyPos == std::wstring::npos ? std::wstring::npos : json.find(L'[', keyPos);
-        const size_t close = open == std::wstring::npos ? std::wstring::npos : json.find(L']', open + 1);
-        size_t cursor = open == std::wstring::npos ? 0 : open + 1;
-        while (open != std::wstring::npos && close != std::wstring::npos && cursor < close &&
-               dest.size() < maxCount) {
-            cursor = json.find_first_not_of(L" \t\r\n", cursor);
-            if (cursor == std::wstring::npos || cursor >= close) break;
+        size_t open = 0;
+        if (!FindJsonObjectValue(json, rootOpen, rootClose, arrayKey, open) ||
+            open >= rootClose || json[open] != L'[') {
+            return;
+        }
+        const size_t close = FindMatchingDelimiter(json, open, L'[', L']');
+        if (close == std::wstring::npos || close > rootClose) return;
+        size_t cursor = open + 1;
+        while (cursor < close && dest.size() < maxCount) {
+            while (cursor < close && (std::iswspace(json[cursor]) != 0 || json[cursor] == L',')) ++cursor;
+            if (cursor >= close) break;
             if (json[cursor] == L'"') {
                 std::wstring locPath;
                 size_t next = cursor;
@@ -758,26 +934,27 @@ bool DeserializeState(const std::wstring& json, WorkspaceState& out) {
                 dest.push_back(NavigationLocation::FromPath(std::move(locPath)));
                 cursor = next;
             } else if (json[cursor] == L'{') {
-                const size_t braceEnd = json.find(L'}', cursor + 1);
+                const size_t braceEnd = FindMatchingDelimiter(json, cursor, L'{', L'}');
                 if (braceEnd == std::wstring::npos || braceEnd > close) break;
-                const std::wstring object = json.substr(cursor, braceEnd - cursor + 1);
+                size_t kindStart = 0;
                 std::wstring kind;
                 size_t kindNext = 0;
-                std::wstring locPath;
-                size_t pathNext = 0;
-                if (ExtractJsonString(object, L"kind", 0, kind, kindNext)) {
-                    const bool hasPath = ExtractJsonString(object, L"path", kindNext, locPath, pathNext);
+                if (FindJsonObjectValue(json, cursor, braceEnd, L"kind", kindStart) &&
+                    ParseQuoted(json, kindStart, kind, kindNext)) {
                     if (kind == L"home") {
                         dest.push_back(NavigationLocation::Home());
                     } else {
+                        size_t pathStart = 0;
+                        std::wstring locPath;
+                        size_t pathNext = 0;
+                        const bool hasPath = FindJsonObjectValue(json, cursor, braceEnd, L"path", pathStart) &&
+                                             ParseQuoted(json, pathStart, locPath, pathNext);
                         dest.push_back(NavigationLocation::FromPath(hasPath ? std::move(locPath) : std::wstring{}));
                     }
                 }
                 cursor = braceEnd + 1;
             } else {
-                const size_t commaOrClose = json.find_first_of(L",]", cursor);
-                if (commaOrClose == std::wstring::npos || json[commaOrClose] == L']') break;
-                cursor = commaOrClose + 1;
+                cursor = skipArrayElement(cursor, close);
             }
         }
     };
@@ -786,19 +963,19 @@ bool DeserializeState(const std::wstring& json, WorkspaceState& out) {
     readLocationArray(L"openTabs", out.openTabs, 32);
 
     auto readStringArray = [&](const wchar_t* arrayKey, auto& dest, size_t maxCount) {
-        const std::wstring keyStr = std::wstring(L"\"") + arrayKey + L"\"";
-        const size_t keyPos = json.find(keyStr);
-        const size_t open = keyPos == std::wstring::npos ? std::wstring::npos : json.find(L'[', keyPos);
-        const size_t close = open == std::wstring::npos ? std::wstring::npos : json.find(L']', open + 1);
-        size_t cursor = open == std::wstring::npos ? 0 : open + 1;
-        while (open != std::wstring::npos && close != std::wstring::npos && cursor < close &&
-               dest.size() < maxCount) {
-            cursor = json.find_first_not_of(L" \t\r\n", cursor);
-            if (cursor == std::wstring::npos || cursor >= close) break;
+        size_t open = 0;
+        if (!FindJsonObjectValue(json, rootOpen, rootClose, arrayKey, open) ||
+            open >= rootClose || json[open] != L'[') {
+            return;
+        }
+        const size_t close = FindMatchingDelimiter(json, open, L'[', L']');
+        if (close == std::wstring::npos || close > rootClose) return;
+        size_t cursor = open + 1;
+        while (cursor < close && dest.size() < maxCount) {
+            while (cursor < close && (std::iswspace(json[cursor]) != 0 || json[cursor] == L',')) ++cursor;
+            if (cursor >= close) break;
             if (json[cursor] != L'"') {
-                const size_t commaOrClose = json.find_first_of(L",]", cursor);
-                if (commaOrClose == std::wstring::npos || json[commaOrClose] == L']') break;
-                cursor = commaOrClose + 1;
+                cursor = skipArrayElement(cursor, close);
                 continue;
             }
             std::wstring entry;
@@ -815,7 +992,9 @@ bool DeserializeState(const std::wstring& json, WorkspaceState& out) {
 }
 
 WorkspaceState MergeWorkspaceStateForWrite(const WorkspaceState& onDisk, const WorkspaceState& writer,
-                                           const std::vector<std::wstring>& removedBookmarkPaths) {
+                                           const std::vector<std::wstring>& removedBookmarkPaths,
+                                           const std::vector<std::wstring>& removedTabIds,
+                                           const std::vector<std::wstring>& removedSavedSearchQueries) {
     WorkspaceState merged = writer;
     const auto samePath = [](const std::wstring& left, const std::wstring& right) {
         return _wcsicmp(left.c_str(), right.c_str()) == 0;
@@ -841,6 +1020,36 @@ WorkspaceState MergeWorkspaceStateForWrite(const WorkspaceState& onDisk, const W
         const bool present = std::find(merged.recentlyClosedTabs.begin(), merged.recentlyClosedTabs.end(), tab) !=
                              merged.recentlyClosedTabs.end();
         if (!present) merged.recentlyClosedTabs.push_back(tab);
+    }
+    const auto tabTombstoned = [&](const NavigationLocation& loc) {
+        const std::wstring key = TabTombstoneKey(loc);
+        return std::any_of(removedTabIds.begin(), removedTabIds.end(), [&](const std::wstring& removed) {
+            if (samePath(removed, key)) return true;
+            if (loc.IsFileSystem() && !loc.path.empty() && samePath(removed, L"fs:" + loc.path)) return true;
+            return loc.IsFileSystem() && samePath(removed, loc.path);
+        });
+    };
+    const auto sameLocation = [&](const NavigationLocation& a, const NavigationLocation& b) {
+        if (a.kind != b.kind) return false;
+        return a.IsHome() || samePath(a.path, b.path);
+    };
+    for (const auto& tab : onDisk.openTabs) {
+        if (merged.openTabs.size() >= 32) break;
+        if (tabTombstoned(tab)) continue;
+        const bool present = std::any_of(merged.openTabs.begin(), merged.openTabs.end(),
+                                         [&](const NavigationLocation& existing) { return sameLocation(existing, tab); });
+        if (!present) merged.openTabs.push_back(tab);
+    }
+    const auto searchTombstoned = [&](const std::wstring& query) {
+        return std::find(removedSavedSearchQueries.begin(), removedSavedSearchQueries.end(), query) !=
+               removedSavedSearchQueries.end();
+    };
+    for (const auto& query : onDisk.savedSearches) {
+        if (merged.savedSearches.size() >= 32) break;
+        if (searchTombstoned(query)) continue;
+        const bool present = std::find(merged.savedSearches.begin(), merged.savedSearches.end(), query) !=
+                             merged.savedSearches.end();
+        if (!present) merged.savedSearches.push_back(query);
     }
     return merged;
 }
@@ -953,21 +1162,38 @@ bool NavigationWorkspace::FlushState() {
     // D1: an unreadable/unsupported document is replaced only after a real
     // user mutation in this session (an explicit recovery write).
     if (loadStatus_ == WorkspaceLoadStatus::Failed && !userStateMutated_) return true;
-    // D3: when another writer changed the document since this process loaded
-    // it, union list fields so that writer's additions are not erased by this
-    // process's stale snapshot. An unchanged document needs no merge.
+    // Sync saved-search tombstones from any changes to state_.savedSearches.
+    for (const auto& prevQuery : persistedSavedSearches_) {
+        if (std::find(state_.savedSearches.begin(), state_.savedSearches.end(), prevQuery) ==
+            state_.savedSearches.end()) {
+            if (std::find(removedSavedSearchQueries_.begin(), removedSavedSearchQueries_.end(), prevQuery) ==
+                removedSavedSearchQueries_.end()) {
+                removedSavedSearchQueries_.push_back(prevQuery);
+            }
+        }
+    }
+    for (const auto& currentQuery : state_.savedSearches) {
+        std::erase(removedSavedSearchQueries_, currentQuery);
+    }
+
+    // D3: serialize cross-process read-modify-write under a per-file named mutex
+    // so concurrent windows union list fields without clobbering or resurrecting
+    // closed tabs, removed bookmarks, or deleted saved searches.
+    const ScopedWorkspaceMutex stateMutex(StateFilePath());
     WorkspaceState effective = state_;
     std::wstring onDiskDocument;
     bool onDiskFailed = false;
     const auto onDisk = ReadStateFile(onDiskFailed, &onDiskDocument);
     if (onDisk && onDiskDocument != persistedDocument_) {
-        effective = MergeWorkspaceStateForWrite(*onDisk, effective, removedBookmarkPaths_);
+        effective = MergeWorkspaceStateForWrite(*onDisk, effective, removedBookmarkPaths_,
+                                                removedTabIds_, removedSavedSearchQueries_);
     }
     const std::wstring document = SerializeState(effective);
     const bool saved = SaveState(effective);
     if (saved) {
         stateDirty_ = false;
         persistedDocument_ = document;
+        persistedSavedSearches_ = effective.savedSearches;
     }
     return saved;
 }
@@ -1072,7 +1298,7 @@ PathCommitResult CommitAddressBarPath(NavigationWorkspace& workspace, const std:
         workspace.Navigate(std::wstring{});
         return PathCommitResult::Navigated;
     }
-    const DWORD attributes = GetFileAttributesW(parsed.path.c_str());
+    const DWORD attributes = GetFileAttributesW(ExtendedLengthPath(parsed.path).c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         const DWORD error = GetLastError();
         if (error == ERROR_ACCESS_DENIED || error == ERROR_PRIVILEGE_NOT_HELD) {
@@ -1085,6 +1311,11 @@ PathCommitResult CommitAddressBarPath(NavigationWorkspace& workspace, const std:
         context.addressBarError = L"This location no longer exists.";
         context.addressBarMode = AddressBarMode::EditableText;
         return PathCommitResult::NotFound;
+    }
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        context.addressBarError = L"Enter a folder path.";
+        context.addressBarMode = AddressBarMode::EditableText;
+        return PathCommitResult::Invalid;
     }
     workspace.Navigate(parsed.path);
     return PathCommitResult::Navigated;

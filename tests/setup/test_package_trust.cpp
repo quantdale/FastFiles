@@ -355,6 +355,8 @@ void TestAdversarialManifestBytesFuzz(const std::wstring& root) {
 } // namespace
 
 int wmain() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "package trust test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     const std::wstring root = FixtureRoot();
     std::filesystem::remove_all(std::filesystem::path(root));
     std::filesystem::create_directories(std::filesystem::path(root));

@@ -53,6 +53,43 @@ void TestUnknownPageShowsNothing() {
     Check(SettingsPageVisibleControls(6) == 0, "page index past Shortcuts shows no controls");
 }
 
+void TestHighBit64ControlsAndVacuumControls() {
+    struct PageExpectation {
+        SettingsPageControl control;
+        int expectedPage;
+        const char* label;
+    };
+    const PageExpectation cases[] = {
+        {kSettingsViewModeLabel, 0, "kSettingsViewModeLabel (bit 32)"},
+        {kSettingsViewModeCombo, 0, "kSettingsViewModeCombo (bit 33)"},
+        {kSettingsSearchScopeLabel, 1, "kSettingsSearchScopeLabel (bit 34)"},
+        {kSettingsStartupBrowse, 2, "kSettingsStartupBrowse (bit 35)"},
+        {kSettingsShowHidden, 2, "kSettingsShowHidden (bit 36)"},
+        {kSettingsFoldersFirst, 2, "kSettingsFoldersFirst (bit 37)"},
+        {kSettingsNaturalSort, 2, "kSettingsNaturalSort (bit 38)"},
+        {kSettingsTerminalLabel, 2, "kSettingsTerminalLabel (bit 39)"},
+        {kSettingsTerminalCombo, 2, "kSettingsTerminalCombo (bit 40)"},
+        {kSettingsVacuumIntervalLabel, 3, "kSettingsVacuumIntervalLabel (bit 41)"},
+        {kSettingsVacuumIntervalEdit, 3, "kSettingsVacuumIntervalEdit (bit 42)"},
+        {kSettingsVacuumGrowthLabel, 3, "kSettingsVacuumGrowthLabel (bit 43)"},
+        {kSettingsVacuumGrowthEdit, 3, "kSettingsVacuumGrowthEdit (bit 44)"},
+    };
+    for (const auto& entry : cases) {
+        Check((static_cast<std::uint64_t>(entry.control) >> 32) != 0,
+              "64-bit SettingsPageControl value sits above bit 31 without truncation");
+        for (int page = 0; page < 6; ++page) {
+            const bool onPage = SettingsControlOnPage(entry.control, page);
+            Check(onPage == (page == entry.expectedPage), entry.label);
+        }
+    }
+    const std::uint64_t generalMask = SettingsPageVisibleControls(0);
+    const std::uint64_t indexingMask = SettingsPageVisibleControls(3);
+    Check((generalMask & kSettingsThemeLabel) != 0 && (generalMask & kSettingsViewModeCombo) != 0,
+          "General page preserves both low-32 and high-32 bits together");
+    Check((indexingMask & kSettingsVacuumIntervalEdit) != 0 && (indexingMask & kSettingsRuleList) != 0,
+          "Indexing page preserves both low-32 and high-32 bits together");
+}
+
 void TestNativeOverlayLayoutKeepsZOrder() {
     // Load through locals so /analyze C6326 does not treat the flag contract
     // as a constant-vs-constant comparison.
@@ -77,6 +114,7 @@ int main() {
     TestGeneralPageKeepsDensityAndTheme();
     TestGeneralPageCarriesRowGrammar();
     TestUnknownPageShowsNothing();
+    TestHighBit64ControlsAndVacuumControls();
     TestNativeOverlayLayoutKeepsZOrder();
     return fftest::FailureCount() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -237,6 +237,8 @@ public:
     // Evicted subtrees remain durable in Store. The engine calls this before
     // serving a volume-specific browse/aggregate/search operation.
     bool NeedsReload(VolumeRowId volumeRowId) const;
+    size_t LowWatermarkBytes() const noexcept { return maximumMemoryBytes_ - maximumMemoryBytes_ / 5; }
+    bool CanReloadVolumeWithinBudget(uint64_t expectedEntryCount) const noexcept;
     bool ReloadEvictedVolume(Store& store, VolumeRowId volumeRowId);
     bool ReloadAllEvictedVolumes(Store& store);
 

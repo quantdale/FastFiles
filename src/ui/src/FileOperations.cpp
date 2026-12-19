@@ -2,6 +2,7 @@
 #include "ExtendedPath.h"
 #include "FileOperations.h"
 #include "NewFileWriter.h"
+#include "RestartManagerAttribution.h"
 
 #include <algorithm>
 #include <chrono>
@@ -229,6 +230,38 @@ bool PathExistsWin32(const std::wstring& path) {
     return GetFileAttributesW(ExtendedLengthPath(path).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
+void PopulateLockAttribution(std::vector<FileOperationFailure>& failures,
+                             const std::vector<std::wstring>& extraCandidatePaths = {}) {
+    std::vector<std::wstring> candidatePaths;
+    bool hasLockFailure = false;
+    for (const auto& failure : failures) {
+        if (IsLockSharingErrorCode(failure.error)) {
+            hasLockFailure = true;
+            if (!failure.path.empty()) {
+                candidatePaths.push_back(failure.path);
+            }
+        }
+    }
+    if (!hasLockFailure) {
+        return;
+    }
+    for (const auto& extra : extraCandidatePaths) {
+        if (!extra.empty()) {
+            candidatePaths.push_back(extra);
+        }
+    }
+    const LockAttributionResult attribution = QueryLockingProcesses(candidatePaths);
+    const std::wstring message = FormatLockAttributionMessage(attribution);
+    if (message.empty()) {
+        return;
+    }
+    for (auto& failure : failures) {
+        if (IsLockSharingErrorCode(failure.error)) {
+            failure.details = message;
+        }
+    }
+}
+
 } // namespace
 
 HRESULT RenameWithoutReplacement(const std::wstring& source, const std::wstring& destination) {
@@ -311,6 +344,25 @@ void FileOperations::Stop() {
     workerThreadId_ = 0;
 }
 
+void FileOperations::SetPreMutationHook(PreMutationHook hook) {
+    std::lock_guard<std::mutex> lock(hookMutex_);
+    preMutationHook_ = std::move(hook);
+}
+
+void FileOperations::InvokePreMutationHook(const std::vector<std::wstring>& paths) const {
+    if (paths.empty() || cancelRequested_.load() || stopping_.load()) {
+        return;
+    }
+    PreMutationHook hook;
+    {
+        std::lock_guard<std::mutex> lock(hookMutex_);
+        hook = preMutationHook_;
+    }
+    if (hook) {
+        hook(paths);
+    }
+}
+
 void FileOperations::Enqueue(FileOperationRequest request) {
     const FileOperationKind operation = request.kind;
     {
@@ -319,6 +371,21 @@ void FileOperations::Enqueue(FileOperationRequest request) {
     }
     PostEvent({FileOperationEventKind::Queued, operation, {}, 0, 0, 0, {}});
     if (workerThreadId_ != 0) PostThreadMessageW(workerThreadId_, WM_APP_FILE_OPERATION_REQUEST, 0, 0);
+}
+
+void FileOperations::EnqueueBatchRename(std::vector<std::pair<std::wstring, std::wstring>> pairs,
+                                        bool recordHistory, uint64_t undoToken) {
+    FileOperationRequest request{};
+    request.kind = FileOperationKind::BatchRename;
+    request.recordHistory = recordHistory;
+    request.undoToken = undoToken;
+    request.sources.reserve(pairs.size());
+    for (const auto& [src, newName] : pairs) {
+        (void)newName;
+        request.sources.push_back(src);
+    }
+    request.batchRenamePairs = std::move(pairs);
+    Enqueue(std::move(request));
 }
 
 bool FileOperations::HasOutstandingWork() const {
@@ -602,7 +669,213 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
             return;
         }
     }
-    PostEvent({FileOperationEventKind::Started, request.kind, {}, 0, static_cast<unsigned int>(request.sources.size()), 0, {}});
+    const unsigned int startedTotal = static_cast<unsigned int>(
+        request.kind == FileOperationKind::BatchRename
+            ? (std::max)(request.sources.size(), request.batchRenamePairs.size())
+            : request.sources.size());
+    PostEvent({FileOperationEventKind::Started, request.kind, {}, 0, startedTotal, 0, {}});
+    if (request.kind == FileOperationKind::BatchRename) {
+        std::vector<std::pair<std::wstring, std::wstring>> pairs = request.batchRenamePairs;
+        if (pairs.empty() && !request.sources.empty() && request.sources.size() == request.transferPlan.size()) {
+            pairs.reserve(request.sources.size());
+            for (size_t i = 0; i < request.sources.size(); ++i) {
+                pairs.emplace_back(request.sources[i], request.transferPlan[i].destinationName);
+            }
+        }
+        const unsigned int total = static_cast<unsigned int>((std::max)(size_t{1}, pairs.size()));
+        if (pairs.empty()) {
+            FileOperationEvent completion{FileOperationEventKind::Completed, request.kind, {}, 0, 0, 100, {}};
+            completion.undoToken = request.undoToken;
+            PostEvent(std::move(completion));
+            return;
+        }
+        if (cancelRequested_.load() || stopping_.load()) {
+            FileOperationEvent cancelledEvent{FileOperationEventKind::Cancelled, request.kind, {}, 0, total, 0, {}};
+            cancelledEvent.undoToken = request.undoToken;
+            PostEvent(std::move(cancelledEvent));
+            return;
+        }
+
+        {
+            std::vector<std::wstring> preReleasePaths;
+            preReleasePaths.reserve(pairs.size() * 2);
+            for (const auto& [src, newName] : pairs) {
+                if (src.empty() || !IsValidFileName(newName)) {
+                    continue;
+                }
+                const std::filesystem::path srcPath(src);
+                const std::wstring target = (srcPath.parent_path() / newName).wstring();
+                if (src == target) {
+                    continue;
+                }
+                preReleasePaths.push_back(src);
+                preReleasePaths.push_back(target);
+            }
+            InvokePreMutationHook(preReleasePaths);
+            if (cancelRequested_.load() || stopping_.load()) {
+                FileOperationEvent cancelledEvent{FileOperationEventKind::Cancelled, request.kind, {}, 0, total, 0, {}};
+                cancelledEvent.undoToken = request.undoToken;
+                PostEvent(std::move(cancelledEvent));
+                return;
+            }
+        }
+
+        struct StagedRename {
+            std::wstring source;
+            std::wstring staging;
+            std::wstring target;
+            bool staged = false;
+            bool committed = false;
+        };
+        std::vector<StagedRename> items;
+        items.reserve(pairs.size());
+        std::vector<FileOperationFailure> failures;
+        std::vector<std::wstring> extraLockedPaths;
+        unsigned long long stagingSeq = 0;
+        const DWORD pid = GetCurrentProcessId();
+
+        // Phase 1: move each valid source to a unique in-directory staging name.
+        for (const auto& [src, newName] : pairs) {
+            if (cancelRequested_.load()) break;
+            if (src.empty() || !IsValidFileName(newName)) {
+                failures.push_back({newName.empty() ? src : newName, HRESULT_FROM_WIN32(ERROR_INVALID_NAME)});
+                continue;
+            }
+            const std::filesystem::path srcPath(src);
+            const std::filesystem::path parentDir = srcPath.parent_path();
+            const std::wstring target = (parentDir / newName).wstring();
+            if (src == target) {
+                continue;
+            }
+            StagedRename item{src, {}, target, false, false};
+            HRESULT phase1Hr = E_FAIL;
+            for (int attempt = 0; attempt < 64; ++attempt) {
+                const std::wstring tempName =
+                    L".ff_batch_" + std::to_wstring(pid) + L"_" + std::to_wstring(++stagingSeq) + L".tmp";
+                const std::wstring candidate = (parentDir / tempName).wstring();
+                phase1Hr = RenameWithoutReplacement(src, candidate);
+                if (SUCCEEDED(phase1Hr)) {
+                    item.staging = candidate;
+                    item.staged = true;
+                    break;
+                }
+                if (phase1Hr != HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) &&
+                    phase1Hr != HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)) {
+                    break;
+                }
+            }
+            if (!item.staged) {
+                failures.push_back({src, phase1Hr});
+                continue;
+            }
+            items.push_back(std::move(item));
+        }
+
+        if (cancelRequested_.load()) {
+            for (auto it = items.rbegin(); it != items.rend(); ++it) {
+                if (it->staged && !it->committed) {
+                    RenameWithoutReplacement(it->staging, it->source);
+                }
+            }
+            FileOperationEvent cancelledEvent{FileOperationEventKind::Cancelled, request.kind, {}, 0, total, 0,
+                                              std::move(failures)};
+            cancelledEvent.undoToken = request.undoToken;
+            PostEvent(std::move(cancelledEvent));
+            return;
+        }
+
+        // Phase 2: move each staged item to its final target. If any Phase-2
+        // move fails, roll back remaining Phase-1 staging temp names to their
+        // original paths (reversing prior committed items if needed to free a
+        // swap/chain path) and record ONLY actually committed pairs.
+        bool abortedPhase2 = false;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (cancelRequested_.load()) {
+                abortedPhase2 = true;
+                break;
+            }
+            const HRESULT phase2Hr = RenameWithoutReplacement(items[i].staging, items[i].target);
+            if (SUCCEEDED(phase2Hr)) {
+                items[i].committed = true;
+                PostEvent({FileOperationEventKind::Progress, request.kind, items[i].target,
+                           static_cast<unsigned int>(i + 1), total,
+                           static_cast<unsigned int>((100ull * (i + 1)) / total), {}});
+            } else {
+                failures.push_back({items[i].target, phase2Hr});
+                if (IsLockSharingErrorCode(phase2Hr)) {
+                    extraLockedPaths.push_back(items[i].staging);
+                    extraLockedPaths.push_back(items[i].source);
+                }
+                abortedPhase2 = true;
+                break;
+            }
+        }
+
+        if (abortedPhase2) {
+            std::vector<size_t> blocked;
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (items[i].staged && !items[i].committed) {
+                    const HRESULT rbHr = RenameWithoutReplacement(items[i].staging, items[i].source);
+                    if (SUCCEEDED(rbHr)) {
+                        items[i].staged = false;
+                    } else {
+                        blocked.push_back(i);
+                    }
+                }
+            }
+            if (!blocked.empty()) {
+                for (size_t k = items.size(); k-- > 0;) {
+                    if (items[k].committed) {
+                        if (SUCCEEDED(RenameWithoutReplacement(items[k].target, items[k].staging))) {
+                            items[k].committed = false;
+                        }
+                    }
+                }
+                for (size_t idx : blocked) {
+                    const HRESULT retryHr = RenameWithoutReplacement(items[idx].staging, items[idx].source);
+                    if (SUCCEEDED(retryHr)) {
+                        items[idx].staged = false;
+                    } else {
+                        failures.push_back({items[idx].source, retryHr});
+                    }
+                }
+                for (size_t k = items.size(); k-- > 0;) {
+                    if (items[k].staged && !items[k].committed) {
+                        const HRESULT restoreHr = RenameWithoutReplacement(items[k].staging, items[k].source);
+                        if (SUCCEEDED(restoreHr)) {
+                            items[k].staged = false;
+                        } else {
+                            failures.push_back({items[k].source, restoreHr});
+                        }
+                    }
+                }
+            }
+        }
+
+        std::vector<ReversiblePath> committedPaths;
+        std::vector<std::wstring> affected;
+        for (const auto& item : items) {
+            if (item.committed) {
+                committedPaths.push_back({item.source, item.target, {}});
+                affected.push_back(item.source);
+                affected.push_back(item.target);
+            }
+        }
+        PopulateLockAttribution(failures, extraLockedPaths);
+        const unsigned int completed = static_cast<unsigned int>(committedPaths.size());
+        const bool cancelled = cancelRequested_.load();
+        const unsigned int percent = (!cancelled && failures.empty() && completed == total)
+            ? 100u
+            : static_cast<unsigned int>((100ull * completed) / total);
+        FileOperationEvent completion{cancelled ? FileOperationEventKind::Cancelled : FileOperationEventKind::Completed,
+                                      request.kind, {}, completed, total, percent, std::move(failures), std::move(affected)};
+        completion.undoToken = request.undoToken;
+        if (request.recordHistory && !committedPaths.empty()) {
+            completion.reversibleOperation = ReversibleOperation{ReversibleOperationKind::Rename, std::move(committedPaths)};
+        }
+        PostEvent(std::move(completion));
+        return;
+    }
     if (request.kind == FileOperationKind::Rename) {
         if (request.sources.size() != 1 || !IsValidFileName(request.newName)) {
             FileOperationEvent completion{FileOperationEventKind::Completed, request.kind, {}, 0, 1, 0,
@@ -612,7 +885,14 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
             return;
         }
         const std::wstring sibling = ParentPath(request.sources.front()) + request.newName;
-        if (cancelRequested_.load()) {
+        if (cancelRequested_.load() || stopping_.load()) {
+            FileOperationEvent cancelledEvent{FileOperationEventKind::Cancelled, request.kind, {}, 0, 1, 0, {}};
+            cancelledEvent.undoToken = request.undoToken;
+            PostEvent(std::move(cancelledEvent));
+            return;
+        }
+        InvokePreMutationHook({request.sources.front(), sibling});
+        if (cancelRequested_.load() || stopping_.load()) {
             FileOperationEvent cancelledEvent{FileOperationEventKind::Cancelled, request.kind, {}, 0, 1, 0, {}};
             cancelledEvent.undoToken = request.undoToken;
             PostEvent(std::move(cancelledEvent));
@@ -625,8 +905,10 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
         FileOperationEvent completion{FileOperationEventKind::Completed, request.kind, {},
                                       SUCCEEDED(result) ? 1u : 0u, 1, SUCCEEDED(result) ? 100u : 0u, {}};
         completion.undoToken = request.undoToken;
-        if (FAILED(result)) completion.failures.push_back({sibling, result});
-        else {
+        if (FAILED(result)) {
+            completion.failures.push_back({sibling, result});
+            PopulateLockAttribution(completion.failures, {request.sources.front()});
+        } else {
             completion.affectedPaths = {request.sources.front(), sibling};
             if (request.recordHistory) {
                 completion.reversibleOperation = ReversibleOperation{ReversibleOperationKind::Rename,
@@ -666,6 +948,7 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
         else {
             completion.affectedPaths = {request.destination, output};
             completion.createdPaths = {output};
+            completion.destinationDirectory = request.destination;
         }
         PostEvent(std::move(completion));
         return;
@@ -853,6 +1136,22 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
             }
         }
     }
+    if (SUCCEEDED(submitResult) && !cancelRequested_.load() && !stopping_.load() &&
+        (ordinarySubmitted || replacementSubmitted) &&
+        (request.kind == FileOperationKind::Move || request.kind == FileOperationKind::Delete)) {
+        std::vector<std::wstring> preReleasePaths = request.sources;
+        if (request.kind == FileOperationKind::Move) {
+            for (const auto& target : replacementTargets) {
+                if (!target.destination.empty()) {
+                    preReleasePaths.push_back(target.destination);
+                }
+            }
+        }
+        InvokePreMutationHook(preReleasePaths);
+        if (cancelRequested_.load() || stopping_.load()) {
+            submitResult = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        }
+    }
     BOOL operationsAborted = FALSE;
     if (SUCCEEDED(submitResult) && (!transfer || ordinarySubmitted)) {
         submitResult = operation->PerformOperations();
@@ -901,6 +1200,19 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
     CompleteOperationFailures(failures, submitResult, cancelRequested_.load(), request.sources, failureDestination, allCompletedPaths,
                               reportUnexecuted ? replacementTargets : noUnexecutedReplacements);
     failures.insert(failures.end(), rejectedSources.begin(), rejectedSources.end());
+    {
+        std::vector<std::wstring> extraLockedPaths;
+        if (request.kind == FileOperationKind::Move ||
+            request.kind == FileOperationKind::Copy ||
+            request.kind == FileOperationKind::Restore) {
+            for (const auto& target : replacementTargets) {
+                if (!target.destination.empty()) {
+                    extraLockedPaths.push_back(target.destination);
+                }
+            }
+        }
+        PopulateLockAttribution(failures, extraLockedPaths);
+    }
     const unsigned int total = static_cast<unsigned int>((std::max)(size_t{1}, request.sources.size() + rejectedSources.size() + skipped));
     const unsigned int completed = sink->Completed();
     // Live progress is byte-based; keep the terminal event consistent with
@@ -925,6 +1237,7 @@ void FileOperations::Execute(const FileOperationRequest& input, bool cancelBefor
     completion.clearsCutClipboard = request.clearsCutClipboard;
     completion.cutClipboardSequence = request.cutClipboardSequence;
     completion.undoToken = request.undoToken;
+    completion.destinationDirectory = request.destination;
     if (request.recordHistory) {
         auto completedPaths = allCompletedPaths;
         if (request.kind == FileOperationKind::Move) {
@@ -996,7 +1309,16 @@ std::wstring DescribeFileOperationFailure(HRESULT error) {
 }
 
 void RetainLastOperationFailures(std::vector<FileOperationFailure>& retained, const FileOperationEvent& event) {
+    RetainLastOperationFailures(retained, event, event.preservePriorFailures);
+}
+
+void RetainLastOperationFailures(std::vector<FileOperationFailure>& retained, const FileOperationEvent& event,
+                                 bool aggregateWithExisting) {
     if (event.kind != FileOperationEventKind::Completed && event.kind != FileOperationEventKind::Cancelled) {
+        return;
+    }
+    if (aggregateWithExisting) {
+        retained.insert(retained.end(), event.failures.begin(), event.failures.end());
         return;
     }
     // Terminal events are authoritative (including an empty vector, which

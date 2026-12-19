@@ -1,10 +1,12 @@
 #pragma once
 #include <atomic>
 #include <windows.h>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <future>
 #include <map>
+#include <optional>
 
 #include "ffui/DetailsLayout.h"
 #include "ffui/DetailsAggregateState.h"
@@ -159,7 +161,7 @@ private:
     void ShowHomeContextMenu(const HomeActivation& act, POINT screenPoint);
     void OpenQuickLookForSelection();
     void SaveWindowGeometryAndTabs();
-    void UpdatePreviewLimitMenuChecks();
+    void UpdateResponsiveSidebar(float clientWidthDip);
     void RenderDetails(ID2D1DeviceContext* context, const ffui::DetailsLayout& layout);
     void RequestFileType(const std::wstring& path, bool forceAttributeRefresh = false);
     std::wstring FileTypeFor(const std::wstring& path) const;
@@ -167,6 +169,16 @@ private:
     CommandContext CurrentCommandContext() const;
     std::vector<SelectionItem> CurrentCommandSelection() const;
     bool InvokeCommand(const std::wstring& commandId);
+    bool InvokeCommandWithExplicitPaths(const std::wstring& commandId,
+                                        const std::vector<std::wstring>& explicitPaths);
+    bool InvokeCommandInternal(const std::wstring& commandId,
+                               std::optional<std::vector<SelectionItem>> selectionOverride,
+                               const std::vector<std::wstring>& explicitPaths);
+    void EnqueueFileOperation(FileOperationRequest request, bool preservePriorFailures = false);
+    void EnqueueBatchRenameOperation(std::vector<std::pair<std::wstring, std::wstring>> pairs,
+                                     bool recordHistory = true,
+                                     uint64_t undoToken = 0);
+    DWORD ExecuteFileDragOut(const std::vector<std::wstring>& paths, DWORD keyState);
     void CancelFileOperations();
     bool DispatchShortcut(const MSG& message, ShortcutScope scope, bool nativeEditFocused);
     bool QueueTransfer(const std::vector<std::wstring>& paths, const std::wstring& destination, FileOperationKind kind);
@@ -209,6 +221,7 @@ private:
     std::vector<DriveMetadata> driveMetadata_;
     HBRUSH inlineRenameBgBrush_ = nullptr;
     float detailsPreviewScrollY_ = 0.0f;
+    float detailsPreviewMaxScrollY_ = 0.0f;
     D2D1_RECT_F statusCancelBtnRect_{};
     bool statusBarCancelVisible_ = false;
     // The initial ColumnView surface is the synthetic "This PC" drive root,
@@ -234,10 +247,12 @@ private:
     StorageAnalysis storageAnalysis_;
     SettingsDialog settingsDialog_;
     bool engineActive_ = false;
+    EngineConnectionState engineConnectionState_ = EngineConnectionState::Starting;
     std::atomic<bool> snapshotRefreshPosted_{false};
     std::atomic<uint64_t> pendingSnapshotGeneration_{0};
     std::vector<std::wstring> clipboardPaths_;
     std::vector<FileOperationFailure> lastOperationFailures_;
+    std::deque<bool> pendingPreservePriorFailures_;
     bool clipboardIsCut_ = false;
     // GetClipboardSequenceNumber binds the app-local cut fallback to the exact
     // clipboard publication made by FastFiles. If a clipboard manager strips
@@ -277,6 +292,7 @@ private:
     // original-vision-journey-recovery 4.8: retain unfinished async states;
     // final destruction joins before fileTypes_ and fileTypeMutex_ die.
     std::vector<std::shared_future<void>> fileTypeWork_;
+    std::vector<std::shared_future<void>> driveMetadataWork_;
     // Details-pane metadata is fetched off the UI thread with attempt tracking;
     // WM_PAINT never calls blocking GetFileAttributesExW (FF-P1-26).
     std::wstring attributesCachePath_;
@@ -310,6 +326,9 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> dividerBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> progressBrush_;
     bool darkTheme_ = false;
+    bool lastHighContrast_ = false;
+    bool sidebarAutoCollapsed_ = false;
+    bool updatingResponsiveSidebar_ = false;
     // The details surface is user-toggleable.  When hidden the navigation
     // viewport receives the reclaimed width; narrow windows may still
     // collapse it to a disclosure rail via DetailsLayout.
@@ -322,6 +341,7 @@ private:
     bool fileOpInProgress_ = false;
     float fileOpProgress_ = 0.0f;
     ffui::FolderAggregateRequestState aggregateRequest_;
+    std::wstring pendingAggregatePath_;
     ffprotocol::FolderAggregateStatus pendingAggregateStatus_ = ffprotocol::FolderAggregateStatus::Resolved;
     uint64_t pendingAggregateItemCount_ = 0;
     uint64_t pendingAggregateTotalSize_ = 0;
@@ -330,6 +350,7 @@ private:
     uint64_t pendingAggregateAllocatedSize_ = 0;
     uint64_t pendingAggregateAllocatedKnownCount_ = 0;
     uint64_t pendingAggregateAllocatedTotalCount_ = 0;
+    bool pendingAggregateComplete_ = true;
     // Transient status-line notice (message + expiry tick).
     std::wstring statusNotice_;
     uint64_t statusNoticeUntilMs_ = 0;

@@ -1373,9 +1373,156 @@ void TestIndexedWorkingSetCapAndRecency() {
     server.Stop();
 }
 
+// PA-020: a fresher degraded Request/WatchRefresh Success observation must not
+// be overwritten by a stale IndexedMerge for the same canonical path; and
+// RemoveVolumeDirectories must never erase volumeRowId == 0 degraded entries.
+void TestPA020FresherDegradedSuccessPreservedOverStaleIndexedMerge() {
+    const auto root = MakeFixtureRoot(L"pa020");
+    CreateFileIn(root, L"fresh_degraded.txt");
+
+    ffengine::UiServer server;
+    const DWORD sessionId = GetCurrentProcessId() + 58;
+    const bool started = server.Start(sessionId);
+    Check(started, "PA-020 fixture UI server starts");
+    if (!started) {
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+        return;
+    }
+
+    HANDLE client = ConnectToServer(PipeName(sessionId));
+    Check(client != INVALID_HANDLE_VALUE && SendSubscribe(client), "PA-020 client connects and subscribes");
+    auto ack = client != INVALID_HANDLE_VALUE
+        ? ReadFrameUntilType(client, static_cast<uint16_t>(ffprotocol::UiMessageType::SubscribeAck), kWaitDeadline)
+        : std::nullopt;
+    Check(ack.has_value() && ack->payload.size() >= sizeof(ffprotocol::SubscribeAckPayload),
+          "PA-020 client receives SubscribeAck");
+    if (!ack.has_value() || ack->payload.size() < sizeof(ffprotocol::SubscribeAckPayload)) {
+        if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
+        server.Stop();
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+        return;
+    }
+
+    ffprotocol::SubscribeAckPayload ackHeader{};
+    std::memcpy(&ackHeader, ack->payload.data(), sizeof(ackHeader));
+    const std::wstring prefix(reinterpret_cast<const wchar_t*>(ack->payload.data() + sizeof(ackHeader)),
+                               ackHeader.sectionNameLengthChars);
+
+    // 1. Seed an initial IndexedMerge for the fixture path so lastIndexedMergeEpoch_ > 0.
+    {
+        ffprotocol::SnapshotDirectory indexedDir;
+        indexedDir.status = ffprotocol::DirectoryEnumerationStatus::Success;
+        indexedDir.volumeRowId = 9;
+        ffprotocol::SnapshotDirectoryEntry staleEntry{};
+        staleEntry.name = L"stale_indexed.txt";
+        indexedDir.entries.push_back(std::move(staleEntry));
+        server.MergeIndexDirectories({{root.wstring(), std::move(indexedDir)}});
+        auto gen1 = ReadFrameUntilType(client, static_cast<uint16_t>(ffprotocol::UiMessageType::NewGeneration), kWaitDeadline);
+        Check(gen1.has_value(), "PA-020 initial indexed merge publishes NewGeneration");
+    }
+
+    // 2. Degraded RequestDirectory observes the live filesystem (volumeRowId == 0, fresher epoch).
+    Check(SendRequestDirectory(client, root.wstring()), "PA-020 sends RequestDirectory");
+    auto gen2 = ReadFrameUntilType(client, static_cast<uint16_t>(ffprotocol::UiMessageType::NewGeneration), kWaitDeadline);
+    Check(gen2.has_value(), "PA-020 RequestDirectory publishes NewGeneration");
+    if (gen2.has_value() && gen2->payload.size() >= sizeof(ffprotocol::NewGenerationPayload)) {
+        ffprotocol::NewGenerationPayload gp{};
+        std::memcpy(&gp, gen2->payload.data(), sizeof(gp));
+        auto snap = ValidateAndParseSnapshotSection(prefix + L"." + std::to_wstring(gp.generationId), gp.generationId);
+        Check(snap.has_value() && snap->contains(root.wstring()) &&
+                  snap->at(root.wstring()).volumeRowId == 0 &&
+                  snap->at(root.wstring()).entries.size() == 1 &&
+                  snap->at(root.wstring()).entries[0].name == L"fresh_degraded.txt",
+              "PA-020 degraded RequestDirectory replaces stale indexed directory with fresh_degraded.txt");
+    }
+
+    // 3. A stale IndexedMerge for the same path must be suppressed and must not overwrite degraded Success.
+    {
+        ffprotocol::SnapshotDirectory staleMerge;
+        staleMerge.status = ffprotocol::DirectoryEnumerationStatus::Success;
+        staleMerge.volumeRowId = 9;
+        ffprotocol::SnapshotDirectoryEntry staleEntry{};
+        staleEntry.name = L"stale_indexed_overwrite.txt";
+        staleMerge.entries.push_back(std::move(staleEntry));
+        // Include an unrelated path on volume 9 so incomingVolumes={9} runs its cleanup too.
+        ffprotocol::SnapshotDirectory otherDir;
+        otherDir.status = ffprotocol::DirectoryEnumerationStatus::Success;
+        otherDir.volumeRowId = 9;
+        server.MergeIndexDirectories({{root.wstring(), std::move(staleMerge)},
+                                      {root.wstring() + L"\\unrelated_idx", std::move(otherDir)}});
+        auto gen3 = ReadFrameUntilType(client, static_cast<uint16_t>(ffprotocol::UiMessageType::NewGeneration), kWaitDeadline);
+        Check(gen3.has_value(), "PA-020 subsequent indexed merge publishes NewGeneration");
+        if (gen3.has_value() && gen3->payload.size() >= sizeof(ffprotocol::NewGenerationPayload)) {
+            ffprotocol::NewGenerationPayload gp{};
+            std::memcpy(&gp, gen3->payload.data(), sizeof(gp));
+            auto snap = ValidateAndParseSnapshotSection(prefix + L"." + std::to_wstring(gp.generationId), gp.generationId);
+            Check(snap.has_value() && snap->contains(root.wstring()) &&
+                      snap->at(root.wstring()).volumeRowId == 0 &&
+                      snap->at(root.wstring()).entries.size() == 1 &&
+                      snap->at(root.wstring()).entries[0].name == L"fresh_degraded.txt",
+                  "PA-020 preserves fresher degraded Success over stale IndexedMerge");
+        }
+    }
+
+    // 4. RemoveVolumeDirectories on the drive letter removes indexed entries but leaves volumeRowId == 0 immune.
+    server.RemoveVolumeDirectories(root.wstring()[0]);
+    const auto stats = server.GetSnapshotWorkingSetStats();
+    Check(stats.indexedDirectories == 0 && stats.totalDirectories == 1,
+          "PA-020 RemoveVolumeDirectories removes indexed entries while preserving volumeRowId == 0 degraded entry");
+
+    CloseHandle(client);
+    server.Stop();
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
+// volumeRowId == 0 degraded working-set LRU cap (1,024) + immunity to indexed cap & RemoveVolumeDirectories.
+void TestDegradedWorkingSetLruCapAndRemovalImmunity() {
+    ffengine::UiServer server;
+    const DWORD sessionId = GetCurrentProcessId() + 59;
+    Check(server.Start(sessionId), "degraded-cap UI server starts");
+    server.SetIndexedWorkingSetCap(2);
+
+    std::map<std::wstring, ffprotocol::SnapshotDirectory> batch;
+    for (int i = 0; i < 1030; ++i) {
+        wchar_t path[48];
+        swprintf(path, 48, L"Z:\\deg-%04d", i);
+        ffprotocol::SnapshotDirectory dir;
+        dir.status = ffprotocol::DirectoryEnumerationStatus::Success;
+        dir.volumeRowId = 0;
+        batch.emplace(path, std::move(dir));
+    }
+    for (int i = 0; i < 5; ++i) {
+        wchar_t path[48];
+        swprintf(path, 48, L"Z:\\idx-%02d", i);
+        ffprotocol::SnapshotDirectory dir;
+        dir.status = ffprotocol::DirectoryEnumerationStatus::Success;
+        dir.volumeRowId = 12;
+        batch.emplace(path, std::move(dir));
+    }
+    server.MergeIndexDirectories(std::move(batch));
+
+    auto stats = server.GetSnapshotWorkingSetStats();
+    Check(stats.indexedDirectories == 2,
+          "degraded-cap: indexed entries obey configured indexed cap (2)");
+    Check(stats.totalDirectories == 1024 + 2,
+          "degraded-cap: volumeRowId == 0 degraded entries are capped at 1024 independently of indexed cap");
+
+    server.RemoveVolumeDirectories(L'Z');
+    stats = server.GetSnapshotWorkingSetStats();
+    Check(stats.indexedDirectories == 0 && stats.totalDirectories == 1024,
+          "degraded-cap: RemoveVolumeDirectories clears indexed entries while keeping all 1024 degraded entries");
+
+    server.Stop();
+}
+
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "lifecycle test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestNormalWatcherUpdate();
     TestBlockedPublicationShutdown();
     TestDisconnectDuringPublication();
@@ -1392,5 +1539,7 @@ int main() {
     TestMultiClientSubscribeBeforePublication();
     TestStartupSubscribeStress();
     TestIndexedWorkingSetCapAndRecency();
+    TestPA020FresherDegradedSuccessPreservedOverStaleIndexedMerge();
+    TestDegradedWorkingSetLruCapAndRemovalImmunity();
     return FailureCount() == 0 ? 0 : 1;
 }

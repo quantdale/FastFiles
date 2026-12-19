@@ -369,6 +369,13 @@ void TestQuickActions() {
     Check(launch.currentDirectory == L"C:\\folder & name", "terminal target is passed as current directory");
     Check(launch.commandLine == L"powershell.exe" && launch.commandLine.find(L"folder") == std::wstring::npos,
           "terminal path is never interpolated into the command line");
+    const auto psLaunch = ffui::BuildTerminalLaunchSpec(L"C:\\Work", L"PowerShell");
+    Check(psLaunch.executable == L"PowerShell" && psLaunch.currentDirectory == L"C:\\Work",
+          "BuildTerminalLaunchSpec preserves PowerShell preference and target directory");
+    Check(ffui::BuildWindowsTerminalCommandLine(L"C:\\") == L"wt.exe -d \"C:\\\\\"",
+          "BuildWindowsTerminalCommandLine doubles trailing drive-root backslash so closing quote is never escaped");
+    Check(ffui::BuildWindowsTerminalCommandLine(L"C:\\Work\\") == L"wt.exe -d \"C:\\Work\"",
+          "BuildWindowsTerminalCommandLine strips trailing backslash above drive root");
     bool fallback = false;
     const auto relative = ffui::PathsRelativeTo({L"C:\\base\\folder\\file.txt"}, L"C:\\base", fallback);
     Check(!fallback && relative.size() == 1 && relative.front() == L"folder\\file.txt",
@@ -377,6 +384,50 @@ void TestQuickActions() {
     const auto absolute = ffui::PathsRelativeTo({L"D:\\other\\file.txt"}, L"C:\\base", crossVolumeFallback);
     Check(crossVolumeFallback && absolute.size() == 1 && absolute.front() == L"D:\\other\\file.txt",
           "cross-volume selection falls back to the absolute path");
+}
+
+void TestCtrlPRevealAndDuplicateCommands() {
+    int invocations = 0;
+    std::wstring lastCommand;
+    ffui::CommandRegistry registry;
+    Check(ffui::RegisterBaselineCommands(registry, CountingHandlers(invocations, lastCommand)),
+          "baseline commands register for Ctrl+P/reveal/duplicate checks");
+    ffui::ShortcutMap shortcuts;
+    shortcuts.ResetDefaults(registry);
+
+    // Ctrl+P resolves to app.command-palette as secondary alias when unclaimed.
+    const auto* ctrlP = shortcuts.FindByChord({'P', ffui::ModifierControl}, ffui::ShortcutScope::Global);
+    Check(ctrlP != nullptr && ctrlP->commandId == L"app.command-palette",
+          "Ctrl+P resolves to app.command-palette by default");
+
+    // If another command explicitly binds Ctrl+P, FindByChord yields to that explicit binding.
+    Check(shortcuts.Rebind(L"app.settings", {'P', ffui::ModifierControl}, false) == ffui::RebindResult::Applied,
+          "explicit Ctrl+P rebind on app.settings succeeds");
+    const auto* reboundP = shortcuts.FindByChord({'P', ffui::ModifierControl}, ffui::ShortcutScope::Global);
+    Check(reboundP != nullptr && reboundP->commandId == L"app.settings",
+          "explicit Ctrl+P binding overrides the secondary palette fallback");
+
+    // item.reveal-in-explorer: single file/folder only.
+    Check(registry.Invoke(L"item.reveal-in-explorer", {ffui::SelectionKind::SingleFile, false}, {L"C:\\a.txt"}) &&
+              lastCommand == L"item.reveal-in-explorer",
+          "item.reveal-in-explorer invokes on SingleFile");
+    Check(registry.Invoke(L"item.reveal-in-explorer", {ffui::SelectionKind::SingleFolder, false}, {L"C:\\dir"}) &&
+              lastCommand == L"item.reveal-in-explorer",
+          "item.reveal-in-explorer invokes on SingleFolder");
+    Check(!registry.Invoke(L"item.reveal-in-explorer", {ffui::SelectionKind::MultipleFiles, false}, {}),
+          "item.reveal-in-explorer rejects MultipleFiles");
+    Check(!registry.Invoke(L"item.reveal-in-explorer", {ffui::SelectionKind::Empty, false}, {}),
+          "item.reveal-in-explorer rejects Empty");
+
+    // file.duplicate: any non-empty item selection.
+    Check(registry.Invoke(L"file.duplicate", {ffui::SelectionKind::SingleFile, false}, {L"C:\\a.txt"}) &&
+              lastCommand == L"file.duplicate",
+          "file.duplicate invokes on SingleFile");
+    Check(registry.Invoke(L"file.duplicate", {ffui::SelectionKind::MultipleFiles, false}, {L"C:\\a.txt", L"C:\\b.txt"}) &&
+              lastCommand == L"file.duplicate",
+          "file.duplicate invokes on MultipleFiles");
+    Check(!registry.Invoke(L"file.duplicate", {ffui::SelectionKind::Empty, false}, {}),
+          "file.duplicate rejects Empty");
 }
 } // namespace
 
@@ -388,6 +439,7 @@ int main() {
     TestBaselinePaletteCoverage();
     TestCancelOperationsDiscovery();
     TestQuickActions();
+    TestCtrlPRevealAndDuplicateCommands();
     TestAlternateWorkspaceTargets();
     if (fftest::FailureCount() == 0) std::cout << "All command-system tests passed\n";
     return fftest::FailureCount() == 0 ? 0 : 1;

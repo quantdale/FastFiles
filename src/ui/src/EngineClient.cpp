@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <iterator>
 #include <limits>
 #include <thread>
@@ -81,6 +82,32 @@ bool WaitForNamedPipe(const std::wstring& pipeName, const std::atomic<bool>& run
     }
     return false;
 }
+
+std::wstring NormalizeLexicalPath(const std::wstring& path) {
+    wchar_t full[MAX_PATH * 4]{};
+    const DWORD len = GetFullPathNameW(path.c_str(), static_cast<DWORD>(std::size(full)), full, nullptr);
+    if (len == 0 || len >= std::size(full)) {
+        return path;
+    }
+    std::wstring result(full, len);
+    while (result.size() > 3 && (result.back() == L'\\' || result.back() == L'/')) {
+        result.pop_back();
+    }
+    return result;
+}
+
+bool IsLocalUiOrSiblingCandidate(const std::wstring& uiExePath, const std::wstring& candidatePath) {
+    const size_t lastSlash = uiExePath.find_last_of(L"\\/");
+    if (lastSlash == std::wstring::npos) {
+        return false;
+    }
+    const std::wstring uiDir = uiExePath.substr(0, lastSlash);
+    const std::wstring sameDir = NormalizeLexicalPath(uiDir + L"\\" + ffsetup::kEngineExeName);
+    const std::wstring siblingDir = NormalizeLexicalPath(uiDir + L"\\..\\engine\\" + ffsetup::kEngineExeName);
+    const std::wstring normalizedCandidate = NormalizeLexicalPath(candidatePath);
+    return _wcsicmp(normalizedCandidate.c_str(), sameDir.c_str()) == 0 ||
+           _wcsicmp(normalizedCandidate.c_str(), siblingDir.c_str()) == 0;
+}
 }
 
 EngineClient::OwnedPipe::~OwnedPipe() {
@@ -94,6 +121,9 @@ EngineClient::~EngineClient() {
 }
 
 void EngineClient::LaunchEngineIfNotRunning(const std::wstring& pipeName) {
+    if (!running_.load(std::memory_order_acquire)) {
+        return;
+    }
     if (WaitNamedPipeW(pipeName.c_str(), 0)) {
         return; // already reachable
     }
@@ -107,18 +137,86 @@ void EngineClient::LaunchEngineIfNotRunning(const std::wstring& pipeName) {
 
     wchar_t ownPath[MAX_PATH * 4];
     const DWORD length = GetModuleFileNameW(nullptr, ownPath, static_cast<DWORD>(std::size(ownPath)));
-    if (length == 0) {
+    if (length == 0 || !running_.load(std::memory_order_acquire)) {
         return;
     }
+    const std::wstring uiExecutablePath(ownPath, length);
 
     // recovery-degraded-browsing D1: deterministic candidate order (same
     // dir, dev sibling, install dir); only validated regular files are
     // launched, and every failure is logged to the diagnostics log.
+    //
+    // In pinned Release builds (non-debug, non-release-test), if the local
+    // privileged service and its peer engine are staged under
+    // %ProgramFiles%\FastFiles, prefer that engine first so the daily-driver
+    // UI launches the ProgramFiles-staged binary that satisfies
+    // FastFilesIndexSvc's canonical-directory mutual authentication check.
+    std::vector<std::wstring> candidates = EngineDiscoveryCandidates(uiExecutablePath);
+#if !defined(_DEBUG) && !defined(FASTFILES_RELEASE_TEST_BUILD)
+    {
+        wchar_t programFiles[MAX_PATH * 4]{};
+        const DWORD programFilesLen =
+            GetEnvironmentVariableW(L"ProgramFiles", programFiles, static_cast<DWORD>(std::size(programFiles)));
+        if (programFilesLen > 0 && programFilesLen < std::size(programFiles)) {
+            const std::wstring installDir = std::wstring(programFiles, programFilesLen) + L"\\FastFiles";
+            const std::wstring servicePath = installDir + L"\\" + ffsetup::kIndexSvcExeName;
+            const std::wstring installedEnginePath = installDir + L"\\" + ffsetup::kEngineExeName;
+            if (IsValidEngineExecutable(servicePath) && IsValidEngineExecutable(installedEnginePath)) {
+                std::vector<std::wstring> prioritized;
+                prioritized.reserve(candidates.size() + 1);
+                prioritized.push_back(installedEnginePath);
+                for (auto& candidate : candidates) {
+                    if (_wcsicmp(candidate.c_str(), installedEnginePath.c_str()) != 0) {
+                        prioritized.push_back(std::move(candidate));
+                    }
+                }
+                candidates = std::move(prioritized);
+            }
+        }
+    }
+#endif
+
     bool launched = false;
     DWORD lastError = ERROR_FILE_NOT_FOUND;
-    for (const std::wstring& candidate : EngineDiscoveryCandidates(std::wstring(ownPath, length))) {
-        const EngineExecutableValidation validation = ValidateEngineExecutable(candidate);
-        if (!validation.Accepted()) {
+    for (const std::wstring& candidate : candidates) {
+        if (!running_.load(std::memory_order_acquire)) {
+            return;
+        }
+        struct ScopedHandle {
+            HANDLE value = INVALID_HANDLE_VALUE;
+            ~ScopedHandle() {
+                if (value != INVALID_HANDLE_VALUE && value != nullptr) {
+                    CloseHandle(value);
+                }
+            }
+            void Reset() noexcept {
+                if (value != INVALID_HANDLE_VALUE && value != nullptr) {
+                    CloseHandle(value);
+                }
+                value = INVALID_HANDLE_VALUE;
+            }
+        } lockedBinaryHandle;
+
+        void* rawLockedHandle = INVALID_HANDLE_VALUE;
+        const EngineExecutableValidation validation = ValidateAndLockEngineExecutable(candidate, &rawLockedHandle);
+        lockedBinaryHandle.value = static_cast<HANDLE>(rawLockedHandle);
+        if (!running_.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        bool permitted = validation.Accepted();
+        bool releaseTestLocalOverride = false;
+#if defined(FASTFILES_RELEASE_TEST_BUILD)
+        if (!permitted &&
+            (validation.status == EngineExecutableValidationStatus::Unsigned ||
+             validation.status == EngineExecutableValidationStatus::PinsUnconfigured) &&
+            IsLocalUiOrSiblingCandidate(uiExecutablePath, candidate)) {
+            permitted = true;
+            releaseTestLocalOverride = true;
+        }
+#endif
+
+        if (!permitted) {
             if (validation.status != EngineExecutableValidationStatus::NotRegularFile) {
                 ffprotocol::DiagnosticEvent rejection{};
                 rejection.category = ffprotocol::DiagnosticCategory::VolumeStateTransition;
@@ -135,12 +233,17 @@ void EngineClient::LaunchEngineIfNotRunning(const std::wstring& pipeName) {
             }
             continue;
         }
+
         const std::wstring launchPath = validation.canonicalPath.empty() ? candidate : validation.canonicalPath;
+        std::wstring commandLine = L"\"" + launchPath + L"\" --ui-owned " + std::to_wstring(GetCurrentProcessId());
         STARTUPINFOW startupInfo{};
         startupInfo.cb = sizeof(startupInfo);
         PROCESS_INFORMATION processInfo{};
-        if (CreateProcessW(launchPath.c_str(), nullptr, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
-                           &startupInfo, &processInfo)) {
+        const BOOL created = CreateProcessW(
+            launchPath.c_str(), commandLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+            nullptr, nullptr, &startupInfo, &processInfo);
+        lockedBinaryHandle.Reset();
+        if (created) {
             CloseHandle(processInfo.hThread);
             CloseHandle(processInfo.hProcess);
             ffprotocol::DiagnosticEvent launchedEvent{};
@@ -148,9 +251,13 @@ void EngineClient::LaunchEngineIfNotRunning(const std::wstring& pipeName) {
             launchedEvent.code = ffprotocol::DiagnosticCode::FFDIAG_ENGINE_LAUNCHED;
             launchedEvent.path = launchPath;
             launchedEvent.state = L"engine-launched";
-            launchedEvent.signatureThumbprint = validation.signerThumbprint.has_value()
-                ? ffsetup::ThumbprintToHex(*validation.signerThumbprint)
-                : L"<development-override>";
+            if (releaseTestLocalOverride) {
+                launchedEvent.signatureThumbprint = L"<release-test-local>";
+            } else if (validation.signerThumbprint.has_value()) {
+                launchedEvent.signatureThumbprint = ffsetup::ThumbprintToHex(*validation.signerThumbprint);
+            } else {
+                launchedEvent.signatureThumbprint = L"<development-override>";
+            }
             ffprotocol::AppendDiagnostic(launchedEvent);
             // Give the just-launched helper a short, bounded readiness
             // window before ConnectAndSubscribe performs its first open.
@@ -177,12 +284,16 @@ void EngineClient::LaunchEngineIfNotRunning(const std::wstring& pipeName) {
         launchFailure.path = launchPath;
         launchFailure.state = L"engine-launch-failed";
         launchFailure.errorCode = lastError;
-        launchFailure.signatureThumbprint = validation.signerThumbprint.has_value()
-            ? ffsetup::ThumbprintToHex(*validation.signerThumbprint)
-            : L"<development-override>";
+        if (releaseTestLocalOverride) {
+            launchFailure.signatureThumbprint = L"<release-test-local>";
+        } else if (validation.signerThumbprint.has_value()) {
+            launchFailure.signatureThumbprint = ffsetup::ThumbprintToHex(*validation.signerThumbprint);
+        } else {
+            launchFailure.signatureThumbprint = L"<development-override>";
+        }
         ffprotocol::AppendDiagnostic(launchFailure);
     }
-    if (!launched) {
+    if (!launched && running_.load(std::memory_order_acquire)) {
         ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::VolumeStateTransition,
                                       ffprotocol::DiagnosticCode::FFDIAG_ENGINE_NOT_FOUND,
                                       {}, {}, L"engine-not-found", lastError, 0});
@@ -332,13 +443,14 @@ bool EngineClient::ConnectAndSubscribe() {
     }
 
     if (!ffipc::WriteFrameOverlapped(pipe->handle, static_cast<uint16_t>(UiMessageType::Subscribe), nullptr, 0,
-                                     std::chrono::steady_clock::now() + kHandshakeTimeout)) {
+                                     shutdownEvent_, std::chrono::steady_clock::now() + kHandshakeTimeout)) {
         const DWORD error = GetLastError();
         std::lock_guard<std::mutex> lock(pipeStateMutex_);
         if (connectingPipe_ == pipe) connectingPipe_.reset();
         return fail(L"engine-connect-subscribe-write-failed", error);
     }
-    auto reply = ffipc::ReadFrameOverlapped(pipe->handle, std::chrono::steady_clock::now() + kHandshakeTimeout);
+    auto reply = ffipc::ReadFrameOverlapped(pipe->handle, shutdownEvent_,
+                                            std::chrono::steady_clock::now() + kHandshakeTimeout);
     if (!reply) {
         const DWORD error = GetLastError();
         std::lock_guard<std::mutex> lock(pipeStateMutex_);
@@ -367,7 +479,27 @@ bool EngineClient::ConnectAndSubscribe() {
     std::wstring sectionName(
         reinterpret_cast<const wchar_t*>(reply->payload.data() + sizeof(header)), header.sectionNameLengthChars);
 
-    if (!MapSnapshotGeneration(sectionName, header.generationId)) {
+    uint64_t mappedGeneration = header.generationId;
+    bool mapped = MapSnapshotGeneration(sectionName, mappedGeneration);
+    if (!mapped && header.generationId != 0 && !sectionName.empty()) {
+        // Rapid republishes can rotate past ackGeneration before MapViewOfFile
+        // completes; retry briefly and probe immediate rotated generations.
+        for (int attempt = 0; attempt < 3 && !mapped && running_.load(std::memory_order_acquire); ++attempt) {
+            if (shutdownEvent_ != nullptr) {
+                if (WaitForSingleObject(shutdownEvent_, 10) == WAIT_OBJECT_0) break;
+            } else {
+                Sleep(10);
+            }
+            for (uint64_t offset = 0; offset <= 4 && !mapped; ++offset) {
+                const uint64_t candidateGeneration = header.generationId + offset;
+                if (MapSnapshotGeneration(sectionName, candidateGeneration)) {
+                    mappedGeneration = candidateGeneration;
+                    mapped = true;
+                }
+            }
+        }
+    }
+    if (!mapped) {
         const DWORD error = GetLastError();
         std::lock_guard<std::mutex> lock(pipeStateMutex_);
         if (connectingPipe_ == pipe) connectingPipe_.reset();
@@ -398,7 +530,7 @@ bool EngineClient::ConnectAndSubscribe() {
         return fail(superseded ? L"engine-connect-superseded" : L"engine-connect-stopping",
                     ERROR_OPERATION_ABORTED);
     }
-    announcedGeneration_ = header.generationId;
+    announcedGeneration_ = mappedGeneration;
     // Wake the invalidation worker after the control pipe becomes usable. Any
     // directory requests queued while the engine was starting must remain
     // pending until this point; dropping them leaves the corresponding column
@@ -536,7 +668,10 @@ void EngineClient::ReaderLoop() {
                 UnavailableVolumesCallback callback;
                 {
                     std::lock_guard<std::mutex> lock(volumeCallbackMutex_);
-                    callback = std::move(onUnavailableVolumes_);
+                    if (!unavailableVolumesCallbacks_.empty()) {
+                        callback = std::move(unavailableVolumesCallbacks_.front().callback);
+                        unavailableVolumesCallbacks_.pop_front();
+                    }
                 }
                 if (callback) {
                     callback(std::move(records));
@@ -556,8 +691,18 @@ void EngineClient::ReaderLoop() {
                 ForgetUnavailableVolumeCallback callback;
                 {
                     std::lock_guard<std::mutex> lock(volumeCallbackMutex_);
-                    callback = std::move(onForgetUnavailableVolume_);
-                    pendingForgetVolumeRowId_ = 0;
+                    for (auto it = forgetUnavailableVolumeCallbacks_.begin();
+                         it != forgetUnavailableVolumeCallbacks_.end(); ++it) {
+                        if (it->volumeRowId == payload.volumeRowId) {
+                            callback = std::move(it->callback);
+                            forgetUnavailableVolumeCallbacks_.erase(it);
+                            break;
+                        }
+                    }
+                    if (!callback && !forgetUnavailableVolumeCallbacks_.empty()) {
+                        callback = std::move(forgetUnavailableVolumeCallbacks_.front().callback);
+                        forgetUnavailableVolumeCallbacks_.pop_front();
+                    }
                 }
                 if (callback) {
                     callback(payload);
@@ -687,11 +832,33 @@ void EngineClient::ReaderLoop() {
                 VolumeStatusCallback callback;
                 {
                     std::lock_guard<std::mutex> lock(volumeStatusCallbackMutex_);
-                    callback = std::move(onVolumeStatus_);
+                    if (!volumeStatusCallbacks_.empty()) {
+                        callback = std::move(volumeStatusCallbacks_.front().callback);
+                        volumeStatusCallbacks_.pop_front();
+                    }
                 }
                 if (callback) {
                     callback(std::move(records));
                 }
+                break;
+            }
+
+            case UiMessageType::ReleaseDirectoryWatchesAck: {
+                if (frame.payload.size() != sizeof(ffprotocol::ReleaseDirectoryWatchesAckPayload)) {
+                    break;
+                }
+                ffprotocol::ReleaseDirectoryWatchesAckPayload ack{};
+                std::memcpy(&ack, frame.payload.data(), sizeof(ack));
+                {
+                    std::lock_guard<std::mutex> lock(releaseAckMutex_);
+                    auto it = releaseAckWaiters_.find(ack.requestId);
+                    if (it != releaseAckWaiters_.end()) {
+                        it->second->releasedCount = ack.releasedCount;
+                        it->second->completed = true;
+                        releaseAckWaiters_.erase(it);
+                    }
+                }
+                releaseAckCv_.notify_all();
                 break;
             }
 
@@ -743,6 +910,7 @@ void EngineClient::ManagementLoop() {
         }
 
         SetConnectionState(EngineConnectionState::Connected, false);
+        ReplayPendingConfiguration();
         hadConnection = true;
         ReaderLoop(); // blocks until disconnect
 
@@ -750,6 +918,7 @@ void EngineClient::ManagementLoop() {
         FailIndexedSearchCallbacks();
         FailFolderAggregateCallbacks();
         FailVolumeAndStatusCallbacks();
+        FailReleaseWatchAcks();
         invalidationCv_.notify_all();
         UnmapSnapshotSection();
         if (!running_) {
@@ -807,30 +976,69 @@ void EngineClient::FailFolderAggregateCallbacks() {
 }
 
 void EngineClient::FailVolumeAndStatusCallbacks() {
-    UnavailableVolumesCallback unavailable;
-    ForgetUnavailableVolumeCallback forget;
-    int64_t forgetVolumeRowId = 0;
+    std::deque<PendingUnavailableVolumes> unavailable;
+    std::deque<PendingForgetUnavailableVolume> forget;
     {
         std::lock_guard<std::mutex> lock(volumeCallbackMutex_);
-        unavailable = std::move(onUnavailableVolumes_);
-        forget = std::move(onForgetUnavailableVolume_);
-        forgetVolumeRowId = pendingForgetVolumeRowId_;
-        pendingForgetVolumeRowId_ = 0;
+        unavailable = std::move(unavailableVolumesCallbacks_);
+        forget = std::move(forgetUnavailableVolumeCallbacks_);
     }
-    if (unavailable) {
-        unavailable({});
+    for (auto& entry : unavailable) {
+        if (entry.callback) {
+            entry.callback({});
+        }
     }
-    if (forget) {
-        forget({forgetVolumeRowId, ffprotocol::ForgetUnavailableVolumeStatus::Failed});
+    for (auto& entry : forget) {
+        if (entry.callback) {
+            entry.callback({entry.volumeRowId, ffprotocol::ForgetUnavailableVolumeStatus::Failed});
+        }
     }
 
-    VolumeStatusCallback volumeStatus;
+    std::deque<PendingVolumeStatus> volumeStatus;
     {
         std::lock_guard<std::mutex> lock(volumeStatusCallbackMutex_);
-        volumeStatus = std::move(onVolumeStatus_);
+        volumeStatus = std::move(volumeStatusCallbacks_);
     }
-    if (volumeStatus) {
-        volumeStatus({});
+    for (auto& entry : volumeStatus) {
+        if (entry.callback) {
+            entry.callback({});
+        }
+    }
+}
+
+void EngineClient::FailReleaseWatchAcks() {
+    {
+        std::lock_guard<std::mutex> lock(releaseAckMutex_);
+        for (auto& [requestId, waiter] : releaseAckWaiters_) {
+            (void)requestId;
+            if (waiter) {
+                waiter->completed = true;
+            }
+        }
+        releaseAckWaiters_.clear();
+    }
+    releaseAckCv_.notify_all();
+}
+
+void EngineClient::ReplayPendingConfiguration() {
+    bool replayConfig = false;
+    std::map<uint8_t, bool> pauseStates;
+    {
+        std::lock_guard<std::mutex> lock(replayConfigMutex_);
+        replayConfig = pendingConfigReload_ || hasConfigReloaded_;
+        pendingConfigReload_ = false;
+        pauseStates = desiredPausedStates_;
+    }
+    if (replayConfig) {
+        if (!WriteCurrentFrame(static_cast<uint16_t>(ffprotocol::UiMessageType::ReloadIndexingConfig))) {
+            std::lock_guard<std::mutex> lock(replayConfigMutex_);
+            pendingConfigReload_ = true;
+        }
+    }
+    for (const auto& [scope, paused] : pauseStates) {
+        const ffprotocol::SetIndexingPausedPayload payload{scope, paused ? 1u : 0u};
+        WriteCurrentFrame(static_cast<uint16_t>(ffprotocol::UiMessageType::SetIndexingPaused),
+                          &payload, sizeof(payload));
     }
 }
 
@@ -888,6 +1096,7 @@ void EngineClient::Stop() {
     if (shutdownEvent_ != nullptr) {
         SetEvent(shutdownEvent_);
     }
+    FailReleaseWatchAcks();
     retryCv_.notify_all();
     invalidationCv_.notify_all();
 
@@ -925,11 +1134,97 @@ void EngineClient::Stop() {
     }
 }
 
+uint32_t EngineClient::ReleaseDirectoryWatches(const std::vector<std::wstring>& paths, uint32_t timeoutMs) {
+    if (paths.empty() || !running_.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    {
+        std::lock_guard<std::mutex> stateLock(pipeStateMutex_);
+        if (!running_.load(std::memory_order_acquire) || pipe_ == nullptr) {
+            return 0;
+        }
+    }
+
+    constexpr size_t kMaxPayload = ffprotocol::kMaxFrameSize - sizeof(ffprotocol::FrameHeader);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    uint32_t totalReleased = 0;
+
+    size_t index = 0;
+    while (index < paths.size() && running_.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+
+        std::vector<std::wstring> chunk;
+        size_t chunkBytes = sizeof(ffprotocol::ReleaseDirectoryWatchesHeader);
+        while (index < paths.size() && chunk.size() < ffprotocol::kMaxReleaseWatchPaths) {
+            const std::wstring& path = paths[index];
+            if (path.empty() || path.size() > ffprotocol::kMaxPathLengthChars) {
+                ++index;
+                continue;
+            }
+            const size_t entryBytes = sizeof(uint16_t) + path.size() * sizeof(wchar_t);
+            if (chunkBytes + entryBytes > kMaxPayload) {
+                if (chunk.empty()) {
+                    ++index;
+                }
+                break;
+            }
+            chunkBytes += entryBytes;
+            chunk.push_back(path);
+            ++index;
+        }
+        if (chunk.empty()) {
+            continue;
+        }
+
+        const uint64_t requestId = lastRequestId_.fetch_add(1) + 1;
+        const auto payload = ffprotocol::SerializeReleaseDirectoryWatchesRequest(requestId, chunk);
+        if (payload.empty()) {
+            continue;
+        }
+
+        auto waiter = std::make_shared<PendingReleaseAck>();
+        {
+            std::lock_guard<std::mutex> lock(releaseAckMutex_);
+            releaseAckWaiters_[requestId] = waiter;
+        }
+
+        const bool sent = WriteCurrentFrame(
+            static_cast<uint16_t>(UiMessageType::ReleaseDirectoryWatches),
+            payload.data(), static_cast<uint32_t>(payload.size()));
+        if (!sent) {
+            std::lock_guard<std::mutex> lock(releaseAckMutex_);
+            releaseAckWaiters_.erase(requestId);
+            break;
+        }
+
+        std::unique_lock<std::mutex> lock(releaseAckMutex_);
+        const bool completed = releaseAckCv_.wait_until(lock, deadline, [&] {
+            return !running_.load(std::memory_order_acquire) || waiter->completed;
+        });
+        if (!completed) {
+            releaseAckWaiters_.erase(requestId);
+            break;
+        }
+        totalReleased += waiter->releasedCount;
+    }
+    return totalReleased;
+}
+
 void EngineClient::RequestDirectory(const std::wstring& path) {
     if (path.empty() || path.size() > ffprotocol::kMaxPathLengthChars || !running_) return;
     {
         std::lock_guard<std::mutex> lock(invalidationMutex_);
-        if (std::find(invalidationQueue_.begin(), invalidationQueue_.end(), path) == invalidationQueue_.end()) {
+        const auto existing = std::find_if(
+            invalidationQueue_.begin(), invalidationQueue_.end(),
+            [&path](const std::wstring& queuedPath) {
+                return _wcsicmp(queuedPath.c_str(), path.c_str()) == 0;
+            });
+        if (existing == invalidationQueue_.end()) {
+            if (invalidationQueue_.size() >= kMaxInvalidationQueueSize) {
+                invalidationQueue_.pop_front();
+            }
             invalidationQueue_.push_back(path);
         }
     }
@@ -1027,41 +1322,56 @@ bool EngineClient::WriteCurrentFrame(uint16_t messageType, const void* payload, 
     if (!pipe) {
         return false;
     }
+    // WriteFrameOverlapped passes shutdownEvent_ and cancels ONLY the specific
+    // write OVERLAPPED on timeout/shutdown; never call CancelIoEx(pipe->handle,
+    // nullptr), which would abort ReaderLoop's concurrent overlapped read.
     if (ffipc::WriteFrameOverlapped(
-            pipe->handle, messageType, payload, payloadSize,
+            pipe->handle, messageType, payload, payloadSize, shutdownEvent_,
             std::chrono::steady_clock::now() + kPipeWriteTimeout)) {
         return true;
     }
 
-    // A failed write means the reader loop may still be blocked on this
-    // connection. Mark the exact handle stale while holding the writer lock;
-    // ClosePipe() will then serialize the eventual close/reconnect and close
-    // the retired handle, avoiding both a use-after-close and a handle leak.
-    {
+    const DWORD writeError = GetLastError();
+    if (writeError != ERROR_TIMEOUT) {
         std::lock_guard<std::mutex> stateLock(pipeStateMutex_);
         if (pipe_ == pipe) {
             retiredPipes_.push_back(std::move(pipe_));
         }
     }
-    CancelIoEx(pipe->handle, nullptr);
     return false;
 }
 
 void EngineClient::ReloadIndexingConfig() {
-    WriteCurrentFrame(static_cast<uint16_t>(ffprotocol::UiMessageType::ReloadIndexingConfig));
+    {
+        std::lock_guard<std::mutex> lock(replayConfigMutex_);
+        hasConfigReloaded_ = true;
+        pendingConfigReload_ = false;
+    }
+    if (!WriteCurrentFrame(static_cast<uint16_t>(ffprotocol::UiMessageType::ReloadIndexingConfig))) {
+        std::lock_guard<std::mutex> lock(replayConfigMutex_);
+        pendingConfigReload_ = true;
+    }
 }
 
 void EngineClient::RequestUnavailableVolumes(UnavailableVolumesCallback callback) {
+    uint64_t token = 0;
     {
         std::lock_guard<std::mutex> lock(volumeCallbackMutex_);
-        onUnavailableVolumes_ = std::move(callback);
+        token = nextVolumeCallbackToken_++;
+        unavailableVolumesCallbacks_.push_back({token, std::move(callback)});
     }
     const bool sent = WriteCurrentFrame(static_cast<uint16_t>(ffprotocol::UiMessageType::RequestUnavailableVolumes));
     if (!sent) {
         UnavailableVolumesCallback unavailable;
         {
             std::lock_guard<std::mutex> callbackLock(volumeCallbackMutex_);
-            unavailable = std::move(onUnavailableVolumes_);
+            for (auto it = unavailableVolumesCallbacks_.begin(); it != unavailableVolumesCallbacks_.end(); ++it) {
+                if (it->token == token) {
+                    unavailable = std::move(it->callback);
+                    unavailableVolumesCallbacks_.erase(it);
+                    break;
+                }
+            }
         }
         if (unavailable) {
             unavailable({});
@@ -1070,10 +1380,11 @@ void EngineClient::RequestUnavailableVolumes(UnavailableVolumesCallback callback
 }
 
 void EngineClient::ForgetUnavailableVolume(int64_t volumeRowId, ForgetUnavailableVolumeCallback callback) {
+    uint64_t token = 0;
     {
         std::lock_guard<std::mutex> lock(volumeCallbackMutex_);
-        onForgetUnavailableVolume_ = std::move(callback);
-        pendingForgetVolumeRowId_ = volumeRowId;
+        token = nextVolumeCallbackToken_++;
+        forgetUnavailableVolumeCallbacks_.push_back({token, volumeRowId, std::move(callback)});
     }
     const ffprotocol::ForgetUnavailableVolumePayload payload{volumeRowId};
     const bool sent = WriteCurrentFrame(static_cast<uint16_t>(ffprotocol::UiMessageType::ForgetUnavailableVolume),
@@ -1082,7 +1393,14 @@ void EngineClient::ForgetUnavailableVolume(int64_t volumeRowId, ForgetUnavailabl
         ForgetUnavailableVolumeCallback failed;
         {
             std::lock_guard<std::mutex> callbackLock(volumeCallbackMutex_);
-            failed = std::move(onForgetUnavailableVolume_);
+            for (auto it = forgetUnavailableVolumeCallbacks_.begin();
+                 it != forgetUnavailableVolumeCallbacks_.end(); ++it) {
+                if (it->token == token) {
+                    failed = std::move(it->callback);
+                    forgetUnavailableVolumeCallbacks_.erase(it);
+                    break;
+                }
+            }
         }
         if (failed) {
             failed({volumeRowId, ffprotocol::ForgetUnavailableVolumeStatus::Failed});
@@ -1092,6 +1410,17 @@ void EngineClient::ForgetUnavailableVolume(int64_t volumeRowId, ForgetUnavailabl
 
 uint64_t EngineClient::RequestFolderAggregate(int64_t volumeRowId, uint64_t parentFrnLow, uint64_t parentFrnHigh, FolderAggregateCallback callback) {
     const uint64_t requestId = lastRequestId_.fetch_add(1) + 1;
+    bool connected = false;
+    {
+        std::lock_guard<std::mutex> stateLock(pipeStateMutex_);
+        connected = running_.load(std::memory_order_acquire) && pipe_ != nullptr;
+    }
+    if (!connected) {
+        if (callback) {
+            callback(requestId, ffprotocol::FolderAggregateStatus::NotFound, 0, 0, 0, 0, 0);
+        }
+        return requestId;
+    }
     {
         std::lock_guard<std::mutex> lock(aggregateCallbackMutex_);
         aggregateCallbacks_[requestId] = std::move(callback);
@@ -1122,6 +1451,10 @@ uint64_t EngineClient::RequestFolderAggregate(int64_t volumeRowId, uint64_t pare
 }
 
 void EngineClient::SetIndexingPaused(uint8_t scope, bool paused) {
+    {
+        std::lock_guard<std::mutex> lock(replayConfigMutex_);
+        desiredPausedStates_[scope] = paused;
+    }
     const ffprotocol::SetIndexingPausedPayload payload{scope, paused ? 1u : 0u};
     WriteCurrentFrame(static_cast<uint16_t>(ffprotocol::UiMessageType::SetIndexingPaused), &payload, sizeof(payload));
 }
@@ -1133,21 +1466,33 @@ void EngineClient::CancelIndexedSearch(uint64_t requestId) {
         indexedSearchCallbacks_.erase(requestId);
     }
     ffprotocol::CancelIndexedSearchPayload payload{requestId};
-    WriteCurrentFrame(static_cast<uint16_t>(UiMessageType::CancelIndexedSearch),
-                      &payload, sizeof(payload));
+    if (!WriteCurrentFrame(static_cast<uint16_t>(UiMessageType::CancelIndexedSearch),
+                           &payload, sizeof(payload))) {
+        ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::VolumeStateTransition,
+                                      ffprotocol::DiagnosticCode::FFDIAG_ENGINE_CONNECT_FAILED,
+                                      {}, {}, L"cancel-indexed-search-write-failed", GetLastError(), requestId});
+    }
 }
 
 void EngineClient::RequestVolumeStatus(VolumeStatusCallback callback) {
+    uint64_t token = 0;
     {
         std::lock_guard<std::mutex> lock(volumeStatusCallbackMutex_);
-        onVolumeStatus_ = std::move(callback);
+        token = nextVolumeStatusToken_++;
+        volumeStatusCallbacks_.push_back({token, std::move(callback)});
     }
     const bool sent = WriteCurrentFrame(static_cast<uint16_t>(ffprotocol::UiMessageType::RequestVolumeStatus));
     if (!sent) {
         VolumeStatusCallback failed;
         {
             std::lock_guard<std::mutex> callbackLock(volumeStatusCallbackMutex_);
-            failed = std::move(onVolumeStatus_);
+            for (auto it = volumeStatusCallbacks_.begin(); it != volumeStatusCallbacks_.end(); ++it) {
+                if (it->token == token) {
+                    failed = std::move(it->callback);
+                    volumeStatusCallbacks_.erase(it);
+                    break;
+                }
+            }
         }
         if (failed) {
             failed({});

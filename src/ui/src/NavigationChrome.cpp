@@ -1,4 +1,5 @@
 #include "NavigationChrome.h"
+#include "NativeChrome.h"
 #include "QuickActions.h"
 #include "ffui/AddressBarFocus.h"
 #include "ffui/ChromeTabTraversal.h"
@@ -243,6 +244,25 @@ void NavigationChrome::RebuildFonts() {
     if (addressEdit_ != nullptr && bodyFont_ != nullptr) {
         SendMessageW(addressEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(bodyFont_), TRUE);
     }
+    if (tooltip_ != nullptr && bodyFont_ != nullptr) {
+        SendMessageW(tooltip_, WM_SETFONT, reinterpret_cast<WPARAM>(bodyFont_), FALSE);
+    }
+}
+
+bool NavigationChrome::GlyphMapped(HDC dc, wchar_t glyph) const {
+    if (dc == nullptr || mdl2Font_ == nullptr || glyph == L'\0') return false;
+    HFONT prevFont = static_cast<HFONT>(SelectObject(dc, mdl2Font_));
+    wchar_t face[64]{};
+    GetTextFaceW(dc, static_cast<int>(std::size(face)), face);
+    bool mapped = _wcsicmp(face, L"Segoe MDL2 Assets") == 0;
+    if (mapped) {
+        wchar_t codes[3] = {glyph, L'\uF8FF', L'\0'};
+        WORD indices[2]{0xFFFF, 0xFFFF};
+        const DWORD got = GetGlyphIndicesW(dc, codes, 2, indices, GGI_MARK_NONEXISTING_GLYPHS);
+        mapped = (got == 2 && indices[0] != 0xFFFF && indices[0] != 0 && indices[0] != indices[1]);
+    }
+    SelectObject(dc, prevFont);
+    return mapped;
 }
 
 void NavigationChrome::OnDpiChanged() {
@@ -349,10 +369,18 @@ bool NavigationChrome::HandleTabNavigation(bool reverse) {
     // not Tab stops), then the pure seam decides entry, adjacency, and the
     // escape to the shell owner at either boundary.
     std::vector<HWND> focusable;
-    focusable.reserve(8 + tabButtons_.size() + tabCloseButtons_.size());
+    focusable.reserve(16 + tabButtons_.size() + tabCloseButtons_.size());
     AppendChromeTabStop(focusable, back_);
     AppendChromeTabStop(focusable, forward_);
     AppendChromeTabStop(focusable, up_);
+    AppendChromeTabStop(focusable, refresh_);
+    AppendChromeTabStop(focusable, viewColumns_);
+    AppendChromeTabStop(focusable, viewDetails_);
+    AppendChromeTabStop(focusable, viewGrid_);
+    AppendChromeTabStop(focusable, sortMenu_);
+    AppendChromeTabStop(focusable, newFolder_);
+    AppendChromeTabStop(focusable, dualPane_);
+    AppendChromeTabStop(focusable, detailsPane_);
     AppendChromeTabStop(focusable, search_);
     AppendChromeTabStop(focusable, settings_);
     AppendChromeTabStop(focusable, newTab_);
@@ -418,7 +446,7 @@ void NavigationChrome::CommitAddressEdit() {
     if (result == PathCommitResult::Navigated) {
         editing_ = false;
         ShowWindow(addressEdit_, SW_HIDE);
-        NavigateTo(workspace_->ActiveContext().currentPath);
+        NavigateToLocation(ffui::LocationOf(workspace_->ActiveContext()));
         // keyboard-focus-forensics FF-VIS-FOCUS-001: hiding the focused edit
         // strands keyboard focus on the chrome child (no WM_KEYDOWN routing),
         // silently killing arrow/Enter/shortcut navigation until the user
@@ -529,12 +557,12 @@ void NavigationChrome::RebuildTabs() {
             continue;
         }
         HWND tab = CreateWindowExW(0, L"BUTTON", label.c_str(),
-                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                   WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP | BS_OWNERDRAW,
                                    0, 0, Scaled(120), Scaled(27), window_,
                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(kTabBaseId + index)),
                                    GetModuleHandleW(nullptr), nullptr);
         HWND close = CreateWindowExW(0, L"BUTTON", L"Close tab",
-                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                     WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP | BS_OWNERDRAW,
                                      0, 0, Scaled(24), Scaled(27), window_,
                                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kTabCloseBaseId + index)),
                                      GetModuleHandleW(nullptr), nullptr);
@@ -837,11 +865,18 @@ void NavigationChrome::DrawBreadcrumbs(HDC dc, const RECT& client) {
                 totalWidth -= layout.front().width + separatorWidth;
                 layout.erase(layout.begin());
             }
-            if (layout.size() == 2 && !breadcrumbs.empty()) {
-                collapsedTargetPath_ = breadcrumbs[breadcrumbs.size() - 2].path;
+            collapsedAncestors_.clear();
+            const size_t firstKept = layout.empty() ? breadcrumbs.size() : layout.front().sourceIndex;
+            for (size_t i = 0; i < firstKept && i + 1 < breadcrumbs.size(); ++i) {
+                collapsedAncestors_.push_back(breadcrumbs[i]);
+            }
+            if (!collapsedAncestors_.empty()) {
+                collapsedTargetPath_ = collapsedAncestors_.back().path;
                 std::vector<SegmentLayout> minimal;
                 minimal.push_back({SIZE_MAX, Scaled(24)});
-                minimal.push_back(layout.back());
+                if (!layout.empty()) {
+                    minimal.push_back(layout.back());
+                }
                 layout = std::move(minimal);
             }
         }
@@ -853,13 +888,13 @@ void NavigationChrome::DrawBreadcrumbs(HDC dc, const RECT& client) {
             // Collapsed-run placeholder: clickable, navigates to the deepest
             // hidden ancestor.
             RECT segmentRect{x, crumbTop, (std::min)(rightLimit, x + entry.width), crumbBottom};
-            if (!collapsedTargetPath_.empty()) {
+            if (!collapsedTargetPath_.empty() || !collapsedAncestors_.empty()) {
                 breadcrumbRects_.push_back(segmentRect);
                 breadcrumbIndices_.push_back(-1);
             }
             const bool hovered = hoverSegment_ >= 0 &&
                                  static_cast<size_t>(hoverSegment_) == breadcrumbRects_.size() - 1 &&
-                                 !collapsedTargetPath_.empty();
+                                 (!collapsedTargetPath_.empty() || !collapsedAncestors_.empty());
             if (hovered) {
                 DrawPill(dc, segmentRect,
                          highContrast ? GetSysColor(COLOR_HIGHLIGHT)
@@ -867,7 +902,7 @@ void NavigationChrome::DrawBreadcrumbs(HDC dc, const RECT& client) {
                          Scaled(UiMetrics::kRadiusSmall));
             }
             DrawTextSegment(dc, L"…", segmentRect,
-                            highContrast ? GetSysColor(COLOR_WINDOWTEXT)
+                            highContrast ? GetSysColor(hovered ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT)
                                          : ToColorRef(theme.textSecondary));
             x = segmentRect.right;
         } else {
@@ -879,14 +914,15 @@ void NavigationChrome::DrawBreadcrumbs(HDC dc, const RECT& client) {
             breadcrumbIndices_.push_back(static_cast<int>(entry.sourceIndex));
             // ui-v3 shell: hover feedback only on interactive segments; the
             // current location is not a button.
-            if (hoverSegment_ == static_cast<int>(breadcrumbRects_.size() - 1) && clickable) {
+            const bool hovered = hoverSegment_ == static_cast<int>(breadcrumbRects_.size() - 1) && clickable;
+            if (hovered) {
                 DrawPill(dc, segmentRect,
                          highContrast ? GetSysColor(COLOR_HIGHLIGHT)
                                       : CompositeOver(theme.hoverOverlay, theme.background),
                          Scaled(UiMetrics::kRadiusSmall));
             }
             const COLORREF textColor = highContrast
-                ? GetSysColor(clickable ? COLOR_HIGHLIGHT : COLOR_WINDOWTEXT)
+                ? GetSysColor(hovered ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT)
                 : ToColorRef(current ? theme.text : (clickable ? theme.accent : theme.textSecondary));
             DrawTextSegment(dc, segment.label, segmentRect, textColor);
             x = segmentRect.right;
@@ -982,11 +1018,7 @@ void NavigationChrome::DrawSearchField(const DRAWITEMSTRUCT* item) {
     COLORREF fg = highContrast
         ? GetSysColor(searchActive_ ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT)
         : ToColorRef(searchActive_ ? theme.text : theme.textSecondary);
-    HFONT oldFont = mdl2Font_ ? static_cast<HFONT>(SelectObject(dc, mdl2Font_)) : nullptr;
     RECT glyphRect = rect;
-    // Collapsed (icon-only) search centers the glyph in its command square so
-    // the family reads identically to the other icon buttons; the labelled
-    // form keeps the glyph in a leading slot.
     const bool iconOnly = (rect.right - rect.left) <= Scaled(64);
     if (iconOnly) {
         glyphRect.left = rect.left + ((rect.right - rect.left) - Scaled(18)) / 2;
@@ -995,12 +1027,32 @@ void NavigationChrome::DrawSearchField(const DRAWITEMSTRUCT* item) {
     }
     glyphRect.right = glyphRect.left + Scaled(18);
     const wchar_t glyph = L'\uE721';
+    if (mdl2Font_ != nullptr && GlyphMapped(dc, glyph)) {
+        HFONT oldFont = static_cast<HFONT>(SelectObject(dc, mdl2Font_));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, fg);
+        DrawTextW(dc, &glyph, 1, &glyphRect, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        SelectObject(dc, oldFont);
+    } else {
+        const int r = (std::max)(3, Scaled(4));
+        const int cx = glyphRect.left + (glyphRect.right - glyphRect.left) / 2 - Scaled(1);
+        const int cy = glyphRect.top + (glyphRect.bottom - glyphRect.top) / 2 - Scaled(1);
+        HPEN pen = CreatePen(PS_SOLID, (std::max)(1, Scaled(1)), fg);
+        if (pen != nullptr) {
+            HGDIOBJ oldP = SelectObject(dc, pen);
+            HGDIOBJ oldB = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
+            MoveToEx(dc, cx + r - 1, cy + r - 1, nullptr);
+            LineTo(dc, cx + r + Scaled(4), cy + r + Scaled(4));
+            SelectObject(dc, oldB);
+            SelectObject(dc, oldP);
+            DeleteObject(pen);
+        }
+    }
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, fg);
-    DrawTextW(dc, &glyph, 1, &glyphRect, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
-    if (oldFont) SelectObject(dc, oldFont);
     if (!iconOnly && bodyFont_) {
-        oldFont = static_cast<HFONT>(SelectObject(dc, bodyFont_));
+        HFONT oldFont = static_cast<HFONT>(SelectObject(dc, bodyFont_));
         RECT textRect = rect;
         textRect.left = glyphRect.right + Scaled(4);
         textRect.right -= Scaled(8);
@@ -1054,22 +1106,45 @@ void NavigationChrome::DrawIconButton(const DRAWITEMSTRUCT* item, const wchar_t*
     COLORREF fg = highContrast
         ? GetSysColor(enabled ? (activeToggle ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT) : COLOR_GRAYTEXT)
         : ToColorRef(!enabled ? theme.textDisabled : (activeToggle ? theme.accent : theme.text));
+    if (glyph == nullptr || glyph[0] == L'\0') return;
+    const bool isPua = static_cast<UINT>(glyph[0]) >= 0xE000 &&
+                       static_cast<UINT>(glyph[0]) <= 0xF8FF;
+    const bool useGlyphFont = isPua && mdl2Font_ != nullptr && GlyphMapped(dc, glyph[0]);
+    const wchar_t* drawGlyph = glyph;
+    bool allowMirror = mirrorGlyph;
+    if (isPua && !useGlyphFont) {
+        allowMirror = false;
+        switch (glyph[0]) {
+            case L'\uE76B': drawGlyph = mirrorGlyph ? L"\u203A" : L"\u2039"; break;
+            case L'\uE76C': drawGlyph = L"\u203A"; break;
+            case L'\uE70E': drawGlyph = L"\u2191"; break;
+            case L'\uE72C': drawGlyph = L"\u21BB"; break;
+            case L'\uE8F1': drawGlyph = L"\u22EE"; break;
+            case L'\uE8FD': drawGlyph = L"\u2261"; break;
+            case L'\uE80A': drawGlyph = L"\u229E"; break;
+            case L'\uE8CB': drawGlyph = L"\u21C5"; break;
+            case L'\uE8F4':
+            case L'\uE710': drawGlyph = L"+"; break;
+            case L'\uE89F': drawGlyph = L"||"; break;
+            case L'\uE8A0': drawGlyph = L"[]"; break;
+            case L'\uE713': drawGlyph = L"\u2699"; break;
+            case L'\uE712': drawGlyph = L"\u2026"; break;
+            default: drawGlyph = L"\u2022"; break;
+        }
+    }
     HFONT oldFont = nullptr;
-    const bool useGlyphFont = mdl2Font_ != nullptr && glyph[0] != L'\0' &&
-                              static_cast<UINT>(glyph[0]) >= 0xE000 &&
-                              static_cast<UINT>(glyph[0]) <= 0xF8FF;
     if (useGlyphFont) oldFont = static_cast<HFONT>(SelectObject(dc, mdl2Font_));
     else if (bodyFont_) oldFont = static_cast<HFONT>(SelectObject(dc, bodyFont_));
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, fg);
-    if (mirrorGlyph) {
+    if (allowMirror) {
         const DWORD oldLayout = GetLayout(dc);
         SetLayout(dc, oldLayout | LAYOUT_RTL);
-        DrawTextW(dc, glyph, -1, const_cast<LPRECT>(&rect),
+        DrawTextW(dc, drawGlyph, -1, const_cast<LPRECT>(&rect),
                   DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
         SetLayout(dc, oldLayout);
     } else {
-        DrawTextW(dc, glyph, -1, const_cast<LPRECT>(&rect),
+        DrawTextW(dc, drawGlyph, -1, const_cast<LPRECT>(&rect),
                   DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
     }
     if (oldFont) SelectObject(dc, oldFont);
@@ -1118,26 +1193,36 @@ void NavigationChrome::DrawTabButton(const DRAWITEMSTRUCT* item) {
                    : active ? ToColorRef(theme.surfaceElevated)
                             : hovered ? CompositeOver(theme.hoverOverlay, theme.background)
                                       : ToColorRef(theme.background));
+    const bool multiTab = workspace_ != nullptr && workspace_->TabCount() > 1;
+    const int closeStripW = multiTab ? Scaled(24) : 0;
+    const int tabContentRight = (std::max)(static_cast<int>(rect.left) + Scaled(8),
+                                           static_cast<int>(rect.right) - closeStripW);
     FillRectColor(dc, rect, parentBg);
     DrawPill(dc, rect, pill, Scaled(UiMetrics::kRadiusMedium));
     if (active && !highContrast) {
-        RECT underline{rect.left + Scaled(10), rect.bottom - Scaled(3), rect.right - Scaled(10),
+        RECT underline{rect.left + Scaled(10), rect.bottom - Scaled(3),
+                       (std::min)(static_cast<int>(rect.right) - Scaled(10), tabContentRight - Scaled(4)),
                        rect.bottom - Scaled(1)};
-        DrawPill(dc, underline, ToColorRef(theme.accent), 1);
+        if (underline.right > underline.left) {
+            DrawPill(dc, underline, ToColorRef(theme.accent), 1);
+        }
     }
     if ((item->itemState & ODS_FOCUS) != 0) {
-        RECT ring{rect.left + Scaled(2), rect.top + Scaled(2), rect.right - Scaled(2),
+        RECT ring{rect.left + Scaled(2), rect.top + Scaled(2),
+                  tabContentRight - Scaled(2),
                   rect.bottom - Scaled(2)};
-        HRGN region = CreateRoundRectRgn(ring.left, ring.top, ring.right, ring.bottom,
-                                         Scaled(UiMetrics::kRadiusSmall), Scaled(UiMetrics::kRadiusSmall));
-        if (region) {
-            HBRUSH frame = CreateSolidBrush(highContrast ? GetSysColor(COLOR_WINDOWTEXT)
-                                                         : ToColorRef(theme.focusStroke));
-            if (frame) {
-                FrameRgn(dc, region, frame, 2, 2);
-                DeleteObject(frame);
+        if (ring.right > ring.left) {
+            HRGN region = CreateRoundRectRgn(ring.left, ring.top, ring.right, ring.bottom,
+                                             Scaled(UiMetrics::kRadiusSmall), Scaled(UiMetrics::kRadiusSmall));
+            if (region) {
+                HBRUSH frame = CreateSolidBrush(highContrast ? GetSysColor(COLOR_WINDOWTEXT)
+                                                             : ToColorRef(theme.focusStroke));
+                if (frame) {
+                    FrameRgn(dc, region, frame, 2, 2);
+                    DeleteObject(frame);
+                }
+                DeleteObject(region);
             }
-            DeleteObject(region);
         }
     }
     const COLORREF fg = highContrast
@@ -1148,16 +1233,17 @@ void NavigationChrome::DrawTabButton(const DRAWITEMSTRUCT* item) {
     if (mdl2Font_ && workspace_ && tabIndex >= 0 && static_cast<size_t>(tabIndex) < workspace_->TabCount()) {
         const auto loc = workspace_->TabLocation(static_cast<size_t>(tabIndex));
         const wchar_t glyph = loc.IsHome() ? L'\uE80F' : (loc.path.empty() ? L'\uE7F8' : L'\uE8B7');
-        HFONT prevFont = static_cast<HFONT>(SelectObject(dc, mdl2Font_));
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, highContrast ? fg : ToColorRef(active ? theme.accent : theme.textSecondary));
-        RECT glyphRect{textLeft, rect.top, textLeft + Scaled(16), rect.bottom};
-        DrawTextW(dc, &glyph, 1, &glyphRect, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
-        if (prevFont) SelectObject(dc, prevFont);
-        textLeft += Scaled(20);
+        if (GlyphMapped(dc, glyph)) {
+            HFONT prevFont = static_cast<HFONT>(SelectObject(dc, mdl2Font_));
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, highContrast ? fg : ToColorRef(active ? theme.accent : theme.textSecondary));
+            RECT glyphRect{textLeft, rect.top, textLeft + Scaled(16), rect.bottom};
+            DrawTextW(dc, &glyph, 1, &glyphRect, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+            if (prevFont) SelectObject(dc, prevFont);
+            textLeft += Scaled(20);
+        }
     }
 
-    const bool multiTab = workspace_ != nullptr && workspace_->TabCount() > 1;
     RECT textRect = rect;
     textRect.left = textLeft;
     textRect.right -= multiTab ? Scaled(26) : Scaled(8);
@@ -1214,13 +1300,28 @@ void NavigationChrome::DrawCloseButton(const DRAWITEMSTRUCT* item) {
     const COLORREF fg = highContrast
         ? GetSysColor(active ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT)
         : ToColorRef(stripHovered ? theme.text : theme.textSecondary);
-    HFONT oldFont = nullptr;
-    if (mdl2Font_) oldFont = static_cast<HFONT>(SelectObject(dc, mdl2Font_));
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, fg);
-    RECT glyphRect = rect;
-    DrawTextW(dc, L"\uE8BB", -1, &glyphRect, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
-    if (oldFont) SelectObject(dc, oldFont);
+    if (mdl2Font_ != nullptr && GlyphMapped(dc, L'\uE8BB')) {
+        HFONT oldFont = static_cast<HFONT>(SelectObject(dc, mdl2Font_));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, fg);
+        RECT glyphRect = rect;
+        DrawTextW(dc, L"\uE8BB", -1, &glyphRect, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        if (oldFont) SelectObject(dc, oldFont);
+    } else {
+        const int half = (std::max)(3, Scaled(4));
+        const int cx = (rect.left + rect.right) / 2;
+        const int cy = (rect.top + rect.bottom) / 2;
+        HPEN pen = CreatePen(PS_SOLID, (std::max)(1, Scaled(1)), fg);
+        if (pen != nullptr) {
+            HGDIOBJ oldP = SelectObject(dc, pen);
+            MoveToEx(dc, cx - half, cy - half, nullptr);
+            LineTo(dc, cx + half + 1, cy + half + 1);
+            MoveToEx(dc, cx - half, cy + half, nullptr);
+            LineTo(dc, cx + half + 1, cy - half - 1);
+            SelectObject(dc, oldP);
+            DeleteObject(pen);
+        }
+    }
 }
 
 void NavigationChrome::DrawDriveItem(const DRAWITEMSTRUCT* item) {
@@ -1261,6 +1362,11 @@ void NavigationChrome::UpdateChromeBrush() {
         DeleteObject(editBrush_);
         editBrush_ = nullptr;
     }
+    if (UiSystemHighContrast()) {
+        chromeBrush_ = CreateSolidBrush(GetSysColor(COLOR_WINDOW));
+        editBrush_ = CreateSolidBrush(GetSysColor(COLOR_WINDOW));
+        return;
+    }
     const UiTheme theme = GetUiTheme(darkTheme_);
     chromeBrush_ = CreateSolidBrush(ToColorRef(theme.background));
     // ui-v3 shell: the borderless address edit paints on an elevated field.
@@ -1270,8 +1376,12 @@ void NavigationChrome::UpdateChromeBrush() {
 void NavigationChrome::SetDarkTheme(bool dark) {
     darkTheme_ = dark;
     UpdateChromeBrush();
+    ApplyNativeExplorerTheme(addressEdit_, dark, NativeExplorerTheme::Combo);
+    ApplyNativeExplorerTheme(drives_, dark, NativeExplorerTheme::Combo);
+    ApplyNativeExplorerTheme(tooltip_, dark);
     if (!window_) return;
     InvalidateRect(window_, nullptr, FALSE);
+    if (addressEdit_) InvalidateRect(addressEdit_, nullptr, TRUE);
     if (back_) InvalidateRect(back_, nullptr, FALSE);
     if (forward_) InvalidateRect(forward_, nullptr, FALSE);
     if (up_) InvalidateRect(up_, nullptr, FALSE);

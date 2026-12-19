@@ -13,10 +13,15 @@
 #include <objbase.h>
 #include <shlobj.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <cwchar>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -51,17 +56,41 @@ std::wstring DirectoryOf(const std::wstring& filePath) {
 // never shared across logon sessions (design.md "Open Questions",
 // assumed consistent with the foundation change's per-logon-session
 // engine model).
-std::string GetIndexDatabasePathUtf8() {
-    PWSTR localAppData = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)) || localAppData == nullptr) {
-        return {};
+std::string GetIndexDatabasePathUtf8(const std::wstring& dataDirOverride) {
+    std::wstring dir = dataDirOverride;
+    if (dir.empty()) {
+        std::wstring localAppDataRoot;
+        std::vector<wchar_t> envBuffer(32768);
+        const DWORD envLen = GetEnvironmentVariableW(
+            L"LOCALAPPDATA", envBuffer.data(), static_cast<DWORD>(envBuffer.size()));
+        if (envLen > 0 && envLen < envBuffer.size()) {
+            localAppDataRoot.assign(envBuffer.data(), envLen);
+        } else {
+            PWSTR localAppData = nullptr;
+            if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)) || localAppData == nullptr) {
+                return {};
+            }
+            localAppDataRoot.assign(localAppData);
+            CoTaskMemFree(localAppData);
+        }
+        std::replace(localAppDataRoot.begin(), localAppDataRoot.end(), L'/', L'\\');
+        while (localAppDataRoot.size() > 3 && localAppDataRoot.back() == L'\\') {
+            localAppDataRoot.pop_back();
+        }
+        dir = (!localAppDataRoot.empty() && localAppDataRoot.back() == L'\\')
+            ? (localAppDataRoot + L"FastFiles")
+            : (localAppDataRoot + L"\\FastFiles");
+        SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr); // idempotent; creates parent sandbox dirs if needed
+    } else {
+        while (dir.size() > 3 && (dir.back() == L'\\' || dir.back() == L'/')) {
+            dir.pop_back();
+        }
+        SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
     }
-    std::wstring dir(localAppData);
-    CoTaskMemFree(localAppData);
-    dir += L"\\FastFiles";
-    CreateDirectoryW(dir.c_str(), nullptr); // idempotent; ignore ERROR_ALREADY_EXISTS
 
-    const std::wstring dbPathWide = dir + L"\\index.db";
+    const std::wstring dbPathWide = (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/'))
+        ? (dir + L"index.db")
+        : (dir + L"\\index.db");
     const int utf8Length = WideCharToMultiByte(CP_UTF8, 0, dbPathWide.c_str(), -1, nullptr, 0, nullptr, nullptr);
     if (utf8Length <= 0) {
         return {};
@@ -123,13 +152,105 @@ const wchar_t* UnavailableReasonName(ffengine::UnavailableReason reason) {
     return L"unknown";
 }
 
+HANDLE gShutdownEvent = nullptr;
+HANDLE gTeardownDoneEvent = nullptr;
+constexpr wchar_t kShutdownWindowClassName[] = L"FastFilesEngineShutdownWindow";
+constexpr std::chrono::milliseconds kUiOwnedZeroClientGrace{2000};
+
+BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) noexcept {
+    switch (ctrlType) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            if (gShutdownEvent != nullptr) {
+                SetEvent(gShutdownEvent);
+            }
+            if ((ctrlType == CTRL_CLOSE_EVENT || ctrlType == CTRL_LOGOFF_EVENT ||
+                 ctrlType == CTRL_SHUTDOWN_EVENT) &&
+                gTeardownDoneEvent != nullptr) {
+                WaitForSingleObject(gTeardownDoneEvent, 4500);
+            }
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+LRESULT CALLBACK ShutdownWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_QUERYENDSESSION:
+            return TRUE;
+        case WM_ENDSESSION:
+            if (wParam != FALSE && gShutdownEvent != nullptr) {
+                SetEvent(gShutdownEvent);
+            }
+            return 0;
+        case WM_CLOSE:
+            if (gShutdownEvent != nullptr) {
+                SetEvent(gShutdownEvent);
+            }
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+        default:
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+struct EngineCliOptions {
+    std::optional<DWORD> uiOwnedParentPid;
+    std::wstring dataDirOverride;
+    std::wstring uiPipeOverride;
+    std::wstring snapshotPrefixOverride;
+};
+
+EngineCliOptions ParseCliOptions(int argc, wchar_t** argv) {
+    EngineCliOptions options;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::wcscmp(argv[i], L"--ui-owned") == 0) {
+            const wchar_t* raw = argv[i + 1];
+            if (raw != nullptr && raw[0] != L'\0') {
+                wchar_t* end = nullptr;
+                const unsigned long parsed = std::wcstoul(raw, &end, 10);
+                if (end != raw && *end == L'\0' && parsed > 0 && parsed <= 0xFFFFFFFFUL) {
+                    options.uiOwnedParentPid = static_cast<DWORD>(parsed);
+                }
+            }
+            ++i;
+        } else if (std::wcscmp(argv[i], L"--data-dir") == 0) {
+            if (argv[i + 1] != nullptr) {
+                options.dataDirOverride = argv[i + 1];
+            }
+            ++i;
+        } else if (std::wcscmp(argv[i], L"--ui-pipe") == 0) {
+            if (argv[i + 1] != nullptr) {
+                options.uiPipeOverride = argv[i + 1];
+            }
+            ++i;
+        } else if (std::wcscmp(argv[i], L"--snapshot-prefix") == 0) {
+            if (argv[i + 1] != nullptr) {
+                options.snapshotPrefixOverride = argv[i + 1];
+            }
+            ++i;
+        }
+    }
+    return options;
+}
+
 } // namespace
 
-int wmain() {
+int wmain(int argc, wchar_t** argv) {
     // FF-P1-04: harden DLL search order before any Win32/COM/Shell library load.
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
 
-#ifndef _DEBUG
+    const EngineCliOptions cli = ParseCliOptions(argc, argv);
+    const std::optional<DWORD> uiOwnedParentPid = cli.uiOwnedParentPid;
+
+#if !defined(_DEBUG) && !defined(FASTFILES_RELEASE_TEST_BUILD)
     if (!ffsetup::ArePinnedSignaturesConfigured()) {
         ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::VolumeStateTransition,
                                       ffprotocol::DiagnosticCode::FFDIAG_AUTHENTICODE_PINS_UNCONFIGURED,
@@ -204,7 +325,26 @@ int wmain() {
     };
     uiServer.onActivity = [&idleManager] { idleManager.NotifyActivity(); };
 
-    if (!uiServer.Start(sessionId)) {
+    std::atomic<bool> uiEverConnected{false};
+    HANDLE uiWakeEvent = uiOwnedParentPid.has_value() ? CreateEventW(nullptr, FALSE, FALSE, nullptr) : nullptr;
+    if (uiOwnedParentPid.has_value()) {
+        uiServer.onClientCountChanged = [&uiEverConnected, uiWakeEvent](size_t activeClients) {
+            if (activeClients > 0) {
+                uiEverConnected.store(true, std::memory_order_release);
+            }
+            if (uiWakeEvent != nullptr) {
+                SetEvent(uiWakeEvent);
+            }
+        };
+    }
+
+    ffengine::UiServer::StartOptions uiServerOptions;
+    uiServerOptions.pipeNameOverride = cli.uiPipeOverride;
+    uiServerOptions.snapshotPrefixOverride = cli.snapshotPrefixOverride;
+    if (!uiServer.Start(sessionId, uiServerOptions)) {
+        if (uiWakeEvent != nullptr) {
+            CloseHandle(uiWakeEvent);
+        }
         ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::VolumeStateTransition,
                                       ffprotocol::DiagnosticCode::FFDIAG_ENGINE_UI_SERVER_START_FAILED,
                                       ownPath, {}, L"engine-ui-server-start-failed", GetLastError(), 0});
@@ -212,13 +352,21 @@ int wmain() {
     }
 
     // Task 4.1: idempotently (re-)ensure the per-user Scheduled Task
-    // registration is current on a background thread so Task Scheduler COM
-    // registration never delays database open or UI responsiveness.
-    std::thread([ownPath] {
-        ffsetup::RegisterEngineScheduledTask(ownPath);
-    }).detach();
+    // registration is current on a tracked thread (never detached) when running
+    // in scheduled/installed mode; skipped in --ui-owned, isolated test flags,
+    // and release-test builds.
+    std::jthread scheduledTaskThread;
+#if !defined(FASTFILES_RELEASE_TEST_BUILD)
+    const bool isolatedRun = !cli.dataDirOverride.empty() || !cli.uiPipeOverride.empty() ||
+        !cli.snapshotPrefixOverride.empty();
+    if (!uiOwnedParentPid.has_value() && !isolatedRun) {
+        scheduledTaskThread = std::jthread([ownPath] {
+            ffsetup::RegisterEngineScheduledTask(ownPath);
+        });
+    }
+#endif
 
-    const std::string dbPathUtf8 = GetIndexDatabasePathUtf8();
+    const std::string dbPathUtf8 = GetIndexDatabasePathUtf8(cli.dataDirOverride);
     if (!dbPathUtf8.empty()) {
         // index-durability-false-success-closure D6 (PA-006): the
         // delete-and-rebuild fallback is reserved for a *proven* corrupt
@@ -348,17 +496,152 @@ int wmain() {
         [&privilegedConnection] { privilegedConnection.DropForIdle(); },
         [&privilegedConnection] { privilegedConnection.RequestReconnect(); });
 
-    // This process has no message loop or console of its own -- it's a
-    // per-session background helper launched by the Scheduled Task (or
-    // lazily by the UI); it simply runs until the logon session ends.
-    HANDLE parkEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (parkEvent == nullptr) {
+    // Structured shutdown: console control handler + lightweight hidden
+    // message-only window (WM_QUERYENDSESSION/WM_ENDSESSION/WM_CLOSE) +
+    // multi-window safe --ui-owned <parentPid> lifecycle tracking.
+    gShutdownEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    gTeardownDoneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (gShutdownEvent == nullptr || gTeardownDoneEvent == nullptr) {
         ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::VolumeStateTransition,
                                       ffprotocol::DiagnosticCode::FFDIAG_ENGINE_PARK_EVENT_FAILED,
                                       ownPath, {}, L"engine-park-event-failed", GetLastError(), 0});
+        if (scheduledTaskThread.joinable()) scheduledTaskThread.join();
+        idleManager.Stop();
+        uiServer.Stop();
+        volumeSessions.Stop();
         privilegedConnection.Stop();
+        indexPipeline.Close();
+        if (uiWakeEvent != nullptr) CloseHandle(uiWakeEvent);
+        if (gShutdownEvent != nullptr) { CloseHandle(gShutdownEvent); gShutdownEvent = nullptr; }
+        if (gTeardownDoneEvent != nullptr) { CloseHandle(gTeardownDoneEvent); gTeardownDoneEvent = nullptr; }
         return 1;
     }
-    WaitForSingleObject(parkEvent, INFINITE);
+
+    const BOOL ctrlHandlerRegistered = SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
+
+    const HINSTANCE hInstance = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = ShutdownWindowProc;
+    wc.hInstance = hInstance;
+    wc.lpszClassName = kShutdownWindowClassName;
+    const ATOM shutdownClassAtom = RegisterClassExW(&wc);
+    HWND shutdownWindow = nullptr;
+    if (shutdownClassAtom != 0) {
+        shutdownWindow = CreateWindowExW(
+            0, kShutdownWindowClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInstance, nullptr);
+    }
+
+    HANDLE parentProcess = nullptr;
+    bool parentExited = false;
+    if (uiOwnedParentPid.has_value()) {
+        parentProcess = OpenProcess(SYNCHRONIZE, FALSE, *uiOwnedParentPid);
+        if (parentProcess == nullptr && GetLastError() != ERROR_ACCESS_DENIED) {
+            parentExited = true;
+        }
+    }
+
+    std::optional<std::chrono::steady_clock::time_point> zeroClientsSince;
+    while (WaitForSingleObject(gShutdownEvent, 0) != WAIT_OBJECT_0) {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                SetEvent(gShutdownEvent);
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (WaitForSingleObject(gShutdownEvent, 0) == WAIT_OBJECT_0) {
+            break;
+        }
+
+        DWORD waitMs = INFINITE;
+        if (uiOwnedParentPid.has_value()) {
+            const size_t activeClients = uiServer.ActiveClientCount();
+            if (activeClients > 0) {
+                uiEverConnected.store(true, std::memory_order_release);
+            }
+            const bool everConnected = uiEverConnected.load(std::memory_order_acquire);
+            if (!everConnected) {
+                if (parentExited) {
+                    break;
+                }
+            } else if (activeClients == 0) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!zeroClientsSince.has_value()) {
+                    zeroClientsSince = now;
+                }
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - *zeroClientsSince);
+                if (elapsed >= kUiOwnedZeroClientGrace) {
+                    break;
+                }
+                waitMs = static_cast<DWORD>((kUiOwnedZeroClientGrace - elapsed).count());
+            } else {
+                zeroClientsSince.reset();
+            }
+        }
+
+        HANDLE waitHandles[3]{};
+        DWORD waitCount = 0;
+        waitHandles[waitCount++] = gShutdownEvent;
+        if (uiWakeEvent != nullptr) {
+            waitHandles[waitCount++] = uiWakeEvent;
+        }
+        DWORD parentHandleIndex = WAIT_FAILED;
+        if (parentProcess != nullptr) {
+            parentHandleIndex = waitCount;
+            waitHandles[waitCount++] = parentProcess;
+        }
+
+        const DWORD waitResult = MsgWaitForMultipleObjects(waitCount, waitHandles, FALSE, waitMs, QS_ALLINPUT);
+        if (parentHandleIndex != WAIT_FAILED && waitResult == WAIT_OBJECT_0 + parentHandleIndex) {
+            parentExited = true;
+            CloseHandle(parentProcess);
+            parentProcess = nullptr;
+        }
+    }
+
+    if (parentProcess != nullptr) {
+        CloseHandle(parentProcess);
+        parentProcess = nullptr;
+    }
+
+    // Deterministic teardown order:
+    // 1) Task Scheduler helper -> 2) idleManager -> 3) uiServer ->
+    // 4) volumeSessions -> 5) privilegedConnection -> 6) indexPipeline
+    if (scheduledTaskThread.joinable()) {
+        scheduledTaskThread.join();
+    }
+    idleManager.Stop();
+    uiServer.Stop();
+    volumeSessions.Stop();
+    privilegedConnection.Stop();
+    indexPipeline.Close();
+
+    if (uiWakeEvent != nullptr) {
+        CloseHandle(uiWakeEvent);
+        uiWakeEvent = nullptr;
+    }
+    if (shutdownWindow != nullptr) {
+        DestroyWindow(shutdownWindow);
+        shutdownWindow = nullptr;
+    }
+    if (shutdownClassAtom != 0) {
+        UnregisterClassW(kShutdownWindowClassName, hInstance);
+    }
+    if (ctrlHandlerRegistered) {
+        SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);
+    }
+    if (gTeardownDoneEvent != nullptr) {
+        SetEvent(gTeardownDoneEvent);
+        CloseHandle(gTeardownDoneEvent);
+        gTeardownDoneEvent = nullptr;
+    }
+    if (gShutdownEvent != nullptr) {
+        CloseHandle(gShutdownEvent);
+        gShutdownEvent = nullptr;
+    }
     return 0;
 }

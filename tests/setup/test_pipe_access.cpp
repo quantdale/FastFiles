@@ -149,6 +149,8 @@ void TestServiceClientCannotCreateServerInstance() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    fftest::Check(appDataSandbox.IsActive(), "pipe access test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestServiceClientCannotCreateServerInstance();
     return fftest::FailureCount() == 0 ? 0 : 1;
 }

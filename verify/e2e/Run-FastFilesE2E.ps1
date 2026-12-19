@@ -78,8 +78,23 @@ if (-not $SkipProvenanceGate) {
     Write-Warning 'Provenance gate skipped by operator (-SkipProvenanceGate); results are unbound to source identity.'
 }
 
-$result = Invoke-FastFilesE2E -Exe $resolvedExe -RepoRoot $resolvedRepo -ArtifactsDir $resolvedArtifacts `
-    -Filter $Filter -LifecycleIterations $LifecycleIterations
+$e2eProfileRoot = Join-Path $resolvedArtifacts 'profile'
+$e2eLocalAppData = Join-Path $e2eProfileRoot 'LocalAppData'
+$e2eAppData = Join-Path $e2eProfileRoot 'RoamingAppData'
+$prevLocalAppData = $env:LOCALAPPDATA
+$prevAppData = $env:APPDATA
+$prevUiaSessionsRoot = $env:FASTFILES_UIA_SESSIONS_ROOT
+try {
+    $env:LOCALAPPDATA = $e2eLocalAppData
+    $env:APPDATA = $e2eAppData
+    $env:FASTFILES_UIA_SESSIONS_ROOT = $e2eProfileRoot
+    $result = Invoke-FastFilesE2E -Exe $resolvedExe -RepoRoot $resolvedRepo -ArtifactsDir $resolvedArtifacts `
+        -Filter $Filter -LifecycleIterations $LifecycleIterations
+} finally {
+    $env:LOCALAPPDATA = $prevLocalAppData
+    $env:APPDATA = $prevAppData
+    $env:FASTFILES_UIA_SESSIONS_ROOT = $prevUiaSessionsRoot
+}
 if ($provenance) {
     $result | Add-Member -NotePropertyName 'binaryProvenance' -NotePropertyValue $provenance -Force
 }

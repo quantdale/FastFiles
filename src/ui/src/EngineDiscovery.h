@@ -53,6 +53,11 @@ struct EngineExecutableValidation {
 // fail-closed.
 EngineExecutableValidation ValidateEngineExecutable(const std::wstring& path);
 
+// Validates `path` and optionally retains a read-only, no-write/no-delete-share
+// file handle in `*outPinnedHandle` across CreateProcessW to close the
+// path-to-launch TOCTOU window.
+EngineExecutableValidation ValidateAndLockEngineExecutable(const std::wstring& path, void** outLockedHandle);
+
 const wchar_t* EngineExecutableValidationStatusName(EngineExecutableValidationStatus status) noexcept;
 
 } // namespace ffui

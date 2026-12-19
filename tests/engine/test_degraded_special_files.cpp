@@ -209,12 +209,91 @@ void TestJunctionLoopBoundedByDepth() {
     std::filesystem::remove_all(root, ec);
 }
 
+void TestAllocationSizeCapturedInlineWithoutHydration() {
+    const std::filesystem::path root = MakeFixtureRoot();
+    const std::filesystem::path payloadPath = root / L"cluster-payload.bin";
+    const std::filesystem::path offlinePath = root / L"offline-placeholder.bin";
+
+    {
+        std::ofstream out(payloadPath, std::ios::binary | std::ios::trunc);
+        std::vector<char> bytes(6000, 'A');
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    {
+        std::ofstream out(offlinePath, std::ios::binary | std::ios::trunc);
+        std::vector<char> bytes(6000, 'B');
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    Check(SetFileAttributesW(offlinePath.c_str(), FILE_ATTRIBUTE_OFFLINE) != FALSE,
+          "offline placeholder fixture marked with FILE_ATTRIBUTE_OFFLINE");
+
+    uint64_t clusterBytes = 0;
+    wchar_t volumeRoot[MAX_PATH]{};
+    if (GetVolumePathNameW(root.c_str(), volumeRoot, MAX_PATH) != FALSE) {
+        DWORD sectorsPerCluster = 0;
+        DWORD bytesPerSector = 0;
+        DWORD freeClusters = 0;
+        DWORD totalClusters = 0;
+        if (GetDiskFreeSpaceW(volumeRoot, &sectorsPerCluster, &bytesPerSector, &freeClusters, &totalClusters) != FALSE) {
+            clusterBytes = static_cast<uint64_t>(sectorsPerCluster) * bytesPerSector;
+        }
+    }
+
+    const ffengine::EnumerationResult result = ffengine::EnumerateDirectoryDegraded(root.wstring());
+    Check(result.status == ffengine::EnumerationStatus::Success,
+          "degraded FileFullDirectoryInfo enumeration succeeds for allocation-size check");
+
+    auto find = [&result](const std::wstring& name) -> const ffengine::DirectoryEntry* {
+        for (const ffengine::DirectoryEntry& entry : result.entries) {
+            if (entry.name == name) return &entry;
+        }
+        return nullptr;
+    };
+
+    const ffengine::DirectoryEntry* payload = find(L"cluster-payload.bin");
+    Check(payload != nullptr, "cluster-payload.bin is enumerated");
+    if (payload != nullptr) {
+        Check(!payload->isDirectory, "payload entry is a file");
+        Check(payload->sizeBytes == 6000, "payload logical sizeBytes is exact (6000)");
+        Check(payload->allocatedSizeKnown, "payload allocatedSizeKnown is true via FileFullDirectoryInfo");
+        Check(payload->allocatedSizeBytes >= payload->sizeBytes,
+              "non-sparse file allocatedSizeBytes >= logical sizeBytes");
+        if (clusterBytes > 0) {
+            Check((payload->allocatedSizeBytes % clusterBytes) == 0,
+                  "payload allocatedSizeBytes is cluster-aligned");
+        }
+    }
+
+    const ffengine::DirectoryEntry* offline = find(L"offline-placeholder.bin");
+    Check(offline != nullptr, "offline placeholder file is enumerated");
+    if (offline != nullptr) {
+        Check(offline->allocatedSizeKnown && offline->sizeBytes == 6000,
+              "offline placeholder captures inline FileFullDirectoryInfo sizes without hydration");
+        Check((offline->attributes & FILE_ATTRIBUTE_OFFLINE) != 0,
+              "offline placeholder preserves FILE_ATTRIBUTE_OFFLINE after enumeration");
+    }
+
+    const ffengine::DirectoryEntry* subDir = find(L"sub");
+    Check(subDir != nullptr, "subdirectory entry is enumerated");
+    if (subDir != nullptr) {
+        Check(subDir->isDirectory, "subdirectory entry is flagged as directory");
+        Check(subDir->sizeBytes == 0 && subDir->allocatedSizeBytes == 0 && !subDir->allocatedSizeKnown,
+              "directory entry reports 0 sizeBytes, 0 allocatedSizeBytes, and allocatedSizeKnown == false");
+    }
+
+    SetFileAttributesW(offlinePath.c_str(), FILE_ATTRIBUTE_NORMAL);
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    Check(!ec, "allocation-size degraded fixture cleanup failed");
+}
+
 } // namespace
 
 int main() {
     TestSpecialEntriesSurfaceInDegradedEnumeration();
     TestLongPathEnumeration();
     TestJunctionLoopBoundedByDepth();
+    TestAllocationSizeCapturedInlineWithoutHydration();
     if (fftest::FailureCount() != 0) {
         std::fprintf(stderr, "%d special-file scenario check(s) FAILED\n", fftest::FailureCount());
         return EXIT_FAILURE;

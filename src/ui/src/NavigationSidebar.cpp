@@ -1851,7 +1851,8 @@ void NavigationSidebar::Draw(HDC dc, const RECT& client) {
                 HFONT previous =
                     mapped ? static_cast<HFONT>(SelectObject(dc, glyphFont_)) : nullptr;
                 if (previous != nullptr) {
-                    const COLORREF glyphColor = selected ? ToColorRef(theme.accent) : textSecondary;
+                    const COLORREF glyphColor = highContrast ? paint.text
+                        : (selected ? ToColorRef(theme.accent) : textSecondary);
                     SetBkMode(dc, TRANSPARENT);
                     SetTextColor(dc, glyphColor);
                     RECT glyphRect = slot;

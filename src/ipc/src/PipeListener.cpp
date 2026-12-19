@@ -1,5 +1,7 @@
 #include "ffipc/PipeListener.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <memory>
 
@@ -89,6 +91,34 @@ bool PipeListener::Start(const std::wstring& pipeName, const SECURITY_ATTRIBUTES
             return;
         }
 
+        auto acquireReplacementInstance = [this]() -> OwnedHandlePtr {
+            constexpr auto kInitialBackoff = std::chrono::milliseconds(50);
+            constexpr auto kMaxBackoff = std::chrono::milliseconds(500);
+            auto backoff = kInitialBackoff;
+            while (running_.load(std::memory_order_acquire)) {
+                const HANDLE replacement = CreateInstance(/*isFirstInstance=*/false);
+                if (replacement != INVALID_HANDLE_VALUE) {
+                    try {
+                        return std::make_shared<OwnedHandle>(replacement);
+                    } catch (...) {
+                        CloseHandle(replacement);
+                        return nullptr;
+                    }
+                }
+                std::fwprintf(stderr, L"FastFiles: CreateNamedPipe replacement failed for %ls (error %lu) -- retrying\n",
+                              pipeName_.c_str(), GetLastError());
+                if (shutdownEvent_ != nullptr) {
+                    if (WaitForSingleObject(shutdownEvent_, static_cast<DWORD>(backoff.count())) == WAIT_OBJECT_0) {
+                        break;
+                    }
+                } else {
+                    Sleep(static_cast<DWORD>(backoff.count()));
+                }
+                backoff = (std::min)(backoff * 2, kMaxBackoff);
+            }
+            return nullptr;
+        };
+
         // Every path through this loop either transfers currentInstance's
         // ownership to onConnect_'s thread, or closes it before the loop is
         // left. Overlapped ConnectNamedPipe is event-driven and is cancelled
@@ -101,7 +131,14 @@ bool PipeListener::Start(const std::wstring& pipeName, const SECURITY_ATTRIBUTES
             OVERLAPPED connectOverlapped{};
             HANDLE connectEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             if (connectEvent == nullptr) {
-                break;
+                if (shutdownEvent_ != nullptr) {
+                    if (WaitForSingleObject(shutdownEvent_, 100) == WAIT_OBJECT_0) {
+                        break;
+                    }
+                } else {
+                    Sleep(100);
+                }
+                continue;
             }
             connectOverlapped.hEvent = connectEvent;
 
@@ -160,14 +197,8 @@ bool PipeListener::Start(const std::wstring& pipeName, const SECURITY_ATTRIBUTES
             if (!connected && error != ERROR_PIPE_CONNECTED) {
                 // Unexpected failure on this instance; drop it and try a
                 // fresh one rather than tearing down the whole listener.
-                const HANDLE replacement = CreateInstance(/*isFirstInstance=*/false);
-                if (replacement == INVALID_HANDLE_VALUE) {
-                    break;
-                }
-                try {
-                    currentInstance = std::make_shared<OwnedHandle>(replacement);
-                } catch (...) {
-                    CloseHandle(replacement);
+                currentInstance = acquireReplacementInstance();
+                if (!currentInstance) {
                     break;
                 }
                 continue;
@@ -185,14 +216,8 @@ bool PipeListener::Start(const std::wstring& pipeName, const SECURITY_ATTRIBUTES
             if (atCapacity) {
                 DisconnectNamedPipe(acceptedConnection);
                 CloseHandle(acceptedConnection);
-                const HANDLE replacement = CreateInstance(/*isFirstInstance=*/false);
-                if (replacement == INVALID_HANDLE_VALUE) {
-                    break;
-                }
-                try {
-                    currentInstance = std::make_shared<OwnedHandle>(replacement);
-                } catch (...) {
-                    CloseHandle(replacement);
+                currentInstance = acquireReplacementInstance();
+                if (!currentInstance) {
                     break;
                 }
                 continue;
@@ -205,14 +230,8 @@ bool PipeListener::Start(const std::wstring& pipeName, const SECURITY_ATTRIBUTES
                 // the listener cannot retain an independent cancellation
                 // handle for its shutdown barrier.
                 CloseHandle(acceptedConnection);
-                const HANDLE replacement = CreateInstance(/*isFirstInstance=*/false);
-                if (replacement == INVALID_HANDLE_VALUE) {
-                    break;
-                }
-                try {
-                    currentInstance = std::make_shared<OwnedHandle>(replacement);
-                } catch (...) {
-                    CloseHandle(replacement);
+                currentInstance = acquireReplacementInstance();
+                if (!currentInstance) {
                     break;
                 }
                 continue;
@@ -269,14 +288,8 @@ bool PipeListener::Start(const std::wstring& pipeName, const SECURITY_ATTRIBUTES
                 }
             }
 
-            const HANDLE replacement = CreateInstance(/*isFirstInstance=*/false);
-            if (replacement == INVALID_HANDLE_VALUE) {
-                break;
-            }
-            try {
-                currentInstance = std::make_shared<OwnedHandle>(replacement);
-            } catch (...) {
-                CloseHandle(replacement);
+            currentInstance = acquireReplacementInstance();
+            if (!currentInstance) {
                 break;
             }
         }

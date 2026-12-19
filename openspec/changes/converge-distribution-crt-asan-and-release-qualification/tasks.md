@@ -24,4 +24,4 @@
 
 ## 5. Qualification & Verification
 
-- [ ] 5.1 Run full Debug + `release-test` + `/analyze` + expanded `asan` + `unsigned-release-candidate-qualification` + `Test-ProjectStatus.ps1` + `check_doc_drift.ps1` + `openspec validate --all --strict`. — *Partial: Debug (150/150), `release-test` (150/150), `/analyze` (0 warnings), expanded `asan` (14/14), `Test-ProjectStatus.ps1`, `ffdoc_drift_tests`, and `openspec validate --strict` PASS; full `unsigned-release-candidate-qualification` pending final campaign reconciliation.*
+- [ ] 5.1 Run full Debug + `release-test` + `/analyze` + expanded `asan` + `unsigned-release-candidate-qualification` + `Test-ProjectStatus.ps1` + `check_doc_drift.ps1` + `openspec validate --all --strict`. — *Partial: Phase 5 verified Debug (155/155), `release-test` (155/155), `/analyze` (0 warnings), `ffdoc_drift_tests`, and `ffproject_status_ps_tests`; expanded `asan` and `unsigned-release-candidate-qualification` pending final campaign rerun.*

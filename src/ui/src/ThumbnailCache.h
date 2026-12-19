@@ -10,6 +10,7 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <vector>
 #include <wincodec.h>
 #include <windows.h>
 #include <wrl/client.h>
@@ -33,8 +34,8 @@ public:
     ThumbnailCache& operator=(const ThumbnailCache&) = delete;
 
     // Requests an async thumbnail at `targetPx` square pixels (e.g. 96 or 128).
-    // `attributes` may be 0 if unknown; the worker also checks GetFileAttributesW
-    // to ensure cloud placeholders are never hydrated.
+    // `attributes` may be 0 if unknown; the worker checks placeholder metadata
+    // and enforces SIIGBF_INCACHEONLY so cloud placeholders are never hydrated.
     void Prefetch(const std::wstring& path, UINT targetPx, uint32_t attributes = 0);
 
     // Returns cached ID2D1Bitmap1 or converts a pending HBITMAP on the UI thread.
@@ -44,6 +45,10 @@ public:
 
     // Drops device-dependent D2D bitmaps (e.g. on device loss or DPI change).
     void Flush();
+
+    // Releases queued, cached, and in-flight thumbnail state matching any path
+    // in `targetPaths` (including descendants) before a file mutation.
+    void ReleaseMatchingPaths(const std::vector<std::wstring>& targetPaths, uint32_t timeoutMs = 1000);
 
 private:
     static constexpr size_t kMaxCachedThumbnails = 256;
@@ -67,7 +72,10 @@ private:
     std::thread worker_;
     mutable std::mutex mutex_;
     std::condition_variable workAvailable_;
+    std::condition_variable idleCv_;
     std::atomic<bool> stopping_{false};
+    std::wstring inFlightPath_;
+    bool inFlightCancelled_ = false;
     std::deque<Request> queue_;
     std::unordered_set<std::wstring> queuedSet_;
     std::unordered_set<std::wstring> failedSet_;

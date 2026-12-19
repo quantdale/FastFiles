@@ -394,10 +394,22 @@ set_tests_properties(ffasync_file_attribute_cache_tests PROPERTIES TIMEOUT 30)
 add_executable(ffoverhaul_features_tests test_overhaul_features.cpp
   ../../src/ui/src/BatchRenameDialog.cpp
   ../../src/ui/src/ArchiveOperations.cpp
-  ../../src/ui/src/CommandSystem.cpp)
+  ../../src/ui/src/CommandSystem.cpp
+  ../../src/ui/src/FileOperationPolicy.cpp)
 target_include_directories(ffoverhaul_features_tests PRIVATE
   .. ../../src/ui/src ../../src/ui/include ../../src/protocol/include)
 target_link_libraries(ffoverhaul_features_tests PRIVATE
   ffprotocol user32 gdi32 comctl32 shell32)
 add_test(NAME ffoverhaul_features_tests COMMAND ffoverhaul_features_tests)
 set_tests_properties(ffoverhaul_features_tests PROPERTIES TIMEOUT 30)
+
+add_executable(ffthumbnail_cloud_tests
+  test_thumbnail_cache_cloud.cpp
+  ../../src/ui/src/ThumbnailCache.cpp
+  ../../src/ui/src/Preview.cpp)
+target_include_directories(ffthumbnail_cloud_tests PRIVATE
+  .. ../../src/ui/src ../../src/ui/include ../../src/protocol/include)
+target_link_libraries(ffthumbnail_cloud_tests PRIVATE
+  ffprotocol cldapi windowscodecs ole32 d2d1 d3d11 dxgi gdi32 user32 shell32)
+add_test(NAME ffthumbnail_cloud_tests COMMAND ffthumbnail_cloud_tests)
+set_tests_properties(ffthumbnail_cloud_tests PROPERTIES TIMEOUT 120)

@@ -721,6 +721,8 @@ void TestTileParentNavigate() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "treemap uia test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestGroupSemantics();
     TestTileProperties();
     TestTileIsOffscreen();

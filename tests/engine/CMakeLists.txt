@@ -218,6 +218,18 @@ target_include_directories(ffengine_client_handshake_tests PRIVATE
 target_link_libraries(ffengine_client_handshake_tests PRIVATE ffprotocol ffipc ffsetup ffindexstore shell32)
 add_test(NAME ffengine_client_handshake_tests COMMAND ffengine_client_handshake_tests)
 
+add_executable(ffengine_ui_owned_lifecycle_tests test_ui_owned_lifecycle.cpp)
+target_include_directories(ffengine_ui_owned_lifecycle_tests PRIVATE
+  ${CMAKE_SOURCE_DIR}/src/setup/include
+  ${CMAKE_SOURCE_DIR}/src/protocol/include
+  ${CMAKE_SOURCE_DIR}/src/ipc/include)
+target_link_libraries(ffengine_ui_owned_lifecycle_tests PRIVATE ffprotocol ffipc ffsetup Shell32 Ole32)
+target_compile_definitions(ffengine_ui_owned_lifecycle_tests PRIVATE
+  FF_ENGINE_EXE_PATH="$<TARGET_FILE:FastFilesEngine>")
+add_dependencies(ffengine_ui_owned_lifecycle_tests FastFilesEngine)
+add_test(NAME ffengine_ui_owned_lifecycle_tests COMMAND ffengine_ui_owned_lifecycle_tests)
+set_tests_properties(ffengine_ui_owned_lifecycle_tests PROPERTIES TIMEOUT 60)
+
 # active-path-runtime-resilience 5.2/5.3: headless marked-fixture churn over
 # the production degraded watcher, snapshot publication, reconnect, and local
 # search seams. The default one-second run is a correctness CTest; the

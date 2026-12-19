@@ -120,6 +120,8 @@ bool SameEntry(const ffprotocol::SnapshotDirectoryEntry& a, const ffprotocol::Po
 }  // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "snapshot pooled equivalence test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     // Byte-equivalence across randomized fixtures, including Unicode,
     // mixed-case, empty, and 32,767-char pathological names.
     for (unsigned seed = 1; seed <= 12; ++seed) {

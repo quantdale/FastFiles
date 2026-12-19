@@ -191,6 +191,8 @@ void TestLargeDirectoryBenchmark() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "uia events test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestEventSinkRouting();
     TestSearchEventRouting();
     TestLargeDirectoryBenchmark();

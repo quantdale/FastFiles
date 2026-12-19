@@ -594,6 +594,9 @@ LRESULT CALLBACK SearchListProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         // ui-v3 search: deliberate state surface while there is nothing to
         // list; the provider reports the same (zero) count, so automation and
         // pixels stay consistent.
+        if (message == WM_ERASEBKGND && self->ShouldPaintListEmptyState()) {
+            return 1;
+        }
         if (message == WM_PAINT && self->ShouldPaintListEmptyState()) {
             self->PaintListEmptyState(hwnd);
             return 0;
@@ -660,7 +663,8 @@ SearchPanel::~SearchPanel() {
         std::lock_guard callbackLock(indexedCallbackState_->mutex);
         indexedCallbackState_->alive = false;
     }
-    const uint64_t indexedRequestId = indexedRequestId_.exchange(0);
+    const uint64_t indexedRequestId = indexedRequestId_;
+    indexedRequestId_ = 0;
     if (engine_ != nullptr && indexedRequestId != 0) {
         engine_->CancelIndexedSearch(indexedRequestId);
     }
@@ -800,7 +804,8 @@ void SearchPanel::InvalidateInFlightWork() {
         std::lock_guard<std::mutex> lock(workMutex_);
         pendingWork_.reset();
     }
-    const uint64_t indexedRequestId = indexedRequestId_.exchange(0);
+    const uint64_t indexedRequestId = indexedRequestId_;
+    indexedRequestId_ = 0;
     if (engine_ != nullptr && indexedRequestId != 0) {
         engine_->CancelIndexedSearch(indexedRequestId);
     }
@@ -852,10 +857,13 @@ void SearchPanel::SetDarkTheme(bool dark) {
     ApplyNativeExplorerTheme(list_, dark);
     if (query_) InvalidateRect(query_, nullptr, FALSE);
     if (list_) {
+        const bool highContrast = ffui::UiSystemHighContrast();
         const ffui::UiTheme theme = ffui::GetUiTheme(dark);
-        ListView_SetBkColor(list_, ffui::ToColorRef(theme.background));
-        ListView_SetTextColor(list_, ffui::ToColorRef(theme.text));
-        ListView_SetTextBkColor(list_, ffui::ToColorRef(theme.background));
+        const COLORREF bg = highContrast ? GetSysColor(COLOR_WINDOW) : ffui::ToColorRef(theme.background);
+        const COLORREF fg = highContrast ? GetSysColor(COLOR_WINDOWTEXT) : ffui::ToColorRef(theme.text);
+        ListView_SetBkColor(list_, bg);
+        ListView_SetTextColor(list_, fg);
+        ListView_SetTextBkColor(list_, bg);
         InvalidateRect(list_, nullptr, FALSE);
     }
     if (scope_) InvalidateRect(scope_, nullptr, TRUE);
@@ -929,7 +937,10 @@ void SearchPanel::Reposition(const ShellLayoutRect& surfaceRect) {
     place(filtersToggle_, {left + kFiltersToggleInsetDip, barTop,
                            left + kFiltersToggleInsetDip + kFiltersToggleWidthDip, barBottom},
           kFilterBarHeightDip, true);
-    if (filtersToggle_ != nullptr) BringWindowToTop(filtersToggle_);
+    if (filtersToggle_ != nullptr && filterBar_ != nullptr) {
+        SetWindowPos(filterBar_, filtersToggle_, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
     // The clear affordance floats inside the query field's right edge, clear of
     // the combo's dropdown arrow.
     if (clearQuery_ != nullptr) {
@@ -937,10 +948,14 @@ void SearchPanel::Reposition(const ShellLayoutRect& surfaceRect) {
         const int fieldRight = scaledDip(queryRect.right);
         const int fieldTop = scaledDip(queryRect.top);
         const int fieldBottom = scaledDip(queryRect.bottom);
-        SetWindowPos(clearQuery_, HWND_TOP,
+        SetWindowPos(clearQuery_, nullptr,
                      (std::max)(scaledDip(queryRect.left), fieldRight - buttonPx - Scaled(kSpaceClearArrowMarginDip)),
                      fieldTop + (std::max)(0, (fieldBottom - fieldTop) - buttonPx) / 2,
-                     buttonPx, buttonPx, SWP_NOACTIVATE);
+                     buttonPx, buttonPx, kNativeWorkspaceLayoutFlags);
+        if (query_ != nullptr) {
+            SetWindowPos(query_, clearQuery_, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
 
     // Expanded filter row(s). Wide packs one row; the narrow fallback keeps a
@@ -1126,11 +1141,12 @@ void SearchPanel::Dispatch(bool recordHistory, bool forceSnapshot) {
         indexedRequest.maxResults = static_cast<uint32_t>(work.request.maxResults);
         indexedRequest.query = queryText.data();
         indexedRequest.scopePath = currentPath_;
-        const uint64_t previousIndexedRequestId = indexedRequestId_.load();
+        const uint64_t previousIndexedRequestId = indexedRequestId_;
         if (previousIndexedRequestId != 0) {
             engine_->CancelIndexedSearch(previousIndexedRequestId);
+            indexedRequestId_ = 0;
         }
-        indexedRequestId_.store(engine_->RequestIndexedSearch(
+        indexedRequestId_ = engine_->RequestIndexedSearch(
             indexedRequest.query, indexedRequest.scope, indexedRequest.scopePath,
             indexedRequest.sortField, indexedRequest.descending, indexedRequest.maxResults,
             [this, generation = work.generation, sourceEpoch = work.sourceEpoch,
@@ -1140,15 +1156,13 @@ void SearchPanel::Dispatch(bool recordHistory, bool forceSnapshot) {
                 if (!callbackState) return;
                 std::lock_guard callbackLock(callbackState->mutex);
                 if (!callbackState->alive || stopping_.load(std::memory_order_acquire)) return;
-                uint64_t expected = response.requestId;
-                indexedRequestId_.compare_exchange_strong(expected, 0);
                 auto completion = std::make_unique<IndexedCompletion>(
                     IndexedCompletion{generation, sourceEpoch, std::move(response)});
                 if (PostMessageW(owner_, WM_APP_INDEXED_SEARCH_COMPLETE, 0,
                                  reinterpret_cast<LPARAM>(completion.get()))) {
                     completion.release();
                 }
-            }));
+            });
         return;
     }
 
@@ -1225,11 +1239,27 @@ bool SearchPanel::HandleCompletion(LPARAM lParam) {
 bool SearchPanel::HandleIndexedCompletion(LPARAM lParam) {
     std::unique_ptr<IndexedCompletion> completion(reinterpret_cast<IndexedCompletion*>(lParam));
     if (!completion) return true;
+    if (completion->response.requestId != 0 && indexedRequestId_ == completion->response.requestId) {
+        indexedRequestId_ = 0;
+    }
     if (!resultGate_.Accept({completion->generation, completion->sourceEpoch})) {
         ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::VolumeStateTransition,
                                       ffprotocol::DiagnosticCode::FFDIAG_UI_RESULT_SUPERSEDED,
                                       {}, {}, L"indexed-result-superseded", 0,
                                       completion->generation, L"completion-discarded"});
+        return true;
+    }
+    if (completion->response.status == ffprotocol::IndexedSearchStatus::Cancelled) {
+        return true;
+    }
+    if (completion->response.status == ffprotocol::IndexedSearchStatus::InvalidRequest) {
+        snapshotFallback_ = false;
+        ListView_SetItemState(list_, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        results_.clear();
+        candidates_.clear();
+        ListView_SetItemCountEx(list_, 0, LVSICF_NOINVALIDATEALL);
+        UpdateStatus(L"Invalid search query — check filter syntax.", StatusKind::NoResults);
+        InvalidateRect(list_, nullptr, FALSE);
         return true;
     }
     if (completion->response.status != ffprotocol::IndexedSearchStatus::Completed) {
@@ -1324,7 +1354,14 @@ bool SearchPanel::HandleNotify(LPARAM lParam) {
     if (header->code == LVN_BEGINDRAG) {
         const auto paths = SelectionPaths(ActiveSelectionItems());
         if (!paths.empty()) {
-            BeginFileDrag(paths, MK_LBUTTON);
+            DWORD keyState = MK_LBUTTON;
+            if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) keyState |= MK_CONTROL;
+            if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) keyState |= MK_SHIFT;
+            if (dragOut_) {
+                dragOut_(paths, keyState);
+            } else {
+                BeginFileDrag(paths, keyState);
+            }
         }
         return true;
     }
@@ -1630,27 +1667,34 @@ void SearchPanel::DrawTextButton(HWND source, const DRAWITEMSTRUCT* item) {
         FillRect(dc, &rect, eraseBrush);
         DeleteObject(eraseBrush);
     }
-    UiGdiRoundedRect(dc, rect, background, radius);
-    HPEN borderPen = CreatePen(PS_SOLID, 1, border);
-    if (borderPen != nullptr) {
-        HBRUSH oldBrush = static_cast<HBRUSH>(SelectObject(dc, GetStockObject(NULL_BRUSH)));
-        HPEN oldPen = static_cast<HPEN>(SelectObject(dc, borderPen));
-        RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
-        SelectObject(dc, oldBrush);
-        SelectObject(dc, oldPen);
-        DeleteObject(borderPen);
+    {
+        HBRUSH fillBrush = CreateSolidBrush(background);
+        HPEN borderPen = CreatePen(PS_SOLID, 1, border);
+        if (fillBrush != nullptr && borderPen != nullptr) {
+            HBRUSH oldBrush = static_cast<HBRUSH>(SelectObject(dc, fillBrush));
+            HPEN oldPen = static_cast<HPEN>(SelectObject(dc, borderPen));
+            RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
+            SelectObject(dc, oldBrush);
+            SelectObject(dc, oldPen);
+        }
+        if (fillBrush != nullptr) DeleteObject(fillBrush);
+        if (borderPen != nullptr) DeleteObject(borderPen);
     }
+
+    EnsureResultFonts();
+    HFONT fallbackFont = list_ != nullptr ? reinterpret_cast<HFONT>(SendMessageW(list_, WM_GETFONT, 0, 0)) : nullptr;
+    if (fallbackFont == nullptr) fallbackFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    HFONT labelFont = resultCaptionFont_ != nullptr ? resultCaptionFont_ : fallbackFont;
 
     wchar_t textBuffer[128]{};
     GetWindowTextW(source, textBuffer, static_cast<int>(std::size(textBuffer)));
     SetTextColor(dc, text);
     SetBkMode(dc, TRANSPARENT);
+    HFONT oldFont = static_cast<HFONT>(SelectObject(dc, labelFont));
     if (source == sortDirection_) {
         // ui-v3 search: direction glyph beside the label. The window text stays
         // the plain direction word so the UIA Name contract remains stable;
         // the arrow affordance is paint-only.
-        HFONT guiFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-        HFONT oldFont = static_cast<HFONT>(SelectObject(dc, guiFont));
         const int length = static_cast<int>(lstrlenW(textBuffer));
         SIZE textSize{};
         GetTextExtentPoint32W(dc, textBuffer, length, &textSize);
@@ -1680,15 +1724,15 @@ void SearchPanel::DrawTextButton(HWND source, const DRAWITEMSTRUCT* item) {
             Polygon(dc, triangle, 3);
             SelectObject(dc, oldBrush);
             SelectObject(dc, oldPen);
-            DeleteObject(fillBrush);
-            DeleteObject(outlinePen);
         }
+        if (fillBrush != nullptr) DeleteObject(fillBrush);
+        if (outlinePen != nullptr) DeleteObject(outlinePen);
         RECT labelRect{contentLeft + arrowWidth + gap, rect.top, rect.right, rect.bottom};
         DrawTextW(dc, textBuffer, length, &labelRect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-        SelectObject(dc, oldFont);
     } else {
         DrawTextW(dc, textBuffer, -1, &rect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
     }
+    SelectObject(dc, oldFont);
     if (hasFocus) {
         DrawGdiFocusRing(dc, rect, radius,
                          highContrast ? GetSysColor(COLOR_WINDOWTEXT)
@@ -1804,11 +1848,31 @@ void SearchPanel::PaintSearchEdit(HWND hwnd) {
                 searchFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 searchFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 Microsoft::WRL::ComPtr<IDWriteTextFormat> glyphFormat;
+                searchGlyphMapped_ = false;
                 if (SUCCEEDED(UiCreateTextFormat(searchWriteFactory_.Get(), UiTypeSize(UiTypeRole::Body),
                                                  DWRITE_FONT_WEIGHT_NORMAL, L"Segoe MDL2 Assets",
                                                  &glyphFormat))) {
                     glyphFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                     searchGlyphFormat_ = std::move(glyphFormat);
+                    HFONT probeFont = CreateFontW(-Scaled(UiTypeSize(UiTypeRole::Body)), 0, 0, 0, FW_NORMAL,
+                                                  FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                                  CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                                                  L"Segoe MDL2 Assets");
+                    if (probeFont != nullptr) {
+                        HFONT oldProbe = static_cast<HFONT>(SelectObject(dc, probeFont));
+                        wchar_t face[64]{};
+                        GetTextFaceW(dc, static_cast<int>(std::size(face)), face);
+                        if (_wcsicmp(face, L"Segoe MDL2 Assets") == 0) {
+                            wchar_t codes[2] = {L'\uE721', L'\uF8FF'};
+                            WORD indices[2]{0xFFFF, 0xFFFF};
+                            if (GetGlyphIndicesW(dc, codes, 2, indices, GGI_MARK_NONEXISTING_GLYPHS) == 2 &&
+                                indices[0] != 0xFFFF && indices[0] != 0 && indices[0] != indices[1]) {
+                                searchGlyphMapped_ = true;
+                            }
+                        }
+                        SelectObject(dc, oldProbe);
+                        DeleteObject(probeFont);
+                    }
                 }
                 searchResourcesReady_ = true;
             }
@@ -1879,11 +1943,22 @@ void SearchPanel::PaintSearchEdit(HWND hwnd) {
     // text block yields on the right to the clear affordance when present.
     float textLeftDip = 10.0f;
     float rightPadDip = length > 0 ? kSpaceClearArrowMarginDip + 18.0f : 10.0f;
-    if (searchGlyphFormat_) {
+    {
         const auto glyphRect = D2D1::RectF(8.0f, 0.0f, 8.0f + UiMetrics::kIconSizeLg, heightDip);
         if (textBrush) {
-            searchTarget_->DrawText(L"\uE721", 1, searchGlyphFormat_.Get(), glyphRect,
-                                    textBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            if (searchGlyphFormat_ && searchGlyphMapped_) {
+                searchTarget_->DrawText(L"\uE721", 1, searchGlyphFormat_.Get(), glyphRect,
+                                        textBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            } else {
+                const float cx = 8.0f + UiMetrics::kIconSizeLg * 0.42f;
+                const float cy = heightDip * 0.46f;
+                const float radius = 4.25f;
+                searchTarget_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius),
+                                           textBrush.Get(), 1.35f);
+                searchTarget_->DrawLine(D2D1::Point2F(cx + radius * 0.7f, cy + radius * 0.7f),
+                                        D2D1::Point2F(cx + radius + 3.5f, cy + radius + 3.5f),
+                                        textBrush.Get(), 1.35f);
+            }
         }
         textLeftDip = 8.0f + UiMetrics::kIconSizeLg + UiMetrics::kSpaceS;
     }
@@ -1973,17 +2048,30 @@ void SearchPanel::PaintSearchEdit(HWND hwnd) {
 
 void SearchPanel::PaintFilterBar(HWND hwnd) {
     PAINTSTRUCT paint{};
-    HDC dc = BeginPaint(hwnd, &paint);
-    if (!dc) return;
+    HDC windowDc = BeginPaint(hwnd, &paint);
+    if (!windowDc) return;
 
     const ffui::UiTheme theme = ffui::GetUiTheme(ffui::gUiDarkTheme);
     const bool highContrast = ffui::UiSystemHighContrast();
     RECT client{};
     GetClientRect(hwnd, &client);
+    const int clientW = (std::max)(0L, client.right - client.left);
+    const int clientH = (std::max)(0L, client.bottom - client.top);
+    HDC dc = windowDc;
+    HDC memDc = clientW > 0 && clientH > 0 ? CreateCompatibleDC(windowDc) : nullptr;
+    HBITMAP backBuffer = memDc != nullptr ? CreateCompatibleBitmap(windowDc, clientW, clientH) : nullptr;
+    HBITMAP oldBitmap = nullptr;
+    if (memDc != nullptr && backBuffer != nullptr) {
+        oldBitmap = static_cast<HBITMAP>(SelectObject(memDc, backBuffer));
+        dc = memDc;
+    }
+
     const COLORREF background = highContrast ? GetSysColor(COLOR_WINDOW) : ffui::ToColorRef(theme.background);
     HBRUSH backgroundBrush = CreateSolidBrush(background);
-    FillRect(dc, &client, backgroundBrush);
-    DeleteObject(backgroundBrush);
+    if (backgroundBrush != nullptr) {
+        FillRect(dc, &client, backgroundBrush);
+        DeleteObject(backgroundBrush);
+    }
 
     EnsureResultFonts();
     HFONT fallbackFont = reinterpret_cast<HFONT>(SendMessageW(list_, WM_GETFONT, 0, 0));
@@ -2030,6 +2118,8 @@ void SearchPanel::PaintFilterBar(HWND hwnd) {
             DrawCloseGlyph(dc, center, Scaled(2.5f), fg, 1);
         }
     };
+    const int statusReserve = Scaled(170);
+    const int chipRightLimit = (std::max)(x, static_cast<int>(client.right) - statusReserve);
     const COLORREF chipFill = highContrast ? GetSysColor(COLOR_BTNFACE)
                                            : CompositeOver(theme.selectionSoft, background);
     const COLORREF chipFg = highContrast ? GetSysColor(COLOR_WINDOWTEXT) : ffui::ToColorRef(theme.info);
@@ -2038,10 +2128,14 @@ void SearchPanel::PaintFilterBar(HWND hwnd) {
         SelectObject(dc, captionFont);
         GetTextExtentPoint32W(dc, scopeChipText_.c_str(), static_cast<int>(scopeChipText_.size()), &labelSize);
         const int width = Scaled(UiMetrics::kSpaceS) * 2 + Scaled(14) + static_cast<int>(labelSize.cx);
-        scopeChipRect_ = RECT{x, chipTop, (std::min)(static_cast<int>(client.right), x + width), chipBottom};
-        drawChip(scopeChipRect_, scopeChipText_, /*dismissible=*/true, hoveredChip_ == kChipScope,
-                 chipFill, chipFg);
-        x = scopeChipRect_.right + Scaled(UiMetrics::kSpaceXs);
+        if (x + width <= chipRightLimit) {
+            scopeChipRect_ = RECT{x, chipTop, x + width, chipBottom};
+            drawChip(scopeChipRect_, scopeChipText_, /*dismissible=*/true, hoveredChip_ == kChipScope,
+                     chipFill, chipFg);
+            x = scopeChipRect_.right + Scaled(UiMetrics::kSpaceXs);
+        } else {
+            scopeChipRect_ = RECT{};
+        }
     } else {
         scopeChipRect_ = RECT{};
     }
@@ -2050,10 +2144,14 @@ void SearchPanel::PaintFilterBar(HWND hwnd) {
         SelectObject(dc, captionFont);
         GetTextExtentPoint32W(dc, sortChipText_.c_str(), static_cast<int>(sortChipText_.size()), &labelSize);
         const int width = Scaled(UiMetrics::kSpaceS) * 2 + Scaled(14) + static_cast<int>(labelSize.cx);
-        sortChipRect_ = RECT{x, chipTop, (std::min)(static_cast<int>(client.right), x + width), chipBottom};
-        drawChip(sortChipRect_, sortChipText_, /*dismissible=*/true, hoveredChip_ == kChipSort,
-                 chipFill, chipFg);
-        x = sortChipRect_.right + Scaled(UiMetrics::kSpaceXs);
+        if (x + width <= chipRightLimit) {
+            sortChipRect_ = RECT{x, chipTop, x + width, chipBottom};
+            drawChip(sortChipRect_, sortChipText_, /*dismissible=*/true, hoveredChip_ == kChipSort,
+                     chipFill, chipFg);
+            x = sortChipRect_.right + Scaled(UiMetrics::kSpaceXs);
+        } else {
+            sortChipRect_ = RECT{};
+        }
     } else {
         sortChipRect_ = RECT{};
     }
@@ -2065,11 +2163,13 @@ void SearchPanel::PaintFilterBar(HWND hwnd) {
         SelectObject(dc, captionFont);
         GetTextExtentPoint32W(dc, label, static_cast<int>(wcslen(label)), &labelSize);
         const int width = Scaled(UiMetrics::kSpaceS) * 2 + static_cast<int>(labelSize.cx);
-        RECT degradedRect{x, chipTop, (std::min)(static_cast<int>(client.right), x + width), chipBottom};
-        drawChip(degradedRect, label, false, false,
-                 highContrast ? GetSysColor(COLOR_BTNFACE) : ffui::ToColorRef(theme.badgeDegradedBg),
-                 highContrast ? GetSysColor(COLOR_WINDOWTEXT) : ffui::ToColorRef(theme.badgeDegradedText));
-        x = degradedRect.right + Scaled(UiMetrics::kSpaceXs);
+        if (x + width <= chipRightLimit) {
+            RECT degradedRect{x, chipTop, x + width, chipBottom};
+            drawChip(degradedRect, label, false, false,
+                     highContrast ? GetSysColor(COLOR_BTNFACE) : ffui::ToColorRef(theme.badgeDegradedBg),
+                     highContrast ? GetSysColor(COLOR_WINDOWTEXT) : ffui::ToColorRef(theme.badgeDegradedText));
+            x = degradedRect.right + Scaled(UiMetrics::kSpaceXs);
+        }
     }
 
     // --- Quick Filter Chips (click toggles query operator) ---------------
@@ -2082,7 +2182,6 @@ void SearchPanel::PaintFilterBar(HWND hwnd) {
             currentQueryText.resize(static_cast<size_t>(qLen));
         }
     }
-    const int statusReserve = Scaled(170);
     for (size_t qi = 0; qi < kQuickFilterChipCount; ++qi) {
         quickChipVisible_[qi] = false;
         quickChipRects_[qi] = RECT{};
@@ -2091,7 +2190,7 @@ void SearchPanel::PaintFilterBar(HWND hwnd) {
         SelectObject(dc, captionFont);
         GetTextExtentPoint32W(dc, qLabel, static_cast<int>(wcslen(qLabel)), &lsz);
         const int cw = Scaled(UiMetrics::kSpaceS) * 2 + static_cast<int>(lsz.cx);
-        if (x + cw + statusReserve >= client.right) break;
+        if (x + cw > chipRightLimit) break;
         const bool active = QueryContainsTokenInsensitive(currentQueryText, kQuickFilterChips[qi].token);
         const bool hot = hoveredChip_ == (kChipQuickBase + static_cast<int>(qi));
         const COLORREF qFill = highContrast
@@ -2107,7 +2206,7 @@ void SearchPanel::PaintFilterBar(HWND hwnd) {
     }
 
     // --- Live status line (right-aligned in the remaining space) ---------
-    if (x < client.right - Scaled(UiMetrics::kSpaceS)) {
+    if (x + Scaled(UiMetrics::kSpaceXs) < client.right - Scaled(UiMetrics::kSpaceXs)) {
         COLORREF statusColor = textMuted;
         if (!statusWarning_.empty()) {
             statusColor = highContrast ? GetSysColor(COLOR_WINDOWTEXT) : ffui::ToColorRef(theme.warning);
@@ -2116,6 +2215,7 @@ void SearchPanel::PaintFilterBar(HWND hwnd) {
         } else if (statusKind_ == StatusKind::NoResults) {
             statusColor = textMuted;
         }
+        SelectObject(dc, captionFont);
         SetTextColor(dc, statusColor);
         SetBkMode(dc, TRANSPARENT);
         RECT statusRect{x + Scaled(UiMetrics::kSpaceXs), client.top,
@@ -2141,13 +2241,19 @@ void SearchPanel::PaintFilterBar(HWND hwnd) {
                              Scaled(1.5f));
         }
     }
+    if (dc == memDc) {
+        BitBlt(windowDc, 0, 0, clientW, clientH, memDc, 0, 0, SRCCOPY);
+        SelectObject(memDc, oldBitmap);
+    }
+    if (backBuffer != nullptr) DeleteObject(backBuffer);
+    if (memDc != nullptr) DeleteDC(memDc);
     EndPaint(hwnd, &paint);
 }
 
 void SearchPanel::PaintClearQueryButton(HWND hwnd) {
     PAINTSTRUCT paint{};
-    HDC dc = BeginPaint(hwnd, &paint);
-    if (!dc) return;
+    HDC windowDc = BeginPaint(hwnd, &paint);
+    if (!windowDc) return;
 
     // ui-v3 search: circular clear affordance matching the field's token set;
     // hover lifts the ring to focusStroke so the target reads as interactive.
@@ -2155,10 +2261,23 @@ void SearchPanel::PaintClearQueryButton(HWND hwnd) {
     const bool highContrast = ffui::UiSystemHighContrast();
     RECT client{};
     GetClientRect(hwnd, &client);
+    const int clientW = (std::max)(0L, client.right - client.left);
+    const int clientH = (std::max)(0L, client.bottom - client.top);
+    HDC dc = windowDc;
+    HDC memDc = clientW > 0 && clientH > 0 ? CreateCompatibleDC(windowDc) : nullptr;
+    HBITMAP backBuffer = memDc != nullptr ? CreateCompatibleBitmap(windowDc, clientW, clientH) : nullptr;
+    HBITMAP oldBitmap = nullptr;
+    if (memDc != nullptr && backBuffer != nullptr) {
+        oldBitmap = static_cast<HBITMAP>(SelectObject(memDc, backBuffer));
+        dc = memDc;
+    }
+
     HBRUSH backgroundBrush = CreateSolidBrush(highContrast ? GetSysColor(COLOR_WINDOW)
                                                            : ffui::ToColorRef(theme.background));
-    FillRect(dc, &client, backgroundBrush);
-    DeleteObject(backgroundBrush);
+    if (backgroundBrush != nullptr) {
+        FillRect(dc, &client, backgroundBrush);
+        DeleteObject(backgroundBrush);
+    }
 
     const COLORREF ringColor = clearQueryHot_
         ? (highContrast ? GetSysColor(COLOR_WINDOWTEXT) : ffui::ToColorRef(theme.focusStroke))
@@ -2177,6 +2296,12 @@ void SearchPanel::PaintClearQueryButton(HWND hwnd) {
     DrawCloseGlyph(dc, center, Scaled(4),
                    highContrast ? GetSysColor(COLOR_WINDOWTEXT) : ffui::ToColorRef(theme.searchText),
                    clearQueryHot_ ? 2 : 1);
+    if (dc == memDc) {
+        BitBlt(windowDc, 0, 0, clientW, clientH, memDc, 0, 0, SRCCOPY);
+        SelectObject(memDc, oldBitmap);
+    }
+    if (backBuffer != nullptr) DeleteObject(backBuffer);
+    if (memDc != nullptr) DeleteDC(memDc);
     EndPaint(hwnd, &paint);
 }
 
@@ -2186,17 +2311,30 @@ bool SearchPanel::ShouldPaintListEmptyState() const {
 
 void SearchPanel::PaintListEmptyState(HWND hwnd) {
     PAINTSTRUCT paint{};
-    HDC dc = BeginPaint(hwnd, &paint);
-    if (!dc) return;
+    HDC windowDc = BeginPaint(hwnd, &paint);
+    if (!windowDc) return;
 
     const ffui::UiTheme theme = ffui::GetUiTheme(ffui::gUiDarkTheme);
     const bool highContrast = ffui::UiSystemHighContrast();
     RECT client{};
     GetClientRect(hwnd, &client);
+    const int clientW = (std::max)(0L, client.right - client.left);
+    const int clientH = (std::max)(0L, client.bottom - client.top);
+    HDC dc = windowDc;
+    HDC memDc = clientW > 0 && clientH > 0 ? CreateCompatibleDC(windowDc) : nullptr;
+    HBITMAP backBuffer = memDc != nullptr ? CreateCompatibleBitmap(windowDc, clientW, clientH) : nullptr;
+    HBITMAP oldBitmap = nullptr;
+    if (memDc != nullptr && backBuffer != nullptr) {
+        oldBitmap = static_cast<HBITMAP>(SelectObject(memDc, backBuffer));
+        dc = memDc;
+    }
+
     HBRUSH backgroundBrush = CreateSolidBrush(highContrast ? GetSysColor(COLOR_WINDOW)
                                                            : ffui::ToColorRef(theme.background));
-    FillRect(dc, &client, backgroundBrush);
-    DeleteObject(backgroundBrush);
+    if (backgroundBrush != nullptr) {
+        FillRect(dc, &client, backgroundBrush);
+        DeleteObject(backgroundBrush);
+    }
     EnsureResultFonts();
 
     // final-product-completion-and-production-readiness 6.1: idle / searching /
@@ -2242,35 +2380,44 @@ void SearchPanel::PaintListEmptyState(HWND hwnd) {
 
     const COLORREF titleColor = highContrast ? GetSysColor(COLOR_WINDOWTEXT) : ffui::ToColorRef(theme.text);
     const COLORREF bodyColor = highContrast ? GetSysColor(COLOR_GRAYTEXT) : ffui::ToColorRef(theme.textSecondary);
-    const int blockWidth = (std::min)(static_cast<int>(client.right - client.left) - Scaled(UiMetrics::kSpaceL),
-                                      Scaled(520));
+    const int blockWidth = (std::max)(0, (std::min)(static_cast<int>(client.right - client.left) - Scaled(UiMetrics::kSpaceL),
+                                                    Scaled(520)));
 
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, titleColor);
-    RECT titleRect{0, 0, blockWidth, Scaled(56)};
-    SelectObject(dc, titleFont);
-    DrawTextW(dc, title, -1, &titleRect, DT_CALCRECT | DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
-    SetTextColor(dc, bodyColor);
-    RECT bodyRect{0, 0, blockWidth, 0};
-    SelectObject(dc, bodyFont);
-    DrawTextW(dc, body.c_str(), static_cast<int>(body.size()), &bodyRect,
-              DT_CALCRECT | DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+    if (blockWidth > 0) {
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, titleColor);
+        RECT titleRect{0, 0, blockWidth, Scaled(56)};
+        SelectObject(dc, titleFont);
+        DrawTextW(dc, title, -1, &titleRect, DT_CALCRECT | DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+        SetTextColor(dc, bodyColor);
+        RECT bodyRect{0, 0, blockWidth, 0};
+        SelectObject(dc, bodyFont);
+        DrawTextW(dc, body.c_str(), static_cast<int>(body.size()), &bodyRect,
+                  DT_CALCRECT | DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
 
-    const int blockHeight = (titleRect.bottom - titleRect.top) + Scaled(UiMetrics::kSpaceS) +
-                            (bodyRect.bottom - bodyRect.top);
-    int y = client.top + (std::max)(0, static_cast<int>(client.bottom - client.top) - blockHeight) / 2;
-    const int x = client.left + (std::max)(0, static_cast<int>(client.right - client.left) - blockWidth) / 2;
+        const int blockHeight = (titleRect.bottom - titleRect.top) + Scaled(UiMetrics::kSpaceS) +
+                                (bodyRect.bottom - bodyRect.top);
+        int y = client.top + (std::max)(0, static_cast<int>(client.bottom - client.top) - blockHeight) / 2;
+        const int x = client.left + (std::max)(0, static_cast<int>(client.right - client.left) - blockWidth) / 2;
 
-    RECT titleOut{x, y, x + blockWidth, y + (titleRect.bottom - titleRect.top)};
-    SelectObject(dc, titleFont);
-    SetTextColor(dc, titleColor);
-    DrawTextW(dc, title, -1, &titleOut, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
-    y += (titleRect.bottom - titleRect.top) + Scaled(UiMetrics::kSpaceS);
-    RECT bodyOut{x, y, x + blockWidth, y + (bodyRect.bottom - bodyRect.top)};
-    SelectObject(dc, bodyFont);
-    SetTextColor(dc, bodyColor);
-    DrawTextW(dc, body.c_str(), static_cast<int>(body.size()), &bodyOut,
-              DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+        RECT titleOut{x, y, x + blockWidth, y + (titleRect.bottom - titleRect.top)};
+        SelectObject(dc, titleFont);
+        SetTextColor(dc, titleColor);
+        DrawTextW(dc, title, -1, &titleOut, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+        y += (titleRect.bottom - titleRect.top) + Scaled(UiMetrics::kSpaceS);
+        RECT bodyOut{x, y, x + blockWidth, y + (bodyRect.bottom - bodyRect.top)};
+        SelectObject(dc, bodyFont);
+        SetTextColor(dc, bodyColor);
+        DrawTextW(dc, body.c_str(), static_cast<int>(body.size()), &bodyOut,
+                  DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+    }
+
+    if (dc == memDc) {
+        BitBlt(windowDc, 0, 0, clientW, clientH, memDc, 0, 0, SRCCOPY);
+        SelectObject(memDc, oldBitmap);
+    }
+    if (backBuffer != nullptr) DeleteObject(backBuffer);
+    if (memDc != nullptr) DeleteDC(memDc);
     EndPaint(hwnd, &paint);
 }
 
@@ -2760,6 +2907,10 @@ void SearchPanel::SetQueryAndDispatch(const std::wstring& query) {
 
 void SearchPanel::SetHistoryChangedCallback(std::function<void()> cb) {
     historyChanged_ = std::move(cb);
+}
+
+void SearchPanel::SetDragOutCallback(std::function<void(const std::vector<std::wstring>& paths, DWORD keyState)> cb) {
+    dragOut_ = std::move(cb);
 }
 
 // ---------------------------------------------------------------------------

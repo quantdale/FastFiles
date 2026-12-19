@@ -709,8 +709,13 @@ void TestAutomaticEvictionPreservesMixedVolumeSearchAndSnapshots() {
     Check(pipeline.ApplyMftBatch(large, pressure), "ingestion forces actual fine-to-whole-volume fallback");
     Check(pipeline.IsVolumeEvicted(large) && !pipeline.IsVolumeEvicted(small),
           "automatic policy evicts large old volume while preserving small hot volume");
-    Check(pipeline.ExportDirectorySnapshotBounded(large, L"Q:", 4).empty() && pipeline.IsVolumeEvicted(large),
-          "oversized cold snapshot request returns no partial generation and stays cold");
+    const auto beforeColdExportDiag = pipeline.GetProjectionMemoryDiagnostics();
+    const auto coldSnapshot = pipeline.ExportDirectorySnapshotBounded(large, L"Q:", 4);
+    const auto afterColdExportDiag = pipeline.GetProjectionMemoryDiagnostics();
+    Check(!coldSnapshot.empty() && coldSnapshot.size() <= 4 && pipeline.IsVolumeEvicted(large) &&
+              afterColdExportDiag.coldReloadCount == beforeColdExportDiag.coldReloadCount &&
+              afterColdExportDiag.subtreeEvictionCount == beforeColdExportDiag.subtreeEvictionCount,
+          "oversized cold snapshot serves bounded snapshot directly from Store without reloading or thrashing Projection");
     const auto hotSnapshot = pipeline.ExportDirectorySnapshotBounded(small, L"R:", 4);
     Check(hotSnapshot.size() == 1 && hotSnapshot.begin()->second.entries.size() == 1,
           "surviving hot snapshot has exact child links after compaction");
@@ -733,7 +738,13 @@ void TestAutomaticEvictionPreservesMixedVolumeSearchAndSnapshots() {
         Check(pipeline.ApplyMftBatch(large, {MakeRecord(999999, 5, u"automatic-new.txt")}), "cold ingestion remains durable on alternating passes");
         const auto result = pipeline.SearchIndexed(request);
         Check(exactResults(result), "alternating cold ingestion and search keeps exact result identities");
-        Check(pipeline.ExportDirectorySnapshotBounded(large, L"Q:", 4).empty(), "repeated oversized reload does not publish partial snapshots");
+        const auto passBeforeDiag = pipeline.GetProjectionMemoryDiagnostics();
+        const auto passColdSnapshot = pipeline.ExportDirectorySnapshotBounded(large, L"Q:", 4);
+        const auto passAfterDiag = pipeline.GetProjectionMemoryDiagnostics();
+        Check(!passColdSnapshot.empty() && passColdSnapshot.size() <= 4 && pipeline.IsVolumeEvicted(large) &&
+                  passAfterDiag.coldReloadCount == passBeforeDiag.coldReloadCount &&
+                  passAfterDiag.subtreeEvictionCount == passBeforeDiag.subtreeEvictionCount,
+              "repeated oversized cold snapshot serves bounded results without reload or eviction thrashing");
     }
     Check(pipeline.GetReadPlaneDiagnostics().activeDurableReaders == 0, "automatic-transition readers all release");
     pipeline.Close();
@@ -1220,6 +1231,8 @@ void TestTwoVolumeEvictionDuringScopedSearch() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    fftest::Check(appDataSandbox.IsActive(), "index pipeline concurrency test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestSearchDoesNotMonopolizePipelineState();
     TestReadPlaneFaultsAndColdCancellation();
     TestPipelineCloseCancelsActiveRead();

@@ -71,6 +71,11 @@ public:
     void EnsureCreated(ID2D1DeviceContext* context, IDWriteFactory* dwriteFactory);
     void SetVolumeInfo(const TreemapVolumeInfo& volume);
 
+    // UI-thread hit-testing helpers for right-click / keyboard context menus.
+    std::optional<TreemapUiaItemInfo> HitTestClientDipPoint(float dipX, float dipY) const;
+    std::optional<TreemapUiaItemInfo> FocusedTileInfo() const;
+    bool ClientDipRectForTile(const TreemapUiaItemInfo& tile, D2D1_RECT_F& outDip) const;
+
     // semantic-treemap-uia 6.x: the bounded, thread-safe semantic projection.
     // UIAutomationCore worker threads may call these; every accessor takes a
     // bounded lock over plain values and performs no filesystem/engine work.
@@ -138,6 +143,9 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hoverBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hoverOverlayBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> calculatingBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> folderHeaderBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> tooltipBgBrush_;
+    std::unordered_map<uint32_t, Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>> tileColorBrushes_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> textFormat_;
     bool resourcesCreated_ = false;
     bool darkTheme_ = false;

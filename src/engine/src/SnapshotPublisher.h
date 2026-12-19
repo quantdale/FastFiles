@@ -57,7 +57,7 @@ public:
 
     ~SnapshotPublisher();
 
-    bool Start(DWORD sessionId);
+    bool Start(DWORD sessionId, const std::wstring& sectionPrefixOverride = {});
     void Stop();
 
     // Replaces the full published view with a new immutable generation.
@@ -92,6 +92,11 @@ private:
 
     HANDLE mapping_ = nullptr;
     uint8_t* view_ = nullptr;
+    // Retain the immediately preceding generation mapping across one publish
+    // cycle so a client between SubscribeAck and MapSnapshotGeneration does not
+    // miss an in-flight rotation before NewGeneration catches up.
+    HANDLE previousMapping_ = nullptr;
+    uint8_t* previousView_ = nullptr;
     std::wstring sectionPrefix_;
     std::atomic<uint64_t> generation_{0};
     mutable std::mutex publishMutex_;

@@ -60,6 +60,11 @@ DWORD BeginFileDrag(const std::vector<std::wstring>& paths, DWORD keyState);
 // written, and std::optional<DWORD>{DROPEFFECT_NONE} when the target
 // explicitly reported an optimized move or no-op.
 std::optional<DWORD> PerformedDropEffectFromDataObject(IDataObject* object);
+// Publishes CFSTR_PERFORMEDDROPEFFECT (and optionally
+// CFSTR_LOGICALPERFORMEDDROPEFFECT when `logicalEffect != DROPEFFECT_NONE`)
+// onto `object`, e.g. DROPEFFECT_NONE for an optimized/async move.
+bool SetPerformedDropEffect(IDataObject* object, DWORD performedEffect,
+                            DWORD logicalEffect = DROPEFFECT_NONE);
 // complete-ole-drag-source-move-effect D1: returns the drag-out source paths
 // that must be Recycle-Bin deleted to complete a MOVE. COPY and LINK never
 // delete; MOVE deletes only sources that still exist (a target that moved the

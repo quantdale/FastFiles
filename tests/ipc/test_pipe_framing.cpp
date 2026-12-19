@@ -695,6 +695,8 @@ void TestPeerDisconnectDuringHeader() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    fftest::Check(appDataSandbox.IsActive(), "pipe framing test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestMaximumValidPayloadRoundTrips();
     TestOversizedWriteRejectedBeforeIo();
     TestMalformedHeadersRejectedWithoutPayloadRead();

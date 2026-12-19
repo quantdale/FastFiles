@@ -1,4 +1,6 @@
+#include "ExtendedPath.h"
 #include "Preview.h"
+#include "ffprotocol/WindowsPath.h"
 
 #include <algorithm>
 #include <chrono>
@@ -7,6 +9,8 @@
 #include <initializer_list>
 #include <thread>
 #include <windows.h>
+#include <winternl.h>
+#include <cfapi.h>
 #include <shobjidl.h>
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -34,6 +38,42 @@ bool HasExtension(const std::wstring& path, std::initializer_list<const wchar_t*
     });
 }
 
+struct UniqueHandle {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+
+    UniqueHandle() noexcept = default;
+    explicit UniqueHandle(HANDLE h) noexcept : handle(h) {}
+    ~UniqueHandle() { reset(); }
+
+    UniqueHandle(const UniqueHandle&) = delete;
+    UniqueHandle& operator=(const UniqueHandle&) = delete;
+
+    UniqueHandle(UniqueHandle&& other) noexcept : handle(other.handle) {
+        other.handle = INVALID_HANDLE_VALUE;
+    }
+
+    UniqueHandle& operator=(UniqueHandle&& other) noexcept {
+        if (this != &other) {
+            reset();
+            handle = other.handle;
+            other.handle = INVALID_HANDLE_VALUE;
+        }
+        return *this;
+    }
+
+    void reset(HANDLE next = INVALID_HANDLE_VALUE) noexcept {
+        if (handle != INVALID_HANDLE_VALUE && handle != nullptr) {
+            CloseHandle(handle);
+        }
+        handle = next;
+    }
+
+    HANDLE get() const noexcept { return handle; }
+    explicit operator bool() const noexcept {
+        return handle != INVALID_HANDLE_VALUE && handle != nullptr;
+    }
+};
+
 // ui-v3 preview: map a Win32 open/read error onto a deliberate preview state.
 // Access denied is its own state so the pane can explain the difference
 // between "not allowed" and "not there anymore".
@@ -45,15 +85,16 @@ PreviewState StateForFileError(DWORD error) {
 }
 
 bool IsCloudPlaceholderFile(const FileDescriptor& descriptor) {
+    if (descriptor.isDirectory ||
+        (descriptor.attributes != INVALID_FILE_ATTRIBUTES &&
+         (descriptor.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
+        return false;
+    }
     if (IsCloudPlaceholderAttributes(descriptor.attributes)) {
         return true;
     }
-    if (descriptor.attributes == 0 && !descriptor.path.empty()) {
-        // Metadata-only query: never opens the file or triggers cloud recall.
-        const DWORD attrs = GetFileAttributesW(descriptor.path.c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES && IsCloudPlaceholderAttributes(attrs)) {
-            return true;
-        }
+    if (!descriptor.path.empty()) {
+        return IsDehydratedCloudPlaceholderPath(descriptor.path);
     }
     return false;
 }
@@ -79,9 +120,19 @@ public:
         if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
             return {};
         }
+        const std::wstring openPath = ExtendedLengthPath(descriptor.path);
+        UniqueHandle file(CreateFileW(openPath.c_str(), GENERIC_READ,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_NO_RECALL, nullptr));
+        if (!file) {
+            PreviewResult failure;
+            failure.state = StateForFileError(GetLastError());
+            return failure;
+        }
         Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
-        const HRESULT openResult = factory->CreateDecoderFromFilename(descriptor.path.c_str(), nullptr, GENERIC_READ,
-                                                                      WICDecodeMetadataCacheOnDemand, &decoder);
+        const HRESULT openResult = factory->CreateDecoderFromFileHandle(
+            reinterpret_cast<ULONG_PTR>(file.get()), nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
         if (FAILED(openResult)) {
             PreviewResult failure;
             failure.state =
@@ -195,55 +246,11 @@ public:
 class TextPreviewProvider final : public IPreviewProvider {
 public:
     MatchResult GetPriority(const FileDescriptor& descriptor) const override {
-        if (HasExtension(descriptor.path, {L".txt", L".log", L".md", L".markdown", L".json", L".jsonc",
-                                           L".xml", L".yaml", L".yml", L".toml", L".ini", L".cfg", L".conf",
-                                           L".csv", L".tsv", L".sql", L".cpp", L".cc", L".cxx", L".c",
-                                           L".h", L".hpp", L".hh", L".cs", L".py", L".js", L".mjs", L".cjs",
-                                           L".ts", L".tsx", L".jsx", L".vue", L".svelte", L".rs", L".go",
-                                           L".java", L".kt", L".rb", L".php", L".html", L".htm", L".css",
-                                           L".scss", L".less", L".cmake", L".ps1", L".psm1", L".psd1",
-                                           L".bat", L".cmd", L".sh", L".bash", L".zsh", L".gitignore",
-                                           L".gitattributes", L".editorconfig", L".env", L".sln",
-                                           L".vcxproj", L".csproj", L".gradle", L".svg", L".rc", L".manifest"})) {
-            return MatchResult::ExtensionMatch;
-        }
-        // Known extensionless text files
-        const size_t slash = descriptor.path.find_last_of(L"\\/");
-        const std::wstring leaf = slash == std::wstring::npos ? descriptor.path : descriptor.path.substr(slash + 1);
-        if (_wcsicmp(leaf.c_str(), L"Makefile") == 0 || _wcsicmp(leaf.c_str(), L"Dockerfile") == 0 ||
-            _wcsicmp(leaf.c_str(), L"LICENSE") == 0 || _wcsicmp(leaf.c_str(), L"README") == 0 ||
-            _wcsicmp(leaf.c_str(), L"CHANGELOG") == 0 || _wcsicmp(leaf.c_str(), L"AUTHORS") == 0) {
-            return MatchResult::ExtensionMatch;
-        }
-        // Reject known binary extensions from content sniffing so corrupt
-        // images/archives/executables fall through cleanly.
-        if (HasExtension(descriptor.path, {L".png", L".jpg", L".jpeg", L".gif", L".bmp", L".ico", L".webp",
-                                           L".tiff", L".tif", L".heic", L".heif", L".avif", L".pdf",
-                                           L".zip", L".7z", L".rar", L".tar", L".gz", L".exe", L".dll",
-                                           L".msi", L".pdb", L".obj", L".lib", L".mp4", L".mkv", L".avi",
-                                           L".mov", L".mp3", L".wav", L".flac", L".db", L".sqlite", L".bin"})) {
-            return MatchResult::NoMatch;
-        }
-        if (IsCloudPlaceholderFile(descriptor) || descriptor.isDirectory || descriptor.path.empty()) {
-            return MatchResult::NoMatch;
-        }
-        // Content sniff: read up to 2 KiB and check for valid printable UTF-8/ASCII with no NUL bytes.
-        HANDLE probe = CreateFileW(descriptor.path.c_str(), GENERIC_READ,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (probe == INVALID_HANDLE_VALUE) return MatchResult::NoMatch;
-        char sample[2048]{};
-        DWORD read = 0;
-        const BOOL ok = ReadFile(probe, sample, sizeof(sample), &read, nullptr);
-        CloseHandle(probe);
-        if (!ok || read == 0) return MatchResult::NoMatch;
-        size_t suspicious = 0;
-        for (DWORD i = 0; i < read; ++i) {
-            const unsigned char ch = static_cast<unsigned char>(sample[i]);
-            if (ch == 0) return MatchResult::NoMatch;
-            if (ch < 0x09 || (ch > 0x0D && ch < 0x20)) ++suspicious;
-        }
-        return (suspicious * 20 <= read) ? MatchResult::ContentSniffMatch : MatchResult::NoMatch;
+        return GetPriorityImpl(descriptor, nullptr);
+    }
+
+    MatchResult CheckPriority(const FileDescriptor& descriptor, const CancellationToken& cancellation) const override {
+        return GetPriorityImpl(descriptor, &cancellation);
     }
 
     PreviewResult CreatePreview(const FileDescriptor& descriptor, const CancellationToken& cancellation) const override {
@@ -262,9 +269,13 @@ public:
         const DWORD kByteCeiling = descriptor.maxBytes > 0
             ? static_cast<DWORD>((std::min)(descriptor.maxBytes, kMaxTextReadBytes))
             : kDefaultByteCeiling;
-        HANDLE file = CreateFileW(descriptor.path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (file == INVALID_HANDLE_VALUE) {
+        const std::wstring openPath = ExtendedLengthPath(descriptor.path);
+        UniqueHandle file(CreateFileW(openPath.c_str(), GENERIC_READ,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_NO_RECALL,
+                                      nullptr));
+        if (!file) {
             // ui-v3 preview: denied/missing/locked opens resolve to distinct
             // deliberate states instead of an unexplained empty pane.
             PreviewResult failure;
@@ -272,17 +283,18 @@ public:
             return failure;
         }
         LARGE_INTEGER size{};
-        const bool gotSize = GetFileSizeEx(file, &size) != FALSE;
+        const bool gotSize = GetFileSizeEx(file.get(), &size) != FALSE;
         const DWORD bytesToRead = gotSize && size.QuadPart > kByteCeiling ? kByteCeiling :
             static_cast<DWORD>(gotSize ? size.QuadPart : kByteCeiling);
         std::vector<char> bytes(bytesToRead);
         DWORD read = 0;
-        const BOOL ok = bytesToRead == 0 ? TRUE : ReadFile(file, bytes.data(), bytesToRead, &read, nullptr);
-        CloseHandle(file);
+        const BOOL ok = bytesToRead == 0 ? TRUE : ReadFile(file.get(), bytes.data(), bytesToRead, &read, nullptr);
+        const DWORD readError = ok ? ERROR_SUCCESS : GetLastError();
+        file.reset();
         if (!ok || cancellation.IsCancelled()) {
             if (!ok) {
                 PreviewResult failure;
-                failure.state = StateForFileError(GetLastError());
+                failure.state = StateForFileError(readError);
                 return failure;
             }
             return {};
@@ -350,6 +362,65 @@ public:
     }
 
 private:
+    static MatchResult GetPriorityImpl(const FileDescriptor& descriptor, const CancellationToken* cancellation) {
+        if (cancellation != nullptr && cancellation->IsCancelled()) {
+            return MatchResult::NoMatch;
+        }
+        if (HasExtension(descriptor.path, {L".txt", L".log", L".md", L".markdown", L".json", L".jsonc",
+                                           L".xml", L".yaml", L".yml", L".toml", L".ini", L".cfg", L".conf",
+                                           L".csv", L".tsv", L".sql", L".cpp", L".cc", L".cxx", L".c",
+                                           L".h", L".hpp", L".hh", L".cs", L".py", L".js", L".mjs", L".cjs",
+                                           L".ts", L".tsx", L".jsx", L".vue", L".svelte", L".rs", L".go",
+                                           L".java", L".kt", L".rb", L".php", L".html", L".htm", L".css",
+                                           L".scss", L".less", L".cmake", L".ps1", L".psm1", L".psd1",
+                                           L".bat", L".cmd", L".sh", L".bash", L".zsh", L".gitignore",
+                                           L".gitattributes", L".editorconfig", L".env", L".sln",
+                                           L".vcxproj", L".csproj", L".gradle", L".svg", L".rc", L".manifest"})) {
+            return MatchResult::ExtensionMatch;
+        }
+        const size_t slash = descriptor.path.find_last_of(L"\\/");
+        const std::wstring leaf = slash == std::wstring::npos ? descriptor.path : descriptor.path.substr(slash + 1);
+        if (_wcsicmp(leaf.c_str(), L"Makefile") == 0 || _wcsicmp(leaf.c_str(), L"Dockerfile") == 0 ||
+            _wcsicmp(leaf.c_str(), L"LICENSE") == 0 || _wcsicmp(leaf.c_str(), L"README") == 0 ||
+            _wcsicmp(leaf.c_str(), L"CHANGELOG") == 0 || _wcsicmp(leaf.c_str(), L"AUTHORS") == 0) {
+            return MatchResult::ExtensionMatch;
+        }
+        if (HasExtension(descriptor.path, {L".png", L".jpg", L".jpeg", L".gif", L".bmp", L".ico", L".webp",
+                                           L".tiff", L".tif", L".heic", L".heif", L".avif", L".pdf",
+                                           L".zip", L".7z", L".rar", L".tar", L".gz", L".exe", L".dll",
+                                           L".msi", L".pdb", L".obj", L".lib", L".mp4", L".mkv", L".avi",
+                                           L".mov", L".mp3", L".wav", L".flac", L".db", L".sqlite", L".bin"})) {
+            return MatchResult::NoMatch;
+        }
+        if (IsCloudPlaceholderFile(descriptor) || descriptor.isDirectory || descriptor.path.empty()) {
+            return MatchResult::NoMatch;
+        }
+        if (cancellation != nullptr && cancellation->IsCancelled()) {
+            return MatchResult::NoMatch;
+        }
+        const std::wstring openPath = ExtendedLengthPath(descriptor.path);
+        UniqueHandle probe(CreateFileW(openPath.c_str(), GENERIC_READ,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       nullptr, OPEN_EXISTING,
+                                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_NO_RECALL,
+                                       nullptr));
+        if (!probe) return MatchResult::NoMatch;
+        char sample[2048]{};
+        DWORD read = 0;
+        const BOOL ok = ReadFile(probe.get(), sample, sizeof(sample), &read, nullptr);
+        probe.reset();
+        if (!ok || read == 0 || (cancellation != nullptr && cancellation->IsCancelled())) {
+            return MatchResult::NoMatch;
+        }
+        size_t suspicious = 0;
+        for (DWORD i = 0; i < read; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(sample[i]);
+            if (ch == 0) return MatchResult::NoMatch;
+            if (ch < 0x09 || (ch > 0x0D && ch < 0x20)) ++suspicious;
+        }
+        return (suspicious * 20 <= read) ? MatchResult::ContentSniffMatch : MatchResult::NoMatch;
+    }
+
     static void LimitLines(PreviewResult& result, bool byteTruncated) {
         constexpr size_t kLineCeiling = 4000;
         size_t lines = 0;
@@ -378,31 +449,30 @@ public:
             cloud.state = PreviewState::CloudPlaceholder;
             return cloud;
         }
-        HANDLE file = CreateFileW(descriptor.path.c_str(), GENERIC_READ,
-                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE) {
+        const std::wstring openPath = ExtendedLengthPath(descriptor.path);
+        UniqueHandle file(CreateFileW(openPath.c_str(), GENERIC_READ,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_NO_RECALL, nullptr));
+        if (!file) {
             PreviewResult fail;
             fail.state = StateForFileError(GetLastError());
             return fail;
         }
         LARGE_INTEGER fileSize{};
-        if (!GetFileSizeEx(file, &fileSize) || fileSize.QuadPart < 22) {
-            CloseHandle(file);
+        if (!GetFileSizeEx(file.get(), &fileSize) || fileSize.QuadPart < 22) {
             return {};
         }
         // Scan trailing 65 KiB for ZIP End-of-Central-Directory signature 0x06054b50.
         const uint64_t tailSize = static_cast<uint64_t>((std::min)(fileSize.QuadPart, static_cast<LONGLONG>(65557)));
         LARGE_INTEGER seekPos{};
         seekPos.QuadPart = fileSize.QuadPart - static_cast<LONGLONG>(tailSize);
-        if (!SetFilePointerEx(file, seekPos, nullptr, FILE_BEGIN)) {
-            CloseHandle(file);
+        if (!SetFilePointerEx(file.get(), seekPos, nullptr, FILE_BEGIN)) {
             return {};
         }
         std::vector<uint8_t> tail(static_cast<size_t>(tailSize));
         DWORD tailRead = 0;
-        if (!ReadFile(file, tail.data(), static_cast<DWORD>(tailSize), &tailRead, nullptr) || tailRead < 22) {
-            CloseHandle(file);
+        if (!ReadFile(file.get(), tail.data(), static_cast<DWORD>(tailSize), &tailRead, nullptr) || tailRead < 22) {
             return {};
         }
         auto readU16 = [](const uint8_t* p) -> uint16_t {
@@ -420,7 +490,6 @@ public:
             }
         }
         if (eocdPos == std::string::npos) {
-            CloseHandle(file);
             return {};
         }
         const uint16_t entryCount = readU16(tail.data() + eocdPos + 10);
@@ -430,14 +499,13 @@ public:
         const uint32_t readBytes = (std::min)(cdSize, kMaxCdRead);
         LARGE_INTEGER cdSeek{};
         cdSeek.QuadPart = cdOffset;
-        if (readBytes == 0 || !SetFilePointerEx(file, cdSeek, nullptr, FILE_BEGIN)) {
-            CloseHandle(file);
+        if (readBytes == 0 || !SetFilePointerEx(file.get(), cdSeek, nullptr, FILE_BEGIN)) {
             return {};
         }
         std::vector<uint8_t> cd(readBytes);
         DWORD cdRead = 0;
-        const BOOL cdOk = ReadFile(file, cd.data(), readBytes, &cdRead, nullptr);
-        CloseHandle(file);
+        const BOOL cdOk = ReadFile(file.get(), cd.data(), readBytes, &cdRead, nullptr);
+        file.reset();
         if (!cdOk || cdRead < 46) return {};
 
         std::wstring listing = L"ZIP Archive \u2022 " + std::to_wstring(entryCount) +
@@ -496,13 +564,18 @@ public:
         }
         Microsoft::WRL::ComPtr<IShellItem> item;
         if (FAILED(SHCreateItemFromParsingName(descriptor.path.c_str(), nullptr, IID_PPV_ARGS(&item))) || !item) {
-            return {};
+            const std::wstring extPath = ExtendedLengthPath(descriptor.path);
+            if (extPath == descriptor.path ||
+                FAILED(SHCreateItemFromParsingName(extPath.c_str(), nullptr, IID_PPV_ARGS(&item))) || !item) {
+                return {};
+            }
         }
         Microsoft::WRL::ComPtr<IShellItemImageFactory> factory;
         if (FAILED(item.As(&factory)) || !factory) return {};
         SIZE size{512, 512};
         HBITMAP hbmp = nullptr;
-        if (FAILED(factory->GetImage(size, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK, &hbmp)) || hbmp == nullptr) {
+        if (FAILED(factory->GetImage(size, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK | SIIGBF_INCACHEONLY, &hbmp)) ||
+            hbmp == nullptr) {
             return {};
         }
         Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
@@ -540,6 +613,58 @@ public:
 
 } // namespace
 
+bool IsDehydratedCloudPlaceholder(DWORD attributes, DWORD reparseTag) noexcept {
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return false;
+    }
+    if ((attributes & kCloudPlaceholderAttributes) != 0) {
+        return true;
+    }
+    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && reparseTag != 0) {
+        const CF_PLACEHOLDER_STATE state = CfGetPlaceholderStateFromAttributeTag(attributes, reparseTag);
+        if (state == CF_PLACEHOLDER_STATE_INVALID) {
+            return false;
+        }
+        if ((state & CF_PLACEHOLDER_STATE_PLACEHOLDER) == 0) {
+            return false;
+        }
+        return (state & (CF_PLACEHOLDER_STATE_PARTIAL | CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK)) != 0 ||
+               ((state & CF_PLACEHOLDER_STATE_IN_SYNC) == 0 && (attributes & FILE_ATTRIBUTE_UNPINNED) != 0);
+    }
+    return false;
+}
+
+bool IsDehydratedCloudPlaceholderPath(const std::wstring& path) {
+    if (path.empty()) {
+        return false;
+    }
+    const std::wstring extPath = ExtendedLengthPath(path);
+    UniqueHandle handle(CreateFileW(
+        extPath.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL, nullptr));
+    if (handle) {
+        FILE_ATTRIBUTE_TAG_INFO tagInfo{};
+        if (GetFileInformationByHandleEx(handle.get(), FileAttributeTagInfo, &tagInfo, sizeof(tagInfo)) != FALSE) {
+            return IsDehydratedCloudPlaceholder(tagInfo.FileAttributes, tagInfo.ReparseTag);
+        }
+    }
+    WIN32_FIND_DATAW findData{};
+    HANDLE findHandle = FindFirstFileExW(extPath.c_str(), FindExInfoBasic, &findData,
+                                         FindExSearchNameMatch, nullptr, 0);
+    if (findHandle != INVALID_HANDLE_VALUE) {
+        FindClose(findHandle);
+        const DWORD reparseTag =
+            (findData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ? findData.dwReserved0 : 0;
+        return IsDehydratedCloudPlaceholder(findData.dwFileAttributes, reparseTag);
+    }
+    WIN32_FILE_ATTRIBUTE_DATA attrData{};
+    if (GetFileAttributesExW(extPath.c_str(), GetFileExInfoStandard, &attrData) != FALSE) {
+        return IsDehydratedCloudPlaceholder(attrData.dwFileAttributes, 0);
+    }
+    return false;
+}
+
 void PreviewProviderRegistry::Register(std::unique_ptr<IPreviewProvider> provider) {
     providers_.push_back(std::move(provider));
 }
@@ -552,7 +677,10 @@ PreviewResult PreviewProviderRegistry::CreatePreview(const FileDescriptor& descr
     }
     for (MatchResult pass : {MatchResult::ExtensionMatch, MatchResult::ContentSniffMatch}) {
         for (const auto& provider : providers_) {
-            if (provider->GetPriority(descriptor) != pass) {
+            if (cancellation.IsCancelled()) {
+                return {};
+            }
+            if (provider->CheckPriority(descriptor, cancellation) != pass) {
                 continue;
             }
             try {
@@ -605,9 +733,11 @@ PreviewController::~PreviewController() {
         if (cancellation_) {
             cancellation_->store(true);
         }
+        activePath_.clear();
         pendingWork_.clear();
     }
     workAvailable_.notify_all();
+    idleCv_.notify_all();
     for (std::thread& worker : workers_) {
         worker.join();
     }
@@ -615,17 +745,31 @@ PreviewController::~PreviewController() {
 
 void PreviewController::WorkerLoop() {
     for (;;) {
-        std::function<void()> work;
+        PendingWorkItem item;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             workAvailable_.wait(lock, [this] { return stopping_ || !pendingWork_.empty(); });
             if (stopping_) {
                 return;
             }
-            work = std::move(pendingWork_.front());
+            item = std::move(pendingWork_.front());
             pendingWork_.pop_front();
+            inFlight_.push_back({item.requestId, item.path, item.cancellation});
         }
-        work();
+        struct InFlightGuard {
+            PreviewController* self;
+            uint64_t requestId;
+            ~InFlightGuard() {
+                {
+                    std::lock_guard<std::mutex> lock(self->mutex_);
+                    std::erase_if(self->inFlight_, [this](const InFlightWorkItem& entry) {
+                        return entry.requestId == requestId;
+                    });
+                }
+                self->idleCv_.notify_all();
+            }
+        } guard{this, item.requestId};
+        item.run();
     }
 }
 
@@ -638,13 +782,15 @@ uint64_t PreviewController::Request(const FileDescriptor& descriptor) {
             cancellation_->store(true);
         }
         cancellation_ = cancellation;
+        activePath_ = descriptor.path;
         requestId = ++requestId_;
         // A newer selection supersedes every queued preview. Keep only the
         // latest work item; already-running workers still observe their
         // cancellation token and perform the final request-identity check
         // before invoking the UI callback.
         pendingWork_.clear();
-        pendingWork_.push_back([this, descriptor, cancellation, requestId] {
+        pendingWork_.push_back({requestId, descriptor.path, cancellation,
+                                [this, descriptor, cancellation, requestId] {
         const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         PreviewResult result = registry_.CreatePreview(descriptor, CancellationToken(cancellation));
         if (SUCCEEDED(comResult)) {
@@ -664,7 +810,7 @@ uint64_t PreviewController::Request(const FileDescriptor& descriptor) {
         if (stillCurrent && !cancellation->load()) {
             completion_(requestId, std::move(result));
         }
-        });
+        }});
     }
     workAvailable_.notify_one();
     return requestId;
@@ -675,8 +821,54 @@ void PreviewController::Clear() {
     if (cancellation_) {
         cancellation_->store(true);
     }
+    activePath_.clear();
     ++requestId_;
     pendingWork_.clear();
+}
+
+void PreviewController::CancelAndWaitForPaths(const std::vector<std::wstring>& targetPaths, uint32_t timeoutMs) {
+    if (targetPaths.empty()) {
+        return;
+    }
+    const auto matchesAny = [&targetPaths](const std::wstring& candidate) {
+        if (candidate.empty()) {
+            return false;
+        }
+        return std::any_of(targetPaths.begin(), targetPaths.end(), [&candidate](const std::wstring& target) {
+            return ffprotocol::IsSameOrDescendantWindowsPath(candidate, target);
+        });
+    };
+
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (matchesAny(activePath_)) {
+        if (cancellation_) {
+            cancellation_->store(true);
+        }
+        activePath_.clear();
+        ++requestId_;
+    }
+    for (auto it = pendingWork_.begin(); it != pendingWork_.end();) {
+        if (matchesAny(it->path)) {
+            if (it->cancellation) {
+                it->cancellation->store(true);
+            }
+            it = pendingWork_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (const auto& active : inFlight_) {
+        if (matchesAny(active.path) && active.cancellation) {
+            active.cancellation->store(true);
+        }
+    }
+    idleCv_.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&] {
+        if (stopping_) {
+            return true;
+        }
+        return std::none_of(inFlight_.begin(), inFlight_.end(),
+                            [&matchesAny](const InFlightWorkItem& entry) { return matchesAny(entry.path); });
+    });
 }
 
 } // namespace ffui

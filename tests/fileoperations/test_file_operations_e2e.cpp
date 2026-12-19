@@ -1,4 +1,5 @@
 #include "FileOperations.h"
+#include "RestartManagerAttribution.h"
 
 #include <chrono>
 #include <cwchar>
@@ -16,6 +17,7 @@
 #include <aclapi.h>
 #include <sherrors.h>
 #include <shlobj.h>
+#include <shellapi.h>
 #include <deque>
 #include "../TestSupport.h"
 #include "ffprotocol/WindowsPath.h"
@@ -816,6 +818,28 @@ void CheckRestoreConflictBatches(ffui::FileOperations& operations, const std::fi
 } // namespace
 
 int main(int argc, char** argv) {
+    {
+        int wargc = 0;
+        LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+        if (wargv != nullptr && wargc == 4 && wcscmp(wargv[1], L"--hold-lock") == 0) {
+            HANDLE lockHandle = CreateFileW(
+                wargv[2], GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (lockHandle != INVALID_HANDLE_VALUE) {
+                HANDLE readyEvent = OpenEventW(EVENT_MODIFY_STATE, FALSE, wargv[3]);
+                if (readyEvent != nullptr) {
+                    SetEvent(readyEvent);
+                    CloseHandle(readyEvent);
+                }
+                Sleep(30000);
+                CloseHandle(lockHandle);
+            }
+            LocalFree(wargv);
+            return lockHandle != INVALID_HANDLE_VALUE ? 0 : 1;
+        }
+        if (wargv != nullptr) {
+            LocalFree(wargv);
+        }
+    }
     Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "COM initialization failed");
     WNDCLASSW windowClass{};
     windowClass.lpfnWndProc = EventProc;
@@ -1443,6 +1467,305 @@ int main(int argc, char** argv) {
     Check(event->kind == ffui::FileOperationEventKind::Completed && event->failures.empty() &&
               std::filesystem::is_directory(root / L"after-restart"),
           "operation was cancelled after Start following Stop");
+
+    // Two-phase atomic BatchRename: swap a<->b, chain 1->2->3->4, single-step
+    // multi-file undo, and Phase-2 failure rollback with zero .ff_batch_* temp residue.
+    {
+        const auto batchDir = root / L"batch-rename";
+        std::filesystem::create_directories(batchDir);
+
+        // 1. Swap a.txt <-> b.txt + single-step multi-file undo
+        WriteText(batchDir / L"a.txt", "alpha");
+        WriteText(batchDir / L"b.txt", "beta");
+        ffui::FileOperationRequest swapReq{};
+        swapReq.kind = ffui::FileOperationKind::BatchRename;
+        swapReq.batchRenamePairs = {
+            {(batchDir / L"a.txt").wstring(), L"b.txt"},
+            {(batchDir / L"b.txt").wstring(), L"a.txt"},
+        };
+        swapReq.recordHistory = true;
+        auto swapEv = Run(operations, std::move(swapReq));
+        Check(swapEv && swapEv->kind == ffui::FileOperationEventKind::Completed &&
+                  swapEv->failures.empty() && swapEv->completed == 2 &&
+                  ReadText(batchDir / L"a.txt") == "beta" &&
+                  ReadText(batchDir / L"b.txt") == "alpha",
+              "two-phase BatchRename swaps a.txt <-> b.txt atomically");
+        Check(swapEv && swapEv->reversibleOperation.has_value() &&
+                  swapEv->reversibleOperation->kind == ffui::ReversibleOperationKind::Rename &&
+                  swapEv->reversibleOperation->paths.size() == 2,
+              "BatchRename records a single reversible multi-file operation");
+        if (swapEv && swapEv->reversibleOperation) {
+            ffui::FileOperationRequest undoSwap{};
+            undoSwap.kind = ffui::FileOperationKind::BatchRename;
+            undoSwap.recordHistory = false;
+            for (const auto& rp : swapEv->reversibleOperation->paths) {
+                undoSwap.batchRenamePairs.emplace_back(
+                    rp.resultingPath, std::filesystem::path(rp.originalPath).filename().wstring());
+            }
+            auto undoEv = Run(operations, std::move(undoSwap));
+            Check(undoEv && undoEv->failures.empty() && !undoEv->reversibleOperation &&
+                      ReadText(batchDir / L"a.txt") == "alpha" &&
+                      ReadText(batchDir / L"b.txt") == "beta",
+                  "BatchRename single-step multi-file undo restores original swap state");
+        }
+
+        // 2. Chain 1.txt -> 2.txt, 2.txt -> 3.txt, 3.txt -> 4.txt
+        WriteText(batchDir / L"1.txt", "one");
+        WriteText(batchDir / L"2.txt", "two");
+        WriteText(batchDir / L"3.txt", "three");
+        ffui::FileOperationRequest chainReq{};
+        chainReq.kind = ffui::FileOperationKind::BatchRename;
+        chainReq.batchRenamePairs = {
+            {(batchDir / L"1.txt").wstring(), L"2.txt"},
+            {(batchDir / L"2.txt").wstring(), L"3.txt"},
+            {(batchDir / L"3.txt").wstring(), L"4.txt"},
+        };
+        auto chainEv = Run(operations, std::move(chainReq));
+        Check(chainEv && chainEv->failures.empty() && chainEv->completed == 3 &&
+                  !std::filesystem::exists(batchDir / L"1.txt") &&
+                  ReadText(batchDir / L"2.txt") == "one" &&
+                  ReadText(batchDir / L"3.txt") == "two" &&
+                  ReadText(batchDir / L"4.txt") == "three",
+              "two-phase BatchRename executes chain 1->2->3->4 without collision");
+
+        // 3a. Phase-2 partial failure: p1 commits, p2 fails on occupied.txt ->
+        // p2 rolls back from staging to p2.txt, zero .ff_batch_* temp residue,
+        // and reversibleOperation records ONLY actually committed p1.
+        WriteText(batchDir / L"p1.txt", "p1");
+        WriteText(batchDir / L"p2.txt", "p2");
+        WriteText(batchDir / L"occupied.txt", "blocker");
+        ffui::FileOperationRequest failReq{};
+        failReq.kind = ffui::FileOperationKind::BatchRename;
+        failReq.batchRenamePairs = {
+            {(batchDir / L"p1.txt").wstring(), L"p1_renamed.txt"},
+            {(batchDir / L"p2.txt").wstring(), L"occupied.txt"},
+        };
+        failReq.recordHistory = true;
+        auto failEv = Run(operations, std::move(failReq));
+        bool tempResidue = false;
+        for (const auto& entry : std::filesystem::directory_iterator(batchDir)) {
+            const auto fname = entry.path().filename().wstring();
+            if (fname.starts_with(L".ff_batch_")) tempResidue = true;
+        }
+        Check(failEv && !failEv->failures.empty() &&
+                  failEv->reversibleOperation.has_value() &&
+                  failEv->reversibleOperation->paths.size() == 1 &&
+                  std::filesystem::exists(batchDir / L"p1_renamed.txt") &&
+                  ReadText(batchDir / L"p2.txt") == "p2" &&
+                  ReadText(batchDir / L"occupied.txt") == "blocker" &&
+                  !tempResidue,
+              "BatchRename Phase-2 failure rolls back uncommitted staging item and records only committed pair");
+
+        // 3b. Phase-2 failure where committed c1->c2 blocks c2's rollback ->
+        // Phase-2 reverses c1 back to c1.txt so c2.txt restores cleanly, zero residue.
+        WriteText(batchDir / L"c1.txt", "c1");
+        WriteText(batchDir / L"c2.txt", "c2");
+        ffui::FileOperationRequest blockedFailReq{};
+        blockedFailReq.kind = ffui::FileOperationKind::BatchRename;
+        blockedFailReq.batchRenamePairs = {
+            {(batchDir / L"c1.txt").wstring(), L"c2.txt"},
+            {(batchDir / L"c2.txt").wstring(), L"occupied.txt"},
+        };
+        blockedFailReq.recordHistory = true;
+        auto blockedFailEv = Run(operations, std::move(blockedFailReq));
+        bool blockedTempResidue = false;
+        for (const auto& entry : std::filesystem::directory_iterator(batchDir)) {
+            const auto fname = entry.path().filename().wstring();
+            if (fname.starts_with(L".ff_batch_")) blockedTempResidue = true;
+        }
+        Check(blockedFailEv && !blockedFailEv->failures.empty() &&
+                  !blockedFailEv->reversibleOperation &&
+                  ReadText(batchDir / L"c1.txt") == "c1" &&
+                  ReadText(batchDir / L"c2.txt") == "c2" &&
+                  ReadText(batchDir / L"occupied.txt") == "blocker" &&
+                  !blockedTempResidue,
+              "BatchRename Phase-2 blocked rollback reverses prior committed chain item with zero temp residue");
+    }
+
+    // M2: Pre-mutation hook ordering & exact paths on Rename, BatchRename, Move, Delete.
+    {
+        const auto hookDir = root / L"pre-mutation-hook";
+        const auto hookMoveDest = hookDir / L"dest";
+        std::filesystem::create_directories(hookMoveDest);
+
+        std::vector<std::wstring> observedPaths;
+        bool sourceExistedBeforeHook = false;
+        bool targetAbsentBeforeHook = false;
+        int hookCalls = 0;
+
+        const auto renameSrc = hookDir / L"rename-src.txt";
+        const auto renameTarget = hookDir / L"rename-dst.txt";
+        WriteText(renameSrc, "rename-hook");
+        operations.SetPreMutationHook([&](const std::vector<std::wstring>& paths) {
+            ++hookCalls;
+            observedPaths = paths;
+            sourceExistedBeforeHook = std::filesystem::exists(renameSrc);
+            targetAbsentBeforeHook = !std::filesystem::exists(renameTarget);
+        });
+        auto ev = Run(operations, {ffui::FileOperationKind::Rename, {renameSrc.wstring()}, {}, L"rename-dst.txt", true});
+        Check(ev && ev->failures.empty() && hookCalls == 1 && sourceExistedBeforeHook && targetAbsentBeforeHook &&
+                  observedPaths == std::vector<std::wstring>{renameSrc.wstring(), renameTarget.wstring()},
+              "Rename invokes pre-mutation hook with source and target before OS rename");
+
+        const auto batchA = hookDir / L"batch-a.txt";
+        const auto batchB = hookDir / L"batch-b.txt";
+        const auto batchADst = hookDir / L"batch-a2.txt";
+        const auto batchBDst = hookDir / L"batch-b2.txt";
+        WriteText(batchA, "ba");
+        WriteText(batchB, "bb");
+        hookCalls = 0;
+        observedPaths.clear();
+        sourceExistedBeforeHook = false;
+        operations.SetPreMutationHook([&](const std::vector<std::wstring>& paths) {
+            ++hookCalls;
+            observedPaths = paths;
+            sourceExistedBeforeHook = std::filesystem::exists(batchA) && std::filesystem::exists(batchB) &&
+                                      !std::filesystem::exists(batchADst) && !std::filesystem::exists(batchBDst);
+        });
+        ffui::FileOperationRequest batchReq{};
+        batchReq.kind = ffui::FileOperationKind::BatchRename;
+        batchReq.batchRenamePairs = {{batchA.wstring(), L"batch-a2.txt"}, {batchB.wstring(), L"batch-b2.txt"}};
+        ev = Run(operations, std::move(batchReq));
+        Check(ev && ev->failures.empty() && hookCalls == 1 && sourceExistedBeforeHook &&
+                  observedPaths == std::vector<std::wstring>{batchA.wstring(), batchADst.wstring(),
+                                                            batchB.wstring(), batchBDst.wstring()},
+              "BatchRename invokes pre-mutation hook with all source and target paths before staging");
+
+        const auto moveSrc = hookDir / L"move-src.txt";
+        WriteText(moveSrc, "move-hook");
+        hookCalls = 0;
+        observedPaths.clear();
+        sourceExistedBeforeHook = false;
+        operations.SetPreMutationHook([&](const std::vector<std::wstring>& paths) {
+            ++hookCalls;
+            observedPaths = paths;
+            sourceExistedBeforeHook = std::filesystem::exists(moveSrc) &&
+                                      !std::filesystem::exists(hookMoveDest / L"move-src.txt");
+        });
+        ev = Run(operations, {ffui::FileOperationKind::Move, {moveSrc.wstring()}, hookMoveDest.wstring(), {}, true});
+        Check(ev && ev->failures.empty() && hookCalls == 1 && sourceExistedBeforeHook &&
+                  observedPaths == std::vector<std::wstring>{moveSrc.wstring()},
+              "Move invokes pre-mutation hook with planned source path before Shell mutation");
+
+        const auto delSrc = hookDir / L"del-src.txt";
+        WriteText(delSrc, "delete-hook");
+        hookCalls = 0;
+        observedPaths.clear();
+        sourceExistedBeforeHook = false;
+        operations.SetPreMutationHook([&](const std::vector<std::wstring>& paths) {
+            ++hookCalls;
+            observedPaths = paths;
+            sourceExistedBeforeHook = std::filesystem::exists(delSrc);
+        });
+        ev = Run(operations, {ffui::FileOperationKind::Delete, {delSrc.wstring()}, {}, {}, false});
+        Check(ev && ev->failures.empty() && hookCalls == 1 && sourceExistedBeforeHook &&
+                  observedPaths == std::vector<std::wstring>{delSrc.wstring()},
+              "Delete invokes pre-mutation hook with target path before Shell deletion");
+        operations.SetPreMutationHook({});
+    }
+
+    // M2: External process lock triggers bounded Restart Manager attribution + clean retry after release.
+    {
+        const auto rmDir = root / L"restart-manager";
+        const auto rmDest = rmDir / L"dest";
+        std::filesystem::create_directories(rmDest);
+        const auto lockedFile = rmDir / L"externally-locked.txt";
+        WriteText(lockedFile, "locked by child helper");
+
+        wchar_t exePath[MAX_PATH * 4]{};
+        Check(GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath))) != 0,
+              "test executable path retrieved for lock helper");
+        const std::wstring eventName =
+            L"Local\\FastFilesRmLockReady_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+            std::to_wstring(GetTickCount64());
+        HANDLE readyEvent = CreateEventW(nullptr, TRUE, FALSE, eventName.c_str());
+        Check(readyEvent != nullptr, "lock helper ready event created");
+
+        std::wstring cmdLine = L"\"" + std::wstring(exePath) + L"\" --hold-lock \"" +
+                               lockedFile.wstring() + L"\" \"" + eventName + L"\"";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        const BOOL launched = CreateProcessW(
+            exePath, cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        Check(launched != FALSE, "child lock-holder process spawned");
+        if (launched) {
+            const DWORD waitRes = WaitForSingleObject(readyEvent, 10000);
+            Check(waitRes == WAIT_OBJECT_0, "child lock-holder process acquired exclusive handle");
+            const std::wstring pidStr = std::to_wstring(pi.dwProcessId);
+
+            // 1. Rename against external lock -> ERROR_SHARING_VIOLATION + Restart Manager details
+            auto renameFail = Run(operations, {ffui::FileOperationKind::Rename, {lockedFile.wstring()}, {}, L"unlocked.txt", true});
+            Check(renameFail && renameFail->failures.size() == 1 &&
+                      ffui::IsLockSharingErrorCode(renameFail->failures[0].error),
+                  "Rename against external lock reports sharing violation");
+            Check(renameFail && !renameFail->failures.empty() &&
+                      renameFail->failures[0].details.find(L"Locked by:") != std::wstring::npos &&
+                      renameFail->failures[0].details.find(pidStr) != std::wstring::npos,
+                  "Rename failure details surface Restart Manager locking app and PID");
+
+            // 2. Delete against external lock -> sharing violation + Restart Manager details
+            auto deleteFail = Run(operations, {ffui::FileOperationKind::Delete, {lockedFile.wstring()}, {}, {}, false});
+            Check(deleteFail && !deleteFail->failures.empty() &&
+                      ffui::IsLockSharingErrorCode(deleteFail->failures[0].error),
+                  "Delete against external lock reports sharing violation");
+            Check(deleteFail && !deleteFail->failures.empty() &&
+                      deleteFail->failures[0].details.find(L"Locked by:") != std::wstring::npos &&
+                      deleteFail->failures[0].details.find(pidStr) != std::wstring::npos,
+                  "Delete failure details surface Restart Manager locking app and PID");
+
+            // 3. Move against external lock -> sharing violation + Restart Manager details
+            auto moveFail = Run(operations, {ffui::FileOperationKind::Move, {lockedFile.wstring()}, rmDest.wstring(), {}, true});
+            Check(moveFail && !moveFail->failures.empty() &&
+                      ffui::IsLockSharingErrorCode(moveFail->failures[0].error),
+                  "Move against external lock reports sharing violation");
+            Check(moveFail && !moveFail->failures.empty() &&
+                      moveFail->failures[0].details.find(L"Locked by:") != std::wstring::npos &&
+                      moveFail->failures[0].details.find(pidStr) != std::wstring::npos,
+                  "Move failure details surface Restart Manager locking app and PID");
+
+            // 4. Bounded >16 locked paths cap
+            std::vector<std::wstring> manyPaths;
+            manyPaths.push_back(lockedFile.wstring());
+            manyPaths.push_back(lockedFile.wstring()); // duplicate must be deduplicated
+            for (int i = 0; i < 19; ++i) {
+                const auto p = rmDir / (L"extra-" + std::to_wstring(i) + L".txt");
+                WriteText(p, "extra");
+                manyPaths.push_back(p.wstring());
+            }
+            const auto boundedAttr = ffui::QueryLockingProcesses(manyPaths);
+            Check(boundedAttr.queried && boundedAttr.truncatedPathList,
+                  "QueryLockingProcesses caps at 16 unique paths and reports truncatedPathList");
+            Check(std::any_of(boundedAttr.processes.begin(), boundedAttr.processes.end(),
+                              [&](const ffui::LockHolderProcess& proc) { return proc.pid == pi.dwProcessId; }),
+                  "QueryLockingProcesses identifies external locking process PID");
+            const std::wstring boundedMsg = ffui::FormatLockAttributionMessage(boundedAttr);
+            Check(boundedMsg.find(L"Locked by:") != std::wstring::npos &&
+                      boundedMsg.find(pidStr) != std::wstring::npos &&
+                      boundedMsg.find(L"16 paths") != std::wstring::npos,
+                  "FormatLockAttributionMessage includes PID and bounded-path note");
+
+            // Release child lock and verify clean recovery across Rename, Move, and Delete.
+            TerminateProcess(pi.hProcess, 0);
+            WaitForSingleObject(pi.hProcess, 5000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+
+            const auto renamedPath = rmDir / L"unlocked.txt";
+            auto renameOk = Run(operations, {ffui::FileOperationKind::Rename, {lockedFile.wstring()}, {}, L"unlocked.txt", true});
+            Check(renameOk && renameOk->failures.empty() && std::filesystem::exists(renamedPath),
+                  "Rename retry succeeds cleanly once external lock is released");
+            auto moveOk = Run(operations, {ffui::FileOperationKind::Move, {renamedPath.wstring()}, rmDest.wstring(), {}, true});
+            Check(moveOk && moveOk->failures.empty() && std::filesystem::exists(rmDest / L"unlocked.txt"),
+                  "Move retry succeeds cleanly once external lock is released");
+            auto deleteOk = Run(operations, {ffui::FileOperationKind::Delete, {(rmDest / L"unlocked.txt").wstring()}, {}, {}, false});
+            Check(deleteOk && deleteOk->failures.empty() && !std::filesystem::exists(rmDest / L"unlocked.txt"),
+                  "Delete retry succeeds cleanly once external lock is released");
+        }
+        if (readyEvent != nullptr) {
+            CloseHandle(readyEvent);
+        }
+    }
 
     operations.Stop();
     DestroyWindow(window);

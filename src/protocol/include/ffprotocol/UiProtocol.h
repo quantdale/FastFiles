@@ -44,6 +44,8 @@ enum class UiMessageType : uint16_t {
     // 18 keeps its exact legacy payload and decodes as allocated-unknown; a UI
     // that understands both parses either, never reinterpreting the legacy layout.
     IndexedSearchResultV2 = 21, // Engine -> UI: indexed result with allocated-size fields
+    ReleaseDirectoryWatches = 22,    // UI -> Engine: release child/target watches before mutation
+    ReleaseDirectoryWatchesAck = 23, // Engine -> UI: watch release acknowledgement
 };
 
 std::optional<UiMessageType> ToUiMessageType(uint16_t raw) noexcept;
@@ -78,6 +80,7 @@ constexpr uint32_t kMaxIndexedSearchRequestResults = 10000;
 // A response may be smaller than the UI's display cap because candidate paths
 // are variable-length and every UI frame is capped at kMaxFrameSize.
 constexpr uint32_t kMaxIndexedSearchResultCount = 4096;
+constexpr uint32_t kMaxReleaseWatchPaths = 1024;
 
 #pragma pack(push, 1)
 
@@ -280,6 +283,19 @@ struct IndexedSearchCandidateHeaderV2 {
     uint64_t allocatedSizeBytes;
 };
 
+struct ReleaseDirectoryWatchesHeader {
+    uint64_t requestId;
+    uint32_t pathCount;
+};
+// Wire payload: ReleaseDirectoryWatchesHeader followed by `pathCount` entries, each:
+//   uint16_t pathLengthChars;  // strictly > 0 and <= kMaxPathLengthChars
+//   wchar_t  pathChars[pathLengthChars];
+
+struct ReleaseDirectoryWatchesAckPayload {
+    uint64_t requestId;
+    uint32_t releasedCount;
+};
+
 #pragma pack(pop)
 
 struct IndexedSearchRequest {
@@ -358,6 +374,19 @@ std::vector<uint8_t> SerializeIndexedSearchResponse(const IndexedSearchResponse&
 // contract as the legacy serializer.
 std::vector<uint8_t> SerializeIndexedSearchResponseV2(const IndexedSearchResponse& response,
                                                       bool* outTruncated = nullptr);
+
+struct ReleaseDirectoryWatchesRequest {
+    uint64_t requestId = 0;
+    std::vector<std::wstring> paths;
+};
+
+// Exact, overflow-checked parser for ReleaseDirectoryWatches payloads. Validates
+// pathCount <= kMaxReleaseWatchPaths and every length-prefixed path before
+// copying, rejecting trailing bytes.
+std::optional<ReleaseDirectoryWatchesRequest> ParseReleaseDirectoryWatchesRequest(
+    const uint8_t* payload, size_t payloadSize);
+std::vector<uint8_t> SerializeReleaseDirectoryWatchesRequest(
+    uint64_t requestId, const std::vector<std::wstring>& paths);
 
 enum class UiFrameValidationResult {
     Valid,

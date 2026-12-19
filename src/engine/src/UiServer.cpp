@@ -44,12 +44,12 @@ ffprotocol::PooledSnapshotDirectory ToPooledSnapshotDirectory(const EnumerationR
     ffprotocol::PooledSnapshotDirectoryBuilder builder;
     builder.SetStatus(static_cast<ffprotocol::DirectoryEnumerationStatus>(result.status));
     for (const auto& entry : result.entries) {
-        // allocated-size-storage-accuracy D8: the unprivileged
-        // FindFirstFileEx path does not surface allocated size, so degraded
-        // entries are unknown by construction -- never derived from logical
-        // size, never rendered as 0 B.
+        // Unprivileged FileFullDirectoryInfo captures real on-disk
+        // AllocationSize when supported; FindFirstFileEx fallback reports
+        // allocatedSizeKnown = false so unknown is never rendered as 0 B.
         builder.AddEntry(entry.name, entry.isDirectory, entry.sizeBytes,
-                         0, false, entry.attributes, entry.creationTime,
+                         entry.allocatedSizeBytes, entry.allocatedSizeKnown,
+                         entry.attributes, entry.creationTime,
                          entry.lastModifiedTime, 0, 0, 0, 0, 0);
     }
     return std::move(builder).Build();
@@ -196,6 +196,122 @@ bool UiServer::ClientConnection::Write(uint16_t messageType, const void* payload
         pipe = pipe_;
     }
     return pipe != nullptr && frameWriter_(pipe->handle, messageType, payload, payloadSize);
+}
+
+bool UiServer::ClientConnection::IsClosing() const noexcept {
+    std::lock_guard<std::mutex> stateLock(stateMutex_);
+    return closing_;
+}
+
+void UiServer::ClientConnection::StartBroadcastWorker(
+    std::function<void(const std::shared_ptr<ClientConnection>&)> onDisconnect) {
+    std::lock_guard<std::mutex> lock(broadcastMutex_);
+    if (broadcastStopping_ || broadcastThread_.joinable()) {
+        return;
+    }
+    onBroadcastDisconnect_ = std::move(onDisconnect);
+    broadcastThread_ = std::thread(&ClientConnection::BroadcastWorker, this);
+}
+
+void UiServer::ClientConnection::EnqueueGenerationBroadcast(
+    const uint64_t generationId, const std::shared_ptr<ClientConnection>& self) {
+    {
+        std::lock_guard<std::mutex> lock(broadcastMutex_);
+        if (broadcastStopping_) return;
+        selfWeak_ = self;
+        hasPendingGeneration_ = true;
+        pendingGenerationId_ = generationId;
+    }
+    broadcastCondition_.notify_one();
+}
+
+void UiServer::ClientConnection::EnqueueEngineStatusBroadcast(
+    const ffprotocol::PrivilegedPathStatus status, const std::shared_ptr<ClientConnection>& self) {
+    {
+        std::lock_guard<std::mutex> lock(broadcastMutex_);
+        if (broadcastStopping_) return;
+        selfWeak_ = self;
+        hasPendingEngineStatus_ = true;
+        pendingEngineStatus_ = status;
+    }
+    broadcastCondition_.notify_one();
+}
+
+void UiServer::ClientConnection::EnqueueDirectoryErrorBroadcast(
+    std::vector<uint8_t> payload, const std::shared_ptr<ClientConnection>& self) {
+    {
+        std::lock_guard<std::mutex> lock(broadcastMutex_);
+        if (broadcastStopping_) return;
+        selfWeak_ = self;
+        if (pendingDirectoryErrors_.size() >= kMaxPendingDirectoryErrorBroadcasts) {
+            pendingDirectoryErrors_.pop_front();
+        }
+        pendingDirectoryErrors_.push_back(std::move(payload));
+    }
+    broadcastCondition_.notify_one();
+}
+
+void UiServer::ClientConnection::BroadcastWorker() {
+    for (;;) {
+        bool sendStatus = false;
+        ffprotocol::PrivilegedPathStatus engineStatus = ffprotocol::PrivilegedPathStatus::Unavailable;
+        bool sendGeneration = false;
+        uint64_t generationId = 0;
+        std::vector<uint8_t> directoryErrorPayload;
+        bool sendDirectoryError = false;
+        {
+            std::unique_lock<std::mutex> lock(broadcastMutex_);
+            broadcastCondition_.wait(lock, [this] {
+                return broadcastStopping_ || hasPendingEngineStatus_ || hasPendingGeneration_
+                    || !pendingDirectoryErrors_.empty();
+            });
+            if (broadcastStopping_) {
+                return;
+            }
+            if (hasPendingEngineStatus_) {
+                sendStatus = true;
+                engineStatus = pendingEngineStatus_;
+                hasPendingEngineStatus_ = false;
+            } else if (hasPendingGeneration_) {
+                sendGeneration = true;
+                generationId = pendingGenerationId_;
+                hasPendingGeneration_ = false;
+            } else if (!pendingDirectoryErrors_.empty()) {
+                sendDirectoryError = true;
+                directoryErrorPayload = std::move(pendingDirectoryErrors_.front());
+                pendingDirectoryErrors_.pop_front();
+            }
+        }
+
+        bool ok = true;
+        if (sendStatus) {
+            const ffprotocol::EngineStatusPayload payload{engineStatus};
+            ok = Write(static_cast<uint16_t>(UiMessageType::EngineStatus), &payload, sizeof(payload));
+        } else if (sendGeneration) {
+            const ffprotocol::NewGenerationPayload payload{generationId};
+            ok = Write(static_cast<uint16_t>(UiMessageType::NewGeneration), &payload, sizeof(payload));
+        } else if (sendDirectoryError) {
+            ok = Write(static_cast<uint16_t>(UiMessageType::DirectoryError),
+                       directoryErrorPayload.data(),
+                       static_cast<uint32_t>(directoryErrorPayload.size()));
+        }
+
+        if (!ok) {
+            std::function<void(const std::shared_ptr<ClientConnection>&)> onDisconnect;
+            std::shared_ptr<ClientConnection> self;
+            {
+                std::lock_guard<std::mutex> lock(broadcastMutex_);
+                onDisconnect = onBroadcastDisconnect_;
+                self = selfWeak_.lock();
+                broadcastStopping_ = true;
+            }
+            if (onDisconnect && self != nullptr) {
+                onDisconnect(self);
+            }
+            Cancel();
+            return;
+        }
+    }
 }
 
 void UiServer::ClientConnection::Cancel() {
@@ -363,6 +479,15 @@ void UiServer::ClientConnection::Close() {
     indexedSearchCondition_.notify_one();
     if (searchCoordinator_ != nullptr) searchCoordinator_->Notify();
 
+    {
+        std::lock_guard<std::mutex> lock(broadcastMutex_);
+        broadcastStopping_ = true;
+        hasPendingGeneration_ = false;
+        hasPendingEngineStatus_ = false;
+        pendingDirectoryErrors_.clear();
+    }
+    broadcastCondition_.notify_all();
+
     PipePtr pipe;
     {
         std::lock_guard<std::mutex> stateLock(stateMutex_);
@@ -391,10 +516,13 @@ void UiServer::ClientConnection::Close() {
     // above, so every Write() that acquires writeMutex_ from now on observes
     // closing_ and returns false without I/O; the drain above guarantees no
     // writer that passed the check still holds the mutex or the handle. The
-    // search worker itself calls Write(), so joining under writeMutex_ would
-    // deadlock against the worker's own acquisition.
+    // search and broadcast workers themselves call Write(), so joining under
+    // writeMutex_ would deadlock against their own acquisition.
     if (indexedSearchThread_.joinable()) {
         indexedSearchThread_.join();
+    }
+    if (broadcastThread_.joinable()) {
+        broadcastThread_.join();
     }
 }
 
@@ -418,6 +546,10 @@ UiServer::~UiServer() {
 }
 
 bool UiServer::Start(DWORD sessionId) {
+    return Start(sessionId, StartOptions{});
+}
+
+bool UiServer::Start(DWORD sessionId, const StartOptions& options) {
     connectionGate_ = std::make_shared<ConnectionGate>();
     connectionGate_->shutdownEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (connectionGate_->shutdownEvent == nullptr) {
@@ -428,7 +560,7 @@ bool UiServer::Start(DWORD sessionId) {
         std::lock_guard<std::mutex> lock(searchCoordinatorMutex_);
         searchCoordinator_ = std::make_shared<SearchCoordinator>();
     }
-    if (!snapshot_.Start(sessionId)) {
+    if (!snapshot_.Start(sessionId, options.snapshotPrefixOverride)) {
         connectionGate_.reset();
         std::lock_guard<std::mutex> lock(searchCoordinatorMutex_);
         searchCoordinator_.reset();
@@ -445,8 +577,12 @@ bool UiServer::Start(DWORD sessionId) {
     }
     securityDescriptor_ = std::move(*descriptor);
 
-    wchar_t pipeName[128];
-    swprintf(pipeName, std::size(pipeName), ffsetup::kUiCtrlPipeNameFormat, sessionId);
+    std::wstring pipeName = options.pipeNameOverride;
+    if (pipeName.empty()) {
+        wchar_t formattedPipeName[128];
+        swprintf(formattedPipeName, std::size(formattedPipeName), ffsetup::kUiCtrlPipeNameFormat, sessionId);
+        pipeName = formattedPipeName;
+    }
 
     running_ = true;
     const auto connectionGate = connectionGate_;
@@ -471,7 +607,112 @@ bool UiServer::Start(DWORD sessionId) {
         searchCoordinator_.reset();
         return false;
     }
+
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        workStopping_ = false;
+        reloadConfigQueued_ = false;
+        pendingAggregateTasks_ = 0;
+        releasedSubtrees_.clear();
+        workQueue_.clear();
+        workerThreads_.reserve(kWorkerThreadCount);
+        for (size_t i = 0; i < kWorkerThreadCount; ++i) {
+            workerThreads_.emplace_back(&UiServer::WorkerLoop, this);
+        }
+    }
     return true;
+}
+
+void UiServer::WorkerLoop() {
+    for (;;) {
+        WorkerTask task;
+        std::wstring directoryPath;
+        uint64_t directoryEpoch = 0;
+        {
+            std::unique_lock<std::mutex> lock(workMutex_);
+            workCondition_.wait(lock, [this] { return workStopping_ || !workQueue_.empty(); });
+            if (workStopping_) {
+                return;
+            }
+            task = std::move(workQueue_.front());
+            workQueue_.pop_front();
+            if (task.kind == WorkerTask::Kind::Directory && task.client != nullptr) {
+                if (task.client->pendingDirectoryPath_.has_value()) {
+                    directoryPath = std::move(*task.client->pendingDirectoryPath_);
+                    directoryEpoch = task.client->pendingDirectoryEpoch_;
+                    task.client->pendingDirectoryPath_.reset();
+                }
+                task.client->directoryTaskQueued_ = false;
+            } else if (task.kind == WorkerTask::Kind::ReloadConfig) {
+                reloadConfigQueued_ = false;
+            } else if (task.kind == WorkerTask::Kind::FolderAggregate && pendingAggregateTasks_ > 0) {
+                --pendingAggregateTasks_;
+            }
+        }
+
+        if (!running_.load(std::memory_order_acquire)) {
+            continue;
+        }
+        switch (task.kind) {
+            case WorkerTask::Kind::Directory:
+                if (task.client != nullptr && !task.client->IsClosing() && !directoryPath.empty()) {
+                    HandleRequestDirectory(task.client, directoryPath, directoryEpoch);
+                }
+                break;
+            case WorkerTask::Kind::ReloadConfig:
+                if (onReloadIndexingConfig) {
+                    onReloadIndexingConfig();
+                }
+                break;
+            case WorkerTask::Kind::FolderAggregate:
+                if (task.client != nullptr && !task.client->IsClosing()) {
+                    HandleRequestFolderAggregate(task.client, task.payload);
+                }
+                break;
+        }
+    }
+}
+
+void UiServer::StopWorkers() {
+    std::vector<std::thread> toJoin;
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        workStopping_ = true;
+        workQueue_.clear();
+        reloadConfigQueued_ = false;
+        pendingAggregateTasks_ = 0;
+        toJoin = std::move(workerThreads_);
+    }
+    workCondition_.notify_all();
+    for (auto& thread : toJoin) {
+        if (thread.joinable()) {
+            thread.join();
+        }
+    }
+}
+
+size_t UiServer::ActiveClientCount() const {
+    std::lock_guard<std::mutex> lock(clientsMutex_);
+    return subscribedClients_.size();
+}
+
+void UiServer::RemoveSubscribedClient(const ClientConnectionPtr& client) {
+    if (client == nullptr) {
+        return;
+    }
+    size_t remaining = 0;
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lock(clientsMutex_);
+        const size_t before = subscribedClients_.size();
+        subscribedClients_.erase(
+            std::remove(subscribedClients_.begin(), subscribedClients_.end(), client), subscribedClients_.end());
+        removed = subscribedClients_.size() != before;
+        remaining = subscribedClients_.size();
+    }
+    if (removed && running_.load(std::memory_order_acquire) && onClientCountChanged) {
+        onClientCountChanged(remaining);
+    }
 }
 
 void UiServer::Stop() {
@@ -482,6 +723,15 @@ void UiServer::Stop() {
         searchCoordinator = searchCoordinator_;
     }
     if (searchCoordinator != nullptr) searchCoordinator->Stop();
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        workStopping_ = true;
+        workQueue_.clear();
+        reloadConfigQueued_ = false;
+        pendingAggregateTasks_ = 0;
+    }
+    workCondition_.notify_all();
+
     const auto connectionGate = connectionGate_;
     if (connectionGate != nullptr) {
         {
@@ -508,17 +758,31 @@ void UiServer::Stop() {
 
     listener_.Stop();
 
-    // PipeListener invokes connections on retained joinable threads. Do not
-    // tear down snapshot/client state until every callback that passed the
-    // gate has returned; callbacks arriving after the stop mark close their
-    // pipe without dereferencing this server.
+    // PipeListener invokes connections on retained joinable threads. Wait
+    // bounded (<= 2 s) for active callbacks to unwind before forcing handle
+    // closure on any remaining clients so teardown stays deterministic.
     if (connectionGate != nullptr) {
         std::unique_lock<std::mutex> lock(connectionGate->mutex);
-        connectionGate->condition.wait(lock, [&connectionGate] {
-            return connectionGate->active == 0;
-        });
+        if (!connectionGate->condition.wait_for(lock, std::chrono::seconds(2), [&connectionGate] {
+                return connectionGate->active == 0;
+            })) {
+            lock.unlock();
+            std::vector<ClientConnectionPtr> leftover;
+            {
+                std::lock_guard<std::mutex> clientLock(clientsMutex_);
+                leftover = subscribedClients_;
+            }
+            for (const auto& client : leftover) {
+                client->Cancel();
+            }
+            lock.lock();
+            connectionGate->condition.wait_for(lock, std::chrono::milliseconds(500), [&connectionGate] {
+                return connectionGate->active == 0;
+            });
+        }
     }
 
+    StopWorkers();
     watcher_.UnwatchAll();
     snapshot_.Stop();
     {
@@ -541,6 +805,7 @@ void UiServer::OnDirectoryChanged(const std::wstring& path) {
         const auto snapStatus = static_cast<ffprotocol::DirectoryEnumerationStatus>(result.status);
         pathObservations_[path] = PathObservation{
             ObservationSource::WatchRefresh, snapStatus, nextObservationEpoch_++};
+        EnforceIndexedWorkingSetCapLocked();
     }
     if (!RepublishAndBroadcastGeneration()) {
         // A watcher refresh has no single requesting client.  Surface the
@@ -563,27 +828,22 @@ bool UiServer::RepublishAndBroadcastGeneration() {
         return false; // publish failed; nothing to announce
     }
 
-    ffprotocol::NewGenerationPayload payload{generation};
     std::vector<ClientConnectionPtr> clients;
     {
         std::lock_guard<std::mutex> lock(clientsMutex_);
         clients = subscribedClients_;
     }
     for (const auto& client : clients) {
-        if (!client->Write(static_cast<uint16_t>(UiMessageType::NewGeneration), &payload, sizeof(payload))) {
-            std::lock_guard<std::mutex> lock(clientsMutex_);
-            subscribedClients_.erase(
-                std::remove(subscribedClients_.begin(), subscribedClients_.end(), client), subscribedClients_.end());
-        }
+        client->EnqueueGenerationBroadcast(generation, client);
     }
     return true;
 }
 
 void UiServer::BroadcastEngineStatus(const ClientConnectionPtr& toSingleClient) {
-    ffprotocol::EngineStatusPayload payload{
-        engineActive_ ? ffprotocol::PrivilegedPathStatus::Active : ffprotocol::PrivilegedPathStatus::Unavailable};
-
+    const auto status =
+        engineActive_ ? ffprotocol::PrivilegedPathStatus::Active : ffprotocol::PrivilegedPathStatus::Unavailable;
     if (toSingleClient != nullptr) {
+        const ffprotocol::EngineStatusPayload payload{status};
         toSingleClient->Write(static_cast<uint16_t>(UiMessageType::EngineStatus), &payload, sizeof(payload));
         return;
     }
@@ -594,11 +854,7 @@ void UiServer::BroadcastEngineStatus(const ClientConnectionPtr& toSingleClient) 
         clients = subscribedClients_;
     }
     for (const auto& client : clients) {
-        if (!client->Write(static_cast<uint16_t>(UiMessageType::EngineStatus), &payload, sizeof(payload))) {
-            std::lock_guard<std::mutex> lock(clientsMutex_);
-            subscribedClients_.erase(
-                std::remove(subscribedClients_.begin(), subscribedClients_.end(), client), subscribedClients_.end());
-        }
+        client->EnqueueEngineStatusBroadcast(status, client);
     }
 }
 
@@ -635,20 +891,20 @@ void UiServer::MergeIndexDirectories(ffprotocol::PooledSnapshotMap indexDirector
             if (normalizedPath.size() == 2 && normalizedPath[1] == L':') {
                 normalizedPath.push_back(L'\\');
             }
-            // deterministic-missing-path-state D2/D3: a stale indexed
-            // Success must not overwrite a newer explicit failure
-            // observation for the same canonical path. The observation
-            // map records explicit filesystem results from requests and
-            // watcher refreshes; indexed data is only inserted if no
-            // newer explicit failure observation exists for the path
-            // (task 2.1, 2.2).
+            // deterministic-missing-path-state D2/D3 & PA-020: a stale indexed
+            // merge must not overwrite either (1) a newer explicit failure
+            // observation or (2) a fresher Degraded/WatchRefresh Success
+            // observation for the same canonical path.
             const auto obsIt = pathObservations_.find(normalizedPath);
-            if (obsIt != pathObservations_.end()
-                && obsIt->second.source != ObservationSource::IndexedMerge
-                && obsIt->second.status != ffprotocol::DirectoryEnumerationStatus::Success) {
-                // A newer explicit failure (NotFound/AccessDenied/IoError)
-                // exists for this path. Do not overwrite with stale indexed
-                // success (task 2.1). Record the suppression for diagnostics.
+            const bool hasNonIndexedObservation =
+                obsIt != pathObservations_.end() && obsIt->second.source != ObservationSource::IndexedMerge;
+            const bool hasExplicitFailure = hasNonIndexedObservation &&
+                obsIt->second.status != ffprotocol::DirectoryEnumerationStatus::Success;
+            const bool hasFresherDegradedSuccess = hasNonIndexedObservation &&
+                obsIt->second.status == ffprotocol::DirectoryEnumerationStatus::Success &&
+                (obsIt->second.source == ObservationSource::WatchRefresh ||
+                 (lastIndexedMergeEpoch_ > 0 && obsIt->second.epoch > lastIndexedMergeEpoch_));
+            if (hasExplicitFailure || hasFresherDegradedSuccess) {
                 ffprotocol::AppendDiagnostic(ffprotocol::MakeDiagnosticEvent(ffprotocol::DiagnosticCategory::IndexingError,
                                               ffprotocol::DiagnosticCode::FFDIAG_INDEXED_MERGE_SUPPRESSED,
                                               normalizedPath, {}, L"indexed-merge-suppressed",
@@ -663,6 +919,7 @@ void UiServer::MergeIndexDirectories(ffprotocol::PooledSnapshotMap indexDirector
                 ffprotocol::DirectoryEnumerationStatus::Success,
                 nextObservationEpoch_++};
         }
+        lastIndexedMergeEpoch_ = nextObservationEpoch_++;
         // memory-bounded-indexed-scale 5.2: retained indexed directories are
         // capped by the recency-ordered working set. Stale-key cleanup above
         // already dropped the previous generation for the incoming volumes;
@@ -696,36 +953,45 @@ void UiServer::MergeIndexDirectories(std::map<std::wstring, ffprotocol::Snapshot
 }
 
 void UiServer::EnforceIndexedWorkingSetCapLocked() {
-    if (indexedWorkingSetCap_ == 0) {
-        return;
-    }
-    // memory-bounded-indexed-scale 5.2: recency-ordered eviction over indexed
-    // entries only. Observation epochs are monotonic across requests, watcher
-    // refreshes, and indexed merges, so this retains the most recently
-    // observed working set deterministically.
+    // Separate LRU caps for indexed entries (configurable, default 16,384)
+    // and degraded entries (volumeRowId == 0, fixed 1,024): degraded entries stay
+    // immune to indexed working-set eviction while still bounded away from
+    // exhausting the 256 MiB snapshot cap.
     std::vector<std::pair<uint64_t, const std::wstring*>> indexedEntries;
+    std::vector<std::pair<uint64_t, const std::wstring*>> degradedEntries;
     indexedEntries.reserve(directories_.size());
     for (const auto& [path, directory] : directories_) {
-        if (directory.volumeRowId == 0) continue;
         const auto obsIt = pathObservations_.find(path);
         const uint64_t epoch = obsIt != pathObservations_.end() ? obsIt->second.epoch : 0;
-        indexedEntries.emplace_back(epoch, &path);
+        if (directory.volumeRowId == 0) {
+            degradedEntries.emplace_back(epoch, &path);
+        } else {
+            indexedEntries.emplace_back(epoch, &path);
+        }
     }
-    if (indexedEntries.size() <= indexedWorkingSetCap_) {
-        return;
+
+    if (indexedWorkingSetCap_ > 0 && indexedEntries.size() > indexedWorkingSetCap_) {
+        std::sort(indexedEntries.begin(), indexedEntries.end(),
+                  [](const auto& left, const auto& right) { return left.first < right.first; });
+        const size_t toEvict = indexedEntries.size() - indexedWorkingSetCap_;
+        for (size_t index = 0; index < toEvict; ++index) {
+            // review-B finding F1: copy key string before erasing from directories_.
+            const std::wstring victimPath = *indexedEntries[index].second;
+            directories_.erase(victimPath);
+            pathObservations_.erase(victimPath);
+            ++workingSetEvictions_;
+        }
     }
-    std::sort(indexedEntries.begin(), indexedEntries.end(),
-              [](const auto& left, const auto& right) { return left.first < right.first; });
-    const size_t toEvict = indexedEntries.size() - indexedWorkingSetCap_;
-    for (size_t index = 0; index < toEvict; ++index) {
-        // review-B finding F1: `indexedEntries` stores pointers to directory
-        // map keys; erasing the directory frees that node, so the key must be
-        // copied before the first erase or the pathObservations lookup below
-        // dereferences freed memory (ASan: heap-use-after-free, READ).
-        const std::wstring victimPath = *indexedEntries[index].second;
-        directories_.erase(victimPath);
-        pathObservations_.erase(victimPath);
-        ++workingSetEvictions_;
+
+    if (degradedEntries.size() > kDefaultMaxRetainedDegradedDirectories) {
+        std::sort(degradedEntries.begin(), degradedEntries.end(),
+                  [](const auto& left, const auto& right) { return left.first < right.first; });
+        const size_t toEvict = degradedEntries.size() - kDefaultMaxRetainedDegradedDirectories;
+        for (size_t index = 0; index < toEvict; ++index) {
+            const std::wstring victimPath = *degradedEntries[index].second;
+            directories_.erase(victimPath);
+            pathObservations_.erase(victimPath);
+        }
     }
 }
 
@@ -781,19 +1047,28 @@ void UiServer::RemoveVolumeDirectories(wchar_t driveLetter) {
     {
         std::lock_guard<std::mutex> lock(directoriesMutex_);
         for (auto it = directories_.begin(); it != directories_.end();) {
+            if (it->second.volumeRowId == 0) {
+                ++it;
+                continue;
+            }
             std::wstring normalized = it->first;
             if (!normalized.empty()) {
                 normalized[0] = static_cast<wchar_t>(towupper(normalized[0]));
             }
             if (normalized == root || normalized.starts_with(descendantPrefix)) {
+                pathObservations_.erase(it->first);
                 it = directories_.erase(it);
             } else {
                 ++it;
             }
         }
-        // deterministic-missing-path-state: clean up observation state for
-        // removed volume paths so tombstones don't accumulate (task 2.2).
+        // Clean up any orphaned pathObservations_ on this drive that have no
+        // surviving degraded directory entry.
         for (auto it = pathObservations_.begin(); it != pathObservations_.end();) {
+            if (directories_.find(it->first) != directories_.end()) {
+                ++it;
+                continue;
+            }
             std::wstring normalized = it->first;
             if (!normalized.empty()) {
                 normalized[0] = static_cast<wchar_t>(towupper(normalized[0]));
@@ -915,26 +1190,97 @@ bool UiServer::SendDirectoryError(const ClientConnectionPtr& client, const std::
 }
 
 void UiServer::BroadcastDirectoryError(const std::wstring& path, ffprotocol::DirectoryErrorReason reason) {
+    if (path.size() > ffprotocol::kMaxPathLengthChars ||
+        !ffprotocol::IsUiPathLengthValid(static_cast<uint16_t>(path.size()))) {
+        return;
+    }
+    std::vector<uint8_t> payload(sizeof(ffprotocol::DirectoryErrorPayload) + path.size() * sizeof(wchar_t));
+    ffprotocol::DirectoryErrorPayload header{reason, static_cast<uint16_t>(path.size())};
+    std::memcpy(payload.data(), &header, sizeof(header));
+    if (!path.empty()) {
+        std::memcpy(payload.data() + sizeof(header), path.data(), path.size() * sizeof(wchar_t));
+    }
     std::vector<ClientConnectionPtr> clients;
     {
         std::lock_guard<std::mutex> lock(clientsMutex_);
         clients = subscribedClients_;
     }
     for (const auto& client : clients) {
-        if (!SendDirectoryError(client, path, reason)) {
-            std::lock_guard<std::mutex> lock(clientsMutex_);
-            subscribedClients_.erase(
-                std::remove(subscribedClients_.begin(), subscribedClients_.end(), client), subscribedClients_.end());
-        }
+        client->EnqueueDirectoryErrorBroadcast(payload, client);
     }
 }
 
-void UiServer::HandleRequestDirectory(const ClientConnectionPtr& client, const std::wstring& path) {
+void UiServer::HandleRequestDirectory(const ClientConnectionPtr& client, const std::wstring& path, uint64_t dirEpoch) {
     if (onActivity) {
         onActivity();
     }
 
-    watcher_.Watch(path, [this](const std::wstring& changedPath) { OnDirectoryChanged(changedPath); });
+    {
+        std::lock_guard<std::mutex> watchLock(watchSyncMutex_);
+        bool suppressedByRelease = false;
+        if (dirEpoch != 0) {
+            std::lock_guard<std::mutex> workLock(workMutex_);
+            for (const auto& record : releasedSubtrees_) {
+                if (record.releasedAtEpoch >= dirEpoch &&
+                    ffprotocol::IsSameOrDescendantWindowsPath(path, record.path)) {
+                    suppressedByRelease = true;
+                    break;
+                }
+            }
+        }
+        if (!suppressedByRelease) {
+            watcher_.Watch(
+                path,
+                [this](const DirectoryChangeEvent& event) {
+                    const bool canPatchInPlace =
+                        !event.overflowOrRescan &&
+                        (event.action == FILE_ACTION_ADDED || event.action == FILE_ACTION_MODIFIED) &&
+                        event.allocatedSizeKnown &&
+                        !event.relativeFileName.empty() &&
+                        event.relativeFileName.find_first_of(L"\\/") == std::wstring::npos &&
+                        (event.fileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+                    if (canPatchInPlace) {
+                        bool patched = false;
+                        {
+                            std::lock_guard<std::mutex> lock(directoriesMutex_);
+                            auto dirIt = directories_.find(event.directoryPath);
+                            if (dirIt != directories_.end() &&
+                                dirIt->second.volumeRowId == 0 &&
+                                dirIt->second.status == ffprotocol::DirectoryEnumerationStatus::Success) {
+                                for (auto& entry : dirIt->second.entries) {
+                                    if (!entry.isDirectory &&
+                                        ffprotocol::WindowsPathEqual(entry.name, event.relativeFileName) &&
+                                        (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+                                        entry.sizeBytes = event.sizeBytes;
+                                        entry.allocatedSizeBytes = event.allocatedSizeBytes;
+                                        entry.allocatedSizeKnown = event.allocatedSizeKnown;
+                                        if (event.fileAttributes != 0) {
+                                            entry.attributes = event.fileAttributes;
+                                        }
+                                        pathObservations_[event.directoryPath] = PathObservation{
+                                            ObservationSource::WatchRefresh,
+                                            ffprotocol::DirectoryEnumerationStatus::Success,
+                                            nextObservationEpoch_++};
+                                        EnforceIndexedWorkingSetCapLocked();
+                                        patched = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (patched) {
+                            if (!RepublishAndBroadcastGeneration()) {
+                                BroadcastDirectoryError(event.directoryPath,
+                                                        ffprotocol::DirectoryErrorReason::PublishFailed);
+                            }
+                            return;
+                        }
+                    }
+                    OnDirectoryChanged(event.directoryPath);
+                },
+                /*invokeCallbackOnSetupFailure=*/false);
+        }
+    }
 
     auto result = EnumerateDirectoryDegraded(path);
     const auto snapshotDir = ToPooledSnapshotDirectory(result);
@@ -947,6 +1293,7 @@ void UiServer::HandleRequestDirectory(const ClientConnectionPtr& client, const s
         const auto snapStatus = static_cast<ffprotocol::DirectoryEnumerationStatus>(result.status);
         pathObservations_[path] = PathObservation{
             ObservationSource::Request, snapStatus, nextObservationEpoch_++};
+        EnforceIndexedWorkingSetCapLocked();
     }
 
     if (result.status == EnumerationStatus::AccessDenied) {
@@ -986,6 +1333,47 @@ void UiServer::HandleRequestDirectory(const ClientConnectionPtr& client, const s
         // it with stale data and no explanation.
         SendDirectoryError(client, path, ffprotocol::DirectoryErrorReason::PublishFailed);
     }
+}
+
+uint32_t UiServer::HandleReleaseDirectoryWatches(const std::vector<std::wstring>& targetPaths) {
+    if (targetPaths.empty()) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> watchLock(watchSyncMutex_);
+    {
+        std::lock_guard<std::mutex> workLock(workMutex_);
+        for (auto& task : workQueue_) {
+            if (task.kind == WorkerTask::Kind::Directory &&
+                task.client != nullptr &&
+                task.client->pendingDirectoryPath_.has_value()) {
+                const std::wstring& pending = *task.client->pendingDirectoryPath_;
+                const bool matches = std::any_of(
+                    targetPaths.begin(), targetPaths.end(),
+                    [&pending](const std::wstring& target) {
+                        return ffprotocol::IsSameOrDescendantWindowsPath(pending, target);
+                    });
+                if (matches) {
+                    task.client->pendingDirectoryPath_.reset();
+                }
+            }
+        }
+        const uint64_t epoch = dirRequestEpoch_;
+        for (const auto& target : targetPaths) {
+            if (!target.empty()) {
+                if (releasedSubtrees_.size() >= 64) {
+                    releasedSubtrees_.pop_front();
+                }
+                releasedSubtrees_.push_back({target, epoch});
+            }
+        }
+    }
+    uint32_t released = 0;
+    for (const auto& target : targetPaths) {
+        if (!target.empty()) {
+            released += static_cast<uint32_t>(watcher_.UnwatchSubtree(target));
+        }
+    }
+    return released;
 }
 
 void UiServer::HandleRequestFolderAggregate(const ClientConnectionPtr& client,
@@ -1102,11 +1490,19 @@ void UiServer::HandleConnection(HANDLE pipe, const std::shared_ptr<ConnectionGat
                     goto disconnected;
                 }
                 BroadcastEngineStatus(client);
+                client->StartBroadcastWorker([this](const ClientConnectionPtr& failedClient) {
+                    RemoveSubscribedClient(failedClient);
+                });
+                size_t activeCount = 0;
                 {
                     std::lock_guard<std::mutex> lock(clientsMutex_);
                     subscribedClients_.push_back(client);
+                    activeCount = subscribedClients_.size();
                 }
                 subscribed = true;
+                if (running_.load(std::memory_order_acquire) && onClientCountChanged) {
+                    onClientCountChanged(activeCount);
+                }
                 const uint64_t latestGeneration = snapshot_.CurrentGeneration();
                 if (latestGeneration > ackGeneration) {
                     const ffprotocol::NewGenerationPayload catchUp{latestGeneration};
@@ -1135,13 +1531,31 @@ void UiServer::HandleConnection(HANDLE pipe, const std::shared_ptr<ConnectionGat
                 ffprotocol::AppendDiagnostic(ffprotocol::MakeDiagnosticEvent(ffprotocol::DiagnosticCategory::VolumeStateTransition,
                                               ffprotocol::DiagnosticCode::FFDIAG_ENGINE_DIRECTORY_REQUEST_RECEIVED,
                                               path, {}, L"engine-directory-request-received", 0, 0));
-                HandleRequestDirectory(client, path);
+                {
+                    std::lock_guard<std::mutex> lock(workMutex_);
+                    if (!workStopping_) {
+                        client->pendingDirectoryPath_ = std::move(path);
+                        client->pendingDirectoryEpoch_ = ++dirRequestEpoch_;
+                        if (!client->directoryTaskQueued_) {
+                            client->directoryTaskQueued_ = true;
+                            workQueue_.push_back(WorkerTask{WorkerTask::Kind::Directory, client, {}});
+                            workCondition_.notify_one();
+                        }
+                    }
+                }
                 break;
             }
 
             case UiMessageType::ReloadIndexingConfig:
                 if (!frame->payload.empty()) goto disconnected;
-                if (onReloadIndexingConfig) onReloadIndexingConfig();
+                {
+                    std::lock_guard<std::mutex> lock(workMutex_);
+                    if (!workStopping_ && !reloadConfigQueued_) {
+                        reloadConfigQueued_ = true;
+                        workQueue_.push_back(WorkerTask{WorkerTask::Kind::ReloadConfig, nullptr, {}});
+                        workCondition_.notify_one();
+                    }
+                }
                 break;
 
             case UiMessageType::RequestUnavailableVolumes:
@@ -1160,7 +1574,23 @@ void UiServer::HandleConnection(HANDLE pipe, const std::shared_ptr<ConnectionGat
 
     case UiMessageType::RequestFolderAggregate: {
         if (frame->payload.size() != sizeof(ffprotocol::RequestFolderAggregatePayload)) goto disconnected;
-        HandleRequestFolderAggregate(client, frame->payload);
+        bool queued = false;
+        {
+            std::lock_guard<std::mutex> lock(workMutex_);
+            if (!workStopping_ && pendingAggregateTasks_ < kMaxPendingFolderAggregates) {
+                ++pendingAggregateTasks_;
+                workQueue_.push_back(WorkerTask{
+                    WorkerTask::Kind::FolderAggregate, client, std::move(frame->payload)});
+                workCondition_.notify_one();
+                queued = true;
+            }
+        }
+        if (!queued && running_.load(std::memory_order_acquire)) {
+            ffprotocol::RequestFolderAggregatePayload request{};
+            std::memcpy(&request, frame->payload.data(), sizeof(request));
+            SendFolderAggregateResult(client, request.requestId,
+                                      ffprotocol::FolderAggregateStatus::Incomplete, 0, 0, 0, 0, 0);
+        }
         break;
     }
 
@@ -1192,6 +1622,20 @@ void UiServer::HandleConnection(HANDLE pipe, const std::shared_ptr<ConnectionGat
         break;
     }
 
+    case UiMessageType::ReleaseDirectoryWatches: {
+        if (onActivity) onActivity();
+        const auto request = ffprotocol::ParseReleaseDirectoryWatchesRequest(
+            frame->payload.data(), frame->payload.size());
+        if (!request) goto disconnected;
+        const uint32_t releasedCount = HandleReleaseDirectoryWatches(request->paths);
+        const ffprotocol::ReleaseDirectoryWatchesAckPayload ack{request->requestId, releasedCount};
+        if (!client->Write(static_cast<uint16_t>(UiMessageType::ReleaseDirectoryWatchesAck),
+                           &ack, sizeof(ack))) {
+            goto disconnected;
+        }
+        break;
+    }
+
     default:
         goto disconnected; // reply-only types are illegal from a client
         }
@@ -1199,9 +1643,7 @@ void UiServer::HandleConnection(HANDLE pipe, const std::shared_ptr<ConnectionGat
 
 disconnected:
     if (subscribed) {
-        std::lock_guard<std::mutex> lock(clientsMutex_);
-        subscribedClients_.erase(
-            std::remove(subscribedClients_.begin(), subscribedClients_.end(), client), subscribedClients_.end());
+        RemoveSubscribedClient(client);
     }
     client->Close();
 }

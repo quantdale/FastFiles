@@ -80,6 +80,9 @@ inline bool IsCloudPlaceholderAttributes(uint32_t attributes) noexcept {
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & kCloudPlaceholderAttributes) != 0;
 }
 
+bool IsDehydratedCloudPlaceholder(DWORD attributes, DWORD reparseTag) noexcept;
+bool IsDehydratedCloudPlaceholderPath(const std::wstring& path);
+
 struct PreviewResult {
     PreviewKind kind = PreviewKind::None;
     // ui-v3 preview: meaningful whenever kind == None; providers set the most
@@ -113,6 +116,10 @@ class IPreviewProvider {
 public:
     virtual ~IPreviewProvider() = default;
     virtual MatchResult GetPriority(const FileDescriptor& descriptor) const = 0;
+    virtual MatchResult CheckPriority(const FileDescriptor& descriptor, const CancellationToken& cancellation) const {
+        if (cancellation.IsCancelled()) return MatchResult::NoMatch;
+        return GetPriority(descriptor);
+    }
     virtual PreviewResult CreatePreview(const FileDescriptor& descriptor, const CancellationToken& cancellation) const = 0;
 };
 
@@ -152,7 +159,7 @@ inline PreviewStatePresentation ResolvePreviewStatePresentation(PreviewState sta
             return {L"Item unavailable",
                     L"The file may have been moved, deleted, or locked by another app."};
         case PreviewState::CloudPlaceholder:
-            return {L"Cloud-only file", L"Cloud-only file \u2014 open to download."};
+            return {L"Cloud file (online-only)", L"Cloud file (online-only) \u2014 open to download"};
         case PreviewState::Disabled:
             return {L"Preview disabled", L"Enable previews in settings to see them here."};
         case PreviewState::Unsupported:
@@ -191,18 +198,34 @@ public:
     ~PreviewController();
     uint64_t Request(const FileDescriptor& descriptor);
     void Clear();
+    void CancelAndWaitForPaths(const std::vector<std::wstring>& targetPaths, uint32_t timeoutMs = 1000);
 
 private:
+    struct PendingWorkItem {
+        uint64_t requestId = 0;
+        std::wstring path;
+        std::shared_ptr<std::atomic<bool>> cancellation;
+        std::function<void()> run;
+    };
+    struct InFlightWorkItem {
+        uint64_t requestId = 0;
+        std::wstring path;
+        std::shared_ptr<std::atomic<bool>> cancellation;
+    };
+
     void WorkerLoop();
 
     PreviewProviderRegistry registry_;
     Completion completion_;
     std::mutex mutex_;
     std::condition_variable workAvailable_;
-    std::deque<std::function<void()>> pendingWork_;
+    std::condition_variable idleCv_;
+    std::deque<PendingWorkItem> pendingWork_;
+    std::vector<InFlightWorkItem> inFlight_;
     std::vector<std::thread> workers_;
     bool stopping_ = false;
     std::shared_ptr<std::atomic<bool>> cancellation_;
+    std::wstring activePath_;
     uint64_t requestId_ = 0;
 };
 

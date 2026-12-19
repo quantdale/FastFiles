@@ -1520,6 +1520,8 @@ void TestHostQueryGuardIsPerHwnd() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "columnview uia test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestHierarchyAndNames();
     TestControlTypesAndIds();
     TestSelectionPattern();

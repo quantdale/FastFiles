@@ -67,7 +67,12 @@ constexpr char kSchemaSql[] =
     "  attributes INTEGER NOT NULL DEFAULT 0,"
     "  PRIMARY KEY (volume_id, frn_low, frn_high)"
     ") WITHOUT ROWID;"
-    "CREATE INDEX IF NOT EXISTS idx_entries_parent ON entries(volume_id, parent_frn_low, parent_frn_high);";
+    "CREATE INDEX IF NOT EXISTS idx_entries_parent ON entries(volume_id, parent_frn_low, parent_frn_high);"
+    "CREATE TABLE IF NOT EXISTS store_maintenance_meta ("
+    "  id INTEGER PRIMARY KEY CHECK (id = 1),"
+    "  last_vacuum_time INTEGER NOT NULL DEFAULT 0,"
+    "  last_vacuum_size_bytes INTEGER NOT NULL DEFAULT 0"
+    ");";
 
 // allocated-size-storage-accuracy D4: version 1 -> 2 in-place migration.
 // ALTER TABLE ADD COLUMN is metadata-only in SQLite (no table rewrite, no
@@ -915,6 +920,31 @@ bool Store::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed,
         return false;
     }
 
+    const auto versionStart = std::chrono::steady_clock::now();
+    int existingVersion = 0;
+    {
+        Statement versionStmt(db_, "PRAGMA user_version;");
+        // An unsuccessful version read is not evidence of a fresh database.
+        // In particular, never rebuild/downgrade an unknown newer schema after
+        // a transient SQLite prepare/step error.
+        if (!versionStmt.Valid() || sqlite3_step(versionStmt) != SQLITE_ROW) {
+            Close();
+            return false;
+        }
+        existingVersion = sqlite3_column_int(versionStmt, 0);
+        if (outTimings != nullptr) {
+            outTimings->schemaVersionReadMs = ElapsedMs(versionStart);
+            outTimings->priorSchemaVersion = existingVersion;
+        }
+    }
+    if (existingVersion != 0 && existingVersion != 1 && existingVersion != 2 &&
+        existingVersion != kCurrentSchemaVersion) {
+        // Validate user_version BEFORE executing any DDL (CREATE/ALTER/UPDATE)
+        // so an incompatible or newer database fails closed untouched.
+        Close();
+        return false;
+    }
+
     const auto schemaStart = std::chrono::steady_clock::now();
     // durable-cold-search-index-and-hybrid-residency final review: record
     // missing derived structures BEFORE CREATE IF NOT EXISTS can conceal
@@ -975,22 +1005,6 @@ bool Store::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed,
             Close();
             return false;
         }
-    }
-
-    const auto versionStart = std::chrono::steady_clock::now();
-    Statement versionStmt(db_, "PRAGMA user_version;");
-    // An unsuccessful version read is not evidence of a fresh database.
-    // In particular, never rebuild/downgrade an unknown newer schema after
-    // a transient SQLite prepare/step error.
-    if (!versionStmt.Valid() || sqlite3_step(versionStmt) != SQLITE_ROW) {
-        Close();
-        return false;
-    }
-    const int existingVersion = sqlite3_column_int(versionStmt, 0);
-    sqlite3_reset(versionStmt);
-    if (outTimings != nullptr) {
-        outTimings->schemaVersionReadMs = ElapsedMs(versionStart);
-        outTimings->priorSchemaVersion = existingVersion;
     }
     // 5.1: one timed rebuild wrapper for every rebuild/migration site.
     const auto timedRebuild = [&]() -> bool {
@@ -1156,15 +1170,43 @@ bool Store::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed,
     }
 
     dbPathUtf8_ = dbPathUtf8;
-    lastVacuumTimeSeconds_ = NowEpochSeconds();
-    lastVacuumSizeBytes_ = DatabaseFileSize(dbPathUtf8_);
+    const uint64_t nowSeconds = NowEpochSeconds();
+    const uint64_t currentDbSize = DatabaseFileSize(dbPathUtf8_);
+    lastVacuumTimeSeconds_ = nowSeconds;
+    lastVacuumSizeBytes_ = currentDbSize;
+    {
+        Statement vacuumMeta(db_,
+            "SELECT last_vacuum_time, last_vacuum_size_bytes FROM store_maintenance_meta WHERE id=1;");
+        if (vacuumMeta.Valid() && sqlite3_step(vacuumMeta) == SQLITE_ROW) {
+            const sqlite3_int64 storedTime = sqlite3_column_int64(vacuumMeta, 0);
+            const sqlite3_int64 storedSize = sqlite3_column_int64(vacuumMeta, 1);
+            if (storedTime > 0) {
+                lastVacuumTimeSeconds_ = static_cast<uint64_t>(storedTime);
+            }
+            if (storedSize > 0) {
+                lastVacuumSizeBytes_ = static_cast<uint64_t>(storedSize);
+            }
+        } else {
+            Statement insertMeta(db_,
+                "INSERT OR REPLACE INTO store_maintenance_meta (id, last_vacuum_time, last_vacuum_size_bytes) "
+                "VALUES (1, ?, ?);");
+            if (insertMeta.Valid()) {
+                sqlite3_bind_int64(insertMeta, 1, static_cast<sqlite3_int64>(lastVacuumTimeSeconds_));
+                sqlite3_bind_int64(insertMeta, 2, static_cast<sqlite3_int64>(lastVacuumSizeBytes_));
+                (void)sqlite3_step(insertMeta);
+            }
+        }
+    }
     cachedPageSize_ = 0;
 
     return true;
 }
 
-void Store::Close() {
+void Store::Close(const bool truncateWal) {
     if (db_ != nullptr) {
+        (void)sqlite3_wal_checkpoint_v2(
+            db_, nullptr, truncateWal ? SQLITE_CHECKPOINT_TRUNCATE : SQLITE_CHECKPOINT_PASSIVE,
+            nullptr, nullptr);
         sqlite3_close_v2(db_);
         db_ = nullptr;
     }
@@ -1260,6 +1302,83 @@ bool Store::VacuumIfDue(bool userIdle, uint64_t nowEpochSeconds, uint64_t interv
     if (!ExecSql(db_, "VACUUM;")) return false;
     lastVacuumTimeSeconds_ = nowEpochSeconds;
     lastVacuumSizeBytes_ = DatabaseFileSize(dbPathUtf8_);
+    {
+        Statement updateMeta(db_,
+            "INSERT OR REPLACE INTO store_maintenance_meta (id, last_vacuum_time, last_vacuum_size_bytes) "
+            "VALUES (1, ?, ?);");
+        if (updateMeta.Valid()) {
+            sqlite3_bind_int64(updateMeta, 1, static_cast<sqlite3_int64>(lastVacuumTimeSeconds_));
+            sqlite3_bind_int64(updateMeta, 2, static_cast<sqlite3_int64>(lastVacuumSizeBytes_));
+            (void)sqlite3_step(updateMeta);
+        }
+    }
+    return true;
+}
+
+void Store::NoteVacuumCompleted(const uint64_t vacuumTimeSeconds, const uint64_t vacuumSizeBytes) noexcept {
+    lastVacuumTimeSeconds_ = vacuumTimeSeconds;
+    lastVacuumSizeBytes_ = vacuumSizeBytes;
+}
+
+bool Store::AnalyzeDatabaseFile(const std::string& dbPathUtf8) {
+    if (dbPathUtf8.empty()) return false;
+    sqlite3* maintDb = nullptr;
+    if (sqlite3_open_v2(dbPathUtf8.c_str(), &maintDb, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+        if (maintDb != nullptr) sqlite3_close_v2(maintDb);
+        return false;
+    }
+    sqlite3_busy_timeout(maintDb, 250);
+    const bool ok = ExecSql(maintDb, "ANALYZE;");
+    sqlite3_close_v2(maintDb);
+    return ok;
+}
+
+bool Store::VacuumDatabaseFileIfDue(const std::string& dbPathUtf8, const uint64_t nowEpochSeconds,
+                                    const uint64_t intervalHours, const uint64_t sizeGrowthPercent,
+                                    uint64_t& inOutLastVacuumTimeSeconds,
+                                    uint64_t& inOutLastVacuumSizeBytes) {
+    if (dbPathUtf8.empty()) return false;
+    constexpr uint64_t kSecondsPerHour = 60 * 60;
+    const uint64_t intervalSeconds = intervalHours > std::numeric_limits<uint64_t>::max() / kSecondsPerHour
+        ? std::numeric_limits<uint64_t>::max()
+        : intervalHours * kSecondsPerHour;
+    if (nowEpochSeconds < inOutLastVacuumTimeSeconds ||
+        nowEpochSeconds - inOutLastVacuumTimeSeconds < intervalSeconds) {
+        return false;
+    }
+
+    const uint64_t currentSize = DatabaseFileSize(dbPathUtf8);
+    if (currentSize <= inOutLastVacuumSizeBytes) return false;
+    const uint64_t growth = currentSize - inOutLastVacuumSizeBytes;
+    if (sizeGrowthPercent != 0 &&
+        (inOutLastVacuumSizeBytes > std::numeric_limits<uint64_t>::max() / sizeGrowthPercent ||
+         growth <= (inOutLastVacuumSizeBytes * sizeGrowthPercent) / 100)) {
+        return false;
+    }
+
+    sqlite3* maintDb = nullptr;
+    if (sqlite3_open_v2(dbPathUtf8.c_str(), &maintDb, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+        if (maintDb != nullptr) sqlite3_close_v2(maintDb);
+        return false;
+    }
+    sqlite3_busy_timeout(maintDb, 250);
+    if (!ExecSql(maintDb, "VACUUM;")) {
+        sqlite3_close_v2(maintDb);
+        return false;
+    }
+    inOutLastVacuumTimeSeconds = nowEpochSeconds;
+    inOutLastVacuumSizeBytes = DatabaseFileSize(dbPathUtf8);
+    {
+        Statement updateMeta(maintDb,
+            "INSERT OR REPLACE INTO store_maintenance_meta (id, last_vacuum_time, last_vacuum_size_bytes) "
+            "VALUES (1, ?, ?);");
+        if (updateMeta.Valid()) {
+            sqlite3_bind_int64(updateMeta, 1, static_cast<sqlite3_int64>(inOutLastVacuumTimeSeconds));
+            sqlite3_bind_int64(updateMeta, 2, static_cast<sqlite3_int64>(inOutLastVacuumSizeBytes));
+            (void)sqlite3_step(updateMeta);
+        }
+    }
+    sqlite3_close_v2(maintDb);
     return true;
 }
 
@@ -1968,15 +2087,24 @@ bool StoreReadSession::CandidateIndexUsable() {
     // one-row check catches a database built on a host with different
     // ordinal folding. Any failure fails closed (no candidate route).
     Statement metaStmt(db_,
-        "SELECT state, fold_signature FROM entry_name_index_meta WHERE volume_id=1;");
+        "SELECT state, fold_signature, os_build FROM entry_name_index_meta WHERE volume_id=1;");
     if (!metaStmt.Valid()) return false;
     const int step = sqlite3_step(metaStmt);
     if (step != SQLITE_ROW) return false;
     const int state = sqlite3_column_int(metaStmt, 0);
     const sqlite3_int64 foldSignature = sqlite3_column_int64(metaStmt, 1);
-    const sqlite3_int64 hostSignature = static_cast<sqlite3_int64>(static_cast<int64_t>(
-        ffindexstore::foldclassification::HostFoldSignature()));
-    candidateIndexUsable_ = (state == 1) && (foldSignature == hostSignature);
+    if (state != 1 || foldSignature == 0) return false;
+    const unsigned char* osBuildRaw = sqlite3_column_text(metaStmt, 2);
+    const std::string storedOsBuild = osBuildRaw != nullptr
+        ? reinterpret_cast<const char*>(osBuildRaw) : std::string();
+    const std::string currentOsBuild = CurrentWindowsOsBuild();
+    if (!storedOsBuild.empty() && (currentOsBuild.empty() || storedOsBuild != currentOsBuild)) {
+        return false;
+    }
+    static const uint64_t cachedHostSignature =
+        ffindexstore::foldclassification::HostFoldSignature();
+    const sqlite3_int64 hostSignature = static_cast<sqlite3_int64>(static_cast<int64_t>(cachedHostSignature));
+    candidateIndexUsable_ = (foldSignature == hostSignature);
     return candidateIndexUsable_;
 }
 
@@ -2294,6 +2422,25 @@ std::optional<EntryRecord> StoreReadSession::FindEntry(VolumeRowId volumeRowId, 
     return ReadEntryRecord(stmt);
 }
 
+uint64_t Store::CountEntriesUpTo(VolumeRowId volumeRowId, uint64_t limit) {
+    if (db_ == nullptr || limit == 0) {
+        return 0;
+    }
+    Statement stmt(db_, "SELECT COUNT(*) FROM (SELECT 1 FROM entries WHERE volume_id=? LIMIT ?);");
+    if (!stmt.Valid()) {
+        return 0;
+    }
+    sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(volumeRowId));
+    const sqlite3_int64 clampedLimit = limit > static_cast<uint64_t>(std::numeric_limits<sqlite3_int64>::max())
+        ? std::numeric_limits<sqlite3_int64>::max()
+        : static_cast<sqlite3_int64>(limit);
+    sqlite3_bind_int64(stmt, 2, clampedLimit);
+    if (sqlite3_step(stmt) != SQLITE_ROW) {
+        return 0;
+    }
+    return static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
+}
+
 Store::FolderAggregate StoreReadSession::GetFolderAggregate(VolumeRowId volumeRowId,
                                                              FileId parentFrn) {
     if (!IsOpen()) {
@@ -2308,6 +2455,58 @@ Store::FolderAggregate StoreReadSession::GetFolderAggregate(VolumeRowId volumeRo
     const auto result = QueryFolderAggregate(db_, volumeRowId, parentFrn, &success);
     if (!success) failed_ = true;
     return result;
+}
+
+bool StoreReadSession::ForEachRootDirectory(VolumeRowId volumeRowId, const Store::EntryVisitorUntil& visitor) {
+    if (!IsOpen() || !visitor) {
+        if (!IsOpen()) failed_ = true;
+        return false;
+    }
+    Statement stmt(db_,
+        "SELECT frn_low, frn_high, parent_frn_low, parent_frn_high, name, size_bytes, allocated_size_bytes, "
+        "creation_time, last_modified_time, last_access_time, attributes "
+        "FROM entries WHERE volume_id=? AND parent_frn_low=frn_low AND parent_frn_high=frn_high "
+        "AND (attributes & 16) != 0;");
+    if (!stmt.Valid()) {
+        failed_ = true;
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(volumeRowId));
+    int stepResult = SQLITE_DONE;
+    while ((stepResult = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (!visitor(ReadEntryRecord(stmt))) {
+            return true;
+        }
+    }
+    if (stepResult != SQLITE_DONE) failed_ = true;
+    return stepResult == SQLITE_DONE;
+}
+
+bool StoreReadSession::ForEachDirectChildUntil(VolumeRowId volumeRowId, FileId parentFrn,
+                                             const Store::EntryVisitorUntil& visitor) {
+    if (!IsOpen() || !visitor) {
+        if (!IsOpen()) failed_ = true;
+        return false;
+    }
+    Statement stmt(db_,
+        "SELECT frn_low, frn_high, parent_frn_low, parent_frn_high, name, size_bytes, allocated_size_bytes, "
+        "creation_time, last_modified_time, last_access_time, attributes "
+        "FROM entries WHERE volume_id=? AND parent_frn_low=? AND parent_frn_high=?;");
+    if (!stmt.Valid()) {
+        failed_ = true;
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(volumeRowId));
+    sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(parentFrn.low));
+    sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(parentFrn.high));
+    int stepResult = SQLITE_DONE;
+    while ((stepResult = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (!visitor(ReadEntryRecord(stmt))) {
+            return true;
+        }
+    }
+    if (stepResult != SQLITE_DONE) failed_ = true;
+    return stepResult == SQLITE_DONE;
 }
 
 } // namespace ffindexstore

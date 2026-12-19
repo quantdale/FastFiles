@@ -356,6 +356,8 @@ void TestPooledModelCopyMoveUnderConcurrentSerialization() {
 }  // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "pooled snapshot lifetime test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestPooledExportMatchesOwningExportExactly();
     TestRepeatedGenerationReplacementRetainsOnlyCurrentMapping();
     TestConcurrentReadersDuringReplacement();

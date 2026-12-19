@@ -308,12 +308,14 @@ public:
     bool BeginColumnResize(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth);
     void UpdateColumnResize(D2D1_POINT_2F clientPoint);
     void EndColumnResize();
-    bool IsResizingColumn() const { return resizingColumnIndex_ >= 0; }
+    bool IsResizingColumn() const { return resizingColumnIndex_ >= 0 || resizingDetailsCol_ >= 0 || draggingDualSplitter_; }
     void AutoFitColumnAtEdge(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth);
     bool BeginMarquee(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth);
     void UpdateMarquee(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth);
     void EndMarquee();
     bool IsMarqueeActive() const { return marqueeActive_; }
+    float DualPaneSplitRatio() const { return dualPaneSplitRatio_; }
+    void SetDualPaneSplitRatio(float ratio);
     // Bounding rect (in pane-local DIP coordinates relative to columnViewportRect)
     // for inline rename placement across Columns, Details, and Grid views.
     bool FocusedItemEditRect(float scrollOffset, float viewportWidth, D2D1_RECT_F& outRect) const;
@@ -353,6 +355,9 @@ public:
     // operations and drag start consume this single selection contract.
     std::vector<std::wstring> ActiveSelectionPaths() const;
     std::vector<SelectionItem> ActiveSelectionItems() const;
+    std::vector<std::wstring> OrderedDisplayPaths() const;
+    void SetPendingInlineRenamePath(const std::wstring& path);
+    void SetPendingInlineRenameCallback(std::function<void(const std::wstring&)> callback);
     std::wstring ActivePanePath() const;
     // stabilize-live-uia-e2e: path of an arbitrary pane (drop-point destination).
     std::wstring PanePath(size_t pane) const;
@@ -511,7 +516,8 @@ private:
                                    const std::map<std::wstring, ffprotocol::SnapshotDirectory>& snapshot,
                                    uint64_t generation,
                                    int pane, int columnIndex,
-                                   std::vector<UiaEventNotification>& outEvents);
+                                   std::vector<UiaEventNotification>& outEvents,
+                                   std::wstring* outPendingRenamePath = nullptr);
     void MarkSnapshotLoadFailed(uint64_t generation);
     void MarkPathLoading(const std::wstring& path);
     static void SelectSingle(Column& column, int itemIndex);
@@ -592,6 +598,7 @@ private:
     // focusedColumnFillBrush_ is the subtle surface lift of the active pane's
     // focused column.
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> textTertiaryBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> rowSubtextBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> focusedColumnFillBrush_;
     UiBrushCache rowBrushes_;
     UiBrushCache stateBrushes_;
@@ -600,6 +607,9 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextLayout> badgeLineLayout_;
     float badgeLineWidth_ = 0.0f;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> glyphFormat_;
+    bool resourcesHighContrast_ = false;
+    mutable std::map<wchar_t, bool> mdl2GlyphCache_;
+    bool IsMdl2GlyphMapped(wchar_t glyph) const;
     // Task 3 restyle: hover overlay state (see OnMouseMove/OnMouseLeave/
     // HoverAnimating). hoverOpacity_ is advanced by Render every frame the
     // shell repaints under the HoverAnimating() contract.
@@ -616,11 +626,15 @@ private:
     std::wstring typeAheadBuffer_;
     uint64_t typeAheadLastMs_ = 0;
     std::wstring dropHoverPath_;
-    // Column / details resize drag state
+    // Column / details / dual-pane splitter resize drag state
     int resizingColumnIndex_ = -1;
+    int resizingDetailsCol_ = -1; // 1=Modified, 2=Type, 3=Size
     int resizingPane_ = 0;
     float resizeStartX_ = 0.0f;
     float resizeStartWidth_ = 0.0f;
+    float resizeViewportWidth_ = 0.0f;
+    float dualPaneSplitRatio_ = 0.5f;
+    bool draggingDualSplitter_ = false;
     // Rubber-band marquee drag selection state
     bool marqueeActive_ = false;
     int marqueePane_ = 0;
@@ -631,8 +645,23 @@ private:
     float detailsModifiedColW_ = 148.0f;
     float detailsTypeColW_ = 118.0f;
     float detailsSizeColW_ = 96.0f;
+    struct DetailsColumnsLayout {
+        float rightGutter = 12.0f;
+        float sizeLeft = 0.0f;
+        float typeLeft = 0.0f;
+        float modLeft = 0.0f;
+        bool showSize = false;
+        bool showType = false;
+        bool showMod = false;
+        float nameRight = 0.0f;
+    };
+    DetailsColumnsLayout ComputeDetailsColumnsLayout(float paneX, float paneW) const;
+    float PaneOriginX(int paneIndex, float viewportWidth) const;
+    float PaneWidth(int paneIndex, float viewportWidth) const;
     std::function<void(const std::wstring&)> navigateFolderCallback_;
     std::function<void(const HomeActivation&, POINT)> homeContextMenuCallback_;
+    std::wstring pendingInlineRenamePath_;
+    std::function<void(const std::wstring&)> pendingInlineRenameCallback_;
     // Helper for applying sort + hidden + quick-filter to one or all columns.
     void ApplyFilterAndSortLocked(Column& column);
     void ReapplyFilterAndSortAll();
@@ -679,6 +708,7 @@ private:
     std::array<bool, 2> homePane_{false, false};
     std::function<void(const HomeActivation&)> homeActivateCallback_;
     std::array<HomeFocusEntry, 2> homeFocus_{};
+    std::array<int, 2> homeDriveFocus_{-1, -1};
     float lastViewportWidth_ = 0.0f;
     float lastViewportHeight_ = 0.0f;
 

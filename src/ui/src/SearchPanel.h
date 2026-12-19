@@ -86,6 +86,7 @@ public:
     // quick-access-home 5.6: invoked after search history is recorded or
     // cleared so the shell can refresh the Home Recent searches section.
     void SetHistoryChangedCallback(std::function<void()> cb);
+    void SetDragOutCallback(std::function<void(const std::vector<std::wstring>& paths, DWORD keyState)> cb);
 
     // Task 5: custom-painted query edit. The subclassed edit control
     // (SearchEditProc, a free function in the anonymous namespace of
@@ -218,6 +219,7 @@ private:
     std::wstring currentPath_;
     std::wstring currentPrimaryTerm_;
     std::function<void()> historyChanged_;
+    std::function<void(const std::vector<std::wstring>& paths, DWORD keyState)> dragOut_;
     bool visible_ = false;
     bool engineActive_ = false;
     bool persistentCoverage_ = false;
@@ -276,7 +278,7 @@ private:
     uint64_t generation_ = 0;
     uint64_t sourceEpoch_ = 1;
     AsyncResultGate resultGate_;
-    std::atomic<uint64_t> indexedRequestId_{0};
+    uint64_t indexedRequestId_ = 0;
 
     std::thread worker_;
     std::mutex workMutex_;
@@ -306,6 +308,7 @@ private:
     // ui-v3 search: optional leading search glyph format ("Segoe MDL2 Assets");
     // the field renders without the glyph when the family is unavailable.
     Microsoft::WRL::ComPtr<IDWriteTextFormat> searchGlyphFormat_;
+    bool searchGlyphMapped_ = false;
     bool searchResourcesReady_ = false;
     float lastSearchDpi_ = -1.0f;
 

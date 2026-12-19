@@ -573,7 +573,7 @@ void ColumnView::OnKeyDown(int virtualKey) {
             case VK_UP:
                 if (!focused.items.empty()) {
                     const int step = viewMode_ == ffprotocol::BrowseViewMode::Grid
-                        ? -GridColumnsForWidth(dualPane_ ? lastViewportWidth_ * 0.5f : lastViewportWidth_)
+                        ? -GridColumnsForWidth(PaneWidth(pane, lastViewportWidth_))
                         : -1;
                     ApplyKeyboardFocusMove(focused.selectedIndices, focused.selectionAnchor, focused.focusIndex,
                                            ListFocusTarget(focused.focusIndex,
@@ -584,7 +584,7 @@ void ColumnView::OnKeyDown(int virtualKey) {
             case VK_DOWN:
                 if (!focused.items.empty()) {
                     const int step = viewMode_ == ffprotocol::BrowseViewMode::Grid
-                        ? GridColumnsForWidth(dualPane_ ? lastViewportWidth_ * 0.5f : lastViewportWidth_)
+                        ? GridColumnsForWidth(PaneWidth(pane, lastViewportWidth_))
                         : 1;
                     ApplyKeyboardFocusMove(focused.selectedIndices, focused.selectionAnchor, focused.focusIndex,
                                            ListFocusTarget(focused.focusIndex,
@@ -695,31 +695,31 @@ void ColumnView::OnMouseDown(D2D1_POINT_2F clientPoint, float scrollOffset, floa
             return;
         }
         // In Details View, clicking the top 28-DIP header bar sorts by column!
-        if (!homePane_[activePane_] && viewMode_ == ffprotocol::BrowseViewMode::Details) {
-            const float paneWidth = dualPane_ ? viewportWidth / 2.0f : viewportWidth;
-            const int clickedPane = dualPane_ && clientPoint.x >= paneWidth ? 1 : 0;
-            if (dualPane_ && clickedPane != activePane_) ActivatePane(clickedPane);
-            const float localX = dualPane_ && clickedPane == 1 ? clientPoint.x - paneWidth : clientPoint.x;
-            const float rightGutter = paneWidth >= 460.0f ? 88.0f : 12.0f;
-            const float sizeLeft = (std::max)(120.0f, paneWidth - detailsSizeColW_ - rightGutter);
-            const float typeLeft = (std::max)(100.0f, sizeLeft - detailsTypeColW_);
-            const float modLeft = (std::max)(80.0f, typeLeft - detailsModifiedColW_);
-            BrowseSortField clickedField = BrowseSortField::Name;
-            if (localX >= sizeLeft) clickedField = BrowseSortField::Size;
-            else if (localX >= typeLeft) clickedField = BrowseSortField::Type;
-            else if (localX >= modLeft) clickedField = BrowseSortField::Modified;
-            if (clickedField == sortField_) {
-                SetSort(sortField_, !sortDescending_);
-            } else {
-                SetSort(clickedField, clickedField == BrowseSortField::Modified || clickedField == BrowseSortField::Size);
+        if (viewMode_ == ffprotocol::BrowseViewMode::Details) {
+            const float pane0W = PaneWidth(0, viewportWidth);
+            const int clickedPane = (dualPane_ && clientPoint.x >= pane0W) ? 1 : 0;
+            if (!homePane_[clickedPane]) {
+                if (dualPane_ && clickedPane != activePane_) ActivatePane(clickedPane);
+                const float paneX = PaneOriginX(clickedPane, viewportWidth);
+                const float paneW = PaneWidth(clickedPane, viewportWidth);
+                const DetailsColumnsLayout cols = ComputeDetailsColumnsLayout(paneX, paneW);
+                BrowseSortField clickedField = BrowseSortField::Name;
+                if (cols.showSize && clientPoint.x >= cols.sizeLeft) clickedField = BrowseSortField::Size;
+                else if (cols.showType && clientPoint.x >= cols.typeLeft) clickedField = BrowseSortField::Type;
+                else if (cols.showMod && clientPoint.x >= cols.modLeft) clickedField = BrowseSortField::Modified;
+                if (clickedField == sortField_) {
+                    SetSort(sortField_, !sortDescending_);
+                } else {
+                    SetSort(clickedField, clickedField == BrowseSortField::Modified || clickedField == BrowseSortField::Size);
+                }
             }
         }
         return;
     }
     
     if (dualPane_) {
-        const float paneWidth = viewportWidth / 2.0f;
-        const int clickedPane = clientPoint.x < paneWidth ? 0 : 1;
+        const float pane0W = PaneWidth(0, viewportWidth);
+        const int clickedPane = clientPoint.x < pane0W ? 0 : 1;
         if (clickedPane != activePane_) {
             ActivatePane(clickedPane);
         }
@@ -749,8 +749,8 @@ void ColumnView::OnMouseDown(D2D1_POINT_2F clientPoint, float scrollOffset, floa
         // converted to pane-local coords (pane origin removed) and the vertical
         // scroll offset is folded into the content offset so the Point2F lands
         // in the same coordinate space the layout was drawn in.
-        const float paneWidth = dualPane_ ? viewportWidth / 2.0f : viewportWidth;
-        const float paneX = (dualPane_ && pane == 1) ? paneWidth : 0.0f;
+        const float paneWidth = PaneWidth(pane, viewportWidth);
+        const float paneX = PaneOriginX(pane, viewportWidth);
         const D2D1_POINT_2F localPoint = D2D1::Point2F(clientPoint.x - paneX, clientPoint.y);
         const HomeLayoutResult layout = ComputeHomeLayoutForPane(pane);
         const float vso = pane == 0 ? verticalScrollOffset_ : verticalScrollOffset2_;
@@ -763,13 +763,14 @@ void ColumnView::OnMouseDown(D2D1_POINT_2F clientPoint, float scrollOffset, floa
         const bool actionable = hit >= 0 && FindHomeItem(layout, hit) != nullptr &&
                                 HomeItemFocusable(homeData_, *FindHomeItem(layout, hit));
         if (actionable) {
+            homeDriveFocus_[pane] = -1;
             focus = {HomeFocusTarget::Item, hit};
             // quick-access-home 4.4: Ctrl (control) => open in new tab; the
             // activation always routes through the callback.
             ActivateHomeItem(pane, hit, control);
         } else {
             // Check interactive Drive Capacity Cards rendered below layout.contentHeight.
-            if (!driveMetadata_.empty() && homeActivateCallback_) {
+            if (!driveMetadata_.empty()) {
                 const float contentW = layout.sections.empty()
                     ? (std::max)(0.0f, paneWidth - 2.0f * kHomeMargin)
                     : layout.sections.front().headerWidth;
@@ -788,24 +789,29 @@ void ColumnView::OnMouseDown(D2D1_POINT_2F clientPoint, float scrollOffset, floa
                     const float cy = cardsTop + r * (cardH + cardGap);
                     if (localPoint.x >= cx && localPoint.x < cx + cardW &&
                         localPoint.y >= cy && localPoint.y < cy + cardH) {
-                        HomeActivation act;
-                        act.kind = HomeActionKind::Folder;
-                        act.value = driveMetadata_[di].rootPath;
-                        act.openInNewTab = control;
-                        homeActivateCallback_(act);
+                        focus = {};
+                        homeDriveFocus_[pane] = static_cast<int>(di);
+                        if (homeActivateCallback_) {
+                            HomeActivation act;
+                            act.kind = HomeActionKind::Folder;
+                            act.value = driveMetadata_[di].rootPath;
+                            act.openInNewTab = control;
+                            homeActivateCallback_(act);
+                        }
                         return;
                     }
                 }
             }
             focus = {};
+            homeDriveFocus_[pane] = -1;
         }
         return;
     }
 
     const float effectiveScrollOffset = activePane_ == 0 ? scrollOffset : scrollOffset2_;
     ColumnHitTestResult hit{-1, -1};
-    const float paneWidth = dualPane_ ? viewportWidth / 2.0f : viewportWidth;
-    const float localX = (dualPane_ && activePane_ == 1) ? clientPoint.x - paneWidth : clientPoint.x;
+    const float paneWidth = PaneWidth(pane, viewportWidth);
+    const float localX = clientPoint.x - PaneOriginX(pane, viewportWidth);
     {
         std::lock_guard<std::mutex> lock(columnsMutex_);
         const auto& columns = ActiveColumns();
@@ -925,8 +931,8 @@ void ColumnView::OnRightMouseDown(D2D1_POINT_2F clientPoint, float scrollOffset,
         return;
     }
     if (dualPane_) {
-        const float paneWidth = viewportWidth / 2.0f;
-        const int clickedPane = clientPoint.x < paneWidth ? 0 : 1;
+        const float pane0W = PaneWidth(0, viewportWidth);
+        const int clickedPane = clientPoint.x < pane0W ? 0 : 1;
         if (clickedPane != activePane_) {
             ActivatePane(clickedPane);
         }
@@ -937,8 +943,8 @@ void ColumnView::OnRightMouseDown(D2D1_POINT_2F clientPoint, float scrollOffset,
         return;
     }
     const float effectiveScrollOffset = activePane_ == 0 ? scrollOffset : scrollOffset2_;
-    const float paneWidth = dualPane_ ? viewportWidth / 2.0f : viewportWidth;
-    const float localX = (dualPane_ && activePane_ == 1) ? clientPoint.x - paneWidth : clientPoint.x;
+    const float paneWidth = PaneWidth(pane, viewportWidth);
+    const float localX = clientPoint.x - PaneOriginX(pane, viewportWidth);
     ColumnHitTestResult hit{-1, -1};
     {
         std::lock_guard<std::mutex> lock(columnsMutex_);
@@ -1059,8 +1065,8 @@ void ColumnView::OnMouseMove(D2D1_POINT_2F clientPoint, float scrollOffset, floa
         // quick-access-home hardening (HOME-POST-02): non-actionable items
         // (unavailable known folders / the hint placeholder) are never hover
         // targets, so no hover overlay claims they are actionable cards.
-        const float paneWidth = dualPane_ ? viewportWidth / 2.0f : viewportWidth;
-        const float paneX = (dualPane_ && pane == 1) ? paneWidth : 0.0f;
+        const float paneWidth = PaneWidth(pane, viewportWidth);
+        const float paneX = PaneOriginX(pane, viewportWidth);
         const D2D1_POINT_2F localPoint = D2D1::Point2F(clientPoint.x - paneX, clientPoint.y);
         const HomeLayoutResult layout = ComputeHomeLayoutForPane(pane);
         const float vso = pane == 0 ? verticalScrollOffset_ : verticalScrollOffset2_;
@@ -1127,8 +1133,8 @@ void ColumnView::OnMouseMove(D2D1_POINT_2F clientPoint, float scrollOffset, floa
     }
 
     const float effectiveScrollOffset = activePane_ == 0 ? scrollOffset : scrollOffset2_;
-    const float paneWidth = dualPane_ ? viewportWidth / 2.0f : viewportWidth;
-    const float localX = (dualPane_ && activePane_ == 1) ? clientPoint.x - paneWidth : clientPoint.x;
+    const float paneWidth = PaneWidth(pane, viewportWidth);
+    const float localX = clientPoint.x - PaneOriginX(pane, viewportWidth);
     ColumnHitTestResult hit{-1, -1};
     {
         std::lock_guard<std::mutex> lock(columnsMutex_);
@@ -1233,6 +1239,30 @@ std::vector<SelectionItem> ColumnView::ActiveSelectionItems() const {
     return items;
 }
 
+std::vector<std::wstring> ColumnView::OrderedDisplayPaths() const {
+    std::lock_guard<std::mutex> lock(columnsMutex_);
+    std::vector<std::wstring> paths;
+    if (homePane_[activePane_]) return paths;
+    const auto& columns = ActiveColumns();
+    const int focusedIndex = activePane_ == 0 ? focusedColumnIndex_ : focusedColumnIndex2_;
+    if (focusedIndex < 0 || focusedIndex >= static_cast<int>(columns.size())) return paths;
+    const Column& column = columns[static_cast<size_t>(focusedIndex)];
+    paths.reserve(column.items.size());
+    for (const auto& item : column.items) {
+        paths.push_back(JoinPath(column.path, item.name));
+    }
+    return paths;
+}
+
+void ColumnView::SetPendingInlineRenamePath(const std::wstring& path) {
+    std::lock_guard<std::mutex> lock(columnsMutex_);
+    pendingInlineRenamePath_ = path;
+}
+
+void ColumnView::SetPendingInlineRenameCallback(std::function<void(const std::wstring&)> callback) {
+    pendingInlineRenameCallback_ = std::move(callback);
+}
+
 void ColumnView::SelectAll() {
     const int pane = activePane_;
     UiaSelectionSnapshot before;
@@ -1291,7 +1321,7 @@ void ColumnView::ClampVerticalScrollForPane(int pane, float delta, float viewpor
         float extraDrivesH = 0.0f;
         if (!driveMetadata_.empty()) {
             const float contentW = layout.sections.empty()
-                ? (std::max)(0.0f, (dualPane_ ? lastViewportWidth_ * 0.5f : lastViewportWidth_) - 2.0f * kHomeMargin)
+                ? (std::max)(0.0f, PaneWidth(pane, lastViewportWidth_) - 2.0f * kHomeMargin)
                 : layout.sections.front().headerWidth;
             const int cols = (contentW >= 540.0f) ? 2 : 1;
             const int rows = (static_cast<int>(driveMetadata_.size()) + cols - 1) / cols;
@@ -1311,7 +1341,7 @@ void ColumnView::ClampVerticalScrollForPane(int pane, float delta, float viewpor
     const float visibleHeight = (std::max)(0.0f, viewportHeight - kBadgeHeight - contentTopInset);
     float totalH = 0.0f;
     if (viewMode_ == ffprotocol::BrowseViewMode::Grid) {
-        const float paneW = dualPane_ ? lastViewportWidth_ * 0.5f : lastViewportWidth_;
+        const float paneW = PaneWidth(pane, lastViewportWidth_);
         const int cols = GridColumnsForWidth(paneW);
         const int rows = (static_cast<int>(col.items.size()) + cols - 1) / cols;
         totalH = kGridPad * 2.0f + rows * (kGridTileH + kGridGap);
@@ -1327,13 +1357,13 @@ void ColumnView::ClampVerticalScrollForPane(int pane, float delta, float viewpor
 void ColumnView::ScrollVerticalAtPoint(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth,
                                        float delta, float viewportHeight) {
     std::lock_guard<std::mutex> lock(columnsMutex_);
-    const int pane = (dualPane_ && clientPoint.x >= viewportWidth * 0.5f) ? 1 : 0;
+    const int pane = (dualPane_ && clientPoint.x >= PaneWidth(0, viewportWidth)) ? 1 : 0;
     if (homePane_[pane]) {
         const HomeLayoutResult layout = ComputeHomeLayoutForPane(pane);
         float extraDrivesH = 0.0f;
         if (!driveMetadata_.empty()) {
             const float contentW = layout.sections.empty()
-                ? (std::max)(0.0f, (dualPane_ ? viewportWidth * 0.5f : viewportWidth) - 2.0f * kHomeMargin)
+                ? (std::max)(0.0f, PaneWidth(pane, viewportWidth) - 2.0f * kHomeMargin)
                 : layout.sections.front().headerWidth;
             const int cols = (contentW >= 540.0f) ? 2 : 1;
             const int rows = (static_cast<int>(driveMetadata_.size()) + cols - 1) / cols;
@@ -1347,8 +1377,8 @@ void ColumnView::ScrollVerticalAtPoint(D2D1_POINT_2F clientPoint, float scrollOf
     }
     auto& columns = pane == 0 ? columns_ : columns2_;
     if (columns.empty()) return;
-    const float paneW = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
-    const float localX = (dualPane_ && pane == 1) ? clientPoint.x - paneW : clientPoint.x;
+    const float paneW = PaneWidth(pane, viewportWidth);
+    const float localX = clientPoint.x - PaneOriginX(pane, viewportWidth);
     const float effScroll = pane == 0 ? scrollOffset : scrollOffset2_;
     int colIdx = pane == 0 ? focusedColumnIndex_ : focusedColumnIndex2_;
     if (viewMode_ == ffprotocol::BrowseViewMode::Columns) {
@@ -1386,28 +1416,51 @@ void ColumnView::EnsureFocusedItemVisible(float viewportHeight) {
     // section header's rect.
     const int pane = activePane_;
     if (homePane_[pane]) {
-        const HomeFocusEntry focus = pane == 0 ? homeFocus_[0] : homeFocus_[1];
-        if (focus.target == HomeFocusTarget::None) return;
         const HomeLayoutResult layout = ComputeHomeLayoutForPane(pane);
+        float extraDrivesH = 0.0f;
+        if (!driveMetadata_.empty()) {
+            const float contentW = layout.sections.empty()
+                ? (std::max)(0.0f, PaneWidth(pane, lastViewportWidth_) - 2.0f * kHomeMargin)
+                : layout.sections.front().headerWidth;
+            const int cols = (contentW >= 540.0f) ? 2 : 1;
+            const int rows = (static_cast<int>(driveMetadata_.size()) + cols - 1) / cols;
+            extraDrivesH = 48.0f + rows * (68.0f + 12.0f) + 16.0f;
+        }
         float itemTop = 0.0f;
         float itemBottom = 0.0f;
-        if (focus.target == HomeFocusTarget::Item) {
-            for (const auto& item : layout.items) {
-                if (item.globalIndex == focus.itemIndex) {
-                    itemTop = item.y;
-                    itemBottom = item.y + item.height;
-                    break;
-                }
-            }
+        const int driveIdx = homeDriveFocus_[pane];
+        if (driveIdx >= 0 && driveIdx < static_cast<int>(driveMetadata_.size())) {
+            const float contentW = layout.sections.empty()
+                ? (std::max)(0.0f, PaneWidth(pane, lastViewportWidth_) - 2.0f * kHomeMargin)
+                : layout.sections.front().headerWidth;
+            const int cols = (contentW >= 540.0f) ? 2 : 1;
+            const float cardGap = 12.0f;
+            const float cardH = 68.0f;
+            const float cardsTop = layout.contentHeight + 48.0f;
+            const int r = driveIdx / cols;
+            itemTop = cardsTop + r * (cardH + cardGap);
+            itemBottom = itemTop + cardH;
         } else {
-            const int wantedSection = focus.target == HomeFocusTarget::ClearRecentFolders
-                ? static_cast<int>(HomeSectionKind::RecentFolders)
-                : static_cast<int>(HomeSectionKind::RecentSearches);
-            for (const auto& section : layout.sections) {
-                if (section.sectionIndex == wantedSection) {
-                    itemTop = section.headerY;
-                    itemBottom = section.headerY + section.headerHeight;
-                    break;
+            const HomeFocusEntry focus = pane == 0 ? homeFocus_[0] : homeFocus_[1];
+            if (focus.target == HomeFocusTarget::None) return;
+            if (focus.target == HomeFocusTarget::Item) {
+                for (const auto& item : layout.items) {
+                    if (item.globalIndex == focus.itemIndex) {
+                        itemTop = item.y;
+                        itemBottom = item.y + item.height;
+                        break;
+                    }
+                }
+            } else {
+                const int wantedSection = focus.target == HomeFocusTarget::ClearRecentFolders
+                    ? static_cast<int>(HomeSectionKind::RecentFolders)
+                    : static_cast<int>(HomeSectionKind::RecentSearches);
+                for (const auto& section : layout.sections) {
+                    if (section.sectionIndex == wantedSection) {
+                        itemTop = section.headerY;
+                        itemBottom = section.headerY + section.headerHeight;
+                        break;
+                    }
                 }
             }
         }
@@ -1416,7 +1469,7 @@ void ColumnView::EnsureFocusedItemVisible(float viewportHeight) {
         float& offset = pane == 0 ? verticalScrollOffset_ : verticalScrollOffset2_;
         if (itemTop < offset) offset = itemTop;
         else if (itemBottom > offset + visibleHeight) offset = itemBottom - visibleHeight;
-        const float maximum = (std::max)(0.0f, layout.contentHeight - visibleHeight);
+        const float maximum = (std::max)(0.0f, layout.contentHeight + extraDrivesH - visibleHeight);
         offset = std::clamp(offset, 0.0f, maximum);
         return;
     }
@@ -1432,7 +1485,7 @@ void ColumnView::EnsureFocusedItemVisible(float viewportHeight) {
     float bottom = 0.0f;
     float totalH = 0.0f;
     if (viewMode_ == ffprotocol::BrowseViewMode::Grid) {
-        const float paneW = dualPane_ ? lastViewportWidth_ * 0.5f : lastViewportWidth_;
+        const float paneW = PaneWidth(pane, lastViewportWidth_);
         const int cols = GridColumnsForWidth(paneW);
         const int r = itemIndex / cols;
         const int totalRows = (static_cast<int>(column.items.size()) + cols - 1) / cols;
@@ -1662,8 +1715,8 @@ void ColumnView::SetPaneHome(int paneIndex, bool home) {
         if (paneIndex == 0) { verticalScrollOffset_ = 0.0f; scrollOffset_ = 0.0f; }
         else { verticalScrollOffset2_ = 0.0f; scrollOffset2_ = 0.0f; }
     }
-    if (paneIndex == 0) homeFocus_[0] = {};
-    else homeFocus_[1] = {};
+    if (paneIndex == 0) { homeFocus_[0] = {}; homeDriveFocus_[0] = -1; }
+    else { homeFocus_[1] = {}; homeDriveFocus_[1] = -1; }
     hoverItem_ = -1;
     hoverColumn_ = -1;
     hoverActive_ = false;
@@ -1684,6 +1737,12 @@ void ColumnView::RevalidateHomeFocus() {
         const bool stillValid = std::find(focusList.begin(), focusList.end(), focus) != focusList.end();
         if (!stillValid) {
             focus = {};
+            focusDropped = true;
+        }
+    }
+    for (int pane = 0; pane < 2; ++pane) {
+        if (homeDriveFocus_[pane] >= static_cast<int>(driveMetadata_.size())) {
+            homeDriveFocus_[pane] = driveMetadata_.empty() ? -1 : static_cast<int>(driveMetadata_.size()) - 1;
             focusDropped = true;
         }
     }
@@ -1718,12 +1777,8 @@ void ColumnView::HomeActivateFocused() {
 // sections (including an empty Pinned list) emit no items and no header at
 // all -- the renderer draws the first-run explanation when nothing remains.
 HomeLayoutResult ColumnView::ComputeHomeLayoutForPane(int paneIndex) const {
-    // Both panes share identical half-width geometry in dual-pane mode and the
-    // full width in single-pane mode, so the layout depends only on the last
-    // known viewport, not on which pane index is requested.
-    (void)paneIndex;
     HomeLayoutInput input{};
-    const float paneWidth = dualPane_ ? (lastViewportWidth_ / 2.0f) : lastViewportWidth_;
+    const float paneWidth = PaneWidth(paneIndex, lastViewportWidth_);
     input.viewportWidth = (std::max)(0.0f, paneWidth);
     input.viewportHeight = lastViewportHeight_;
     input.pinnedCount = static_cast<int>(homeData_.pinned.size());
@@ -1748,10 +1803,10 @@ void ColumnView::ActivateHomeItem(int paneIndex, int globalIndex, bool openInNew
 }
 
 std::optional<HomeActivation> ColumnView::HitTestHomeItem(D2D1_POINT_2F clientPoint, float viewportWidth) const {
-    const int pane = (dualPane_ && clientPoint.x >= viewportWidth * 0.5f) ? 1 : 0;
+    const int pane = (dualPane_ && clientPoint.x >= PaneWidth(0, viewportWidth)) ? 1 : 0;
     if (!homePane_[pane]) return std::nullopt;
-    const float paneWidth = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
-    const float paneX = (dualPane_ && pane == 1) ? paneWidth : 0.0f;
+    const float paneWidth = PaneWidth(pane, viewportWidth);
+    const float paneX = PaneOriginX(pane, viewportWidth);
     const D2D1_POINT_2F localPoint = D2D1::Point2F(clientPoint.x - paneX, clientPoint.y);
     const HomeLayoutResult layout = ComputeHomeLayoutForPane(pane);
     const float vso = pane == 0 ? verticalScrollOffset_ : verticalScrollOffset2_;
@@ -1798,15 +1853,89 @@ std::optional<HomeActivation> ColumnView::HitTestHomeItem(D2D1_POINT_2F clientPo
 void ColumnView::HandleHomeKeyDown(int virtualKey) {
     const int pane = activePane_;
     HomeFocusEntry& focus = pane == 0 ? homeFocus_[0] : homeFocus_[1];
+    int& driveFocus = homeDriveFocus_[pane];
     const HomeLayoutResult layout = ComputeHomeLayoutForPane(pane);
     const std::vector<HomeFocusEntry> focusList = BuildHomeFocusList(layout, homeData_);
+    const int driveCount = static_cast<int>(driveMetadata_.size());
+    const float contentW = layout.sections.empty()
+        ? (std::max)(0.0f, PaneWidth(pane, lastViewportWidth_) - 2.0f * kHomeMargin)
+        : layout.sections.front().headerWidth;
+    const int driveCols = (contentW >= 540.0f) ? 2 : 1;
+
+    if (driveFocus >= 0 && driveFocus < driveCount) {
+        switch (virtualKey) {
+            case VK_LEFT:
+                if ((driveFocus % driveCols) > 0) --driveFocus;
+                break;
+            case VK_RIGHT:
+                if ((driveFocus % driveCols) + 1 < driveCols && driveFocus + 1 < driveCount) ++driveFocus;
+                break;
+            case VK_UP:
+                if (driveFocus - driveCols >= 0) {
+                    driveFocus -= driveCols;
+                } else {
+                    const HomeFocusEntry last = HomeLastFocusEntry(focusList);
+                    if (last.target != HomeFocusTarget::None) {
+                        driveFocus = -1;
+                        focus = last;
+                    }
+                }
+                break;
+            case VK_DOWN:
+                if (driveFocus + driveCols < driveCount) {
+                    driveFocus += driveCols;
+                } else if (driveCols == 2 && (driveFocus / driveCols) < (driveCount - 1) / driveCols) {
+                    driveFocus = driveCount - 1;
+                }
+                break;
+            case VK_HOME:
+                if (!focusList.empty()) {
+                    driveFocus = -1;
+                    focus = HomeFirstFocusEntry(focusList);
+                } else {
+                    driveFocus = 0;
+                }
+                break;
+            case VK_END:
+                driveFocus = driveCount - 1;
+                break;
+            case VK_RETURN: {
+                const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (homeActivateCallback_) {
+                    HomeActivation act;
+                    act.kind = HomeActionKind::Folder;
+                    act.value = driveMetadata_[static_cast<size_t>(driveFocus)].rootPath;
+                    act.openInNewTab = control;
+                    homeActivateCallback_(act);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        return;
+    }
+
     switch (virtualKey) {
         case VK_UP:
             focus = HomeMoveFocusEntry(layout, focusList, focus, 0, -1);
             break;
-        case VK_DOWN:
-            focus = HomeMoveFocusEntry(layout, focusList, focus, 0, 1);
+        case VK_DOWN: {
+            const HomeFocusEntry next = HomeMoveFocusEntry(layout, focusList, focus, 0, 1);
+            if (driveCount > 0 && (next == focus || focusList.empty())) {
+                const int lastSection = layout.sections.empty() ? -1 : layout.sections.back().sectionIndex;
+                const bool atBottomSection = focusList.empty() ||
+                    (focus.target == HomeFocusTarget::Item && HomeSectionOf(layout, focus.itemIndex) == lastSection) ||
+                    (focus.target != HomeFocusTarget::Item && !focusList.empty() && focus == focusList.back());
+                if (atBottomSection) {
+                    focus = {};
+                    driveFocus = 0;
+                    break;
+                }
+            }
+            focus = next;
             break;
+        }
         case VK_LEFT:
             focus = HomeMoveFocusEntry(layout, focusList, focus, -1, 0);
             break;
@@ -1816,10 +1945,17 @@ void ColumnView::HandleHomeKeyDown(int virtualKey) {
         case VK_HOME:
             // quick-access-home hardening (HOME-POST-03): Home/End land on
             // items, never on a Clear stop.
+            driveFocus = -1;
             focus = HomeFirstFocusEntry(focusList);
+            if (focus.target == HomeFocusTarget::None && driveCount > 0) driveFocus = 0;
             break;
         case VK_END:
-            focus = HomeLastFocusEntry(focusList);
+            if (driveCount > 0) {
+                focus = {};
+                driveFocus = driveCount - 1;
+            } else {
+                focus = HomeLastFocusEntry(focusList);
+            }
             break;
         case VK_RETURN: {
             const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -1846,7 +1982,8 @@ void ColumnView::RefreshColumnFromSnapshot(Column& column,
                                            const std::map<std::wstring, ffprotocol::SnapshotDirectory>& snapshot,
                                            uint64_t generation,
                                            int pane, int columnIndex,
-                                           std::vector<UiaEventNotification>& outEvents) {
+                                           std::vector<UiaEventNotification>& outEvents,
+                                           std::wstring* outPendingRenamePath) {
     const auto* directory = FindSnapshotDirectory(snapshot, column.path);
     if (directory == nullptr) {
         ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::VolumeStateTransition,
@@ -1931,6 +2068,22 @@ void ColumnView::RefreshColumnFromSnapshot(Column& column,
         pendingSelectionName_.clear();
         pendingSelectionPath_.clear();
     }
+    if (!pendingInlineRenamePath_.empty() && !column.path.empty()) {
+        for (int index = 0; index < static_cast<int>(column.items.size()); ++index) {
+            const std::wstring candidatePath = JoinPath(column.path, column.items[static_cast<size_t>(index)].name);
+            if (ffprotocol::WindowsPathEqual(candidatePath, pendingInlineRenamePath_)) {
+                column.selectedIndices.clear();
+                column.selectedIndices.insert(index);
+                column.selectionAnchor = index;
+                column.focusIndex = index;
+                pendingInlineRenamePath_.clear();
+                if (outPendingRenamePath != nullptr) {
+                    *outPendingRenamePath = candidatePath;
+                }
+                break;
+            }
+        }
+    }
 
     // selection-input-hardening: hover is a raw index; when the refresh
     // changed the item set, the old index now names a different row. Drop the
@@ -1995,6 +2148,7 @@ void ColumnView::OnSnapshotUpdated(uint64_t announcedGeneration) {
     // semantic-uia-core-surfaces 2.6: refresh notifications are collected
     // under the lock and fired after it is released (no reentrancy).
     std::vector<UiaEventNotification> uiaEvents;
+    std::wstring matchedInlineRenamePath;
     {
         std::lock_guard<std::mutex> lock(columnsMutex_);
         for (int columnIndex = 0; columnIndex < static_cast<int>(columns_.size()); ++columnIndex) {
@@ -2003,7 +2157,8 @@ void ColumnView::OnSnapshotUpdated(uint64_t announcedGeneration) {
                 continue; // the synthetic root (drive list) column isn't engine-backed
             }
             RefreshColumnFromSnapshot(column, snapshot->directories, snapshot->generation,
-                                      0, columnIndex, uiaEvents);
+                                      0, columnIndex, uiaEvents,
+                                      matchedInlineRenamePath.empty() ? &matchedInlineRenamePath : nullptr);
         }
         for (int columnIndex = 0; columnIndex < static_cast<int>(columns2_.size()); ++columnIndex) {
             auto& column = columns2_[static_cast<size_t>(columnIndex)];
@@ -2011,11 +2166,18 @@ void ColumnView::OnSnapshotUpdated(uint64_t announcedGeneration) {
                 continue;
             }
             RefreshColumnFromSnapshot(column, snapshot->directories, snapshot->generation,
-                                      1, columnIndex, uiaEvents);
+                                      1, columnIndex, uiaEvents,
+                                      matchedInlineRenamePath.empty() ? &matchedInlineRenamePath : nullptr);
         }
     }
     for (const auto& notification : uiaEvents) {
         NotifyUia(notification);
+    }
+    if (!matchedInlineRenamePath.empty()) {
+        EnsureFocusedItemVisible(lastViewportHeight_);
+        if (pendingInlineRenameCallback_) {
+            pendingInlineRenameCallback_(matchedInlineRenamePath);
+        }
     }
 }
 
@@ -2116,9 +2278,10 @@ void ColumnView::InvalidateDeviceResources() {
     badgeDegradedBrush_.Reset(); badgeDegradedTextBrush_.Reset();
     selectionSoftBrush_.Reset(); dividerBrush_.Reset(); hoverOverlayBrush_.Reset();
     focusStrokeBrush_.Reset();
-    textTertiaryBrush_.Reset(); focusedColumnFillBrush_.Reset();
+    textTertiaryBrush_.Reset(); rowSubtextBrush_.Reset(); focusedColumnFillBrush_.Reset();
     rowBrushes_.Reset(); stateBrushes_.Reset();
     textFormat_.Reset(); badgeTextFormat_.Reset(); badgeLineLayout_.Reset(); glyphFormat_.Reset();
+    mdl2GlyphCache_.clear();
 }
 
 void ColumnView::SetDarkTheme(bool dark) {
@@ -2238,6 +2401,11 @@ void ColumnView::SetDriveMetadata(std::vector<DriveMetadata> drives) {
     {
         std::lock_guard<std::mutex> lock(columnsMutex_);
         driveMetadata_ = std::move(drives);
+        for (int p = 0; p < 2; ++p) {
+            if (homeDriveFocus_[p] >= static_cast<int>(driveMetadata_.size())) {
+                homeDriveFocus_[p] = driveMetadata_.empty() ? -1 : static_cast<int>(driveMetadata_.size()) - 1;
+            }
+        }
     }
     if (repaint_) repaint_();
 }
@@ -2359,10 +2527,10 @@ void ColumnView::OnDoubleClick(D2D1_POINT_2F clientPoint, float scrollOffset, fl
 
 std::wstring ColumnView::FolderPathAtPoint(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth) const {
     if (clientPoint.y < kBadgeHeight || clientPoint.x < 0.0f || clientPoint.x >= viewportWidth) return {};
-    const int pane = (dualPane_ && clientPoint.x >= viewportWidth * 0.5f) ? 1 : 0;
+    const int pane = (dualPane_ && clientPoint.x >= PaneWidth(0, viewportWidth)) ? 1 : 0;
     if (homePane_[pane]) return {};
-    const float paneW = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
-    const float localX = (dualPane_ && pane == 1) ? clientPoint.x - paneW : clientPoint.x;
+    const float paneW = PaneWidth(pane, viewportWidth);
+    const float localX = clientPoint.x - PaneOriginX(pane, viewportWidth);
     const float effScroll = pane == 0 ? scrollOffset : scrollOffset2_;
     std::lock_guard<std::mutex> lock(columnsMutex_);
     const auto& columns = pane == 0 ? columns_ : columns2_;
@@ -2420,12 +2588,60 @@ void ColumnView::SetDropHoverPath(const std::wstring& path) {
     if (changed && repaint_) repaint_();
 }
 
+void ColumnView::SetDualPaneSplitRatio(float ratio) {
+    dualPaneSplitRatio_ = std::clamp(ratio, 0.2f, 0.8f);
+    if (repaint_) repaint_();
+}
+
+float ColumnView::PaneOriginX(int paneIndex, float viewportWidth) const {
+    if (!dualPane_ || paneIndex <= 0) return 0.0f;
+    return PaneWidth(0, viewportWidth);
+}
+
+float ColumnView::PaneWidth(int paneIndex, float viewportWidth) const {
+    if (viewportWidth <= 0.0f) return 0.0f;
+    if (!dualPane_) return paneIndex == 0 ? viewportWidth : 0.0f;
+    const float minPane = (std::min)(viewportWidth * 0.5f, 160.0f);
+    const float maxPane = (std::max)(viewportWidth * 0.5f, viewportWidth - 160.0f);
+    const float splitX = std::clamp(viewportWidth * std::clamp(dualPaneSplitRatio_, 0.2f, 0.8f), minPane, maxPane);
+    return paneIndex == 0 ? splitX : (std::max)(0.0f, viewportWidth - splitX);
+}
+
+ColumnView::DetailsColumnsLayout ColumnView::ComputeDetailsColumnsLayout(float paneX, float paneW) const {
+    DetailsColumnsLayout l{};
+    l.rightGutter = paneW >= 460.0f ? 88.0f : 12.0f;
+    l.sizeLeft = (std::max)(paneX + 160.0f, paneX + paneW - detailsSizeColW_ - l.rightGutter);
+    l.typeLeft = (std::max)(paneX + 120.0f, l.sizeLeft - detailsTypeColW_);
+    l.modLeft  = (std::max)(paneX + 100.0f, l.typeLeft - detailsModifiedColW_);
+    l.showSize = paneW >= 340.0f;
+    l.showType = paneW >= 480.0f;
+    l.showMod  = paneW >= 620.0f;
+    l.nameRight = l.showMod ? (l.modLeft - 8.0f)
+        : (l.showType ? (l.typeLeft - 8.0f)
+                      : (l.showSize ? (l.sizeLeft - 8.0f) : (paneX + paneW - 12.0f)));
+    return l;
+}
+
 bool ColumnView::IsOverColumnResizeEdge(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth) const {
+    if (dualPane_ && clientPoint.y >= kBadgeHeight &&
+        std::abs(clientPoint.x - PaneWidth(0, viewportWidth)) <= kColumnResizeGrabDip) {
+        return true;
+    }
+    if (viewMode_ == ffprotocol::BrowseViewMode::Details) {
+        if (clientPoint.y < 0.0f) return false;
+        const int pane = (dualPane_ && clientPoint.x >= PaneWidth(0, viewportWidth)) ? 1 : 0;
+        if (homePane_[pane]) return false;
+        const DetailsColumnsLayout l = ComputeDetailsColumnsLayout(PaneOriginX(pane, viewportWidth),
+                                                                   PaneWidth(pane, viewportWidth));
+        if (l.showMod && std::abs(clientPoint.x - l.modLeft) <= kColumnResizeGrabDip) return true;
+        if (l.showType && std::abs(clientPoint.x - l.typeLeft) <= kColumnResizeGrabDip) return true;
+        if (l.showSize && std::abs(clientPoint.x - l.sizeLeft) <= kColumnResizeGrabDip) return true;
+        return false;
+    }
     if (viewMode_ != ffprotocol::BrowseViewMode::Columns || clientPoint.y < kBadgeHeight) return false;
-    const int pane = (dualPane_ && clientPoint.x >= viewportWidth * 0.5f) ? 1 : 0;
+    const int pane = (dualPane_ && clientPoint.x >= PaneWidth(0, viewportWidth)) ? 1 : 0;
     if (homePane_[pane]) return false;
-    const float paneW = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
-    const float localX = (dualPane_ && pane == 1) ? clientPoint.x - paneW : clientPoint.x;
+    const float localX = clientPoint.x - PaneOriginX(pane, viewportWidth);
     const float effScroll = pane == 0 ? scrollOffset : scrollOffset2_;
     std::lock_guard<std::mutex> lock(columnsMutex_);
     const auto& columns = pane == 0 ? columns_ : columns2_;
@@ -2438,11 +2654,42 @@ bool ColumnView::IsOverColumnResizeEdge(D2D1_POINT_2F clientPoint, float scrollO
 }
 
 bool ColumnView::BeginColumnResize(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth) {
+    if (dualPane_ && clientPoint.y >= kBadgeHeight &&
+        std::abs(clientPoint.x - PaneWidth(0, viewportWidth)) <= kColumnResizeGrabDip) {
+        draggingDualSplitter_ = true;
+        resizeViewportWidth_ = viewportWidth;
+        return true;
+    }
+    if (viewMode_ == ffprotocol::BrowseViewMode::Details) {
+        if (clientPoint.y < 0.0f) return false;
+        const int pane = (dualPane_ && clientPoint.x >= PaneWidth(0, viewportWidth)) ? 1 : 0;
+        if (homePane_[pane]) return false;
+        const DetailsColumnsLayout l = ComputeDetailsColumnsLayout(PaneOriginX(pane, viewportWidth),
+                                                                   PaneWidth(pane, viewportWidth));
+        if (l.showMod && std::abs(clientPoint.x - l.modLeft) <= kColumnResizeGrabDip) {
+            resizingDetailsCol_ = 1;
+            resizeStartX_ = clientPoint.x;
+            resizeStartWidth_ = detailsModifiedColW_;
+            return true;
+        }
+        if (l.showType && std::abs(clientPoint.x - l.typeLeft) <= kColumnResizeGrabDip) {
+            resizingDetailsCol_ = 2;
+            resizeStartX_ = clientPoint.x;
+            resizeStartWidth_ = detailsTypeColW_;
+            return true;
+        }
+        if (l.showSize && std::abs(clientPoint.x - l.sizeLeft) <= kColumnResizeGrabDip) {
+            resizingDetailsCol_ = 3;
+            resizeStartX_ = clientPoint.x;
+            resizeStartWidth_ = detailsSizeColW_;
+            return true;
+        }
+        return false;
+    }
     if (viewMode_ != ffprotocol::BrowseViewMode::Columns || clientPoint.y < kBadgeHeight) return false;
-    const int pane = (dualPane_ && clientPoint.x >= viewportWidth * 0.5f) ? 1 : 0;
+    const int pane = (dualPane_ && clientPoint.x >= PaneWidth(0, viewportWidth)) ? 1 : 0;
     if (homePane_[pane]) return false;
-    const float paneW = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
-    const float localX = (dualPane_ && pane == 1) ? clientPoint.x - paneW : clientPoint.x;
+    const float localX = clientPoint.x - PaneOriginX(pane, viewportWidth);
     const float effScroll = pane == 0 ? scrollOffset : scrollOffset2_;
     std::lock_guard<std::mutex> lock(columnsMutex_);
     const auto& columns = pane == 0 ? columns_ : columns2_;
@@ -2461,6 +2708,24 @@ bool ColumnView::BeginColumnResize(D2D1_POINT_2F clientPoint, float scrollOffset
 }
 
 void ColumnView::UpdateColumnResize(D2D1_POINT_2F clientPoint) {
+    if (draggingDualSplitter_) {
+        const float vw = (std::max)(1.0f, resizeViewportWidth_);
+        dualPaneSplitRatio_ = std::clamp(clientPoint.x / vw, 0.2f, 0.8f);
+        if (repaint_) repaint_();
+        return;
+    }
+    if (resizingDetailsCol_ > 0) {
+        const float delta = clientPoint.x - resizeStartX_;
+        if (resizingDetailsCol_ == 1) {
+            detailsModifiedColW_ = std::clamp(resizeStartWidth_ - delta, 80.0f, 320.0f);
+        } else if (resizingDetailsCol_ == 2) {
+            detailsTypeColW_ = std::clamp(resizeStartWidth_ - delta, 70.0f, 260.0f);
+        } else if (resizingDetailsCol_ == 3) {
+            detailsSizeColW_ = std::clamp(resizeStartWidth_ - delta, 64.0f, 220.0f);
+        }
+        if (repaint_) repaint_();
+        return;
+    }
     if (resizingColumnIndex_ < 0) return;
     {
         std::lock_guard<std::mutex> lock(columnsMutex_);
@@ -2476,14 +2741,38 @@ void ColumnView::UpdateColumnResize(D2D1_POINT_2F clientPoint) {
 
 void ColumnView::EndColumnResize() {
     resizingColumnIndex_ = -1;
+    resizingDetailsCol_ = -1;
+    draggingDualSplitter_ = false;
 }
 
 void ColumnView::AutoFitColumnAtEdge(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth) {
+    if (dualPane_ && clientPoint.y >= kBadgeHeight &&
+        std::abs(clientPoint.x - PaneWidth(0, viewportWidth)) <= kColumnResizeGrabDip) {
+        dualPaneSplitRatio_ = 0.5f;
+        if (repaint_) repaint_();
+        return;
+    }
+    if (viewMode_ == ffprotocol::BrowseViewMode::Details) {
+        const int pane = (dualPane_ && clientPoint.x >= PaneWidth(0, viewportWidth)) ? 1 : 0;
+        if (homePane_[pane]) return;
+        const DetailsColumnsLayout l = ComputeDetailsColumnsLayout(PaneOriginX(pane, viewportWidth),
+                                                                   PaneWidth(pane, viewportWidth));
+        if (l.showMod && std::abs(clientPoint.x - l.modLeft) <= kColumnResizeGrabDip) {
+            detailsModifiedColW_ = 148.0f;
+            if (repaint_) repaint_();
+        } else if (l.showType && std::abs(clientPoint.x - l.typeLeft) <= kColumnResizeGrabDip) {
+            detailsTypeColW_ = 118.0f;
+            if (repaint_) repaint_();
+        } else if (l.showSize && std::abs(clientPoint.x - l.sizeLeft) <= kColumnResizeGrabDip) {
+            detailsSizeColW_ = 96.0f;
+            if (repaint_) repaint_();
+        }
+        return;
+    }
     if (viewMode_ != ffprotocol::BrowseViewMode::Columns) return;
-    const int pane = (dualPane_ && clientPoint.x >= viewportWidth * 0.5f) ? 1 : 0;
+    const int pane = (dualPane_ && clientPoint.x >= PaneWidth(0, viewportWidth)) ? 1 : 0;
     if (homePane_[pane]) return;
-    const float paneW = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
-    const float localX = (dualPane_ && pane == 1) ? clientPoint.x - paneW : clientPoint.x;
+    const float localX = clientPoint.x - PaneOriginX(pane, viewportWidth);
     const float effScroll = pane == 0 ? scrollOffset : scrollOffset2_;
     {
         std::lock_guard<std::mutex> lock(columnsMutex_);
@@ -2507,10 +2796,9 @@ void ColumnView::AutoFitColumnAtEdge(D2D1_POINT_2F clientPoint, float scrollOffs
 
 bool ColumnView::BeginMarquee(D2D1_POINT_2F clientPoint, float scrollOffset, float viewportWidth) {
     if (clientPoint.y < kBadgeHeight || homePane_[activePane_]) return false;
-    const float paneW = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
-    const int pane = (dualPane_ && clientPoint.x >= paneW) ? 1 : 0;
+    const int pane = (dualPane_ && clientPoint.x >= PaneWidth(0, viewportWidth)) ? 1 : 0;
     if (homePane_[pane]) return false;
-    const float localX = (dualPane_ && pane == 1) ? clientPoint.x - paneW : clientPoint.x;
+    const float localX = clientPoint.x - PaneOriginX(pane, viewportWidth);
     const float effScroll = pane == 0 ? scrollOffset : scrollOffset2_;
     std::lock_guard<std::mutex> lock(columnsMutex_);
     const auto& columns = pane == 0 ? columns_ : columns2_;
@@ -2536,8 +2824,8 @@ void ColumnView::UpdateMarquee(D2D1_POINT_2F clientPoint, float scrollOffset, fl
     const float right = (std::max)(marqueeStart_.x, marqueeCurrent_.x);
     const float top = (std::min)(marqueeStart_.y, marqueeCurrent_.y);
     const float bottom = (std::max)(marqueeStart_.y, marqueeCurrent_.y);
-    const float paneW = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
-    const float paneX = (dualPane_ && marqueePane_ == 1) ? paneW : 0.0f;
+    const float paneW = PaneWidth(marqueePane_, viewportWidth);
+    const float paneX = PaneOriginX(marqueePane_, viewportWidth);
     const float effScroll = marqueePane_ == 0 ? scrollOffset : scrollOffset2_;
     {
         std::lock_guard<std::mutex> lock(columnsMutex_);
@@ -2595,8 +2883,8 @@ bool ColumnView::FocusedItemEditRect(float scrollOffset, float viewportWidth, D2
     if (fc < 0 || fc >= static_cast<int>(columns.size())) return false;
     const auto& col = columns[static_cast<size_t>(fc)];
     if (col.focusIndex < 0 || col.focusIndex >= static_cast<int>(col.items.size())) return false;
-    const float paneW = dualPane_ ? viewportWidth * 0.5f : viewportWidth;
-    const float paneX = (dualPane_ && activePane_ == 1) ? paneW : 0.0f;
+    const float paneW = PaneWidth(activePane_, viewportWidth);
+    const float paneX = PaneOriginX(activePane_, viewportWidth);
     const float topInset = ColumnContentTopInset(col.freshness.state);
     if (viewMode_ == ffprotocol::BrowseViewMode::Grid) {
         const int gridCols = GridColumnsForWidth(paneW);
@@ -2610,8 +2898,8 @@ bool ColumnView::FocusedItemEditRect(float scrollOffset, float viewportWidth, D2
     const float rowH = BrowseRowHeight();
     const float ry = kBadgeHeight + topInset + col.focusIndex * rowH - col.verticalScrollOffset;
     if (viewMode_ == ffprotocol::BrowseViewMode::Details) {
-        const float rightGutter = paneW >= 460.0f ? 88.0f : 12.0f;
-        const float nameRight = (std::max)(paneX + 120.0f, paneX + paneW - detailsSizeColW_ - detailsTypeColW_ - detailsModifiedColW_ - rightGutter - 8.0f);
+        const DetailsColumnsLayout l = ComputeDetailsColumnsLayout(paneX, paneW);
+        const float nameRight = (std::max)(paneX + 120.0f, l.nameRight);
         outRect = D2D1::RectF(paneX + 34.0f, ry + 3.0f, nameRight, ry + rowH - 3.0f);
         return true;
     }
@@ -2653,9 +2941,7 @@ std::wstring ColumnView::ActiveStatusSummary() const {
 float ColumnView::ContentWidth() const {
     std::lock_guard<std::mutex> lock(columnsMutex_);
     if (homePane_[activePane_] || viewMode_ != ffprotocol::BrowseViewMode::Columns) {
-        return lastViewportWidth_ > 0.0f
-            ? (dualPane_ ? lastViewportWidth_ / 2.0f : lastViewportWidth_)
-            : 0.0f;
+        return lastViewportWidth_ > 0.0f ? PaneWidth(activePane_, lastViewportWidth_) : 0.0f;
     }
     const auto& columns = const_cast<ColumnView*>(this)->ActiveColumns();
     float sum = 0.0f;
@@ -2667,9 +2953,7 @@ float ColumnView::PaneContentWidth(int paneIndex) const {
     std::lock_guard<std::mutex> lock(columnsMutex_);
     if (paneIndex < 0 || paneIndex > 1) return 0.0f;
     if (homePane_[paneIndex] || viewMode_ != ffprotocol::BrowseViewMode::Columns) {
-        return lastViewportWidth_ > 0.0f
-            ? (dualPane_ ? lastViewportWidth_ / 2.0f : lastViewportWidth_)
-            : 0.0f;
+        return lastViewportWidth_ > 0.0f ? PaneWidth(paneIndex, lastViewportWidth_) : 0.0f;
     }
     const auto& columns = paneIndex == 0 ? columns_ : columns2_;
     float sum = 0.0f;
@@ -2756,43 +3040,85 @@ std::wstring ColumnView::CurrentPath() const {
     return path.empty() ? L"Computer" : path;
 }
 
+bool ColumnView::IsMdl2GlyphMapped(wchar_t glyph) const {
+    if (glyph == L'\0') return false;
+    const auto it = mdl2GlyphCache_.find(glyph);
+    if (it != mdl2GlyphCache_.end()) return it->second;
+    bool mapped = false;
+    HDC dc = GetDC(uiaGeometry_.hwnd);
+    if (dc != nullptr) {
+        HFONT font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe MDL2 Assets");
+        if (font != nullptr) {
+            HFONT oldFont = static_cast<HFONT>(SelectObject(dc, font));
+            wchar_t face[64]{};
+            GetTextFaceW(dc, static_cast<int>(std::size(face)), face);
+            if (_wcsicmp(face, L"Segoe MDL2 Assets") == 0) {
+                wchar_t codes[3] = {glyph, L'\uF8FF', L'\0'};
+                WORD indices[2]{0xFFFF, 0xFFFF};
+                const DWORD got = GetGlyphIndicesW(dc, codes, 2, indices, GGI_MARK_NONEXISTING_GLYPHS);
+                mapped = (got == 2 && indices[0] != 0xFFFF && indices[0] != 0 && indices[0] != indices[1]);
+            }
+            SelectObject(dc, oldFont);
+            DeleteObject(font);
+        }
+        ReleaseDC(uiaGeometry_.hwnd, dc);
+    }
+    mdl2GlyphCache_[glyph] = mapped;
+    return mapped;
+}
+
 void ColumnView::EnsureCreated(ID2D1DeviceContext* context, IDWriteFactory* dwriteFactory) {
     if (resourcesCreated_) {
         return;
     }
+    const bool highContrast = ffui::UiSystemHighContrast();
+    resourcesHighContrast_ = highContrast;
     const ffui::UiTheme theme = ffui::GetUiTheme(darkTheme_);
-    context->CreateSolidColorBrush(theme.background, &backgroundBrush_);
-    context->CreateSolidColorBrush(theme.border, &borderBrush_);
-    context->CreateSolidColorBrush(theme.text, &textBrush_);
-    context->CreateSolidColorBrush(theme.textSecondary, &textSecondaryBrush_);
-    context->CreateSolidColorBrush(theme.accent, &selectionBrush_);
-    context->CreateSolidColorBrush(theme.folderGlyph, &folderGlyphBrush_);
-    context->CreateSolidColorBrush(theme.fileGlyph, &fileGlyphBrush_);
-    context->CreateSolidColorBrush(theme.error, &errorBrush_);
-    context->CreateSolidColorBrush(theme.badgeActiveBg, &badgeActiveBrush_);
-    context->CreateSolidColorBrush(theme.badgeActiveText, &badgeActiveTextBrush_);
-    context->CreateSolidColorBrush(theme.badgeDegradedBg, &badgeDegradedBrush_);
-    context->CreateSolidColorBrush(theme.badgeDegradedText, &badgeDegradedTextBrush_);
-    context->CreateSolidColorBrush(theme.selectionSoft, &selectionSoftBrush_);
-    context->CreateSolidColorBrush(theme.dividerSubtle, &dividerBrush_);
+    const D2D1_COLOR_F bgCol = highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_WINDOW)) : theme.background;
+    const D2D1_COLOR_F borderCol = highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.border;
+    const D2D1_COLOR_F textCol = highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.text;
+    const D2D1_COLOR_F secondaryCol = highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_GRAYTEXT)) : theme.textSecondary;
+    const D2D1_COLOR_F tertiaryCol = highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_GRAYTEXT)) : theme.textTertiary;
+    const D2D1_COLOR_F selCol = highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_HIGHLIGHT)) : theme.accent;
+    const D2D1_COLOR_F softCol = highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_HIGHLIGHT)) : theme.selectionSoft;
+    const D2D1_COLOR_F divCol = highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.dividerSubtle;
+    const D2D1_COLOR_F focusCol = highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.focusStroke;
+    const D2D1_COLOR_F colFillCol = highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_WINDOW)) : theme.surfaceSubtle;
+
+    context->CreateSolidColorBrush(bgCol, &backgroundBrush_);
+    context->CreateSolidColorBrush(borderCol, &borderBrush_);
+    context->CreateSolidColorBrush(textCol, &textBrush_);
+    context->CreateSolidColorBrush(secondaryCol, &textSecondaryBrush_);
+    context->CreateSolidColorBrush(selCol, &selectionBrush_);
+    context->CreateSolidColorBrush(highContrast ? textCol : theme.folderGlyph, &folderGlyphBrush_);
+    context->CreateSolidColorBrush(highContrast ? textCol : theme.fileGlyph, &fileGlyphBrush_);
+    context->CreateSolidColorBrush(highContrast ? textCol : theme.error, &errorBrush_);
+    context->CreateSolidColorBrush(highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_BTNFACE)) : theme.badgeActiveBg, &badgeActiveBrush_);
+    context->CreateSolidColorBrush(highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_BTNTEXT)) : theme.badgeActiveText, &badgeActiveTextBrush_);
+    context->CreateSolidColorBrush(highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_BTNFACE)) : theme.badgeDegradedBg, &badgeDegradedBrush_);
+    context->CreateSolidColorBrush(highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_BTNTEXT)) : theme.badgeDegradedText, &badgeDegradedTextBrush_);
+    context->CreateSolidColorBrush(softCol, &selectionSoftBrush_);
+    context->CreateSolidColorBrush(divCol, &dividerBrush_);
     context->CreateSolidColorBrush(theme.hoverOverlay, &hoverOverlayBrush_);
     // quick-access-home 4.3: first consumer of the previously-unused focusStroke token.
-    context->CreateSolidColorBrush(theme.focusStroke, &focusStrokeBrush_);
+    context->CreateSolidColorBrush(focusCol, &focusStrokeBrush_);
     // ui-v3 column-view: quiet tertiary text + the focused-column surface lift.
-    context->CreateSolidColorBrush(theme.textTertiary, &textTertiaryBrush_);
-    context->CreateSolidColorBrush(theme.surfaceSubtle, &focusedColumnFillBrush_);
+    context->CreateSolidColorBrush(tertiaryCol, &textTertiaryBrush_);
+    context->CreateSolidColorBrush(colFillCol, &focusedColumnFillBrush_);
 
     dwriteFactory->CreateTextFormat(
         L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-        ffui::UiTypeSize(ffui::UiTypeRole::Body), L"en-us", &textFormat_);
-    textFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        ffui::UiTypeSize(ffui::UiTypeRole::Body), L"", &textFormat_);
+    if (textFormat_) textFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
     dwriteFactory->CreateTextFormat(
         L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-        ffui::UiTypeSize(ffui::UiTypeRole::Caption), L"en-us", &badgeTextFormat_);
+        ffui::UiTypeSize(ffui::UiTypeRole::Caption), L"", &badgeTextFormat_);
     dwriteFactory->CreateTextFormat(
         L"Segoe MDL2 Assets", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL, ffui::UiMetrics::kIconSize, L"en-us", &glyphFormat_);
+        DWRITE_FONT_STRETCH_NORMAL, ffui::UiMetrics::kIconSize, L"", &glyphFormat_);
     if (glyphFormat_) {
         glyphFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         glyphFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -2871,14 +3197,14 @@ void ColumnView::RenderDetailsPane(ID2D1DeviceContext* context, IDWriteFactory* 
         return;
     }
 
-    const float rightGutter = paneWidth >= 460.0f ? 88.0f : 12.0f;
-    const float sizeLeft = (std::max)(paneX + 160.0f, paneX + paneWidth - detailsSizeColW_ - rightGutter);
-    const float typeLeft = (std::max)(paneX + 120.0f, sizeLeft - detailsTypeColW_);
-    const float modLeft  = (std::max)(paneX + 100.0f, typeLeft - detailsModifiedColW_);
-    const bool showSize = paneWidth >= 340.0f;
-    const bool showType = paneWidth >= 480.0f;
-    const bool showMod  = paneWidth >= 620.0f;
-    const float nameRight = showMod ? (modLeft - 8.0f) : (showType ? (typeLeft - 8.0f) : (showSize ? (sizeLeft - 8.0f) : (paneX + paneWidth - 12.0f)));
+    const DetailsColumnsLayout detCols = ComputeDetailsColumnsLayout(paneX, paneWidth);
+    const float sizeLeft = detCols.sizeLeft;
+    const float typeLeft = detCols.typeLeft;
+    const float modLeft  = detCols.modLeft;
+    const bool showSize = detCols.showSize;
+    const bool showType = detCols.showType;
+    const bool showMod  = detCols.showMod;
+    const float nameRight = detCols.nameRight;
 
     std::wstring cutPathBuffer;
     const float vso = column.verticalScrollOffset;
@@ -2952,9 +3278,10 @@ void ColumnView::RenderDetailsPane(ID2D1DeviceContext* context, IDWriteFactory* 
         const DriveMetadata* driveMeta = isComputerRoot ? FindDriveMetadataForPath(driveMetadata_, item.name) : nullptr;
         const std::wstring displayName = driveMeta ? driveMeta->DisplayName() : item.name;
         const D2D1_COLOR_F primaryColor = (cutRow || isHidden) && rowState != ffui::UiVisualState::SelectedFocused
-            ? theme.textDisabled : palette.text;
+            ? (highContrast ? palette.text : theme.textDisabled) : palette.text;
         const D2D1_COLOR_F secondaryColor = rowState == ffui::UiVisualState::SelectedFocused
-            ? palette.text : theme.textSecondary;
+            ? palette.text
+            : (highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_GRAYTEXT)) : theme.textSecondary);
 
         if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, primaryColor, &rowBrushes_.text))) {
             DrawRowLabel(context, dwriteFactory, textFormat_.Get(), displayName.c_str(),
@@ -2962,20 +3289,20 @@ void ColumnView::RenderDetailsPane(ID2D1DeviceContext* context, IDWriteFactory* 
                          D2D1::RectF(iconX + iconSize + 8.0f, y, nameRight, y + rowHeight),
                          rowBrushes_.text.Get());
         }
-        if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, secondaryColor, &textSecondaryBrush_))) {
+        if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, secondaryColor, &rowSubtextBrush_))) {
             if (showMod) {
                 const std::wstring modStr = driveMeta && driveMeta->spaceKnown
                     ? (ffui::FormatSize(driveMeta->freeBytes) + L" free")
                     : FormatModifiedShort(item.lastModifiedTime);
                 DrawRowLabel(context, dwriteFactory, captionFmt, modStr.c_str(), static_cast<UINT32>(modStr.size()),
-                             D2D1::RectF(modLeft, y, typeLeft - 8.0f, y + rowHeight), textSecondaryBrush_.Get());
+                             D2D1::RectF(modLeft, y, typeLeft - 8.0f, y + rowHeight), rowSubtextBrush_.Get());
             }
             if (showType) {
                 const std::wstring typeStr = driveMeta
                     ? (driveMeta->fileSystem.empty() ? L"Drive" : driveMeta->fileSystem)
                     : FriendlyTypeLabel(item);
                 DrawRowLabel(context, dwriteFactory, captionFmt, typeStr.c_str(), static_cast<UINT32>(typeStr.size()),
-                             D2D1::RectF(typeLeft, y, sizeLeft - 8.0f, y + rowHeight), textSecondaryBrush_.Get());
+                             D2D1::RectF(typeLeft, y, sizeLeft - 8.0f, y + rowHeight), rowSubtextBrush_.Get());
             }
             if (showSize) {
                 const std::wstring sizeStr = driveMeta && driveMeta->spaceKnown
@@ -2983,7 +3310,7 @@ void ColumnView::RenderDetailsPane(ID2D1DeviceContext* context, IDWriteFactory* 
                     : (item.isDirectory ? L"\u2014" : ffui::FormatSize(item.sizeBytes));
                 DrawRowLabel(context, dwriteFactory, captionFmt, sizeStr.c_str(), static_cast<UINT32>(sizeStr.size()),
                              D2D1::RectF(sizeLeft, y, (std::min)(paneX + paneWidth - 14.0f, sizeLeft + detailsSizeColW_), y + rowHeight),
-                             textSecondaryBrush_.Get());
+                             rowSubtextBrush_.Get());
             }
         }
         if (isActivePane && r == column.focusIndex) {
@@ -3039,7 +3366,8 @@ void ColumnView::RenderGridPane(ID2D1DeviceContext* context, IDWriteFactory* dwr
     const int cols = GridColumnsForWidth(paneWidth);
     const float vso = column.verticalScrollOffset;
     const bool isComputerRoot = column.path.empty();
-    const UINT thumbPx = static_cast<UINT>((std::max)(64.0f, 96.0f * UiDpiScale()));
+    const float dpiScale = uiaGeometry_.hwnd ? ffui::UiDpiScaleForWindow(uiaGeometry_.hwnd) : ffui::UiDpiScale();
+    const UINT thumbPx = static_cast<UINT>((std::max)(64.0f, 96.0f * dpiScale));
     std::wstring fullPathBuf;
 
     for (int i = 0; i < static_cast<int>(column.items.size()); ++i) {
@@ -3125,7 +3453,7 @@ void ColumnView::RenderGridPane(ID2D1DeviceContext* context, IDWriteFactory* dwr
         const DriveMetadata* driveMeta = isComputerRoot ? FindDriveMetadataForPath(driveMetadata_, item.name) : nullptr;
         const std::wstring displayName = driveMeta ? driveMeta->DisplayName() : item.name;
         const D2D1_COLOR_F labelCol = (cutRow || isHidden) && tileState != ffui::UiVisualState::SelectedFocused
-            ? theme.textDisabled : palette.text;
+            ? (highContrast ? palette.text : theme.textDisabled) : palette.text;
         if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, labelCol, &rowBrushes_.text))) {
             DrawRowLabel(context, dwriteFactory, captionFmt, displayName.c_str(),
                          static_cast<UINT32>(displayName.size()),
@@ -3135,11 +3463,13 @@ void ColumnView::RenderGridPane(ID2D1DeviceContext* context, IDWriteFactory* dwr
         const std::wstring subText = driveMeta && driveMeta->spaceKnown
             ? (ffui::FormatSize(driveMeta->freeBytes) + L" free")
             : (item.isDirectory ? L"Folder" : ffui::FormatSize(item.sizeBytes));
-        const D2D1_COLOR_F subCol = tileState == ffui::UiVisualState::SelectedFocused ? palette.text : theme.textSecondary;
-        if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, subCol, &textSecondaryBrush_))) {
+        const D2D1_COLOR_F subCol = tileState == ffui::UiVisualState::SelectedFocused
+            ? palette.text
+            : (highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_GRAYTEXT)) : theme.textSecondary);
+        if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, subCol, &rowSubtextBrush_))) {
             DrawRowLabel(context, dwriteFactory, captionFmt, subText.c_str(), static_cast<UINT32>(subText.size()),
                          D2D1::RectF(tx + 8.0f, ty + 112.0f, tx + kGridTileW - 8.0f, ty + 130.0f),
-                         textSecondaryBrush_.Get());
+                         rowSubtextBrush_.Get());
         }
         if (isActivePane && i == column.focusIndex) {
             ffui::DrawUiFocusIndicator(context, tileRect, theme, highContrast, ffui::UiMetrics::kRadiusMedium, &rowBrushes_);
@@ -3153,9 +3483,14 @@ void ColumnView::RenderGridPane(ID2D1DeviceContext* context, IDWriteFactory* dwr
 }
 
 void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFactory, D2D1_SIZE_F viewportSize, float scrollOffset, float scrollOffset2) {
+    const bool highContrast = ffui::UiSystemHighContrast();
     if (!BrowseContentActive()) {
-        context->Clear(ffui::GetUiTheme(darkTheme_).background);
+        context->Clear(highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_WINDOW))
+                                    : ffui::GetUiTheme(darkTheme_).background);
         return;
+    }
+    if (resourcesCreated_ && resourcesHighContrast_ != highContrast) {
+        InvalidateDeviceResources();
     }
     EnsureCreated(context, dwriteFactory);
 
@@ -3163,25 +3498,27 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
     lastViewportHeight_ = viewportSize.height;
 
     const ffui::UiTheme theme = ffui::GetUiTheme(darkTheme_);
-    const bool highContrast = ffui::UiSystemHighContrast();
-    context->Clear(theme.background);
+    context->Clear(highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_WINDOW)) : theme.background);
 
     // Sleek 28-DIP workspace sub-header bar: hosts Details sort headers OR
     // compact sort/item summary on the left, and a quiet engine status dot on
     // the right (replacing the intrusive yellow degraded warning banner).
     if (!highContrast) {
         context->FillRectangle(D2D1::RectF(0.0f, 0.0f, viewportSize.width, kBadgeHeight), focusedColumnFillBrush_.Get());
-        context->DrawLine(D2D1::Point2F(0.0f, kBadgeHeight - 0.5f),
-                          D2D1::Point2F(viewportSize.width, kBadgeHeight - 0.5f), dividerBrush_.Get(), 1.0f);
     }
+    context->DrawLine(D2D1::Point2F(0.0f, kBadgeHeight - 0.5f),
+                      D2D1::Point2F(viewportSize.width, kBadgeHeight - 0.5f),
+                      highContrast ? borderBrush_.Get() : dividerBrush_.Get(), 1.0f);
 
     const EngineStatusPresentation statusPresentation =
         GetEngineStatusPresentation(engineState_.load(), privilegedPathActive_.load());
     const EngineConnectionState connectionState = engineState_.load();
     const std::wstring compactEngineLabel = statusPresentation.privilegedPathActive ? L"Indexed"
         : (connectionState == EngineConnectionState::Unavailable ? L"Engine offline \u2022 Retry" : L"Local");
-    const D2D1_COLOR_F dotColor = statusPresentation.privilegedPathActive ? theme.success
-        : (connectionState == EngineConnectionState::Unavailable ? theme.error : theme.textTertiary);
+    const D2D1_COLOR_F dotColor = highContrast
+        ? ffui::ToD2DColor(GetSysColor(COLOR_WINDOWTEXT))
+        : (statusPresentation.privilegedPathActive ? theme.success
+           : (connectionState == EngineConnectionState::Unavailable ? theme.error : theme.textTertiary));
     const float statusReserveW = connectionState == EngineConnectionState::Unavailable ? 156.0f : 76.0f;
 
     // Right-aligned quiet status dot + compact label
@@ -3203,14 +3540,11 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
     }
 
     // Left-aligned header content (Details sort headers OR active summary)
-    if (!homePane_[activePane_] && viewMode_ == ffprotocol::BrowseViewMode::Details) {
-        const float paneW = dualPane_ ? viewportSize.width * 0.5f : viewportSize.width;
-        const float hdrRight = (std::min)(paneW, viewportSize.width - statusReserveW - 6.0f);
-        const float rightGutter = paneW >= 460.0f ? 88.0f : 12.0f;
-        const float sizeLeft = (std::max)(160.0f, paneW - detailsSizeColW_ - rightGutter);
-        const float typeLeft = (std::max)(120.0f, sizeLeft - detailsTypeColW_);
-        const float modLeft  = (std::max)(100.0f, typeLeft - detailsModifiedColW_);
-        const wchar_t* arrow = sortDescending_ ? L" \u25BE" : L" \u25B4";
+    const float statusBoundRight = (std::max)(12.0f, viewportSize.width - statusReserveW - 6.0f);
+    const wchar_t* arrow = sortDescending_ ? L" \u25BE" : L" \u25B4";
+    auto drawDetailsHeadersForPane = [&](float paneX, float paneW, float maxRight) {
+        const float hdrRight = (std::min)(paneX + paneW, maxRight);
+        const DetailsColumnsLayout detCols = ComputeDetailsColumnsLayout(paneX, paneW);
         auto drawHdr = [&](float left, float right, const wchar_t* title, BrowseSortField field) {
             if (right <= left + 16.0f || !badgeTextFormat_) return;
             std::wstring label = title;
@@ -3219,15 +3553,40 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
             context->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), badgeTextFormat_.Get(),
                                D2D1::RectF(left, 5.0f, right, kBadgeHeight - 3.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         };
-        drawHdr(14.0f, (std::min)(modLeft - 8.0f, hdrRight), L"Name", BrowseSortField::Name);
-        if (paneW >= 620.0f) drawHdr(modLeft, (std::min)(typeLeft - 8.0f, hdrRight), L"Date Modified", BrowseSortField::Modified);
-        if (paneW >= 480.0f) drawHdr(typeLeft, (std::min)(sizeLeft - 8.0f, hdrRight), L"Type", BrowseSortField::Type);
-        if (paneW >= 340.0f) drawHdr(sizeLeft, hdrRight, L"Size", BrowseSortField::Size);
+        drawHdr(paneX + 14.0f, (std::min)(detCols.nameRight, hdrRight), L"Name", BrowseSortField::Name);
+        if (detCols.showMod) drawHdr(detCols.modLeft, (std::min)(detCols.typeLeft - 8.0f, hdrRight), L"Date Modified", BrowseSortField::Modified);
+        if (detCols.showType) drawHdr(detCols.typeLeft, (std::min)(detCols.sizeLeft - 8.0f, hdrRight), L"Type", BrowseSortField::Type);
+        if (detCols.showSize) drawHdr(detCols.sizeLeft, hdrRight, L"Size", BrowseSortField::Size);
+    };
+
+    if (viewMode_ == ffprotocol::BrowseViewMode::Details && (!homePane_[0] || (dualPane_ && !homePane_[1]))) {
+        if (dualPane_) {
+            const float p0W = PaneWidth(0, viewportSize.width);
+            const float p1X = PaneOriginX(1, viewportSize.width);
+            const float p1W = PaneWidth(1, viewportSize.width);
+            if (!homePane_[0]) {
+                drawDetailsHeadersForPane(0.0f, p0W, (std::min)(p0W - 4.0f, statusBoundRight));
+            } else if (badgeTextFormat_) {
+                context->DrawTextW(L"Quick Access", 12, badgeTextFormat_.Get(),
+                                   D2D1::RectF(12.0f, 5.0f, (std::max)(12.0f, (std::min)(p0W - 6.0f, statusBoundRight)), kBadgeHeight - 3.0f),
+                                   textSecondaryBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            context->DrawLine(D2D1_POINT_2F{p0W, 4.0f}, D2D1_POINT_2F{p0W, kBadgeHeight - 4.0f},
+                              highContrast ? borderBrush_.Get() : dividerBrush_.Get(), 1.0f);
+            if (!homePane_[1]) {
+                drawDetailsHeadersForPane(p1X, p1W, statusBoundRight);
+            } else if (badgeTextFormat_ && statusBoundRight > p1X + 16.0f) {
+                context->DrawTextW(L"Quick Access", 12, badgeTextFormat_.Get(),
+                                   D2D1::RectF(p1X + 12.0f, 5.0f, statusBoundRight, kBadgeHeight - 3.0f),
+                                   textSecondaryBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        } else {
+            drawDetailsHeadersForPane(0.0f, viewportSize.width, statusBoundRight);
+        }
     } else if (badgeTextFormat_) {
         const std::wstring summary = ActiveStatusSummary();
         context->DrawTextW(summary.c_str(), static_cast<UINT32>(summary.size()), badgeTextFormat_.Get(),
-                           D2D1::RectF(12.0f, 5.0f, (std::max)(12.0f, viewportSize.width - statusReserveW - 8.0f),
-                                       kBadgeHeight - 3.0f),
+                           D2D1::RectF(12.0f, 5.0f, statusBoundRight, kBadgeHeight - 3.0f),
                            textSecondaryBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
@@ -3424,19 +3783,22 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
                 }
                 if (drawInlineSize && captionFmt) {
                     const std::wstring sz = ffui::FormatSize(item.sizeBytes);
-                    const D2D1_COLOR_F szCol = rowState == ffui::UiVisualState::SelectedFocused ? palette.text : theme.textTertiary;
-                    if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, szCol, &textTertiaryBrush_))) {
+                    const D2D1_COLOR_F szCol = rowState == ffui::UiVisualState::SelectedFocused
+                        ? palette.text
+                        : (highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_GRAYTEXT)) : theme.textTertiary);
+                    if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, szCol, &rowSubtextBrush_))) {
                         DrawRowLabel(context, dwriteFactory, captionFmt, sz.c_str(), static_cast<UINT32>(sz.size()),
                                      D2D1::RectF(textRight + 4.0f, y, x + colW - 10.0f, y + rowHeight),
-                                     textTertiaryBrush_.Get());
+                                     rowSubtextBrush_.Get());
                     }
                 }
                 if (item.isDirectory) {
                     const D2D1_RECT_F chevronRect = D2D1::RectF(x + colW - 18.0f, y, x + colW - 6.0f, y + rowHeight);
-                    if (SUCCEEDED(ffui::UiEnsureSolidBrush(context,
-                            rowState == ffui::UiVisualState::SelectedFocused ? palette.text : theme.textTertiary,
-                            &textTertiaryBrush_))) {
-                        ffui::UiDrawTextCentered(context, textFormat_.Get(), L"\u203A", chevronRect, textTertiaryBrush_.Get());
+                    const D2D1_COLOR_F chevCol = rowState == ffui::UiVisualState::SelectedFocused
+                        ? palette.text
+                        : (highContrast ? ffui::ToD2DColor(GetSysColor(COLOR_GRAYTEXT)) : theme.textTertiary);
+                    if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, chevCol, &rowSubtextBrush_))) {
+                        ffui::UiDrawTextCentered(context, textFormat_.Get(), L"\u203A", chevronRect, rowSubtextBrush_.Get());
                     }
                 }
                 if (focusedColumn && r == column.focusIndex) {
@@ -3722,6 +4084,13 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
             // (Prefetch is cheap); everything else is a best-effort glyph char
             // drawn in the existing font (label remains the source of truth).
             float textX = x + 10.0f;
+            const bool itemHighContrastFocus = highContrast && isFocused;
+            ID2D1SolidColorBrush* hcSelBrush = nullptr;
+            if (itemHighContrastFocus &&
+                SUCCEEDED(ffui::UiEnsureSolidBrush(context, ffui::ToD2DColor(GetSysColor(COLOR_HIGHLIGHTTEXT)),
+                                                    &rowSubtextBrush_))) {
+                hcSelBrush = rowSubtextBrush_.Get();
+            }
             if (isFolderIcon) {
                 if (iconCache_ != nullptr) {
                     iconCache_->Prefetch(ffui::FolderKey());
@@ -3734,18 +4103,23 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
                         1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
                 } else {
                     D2D1_RECT_F glyphRect = D2D1::RectF(x + 10.0f, y + h / 2.0f - 4.0f, x + 18.0f, y + h / 2.0f + 4.0f);
-                    context->FillRectangle(glyphRect, folderGlyphBrush_.Get());
+                    context->FillRectangle(glyphRect, hcSelBrush ? hcSelBrush : folderGlyphBrush_.Get());
                 }
                 textX = x + 36.0f;
             } else if (!glyph.empty()) {
                 D2D1_RECT_F glyphRect = D2D1::RectF(x + 10.0f, y, x + 34.0f, y + h);
-                IDWriteTextFormat* format = glyphFormat_ ? glyphFormat_.Get() : textFormat_.Get();
-                ID2D1SolidColorBrush* gBrush =
-                    (!highContrast && (static_cast<HomeSectionKind>(item.sectionIndex) == HomeSectionKind::CommonLocations ||
-                                       static_cast<HomeSectionKind>(item.sectionIndex) == HomeSectionKind::QuickActions))
-                        ? selectionBrush_.Get()
-                        : textSecondaryBrush_.Get();
-                context->DrawText(glyph.c_str(), 1, format, glyphRect, gBrush);
+                ID2D1SolidColorBrush* gBrush = hcSelBrush ? hcSelBrush
+                    : ((!highContrast && (static_cast<HomeSectionKind>(item.sectionIndex) == HomeSectionKind::CommonLocations ||
+                                          static_cast<HomeSectionKind>(item.sectionIndex) == HomeSectionKind::QuickActions))
+                           ? selectionBrush_.Get()
+                           : textSecondaryBrush_.Get());
+                if (glyphFormat_ && IsMdl2GlyphMapped(glyph[0])) {
+                    context->DrawText(glyph.c_str(), 1, glyphFormat_.Get(), glyphRect, gBrush);
+                } else {
+                    const float gcx = (glyphRect.left + glyphRect.right) * 0.5f;
+                    const float gcy = (glyphRect.top + glyphRect.bottom) * 0.5f;
+                    context->FillEllipse(D2D1::Ellipse(D2D1::Point2F(gcx, gcy), 3.0f, 3.0f), gBrush);
+                }
                 textX = x + 36.0f;
             }
 
@@ -3754,12 +4128,12 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
                 D2D1_RECT_F primaryRect = D2D1::RectF(textX, y + 2.0f, x + w - 10.0f,
                                                       secondary.empty() ? y + h - 2.0f : halfH);
                 DrawHomeText(primary, primaryRect,
-                             itemDisabled ? textSecondaryBrush_.Get() : textBrush_.Get(),
+                             hcSelBrush ? hcSelBrush : (itemDisabled ? textSecondaryBrush_.Get() : textBrush_.Get()),
                              textFormat_.Get());
             }
             if (!secondary.empty()) {
                 D2D1_RECT_F secondaryRect = D2D1::RectF(textX, y + h / 2.0f, x + w - 10.0f, y + h - 2.0f);
-                DrawHomeText(secondary, secondaryRect, textSecondaryBrush_.Get(), captionFormat);
+                DrawHomeText(secondary, secondaryRect, hcSelBrush ? hcSelBrush : textSecondaryBrush_.Get(), captionFormat);
             }
         }
 
@@ -3794,7 +4168,12 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
                 const float cy = cardsTop + r * (cardH + cardGap);
                 if (cy + cardH < kBadgeHeight || cy > viewportHeight) continue;
                 const D2D1_RECT_F cardRect = D2D1::RectF(cx, cy, cx + cardW, cy + cardH);
-                if (cardBg) {
+                const bool driveFocused = isActivePane && homeDriveFocus_[paneIndex] == static_cast<int>(di);
+                if (driveFocused && highContrast) {
+                    ffui::UiFillRoundedRect(context, cardRect, selectionBrush_.Get(), kHomeRadiusMedium);
+                } else if (driveFocused && !highContrast && selectionSoftBrush_) {
+                    ffui::UiFillRoundedRect(context, cardRect, selectionSoftBrush_.Get(), kHomeRadiusMedium);
+                } else if (cardBg) {
                     ffui::UiFillRoundedRect(context, cardRect, cardBg.Get(), kHomeRadiusMedium);
                 }
                 const bool hoveredDrive = isActivePane && hoverColumn_ == -1 &&
@@ -3812,40 +4191,66 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
                 }
                 if (borderBrush_) {
                     D2D1_ROUNDED_RECT cr{cardRect, kHomeRadiusMedium, kHomeRadiusMedium};
-                    context->DrawRoundedRectangle(&cr, hoveredDrive ? selectionBrush_.Get() : dividerBrush_.Get(), 1.0f);
+                    ID2D1SolidColorBrush* strokeBr = driveFocused && focusStrokeBrush_
+                        ? focusStrokeBrush_.Get()
+                        : (highContrast ? borderBrush_.Get()
+                                        : (hoveredDrive ? selectionBrush_.Get() : dividerBrush_.Get()));
+                    context->DrawRoundedRectangle(&cr, strokeBr, driveFocused ? 1.5f : 1.0f);
+                }
+                ID2D1SolidColorBrush* driveTextBrush = textBrush_.Get();
+                ID2D1SolidColorBrush* driveMutedBrush = textSecondaryBrush_.Get();
+                if (highContrast && driveFocused &&
+                    SUCCEEDED(ffui::UiEnsureSolidBrush(context, ffui::ToD2DColor(GetSysColor(COLOR_HIGHLIGHTTEXT)),
+                                                        &rowSubtextBrush_))) {
+                    driveTextBrush = rowSubtextBrush_.Get();
+                    driveMutedBrush = rowSubtextBrush_.Get();
                 }
                 const wchar_t* driveGlyph = (dm.driveType == DRIVE_REMOVABLE) ? L"\uE88E"
                     : (dm.driveType == DRIVE_REMOTE) ? L"\uE8CE" : L"\uEDA2";
-                IDWriteTextFormat* gFmt = glyphFormat_ ? glyphFormat_.Get() : textFormat_.Get();
-                context->DrawText(driveGlyph, 1, gFmt, D2D1::RectF(cx + 12.0f, cy + 8.0f, cx + 38.0f, cy + 36.0f),
-                                  highContrast ? textBrush_.Get() : selectionBrush_.Get());
+                const D2D1_RECT_F driveGlyphRect = D2D1::RectF(cx + 12.0f, cy + 8.0f, cx + 38.0f, cy + 36.0f);
+                ID2D1SolidColorBrush* glyphBr = highContrast ? driveTextBrush : selectionBrush_.Get();
+                if (glyphFormat_ && IsMdl2GlyphMapped(driveGlyph[0])) {
+                    context->DrawText(driveGlyph, 1, glyphFormat_.Get(), driveGlyphRect, glyphBr);
+                } else {
+                    const D2D1_ROUNDED_RECT iconBox{D2D1::RectF(cx + 14.0f, cy + 16.0f, cx + 32.0f, cy + 28.0f), 2.0f, 2.0f};
+                    context->DrawRoundedRectangle(&iconBox, glyphBr, 1.4f);
+                    context->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 27.0f, cy + 22.0f), 1.5f, 1.5f), glyphBr);
+                }
                 const std::wstring dName = dm.DisplayName();
                 const float fsPillW = dm.fileSystem.empty() ? 0.0f : 44.0f;
                 DrawHomeText(dName, D2D1::RectF(cx + 42.0f, cy + 8.0f, cx + cardW - 12.0f - fsPillW, cy + 28.0f),
-                             textBrush_.Get(), textFormat_.Get());
+                             driveTextBrush, textFormat_.Get());
                 if (!dm.fileSystem.empty()) {
                     DrawHomeText(dm.fileSystem, D2D1::RectF(cx + cardW - 10.0f - fsPillW, cy + 10.0f, cx + cardW - 10.0f, cy + 26.0f),
-                                 textTertiaryBrush_.Get(), captionFormat);
+                                 highContrast ? driveMutedBrush : textTertiaryBrush_.Get(), captionFormat);
                 }
                 if (dm.spaceKnown && dm.totalBytes > 0) {
                     const std::wstring capText = ffui::FormatSize(dm.freeBytes) + L" free of " + ffui::FormatSize(dm.totalBytes);
                     DrawHomeText(capText, D2D1::RectF(cx + 42.0f, cy + 28.0f, cx + cardW - 12.0f, cy + 44.0f),
-                                 textSecondaryBrush_.Get(), captionFormat);
+                                 driveMutedBrush, captionFormat);
                     const float barLeft = cx + 42.0f;
                     const float barRight = cx + cardW - 14.0f;
                     const float barTop = cy + 50.0f;
                     const float barBottom = cy + 56.0f;
                     if (barRight > barLeft + 24.0f) {
-                        if (trackBg) {
-                            ffui::UiFillRoundedRect(context, D2D1::RectF(barLeft, barTop, barRight, barBottom), trackBg.Get(), 3.0f);
+                        const D2D1_RECT_F trackRect = D2D1::RectF(barLeft, barTop, barRight, barBottom);
+                        if (highContrast) {
+                            const D2D1_ROUNDED_RECT tr{trackRect, 3.0f, 3.0f};
+                            context->DrawRoundedRectangle(&tr, driveTextBrush, 1.0f);
+                        } else if (trackBg) {
+                            ffui::UiFillRoundedRect(context, trackRect, trackBg.Get(), 3.0f);
                         }
                         const double ratio = dm.UsedRatio();
                         const float fillW = (std::max)(4.0f, static_cast<float>((barRight - barLeft) * ratio));
-                        const D2D1_COLOR_F fillCol = ratio >= 0.90 ? theme.error : (ratio >= 0.80 ? theme.warning : theme.accent);
-                        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> fillB;
-                        if (SUCCEEDED(context->CreateSolidColorBrush(fillCol, &fillB)) && fillB) {
-                            ffui::UiFillRoundedRect(context, D2D1::RectF(barLeft, barTop, (std::min)(barRight, barLeft + fillW), barBottom),
-                                                    fillB.Get(), 3.0f);
+                        const D2D1_RECT_F fillRect = D2D1::RectF(barLeft, barTop, (std::min)(barRight, barLeft + fillW), barBottom);
+                        if (highContrast) {
+                            ffui::UiFillRoundedRect(context, fillRect, driveFocused ? driveTextBrush : selectionBrush_.Get(), 3.0f);
+                        } else {
+                            const D2D1_COLOR_F fillCol = ratio >= 0.90 ? theme.error : (ratio >= 0.80 ? theme.warning : theme.accent);
+                            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> fillB;
+                            if (SUCCEEDED(context->CreateSolidColorBrush(fillCol, &fillB)) && fillB) {
+                                ffui::UiFillRoundedRect(context, fillRect, fillB.Get(), 3.0f);
+                            }
                         }
                     }
                 }
@@ -3860,15 +4265,36 @@ void ColumnView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFacto
     };
 
     if (dualPane_) {
-        const float paneWidth = viewportSize.width / 2.0f;
-        if (homePane_[0]) RenderHomePane(0, 0.0f, paneWidth, viewportSize.height);
-        else RenderPane(columns_, 0.0f, paneWidth, scrollOffset, verticalScrollOffset_, activePane_ == 0,
+        const float pane0W = PaneWidth(0, viewportSize.width);
+        const float pane1X = PaneOriginX(1, viewportSize.width);
+        const float pane1W = PaneWidth(1, viewportSize.width);
+        if (homePane_[0]) RenderHomePane(0, 0.0f, pane0W, viewportSize.height);
+        else RenderPane(columns_, 0.0f, pane0W, scrollOffset, verticalScrollOffset_, activePane_ == 0,
                         focusedColumnIndex_);
-        context->DrawLine(D2D1_POINT_2F{paneWidth, kBadgeHeight}, D2D1_POINT_2F{paneWidth, viewportSize.height},
-                           borderBrush_.Get(), 2.0f);
-        if (homePane_[1]) RenderHomePane(1, paneWidth, paneWidth, viewportSize.height);
-        else RenderPane(columns2_, paneWidth, paneWidth, scrollOffset2, verticalScrollOffset2_, activePane_ == 1,
+        if (homePane_[1]) RenderHomePane(1, pane1X, pane1W, viewportSize.height);
+        else RenderPane(columns2_, pane1X, pane1W, scrollOffset2, verticalScrollOffset2_, activePane_ == 1,
                         focusedColumnIndex2_);
+
+        // Active-pane visual indicator across all view modes (Home/Columns/Details/Grid).
+        const float activeX = PaneOriginX(activePane_, viewportSize.width);
+        const float activeW = PaneWidth(activePane_, viewportSize.width);
+        if (activeW > 4.0f) {
+            ID2D1SolidColorBrush* activeBarBrush = highContrast ? borderBrush_.Get() : selectionBrush_.Get();
+            if (activeBarBrush) {
+                context->FillRectangle(
+                    D2D1::RectF(activeX, kBadgeHeight, activeX + activeW, kBadgeHeight + 2.0f),
+                    activeBarBrush);
+            }
+        }
+        // Dual-pane splitter divider + subtle centered grip handle.
+        context->DrawLine(D2D1_POINT_2F{pane0W, kBadgeHeight}, D2D1_POINT_2F{pane0W, viewportSize.height},
+                           borderBrush_.Get(), 2.0f);
+        const float gripMidY = kBadgeHeight + (std::max)(0.0f, viewportSize.height - kBadgeHeight) * 0.5f;
+        if (viewportSize.height > kBadgeHeight + 36.0f && selectionSoftBrush_) {
+            ffui::UiFillRoundedRect(context,
+                                    D2D1::RectF(pane0W - 2.0f, gripMidY - 14.0f, pane0W + 2.0f, gripMidY + 14.0f),
+                                    highContrast ? borderBrush_.Get() : textTertiaryBrush_.Get(), 1.5f);
+        }
     } else {
         if (homePane_[0]) RenderHomePane(0, 0.0f, viewportSize.width, viewportSize.height);
         else RenderPane(columns_, 0.0f, viewportSize.width, scrollOffset, verticalScrollOffset_, true,
@@ -4443,7 +4869,7 @@ void ColumnView::UiaSetHorizontalScroll(int pane, float offsetDip) {
     {
         std::lock_guard<std::mutex> lock(columnsMutex_);
         const auto& columns = pane == 0 ? columns_ : columns2_;
-        const float paneWidth = dualPane_ ? (uiaGeometry_.widthDip / 2.0f) : uiaGeometry_.widthDip;
+        const float paneWidth = PaneWidth(pane, uiaGeometry_.widthDip);
         const float maxScroll = (std::max)(0.0f,
             static_cast<float>(columns.size()) * kColumnWidth - paneWidth);
         clamped = std::clamp(offsetDip, 0.0f, maxScroll);
@@ -4657,6 +5083,7 @@ void ColumnView::UiaSetHomeFocusItem(int pane, int globalIndex) {
     const HomeItemLayout* found = FindHomeItem(layout, globalIndex);
     if (found == nullptr || !HomeItemFocusable(homeData_, *found)) return;
     HomeFocusEntry& focus = pane == 0 ? homeFocus_[0] : homeFocus_[1];
+    homeDriveFocus_[pane] = -1;
     const HomeFocusEntry target{HomeFocusTarget::Item, globalIndex};
     if (focus == target) return;
     focus = target;
@@ -4678,6 +5105,7 @@ void ColumnView::UiaSetHomeFocusClear(int pane, int clearKind) {
     }
     if (!present) return;
     HomeFocusEntry& focus = pane == 0 ? homeFocus_[0] : homeFocus_[1];
+    homeDriveFocus_[pane] = -1;
     const HomeFocusTarget target = clearKind == kUiaHomeClearRecentFolders
         ? HomeFocusTarget::ClearRecentFolders : HomeFocusTarget::ClearRecentSearches;
     if (focus.target == target && focus.itemIndex == -1) return;

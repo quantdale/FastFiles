@@ -93,6 +93,8 @@ void TestRevalidationCadencePolicy() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    fftest::Check(appDataSandbox.IsActive(), "connection revalidation policy test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestRevalidationCadencePolicy();
     if (fftest::FailureCount() > 0) {
         std::fprintf(stderr, "%d test(s) failed\n", fftest::FailureCount());

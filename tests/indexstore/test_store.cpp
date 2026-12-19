@@ -1550,6 +1550,8 @@ int main(int argc, char** argv) {
     if (argc >= 3 && std::strcmp(argv[1], "--hard-exit-child") == 0) {
         return RunHardExitChild(argv[2]);
     }
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "store test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestOpenCreatesSchemaAndIsReopenable();
     TestVolumeIdentityIsStableAndDeduplicated();
     TestEntryIdentityIsKeyedByVolumeAndFrnNotPath();
@@ -1620,6 +1622,95 @@ int main(int argc, char** argv) {
     }
 
     TestOsBuildCachedFoldSignatureAndQuickCheck();
+
+    // P0 regression: Store::Open must reject mismatched/future user_version BEFORE
+    // mutating existing tables or executing schema DDL.
+    {
+        const std::string dbPath = FreshDbPath("store_future_version_untouched.db");
+        sqlite3* raw = nullptr;
+        Check(sqlite3_open(dbPath.c_str(), &raw) == SQLITE_OK &&
+                  sqlite3_exec(raw, "CREATE TABLE sentinel(x INT); INSERT INTO sentinel VALUES(7); PRAGMA user_version=99;",
+                               nullptr, nullptr, nullptr) == SQLITE_OK,
+              "future-version sentinel fixture created");
+        if (raw != nullptr) sqlite3_close(raw);
+
+        Store store;
+        bool integrityFailed = true;
+        Check(!store.Open(dbPath, &integrityFailed) && !integrityFailed,
+              "Store::Open rejects future user_version=99 fail-closed");
+
+        sqlite3* verify = nullptr;
+        Check(sqlite3_open(dbPath.c_str(), &verify) == SQLITE_OK, "sentinel DB reopens raw for inspection");
+        if (verify != nullptr) {
+            int version = 0;
+            sqlite3_stmt* vStmt = nullptr;
+            if (sqlite3_prepare_v2(verify, "PRAGMA user_version;", -1, &vStmt, nullptr) == SQLITE_OK &&
+                sqlite3_step(vStmt) == SQLITE_ROW) {
+                version = sqlite3_column_int(vStmt, 0);
+            }
+            if (vStmt != nullptr) sqlite3_finalize(vStmt);
+
+            int tableCount = -1;
+            sqlite3_stmt* tStmt = nullptr;
+            if (sqlite3_prepare_v2(verify,
+                                   "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' "
+                                   "AND name IN ('volumes','entries','store_maintenance_meta','entry_name_terms');",
+                                   -1, &tStmt, nullptr) == SQLITE_OK &&
+                sqlite3_step(tStmt) == SQLITE_ROW) {
+                tableCount = sqlite3_column_int(tStmt, 0);
+            }
+            if (tStmt != nullptr) sqlite3_finalize(tStmt);
+
+            int sentinelVal = 0;
+            sqlite3_stmt* sStmt = nullptr;
+            if (sqlite3_prepare_v2(verify, "SELECT x FROM sentinel;", -1, &sStmt, nullptr) == SQLITE_OK &&
+                sqlite3_step(sStmt) == SQLITE_ROW) {
+                sentinelVal = sqlite3_column_int(sStmt, 0);
+            }
+            if (sStmt != nullptr) sqlite3_finalize(sStmt);
+
+            Check(version == 99 && tableCount == 0 && sentinelVal == 7,
+                  "Store::Open rejected future user_version BEFORE executing any DDL");
+            sqlite3_close(verify);
+        }
+    }
+
+    // P0 regression: Store::Close checkpoints/truncates the WAL cleanly so
+    // committed rows live in the main DB file and no uncheckpointed WAL remains.
+    {
+        const std::string dbPath = FreshDbPath("store_close_checkpoints_wal.db");
+        VolumeRowId vol = 0;
+        {
+            Store store;
+            Check(store.Open(dbPath), "WAL-close test store opens");
+            vol = *store.GetOrCreateVolume(TestVolumeKey(8899));
+            Check(store.ApplyBatch(vol, {
+                {EntryChangeKind::Upsert, MakeEntry(5, 5, u"C:", 0x10)},
+                {EntryChangeKind::Upsert, MakeEntry(10, 5, u"checkpointed.txt", 0)},
+            }), "WAL-close test batch commits");
+            store.Close();
+        }
+        std::error_code ec;
+        const std::filesystem::path walPath(dbPath + "-wal");
+        const bool walAbsentOrEmpty = !std::filesystem::exists(walPath, ec) ||
+                                      std::filesystem::file_size(walPath, ec) == 0;
+        Check(walAbsentOrEmpty, "Store::Close truncates/checkpoints WAL cleanly");
+
+        sqlite3* ro = nullptr;
+        Check(sqlite3_open_v2(dbPath.c_str(), &ro, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK,
+              "main DB file opens read-only after Store::Close");
+        if (ro != nullptr) {
+            sqlite3_stmt* stmt = nullptr;
+            int rows = 0;
+            if (sqlite3_prepare_v2(ro, "SELECT COUNT(*) FROM entries;", -1, &stmt, nullptr) == SQLITE_OK &&
+                sqlite3_step(stmt) == SQLITE_ROW) {
+                rows = sqlite3_column_int(stmt, 0);
+            }
+            if (stmt != nullptr) sqlite3_finalize(stmt);
+            Check(rows == 2, "read-only DB handle observes all checkpointed rows after Store::Close");
+            sqlite3_close(ro);
+        }
+    }
 
     if (fftest::FailureCount() > 0) {
         std::fprintf(stderr, "%d test(s) failed\n", fftest::FailureCount());

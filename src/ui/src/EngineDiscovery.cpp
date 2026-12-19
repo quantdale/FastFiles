@@ -81,17 +81,36 @@ std::wstring LongPathOrOriginal(const std::wstring& path) {
     return std::wstring(buffer.data(), length);
 }
 
-std::optional<std::wstring> CanonicalPathIfUnchanged(const std::wstring& path) {
+std::optional<std::wstring> CanonicalPathIfUnchanged(const std::wstring& path, HANDLE* outLockedHandle) {
+    if (outLockedHandle != nullptr) {
+        *outLockedHandle = INVALID_HANDLE_VALUE;
+    }
     const DWORD attributes = GetFileAttributesW(path.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
         (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
         return std::nullopt;
     }
 
-    HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const DWORD access = outLockedHandle != nullptr
+        ? (GENERIC_READ | FILE_READ_ATTRIBUTES)
+        : FILE_READ_ATTRIBUTES;
+    const DWORD shareMode = outLockedHandle != nullptr
+        ? FILE_SHARE_READ
+        : (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    const DWORD flags = outLockedHandle != nullptr
+        ? (FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT)
+        : FILE_ATTRIBUTE_NORMAL;
+
+    HANDLE file = CreateFileW(path.c_str(), access, shareMode, nullptr, OPEN_EXISTING, flags, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
+        return std::nullopt;
+    }
+
+    BY_HANDLE_FILE_INFORMATION fileInfo{};
+    if (!GetFileInformationByHandle(file, &fileInfo) ||
+        (fileInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (fileInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        CloseHandle(file);
         return std::nullopt;
     }
 
@@ -103,15 +122,21 @@ std::optional<std::wstring> CanonicalPathIfUnchanged(const std::wstring& path) {
         length = GetFinalPathNameByHandleW(file, buffer.data(), static_cast<DWORD>(buffer.size()),
                                            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
     }
-    CloseHandle(file);
     if (length == 0 || length >= buffer.size()) {
+        CloseHandle(file);
         return std::nullopt;
     }
 
     const auto fullPath = FullPath(path);
     if (!fullPath.has_value() || _wcsicmp(NormalizePathForComparison(LongPathOrOriginal(*fullPath)).c_str(),
                                           NormalizePathForComparison(std::wstring(buffer.data(), length)).c_str()) != 0) {
+        CloseHandle(file);
         return std::nullopt;
+    }
+    if (outLockedHandle != nullptr) {
+        *outLockedHandle = file;
+    } else {
+        CloseHandle(file);
     }
     return std::wstring(buffer.data(), length);
 }
@@ -157,7 +182,7 @@ EngineExecutableValidation ValidateEngineExecutable(const std::wstring& path) {
         return result;
     }
 
-    const auto canonicalPath = CanonicalPathIfUnchanged(path);
+    const auto canonicalPath = CanonicalPathIfUnchanged(path, nullptr);
     if (!canonicalPath.has_value()) {
         result.status = EngineExecutableValidationStatus::CanonicalPathRejected;
         return result;
@@ -173,6 +198,40 @@ EngineExecutableValidation ValidateEngineExecutable(const std::wstring& path) {
         result.status = EngineExecutableValidationStatus::PinsUnconfigured;
     } else {
         result.status = EngineExecutableValidationStatus::SignatureMismatch;
+    }
+    return result;
+}
+
+EngineExecutableValidation ValidateAndLockEngineExecutable(const std::wstring& path, void** outLockedHandle) {
+    if (outLockedHandle != nullptr) {
+        *outLockedHandle = INVALID_HANDLE_VALUE;
+    }
+    EngineExecutableValidation result;
+    if (!IsValidEngineExecutable(path)) {
+        return result;
+    }
+
+    HANDLE lockedHandle = INVALID_HANDLE_VALUE;
+    const auto canonicalPath = CanonicalPathIfUnchanged(path, &lockedHandle);
+    if (!canonicalPath.has_value()) {
+        result.status = EngineExecutableValidationStatus::CanonicalPathRejected;
+        return result;
+    }
+    result.canonicalPath = *canonicalPath;
+    result.signerThumbprint = ffsetup::VerifyAuthenticodeAndGetThumbprint(lockedHandle, *canonicalPath);
+    if (ffsetup::VerifyPinnedSignature(lockedHandle, *canonicalPath, ffsetup::kExpectedEngineSignatureThumbprint)) {
+        result.status = EngineExecutableValidationStatus::Accepted;
+    } else if (!result.signerThumbprint.has_value()) {
+        result.status = EngineExecutableValidationStatus::Unsigned;
+    } else if (ffsetup::IsPlaceholderThumbprint(ffsetup::kExpectedEngineSignatureThumbprint)) {
+        result.status = EngineExecutableValidationStatus::PinsUnconfigured;
+    } else {
+        result.status = EngineExecutableValidationStatus::SignatureMismatch;
+    }
+    if (outLockedHandle != nullptr) {
+        *outLockedHandle = lockedHandle;
+    } else if (lockedHandle != INVALID_HANDLE_VALUE) {
+        CloseHandle(lockedHandle);
     }
     return result;
 }

@@ -94,6 +94,8 @@ void TestFlatChildrenMapInterleavedInsertsStayLinear() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "flat hash map test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     TestOperatorBracketGrowsBeforeFullCapacity();
     TestProbeBoundTriggersBoundedGrowth();
     TestProbeDistanceAbortsInsertion();

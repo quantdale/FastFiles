@@ -28,4 +28,11 @@ std::optional<Thumbprint> VerifyAuthenticodeAndGetThumbprintAtPath(
 // so an unconfigured pin can never be satisfied.
 bool VerifyPinnedSignature(const std::wstring& filePath, const Thumbprint& expected) noexcept;
 
+// Handle-bound counterpart: verifies `fileHandle` (bound to `canonicalPath`
+// for WinTrust diagnostic context) AND checks its thumbprint matches
+// `expected`. Fails closed on placeholder/mismatch unless compiled with the
+// Debug-only diagnostic escape hatch.
+bool VerifyPinnedSignature(HANDLE fileHandle, const std::wstring& canonicalPath,
+                           const Thumbprint& expected) noexcept;
+
 } // namespace ffsetup

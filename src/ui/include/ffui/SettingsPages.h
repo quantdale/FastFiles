@@ -19,59 +19,77 @@ enum class SettingsPage : int {
     Shortcuts = 5,
 };
 
-enum SettingsPageControl : std::uint32_t {
-    kSettingsThemeLabel = 1u << 0,
-    kSettingsThemeCombo = 1u << 1,
-    kSettingsDensityLabel = 1u << 2,
-    kSettingsDensityCombo = 1u << 3,
-    kSettingsPreviewCheck = 1u << 4,
-    kSettingsPreviewSizeLabel = 1u << 5,
-    kSettingsPreviewSizeEdit = 1u << 6,
-    kSettingsSearchScope = 1u << 7,
-    kSettingsRetainHistory = 1u << 8,
-    kSettingsStartupLabel = 1u << 9,
-    kSettingsStartupPath = 1u << 10,
-    kSettingsRestoreSession = 1u << 11,
-    kSettingsVolumeList = 1u << 12,
-    kSettingsRuleList = 1u << 13,
-    kSettingsStatusDetail = 1u << 14,
-    kSettingsAddRule = 1u << 15,
-    kSettingsExcludeRule = 1u << 16,
-    kSettingsRemoveRule = 1u << 17,
-    kSettingsMoveUp = 1u << 18,
-    kSettingsMoveDown = 1u << 19,
-    kSettingsPauseAll = 1u << 20,
-    kSettingsPauseResume = 1u << 21,
-    kSettingsAddToIndexing = 1u << 22,
-    kSettingsCategoryList = 1u << 23,
-    kSettingsAddCategory = 1u << 24,
-    kSettingsRemoveCategory = 1u << 25,
-    kSettingsShortcutList = 1u << 26,
-    kSettingsResetShortcuts = 1u << 27,
+enum SettingsPageControl : std::uint64_t {
+    kSettingsThemeLabel = 1ull << 0,
+    kSettingsThemeCombo = 1ull << 1,
+    kSettingsDensityLabel = 1ull << 2,
+    kSettingsDensityCombo = 1ull << 3,
+    kSettingsPreviewCheck = 1ull << 4,
+    kSettingsPreviewSizeLabel = 1ull << 5,
+    kSettingsPreviewSizeEdit = 1ull << 6,
+    kSettingsSearchScope = 1ull << 7,
+    kSettingsRetainHistory = 1ull << 8,
+    kSettingsStartupLabel = 1ull << 9,
+    kSettingsStartupPath = 1ull << 10,
+    kSettingsRestoreSession = 1ull << 11,
+    kSettingsVolumeList = 1ull << 12,
+    kSettingsRuleList = 1ull << 13,
+    kSettingsStatusDetail = 1ull << 14,
+    kSettingsAddRule = 1ull << 15,
+    kSettingsExcludeRule = 1ull << 16,
+    kSettingsRemoveRule = 1ull << 17,
+    kSettingsMoveUp = 1ull << 18,
+    kSettingsMoveDown = 1ull << 19,
+    kSettingsPauseAll = 1ull << 20,
+    kSettingsPauseResume = 1ull << 21,
+    kSettingsAddToIndexing = 1ull << 22,
+    kSettingsCategoryList = 1ull << 23,
+    kSettingsAddCategory = 1ull << 24,
+    kSettingsRemoveCategory = 1ull << 25,
+    kSettingsShortcutList = 1ull << 26,
+    kSettingsResetShortcuts = 1ull << 27,
     // ui-overhaul phase 10: the General page's setting-row grammar (section
     // headers + helper text) so rows carry a title/description structure
     // instead of a flat label/control list.
-    kSettingsAppearanceHeader = 1u << 28,
-    kSettingsAppearanceHint = 1u << 29,
-    kSettingsPreviewHeader = 1u << 30,
-    kSettingsPreviewSizeHint = 1u << 31,
+    kSettingsAppearanceHeader = 1ull << 28,
+    kSettingsAppearanceHint = 1ull << 29,
+    kSettingsPreviewHeader = 1ull << 30,
+    kSettingsPreviewSizeHint = 1ull << 31,
+    kSettingsViewModeLabel = 1ull << 32,
+    kSettingsViewModeCombo = 1ull << 33,
+    kSettingsSearchScopeLabel = 1ull << 34,
+    kSettingsStartupBrowse = 1ull << 35,
+    kSettingsShowHidden = 1ull << 36,
+    kSettingsFoldersFirst = 1ull << 37,
+    kSettingsNaturalSort = 1ull << 38,
+    kSettingsTerminalLabel = 1ull << 39,
+    kSettingsTerminalCombo = 1ull << 40,
+    kSettingsVacuumIntervalLabel = 1ull << 41,
+    kSettingsVacuumIntervalEdit = 1ull << 42,
+    kSettingsVacuumGrowthLabel = 1ull << 43,
+    kSettingsVacuumGrowthEdit = 1ull << 44,
 };
 
-inline std::uint32_t SettingsPageVisibleControls(int pageIndex) {
+inline std::uint64_t SettingsPageVisibleControls(int pageIndex) {
     switch (pageIndex) {
         case 0:
             return kSettingsThemeLabel | kSettingsThemeCombo | kSettingsDensityLabel | kSettingsDensityCombo |
+                   kSettingsViewModeLabel | kSettingsViewModeCombo |
                    kSettingsPreviewCheck | kSettingsPreviewSizeLabel | kSettingsPreviewSizeEdit |
                    kSettingsAppearanceHeader | kSettingsAppearanceHint | kSettingsPreviewHeader |
                    kSettingsPreviewSizeHint;
         case 1:
-            return kSettingsSearchScope | kSettingsRetainHistory;
+            return kSettingsSearchScopeLabel | kSettingsSearchScope | kSettingsRetainHistory;
         case 2:
-            return kSettingsStartupLabel | kSettingsStartupPath | kSettingsRestoreSession;
+            return kSettingsStartupLabel | kSettingsStartupPath | kSettingsStartupBrowse |
+                   kSettingsRestoreSession | kSettingsShowHidden | kSettingsFoldersFirst |
+                   kSettingsNaturalSort | kSettingsTerminalLabel | kSettingsTerminalCombo;
         case 3:
             return kSettingsVolumeList | kSettingsRuleList | kSettingsStatusDetail | kSettingsAddRule |
                    kSettingsExcludeRule | kSettingsRemoveRule | kSettingsMoveUp | kSettingsMoveDown |
-                   kSettingsPauseAll | kSettingsPauseResume | kSettingsAddToIndexing;
+                   kSettingsPauseAll | kSettingsPauseResume | kSettingsAddToIndexing |
+                   kSettingsVacuumIntervalLabel | kSettingsVacuumIntervalEdit |
+                   kSettingsVacuumGrowthLabel | kSettingsVacuumGrowthEdit;
         case 4:
             return kSettingsCategoryList | kSettingsAddCategory | kSettingsRemoveCategory;
         case 5:
@@ -81,7 +99,7 @@ inline std::uint32_t SettingsPageVisibleControls(int pageIndex) {
     }
 }
 
-inline bool SettingsControlOnPage(std::uint32_t control, int pageIndex) {
+inline bool SettingsControlOnPage(std::uint64_t control, int pageIndex) {
     return (SettingsPageVisibleControls(pageIndex) & control) != 0;
 }
 

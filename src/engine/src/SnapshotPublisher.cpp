@@ -50,12 +50,16 @@ SnapshotPublisher::~SnapshotPublisher() {
     Stop();
 }
 
-bool SnapshotPublisher::Start(DWORD sessionId) {
+bool SnapshotPublisher::Start(DWORD sessionId, const std::wstring& sectionPrefixOverride) {
     Stop();
 
-    wchar_t sessionBuffer[128]{};
-    if (swprintf_s(sessionBuffer, std::size(sessionBuffer), ffsetup::kSnapshotSectionNameFormat, sessionId) < 0) {
-        return false;
+    std::wstring prefixBase = sectionPrefixOverride;
+    if (prefixBase.empty()) {
+        wchar_t sessionBuffer[128]{};
+        if (swprintf_s(sessionBuffer, std::size(sessionBuffer), ffsetup::kSnapshotSectionNameFormat, sessionId) < 0) {
+            return false;
+        }
+        prefixBase = sessionBuffer;
     }
 
     GUID instanceId{};
@@ -67,7 +71,7 @@ bool SnapshotPublisher::Start(DWORD sessionId) {
         return false;
     }
 
-    sectionPrefix_ = std::wstring(sessionBuffer) + L"." + instanceBuffer;
+    sectionPrefix_ = prefixBase + L"." + instanceBuffer;
     generation_.store(0);
 
     // fix-initial-snapshot-handshake: a successful Start must immediately
@@ -108,6 +112,14 @@ void SnapshotPublisher::Stop() {
     if (mapping_ != nullptr) {
         CloseHandle(mapping_);
         mapping_ = nullptr;
+    }
+    if (previousView_ != nullptr) {
+        UnmapViewOfFile(previousView_);
+        previousView_ = nullptr;
+    }
+    if (previousMapping_ != nullptr) {
+        CloseHandle(previousMapping_);
+        previousMapping_ = nullptr;
     }
     sectionPrefix_.clear();
     generation_.store(0);
@@ -271,14 +283,16 @@ uint64_t SnapshotPublisher::PublishPayload(size_t payloadSize, const SnapshotWri
         return 0;
     }
 
-    HANDLE previousMapping = mapping_;
-    uint8_t* previousView = view_;
+    HANDLE expiredMapping = previousMapping_;
+    uint8_t* expiredView = previousView_;
+    previousMapping_ = mapping_;
+    previousView_ = view_;
     mapping_ = nextMapping;
     view_ = nextView;
     generation_.store(newGeneration);
 
-    if (previousView != nullptr) UnmapViewOfFile(previousView);
-    if (previousMapping != nullptr) CloseHandle(previousMapping);
+    if (expiredView != nullptr) UnmapViewOfFile(expiredView);
+    if (expiredMapping != nullptr) CloseHandle(expiredMapping);
 
     if (timings != nullptr) {
         timings->serializationMs = serializationMs;

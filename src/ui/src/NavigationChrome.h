@@ -126,6 +126,7 @@ private:
     void RegisterControlTooltip(HWND control, const wchar_t* text);
     void UpdateChromeBrush();
     void RebuildFonts();
+    bool GlyphMapped(HDC dc, wchar_t glyph) const;
     int Scaled(float dipValue) const;
     int Scaled(int dipValue) const;
     float DpiScale() const;

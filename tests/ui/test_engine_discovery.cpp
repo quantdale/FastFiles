@@ -90,6 +90,8 @@ void TestReparsePathRejected() {
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "engine discovery test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     // 1. Installed layout: the UI's own directory is the first candidate.
     const auto installed =
         ffui::EngineDiscoveryCandidates(L"C:\\Program Files\\FastFiles\\FastFiles.exe");
@@ -146,6 +148,33 @@ int main() {
         Check(validation.status == ffui::EngineExecutableValidationStatus::Unsigned,
               "unsigned discovery fixture is rejected before launch");
 #endif
+
+        void* lockedHandle = INVALID_HANDLE_VALUE;
+        const ffui::EngineExecutableValidation lockedValidation =
+            ffui::ValidateAndLockEngineExecutable(unsignedFixture, &lockedHandle);
+        Check(lockedValidation.status == validation.status &&
+                  lockedValidation.canonicalPath == validation.canonicalPath,
+              "ValidateAndLockEngineExecutable matches ValidateEngineExecutable outcome and path");
+        Check(lockedHandle != nullptr && lockedHandle != INVALID_HANDLE_VALUE,
+              "ValidateAndLockEngineExecutable pins an open read-only file handle");
+        if (lockedHandle != nullptr && lockedHandle != INVALID_HANDLE_VALUE) {
+            HANDLE writer = CreateFileW(unsignedFixture.c_str(), GENERIC_WRITE, 0, nullptr,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            Check(writer == INVALID_HANDLE_VALUE,
+                  "pinned engine handle blocks concurrent write opens");
+            if (writer != INVALID_HANDLE_VALUE) {
+                CloseHandle(writer);
+            }
+            CloseHandle(static_cast<HANDLE>(lockedHandle));
+        }
+
+        void* missingHandle = nullptr;
+        const ffui::EngineExecutableValidation missingLocked =
+            ffui::ValidateAndLockEngineExecutable(L"C:\\definitely-not-a-real-file-xyz.exe", &missingHandle);
+        Check(missingLocked.status == ffui::EngineExecutableValidationStatus::NotRegularFile &&
+                  missingHandle == INVALID_HANDLE_VALUE,
+              "ValidateAndLockEngineExecutable rejects missing path without leaking a handle");
+
         DeleteFileW(unsignedFixture.c_str());
     }
     TestReparsePathRejected();

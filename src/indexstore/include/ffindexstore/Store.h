@@ -165,7 +165,7 @@ public:
     };
     bool Open(const std::string& dbPathUtf8, bool* outIntegrityFailed = nullptr,
               OpenPhaseTimings* outTimings = nullptr);
-    void Close();
+    void Close(bool truncateWal = true);
     bool IsOpen() const noexcept { return db_ != nullptr; }
 
     // nonblocking-indexed-read-plane 3.1: opens a move-only, query-only
@@ -230,6 +230,15 @@ public:
     // tests; the production caller passes current wall-clock seconds.
     bool VacuumIfDue(bool userIdle, uint64_t nowEpochSeconds, uint64_t intervalHours,
                      uint64_t sizeGrowthPercent);
+    std::string DatabasePathUtf8() const noexcept { return dbPathUtf8_; }
+    uint64_t LastVacuumTimeSeconds() const noexcept { return lastVacuumTimeSeconds_; }
+    uint64_t LastVacuumSizeBytes() const noexcept { return lastVacuumSizeBytes_; }
+    void NoteVacuumCompleted(uint64_t vacuumTimeSeconds, uint64_t vacuumSizeBytes) noexcept;
+    static bool AnalyzeDatabaseFile(const std::string& dbPathUtf8);
+    static bool VacuumDatabaseFileIfDue(const std::string& dbPathUtf8, uint64_t nowEpochSeconds,
+                                          uint64_t intervalHours, uint64_t sizeGrowthPercent,
+                                          uint64_t& inOutLastVacuumTimeSeconds,
+                                          uint64_t& inOutLastVacuumSizeBytes);
 
     // --- Volume metadata (tasks.md 1.3, section 7/8's persistence needs) ---
 
@@ -300,6 +309,7 @@ public:
     std::vector<FileId> ListEntryIds(VolumeRowId volumeRowId, bool* outSuccess = nullptr);
 
     uint64_t CountEntries(VolumeRowId volumeRowId);
+    uint64_t CountEntriesUpTo(VolumeRowId volumeRowId, uint64_t limit);
 
     // file-preview-and-properties §6.2 / storage-analysis §3.1: recursive
     // subtree aggregate from the durable store. Returns {itemCount,
@@ -393,6 +403,8 @@ public:
     bool ForEachEntryWithAsciiNameUntil(VolumeRowId volumeRowId, std::string_view asciiFoldedNeedle,
                                         const Store::EntryVisitorUntil& visitor);
     std::optional<EntryRecord> FindEntry(VolumeRowId volumeRowId, FileId frn);
+    bool ForEachRootDirectory(VolumeRowId volumeRowId, const Store::EntryVisitorUntil& visitor);
+    bool ForEachDirectChildUntil(VolumeRowId volumeRowId, FileId parentFrn, const Store::EntryVisitorUntil& visitor);
     Store::FolderAggregate GetFolderAggregate(VolumeRowId volumeRowId, FileId parentFrn);
 
 private:

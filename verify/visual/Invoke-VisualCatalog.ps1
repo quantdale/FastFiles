@@ -1,4 +1,4 @@
-<#
+﻿<#
     Interactive visual catalog for FastFiles product workspaces.
 
     Launches the debug-diagnostic UI in a disposable sandbox, drives Home,
@@ -118,6 +118,11 @@ function Set-CatalogWindowSize {
 
 function Get-CatalogRedactions {
     param($Driver, $Main, [int] $ProcessId)
+    # Never blot overlays when Command Palette (6301) is visible.
+    try {
+        $pal = Find-UiaElement -Driver $Driver -AutomationId '6301' -FromElement $Main -TimeoutMs 150
+        if ($null -ne $pal) { return @() }
+    } catch { }
     $rects = [System.Collections.Generic.List[object]]::new()
     $seen = @{}
     $addElementRedaction = {
@@ -149,22 +154,27 @@ function Get-CatalogRedactions {
         }
     } catch { }
     # Home and status surfaces can render recent or active filesystem paths as
-    # semantic Text elements outside the navigation chrome. Redact every
-    # UIA-visible drive/UNC path so committed visual evidence never captures a
-    # developer's account name or private folder structure.
+    # semantic Text elements outside the navigation chrome. Redact ONLY Edit/Text
+    # elements (never List, Pane, Group, or column ListItems) plus Home item
+    # HelpText paths so Browse columns and Sidebar Drives stay visible.
     foreach ($pattern in @('*:\*', '\\*\*')) {
-        try {
-            foreach ($element in @(Find-UiaElement -Driver $Driver -NameLike $pattern -FromElement $Main -TimeoutMs 1000 -All)) {
-                & $addElementRedaction $element
-            }
-        } catch { }
+        foreach ($ct in @('Edit', 'Text')) {
+            try {
+                foreach ($element in @(Find-UiaElement -Driver $Driver -ControlType $ct -NameLike $pattern -FromElement $Main -TimeoutMs 1000 -All)) {
+                    & $addElementRedaction $element
+                }
+            } catch { }
+        }
     }
     try {
         foreach ($element in @(Find-UiaElement -Driver $Driver -ControlType 'ListItem' -FromElement $Main -TimeoutMs 1000 -All)) {
-            $helpText = ''
-            try { $helpText = [string](Get-UiaElementProperty -Driver $Driver -Element $element -Name 'HelpText') } catch { }
-            if ($helpText -like '*:\*' -or $helpText -like '\\*\*') {
-                & $addElementRedaction $element
+            $id = Get-UiaElementIdentity -Driver $Driver -Element $element
+            if ([string]$id.AutomationId -like 'Pane.*.Home.*') {
+                $helpText = ''
+                try { $helpText = [string](Get-UiaElementProperty -Driver $Driver -Element $element -Name 'HelpText') } catch { }
+                if ($helpText -like '*:\*' -or $helpText -like '\\*\*') {
+                    & $addElementRedaction $element
+                }
             }
         }
     } catch { }
@@ -547,13 +557,13 @@ try {
 
     Set-CatalogWindowSize -Main $main -X 80 -Y 60 -Width 1280 -Height 800
     $navAgain = Invoke-UiaAddressBarNavigate -Driver $driver -Main $main -ProcessId $appPid -Path $browseFolder -ExpectedLeaf 'CatalogBrowse'
-    $detailsOff = Invoke-UiaPaletteCommand -Driver $driver -Main $main -ProcessId $appPid -Query 'details' `
+    $detailsOff = Invoke-UiaPaletteCommand -Driver $driver -Main $main -ProcessId $appPid -Query 'Toggle Details Pane' `
         -ExpectedNames @() -ExpectedCommandName 'Toggle Details Pane' -ExpectedCommandId 'view.toggle-details-pane'
     Invoke-CatalogCapture -Run $run -Driver $driver -Main $main -ProcessId $appPid `
         -ScenarioId 'details-closed' -ExpectedState 'Column View with the details pane closed' `
         -Theme 'Light' -Width 1280 -PaneMode 'single' `
         -Assertion ([pscustomobject]@{ Pass = [bool]$navAgain.Pass -and [bool]$detailsOff.Pass; Navigation = $navAgain; Command = $detailsOff })
-    $detailsOn = Invoke-UiaPaletteCommand -Driver $driver -Main $main -ProcessId $appPid -Query 'details' `
+    $detailsOn = Invoke-UiaPaletteCommand -Driver $driver -Main $main -ProcessId $appPid -Query 'Toggle Details Pane' `
         -ExpectedNames @() -ExpectedCommandName 'Toggle Details Pane' -ExpectedCommandId 'view.toggle-details-pane'
 
     $dual = Invoke-UiaPaletteCommand -Driver $driver -Main $main -ProcessId $appPid -Query 'dual pane' `

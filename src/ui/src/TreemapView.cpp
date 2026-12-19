@@ -24,6 +24,13 @@ constexpr float kBorderWidth = 1.0f;
 constexpr float kHoverRingAlpha = 0.5f;  // subtle accent ring on the hovered tile
 constexpr int kPadding = 2;
 
+uint32_t PackD2DColor(D2D1_COLOR_F c) noexcept {
+    auto ch = [](float v) -> uint32_t {
+        return static_cast<uint32_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+    };
+    return (ch(c.a) << 24) | (ch(c.r) << 16) | (ch(c.g) << 8) | ch(c.b);
+}
+
 } // namespace
 
 TreemapView::~TreemapView() {
@@ -169,6 +176,9 @@ void TreemapView::EnsureCreated(ID2D1DeviceContext* context, IDWriteFactory* dwr
     hoverBrush_.Reset();
     hoverOverlayBrush_.Reset();
     calculatingBrush_.Reset();
+    folderHeaderBrush_.Reset();
+    tooltipBgBrush_.Reset();
+    tileColorBrushes_.clear();
     const ffui::UiTheme theme = ffui::GetUiTheme(darkTheme_);
     context->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOW)) : theme.background, &backgroundBrush_);
     context->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_BTNFACE)) : theme.surface, &tileBrush_);
@@ -179,7 +189,7 @@ void TreemapView::EnsureCreated(ID2D1DeviceContext* context, IDWriteFactory* dwr
     if (!textFormat_) {
         dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                          DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                         ffui::UiTypeSize(ffui::UiTypeRole::Caption), L"en-us", &textFormat_);
+                                         ffui::UiTypeSize(ffui::UiTypeRole::Caption), L"", &textFormat_);
         if (textFormat_) textFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
     resourcesCreated_ = true;
@@ -195,6 +205,9 @@ void TreemapView::SetDarkTheme(bool dark) {
     hoverBrush_.Reset();
     hoverOverlayBrush_.Reset();
     calculatingBrush_.Reset();
+    folderHeaderBrush_.Reset();
+    tooltipBgBrush_.Reset();
+    tileColorBrushes_.clear();
 }
 
 void TreemapView::SetEmptyStateText(const std::wstring& text) {
@@ -242,12 +255,15 @@ void TreemapView::BuildTree(const std::wstring& path) {
 
     const auto* directoryPtr = FindSnapshotDirectory(*snapshot, path);
     if (directoryPtr == nullptr) {
-        emptyStateText_ = std::wstring(kTreemapNoSizedDataStateText);
+        root_->calculating = true;
+        emptyStateText_ = std::wstring(kTreemapCalculatingStateText);
+        RebuildLayout();
         return;
     }
     const auto& directory = *directoryPtr;
     if (directory.status != ffprotocol::DirectoryEnumerationStatus::Success) {
         emptyStateText_ = std::wstring(kTreemapNoSizedDataStateText);
+        RebuildLayout();
         return;
     }
 
@@ -350,8 +366,9 @@ void TreemapView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFact
     if (!visible_.load(std::memory_order_acquire)) return;
 
     EnsureCreated(context, dwriteFactory);
+    const bool highContrast = ffui::UiSystemHighContrast();
     const ffui::UiTheme theme = ffui::GetUiTheme(darkTheme_);
-    context->Clear(theme.background);
+    context->Clear(highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOW)) : theme.background);
 
     if (layout_.empty()) {
         // ui-v3 hardening V3-07: a scope load in progress (or a scope with no
@@ -390,9 +407,6 @@ void TreemapView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFact
     // half the smaller tile side so tiny tiles never produce malformed geometry.
     constexpr float tileRadius = ffui::UiMetrics::kRadiusSmall;
 
-    // High Contrast suppresses the translucent interaction overlays so the
-    // user's system colors are never layered over (see UITheme.h).
-    const bool highContrast = ffui::UiSystemHighContrast();
     const bool hoverLiftEnabled = hoveredNode_ != nullptr && !highContrast;
     static const CategoryEngine kDefaultCategories;
     const CategoryEngine* catEngine = categoryEngine_ != nullptr ? categoryEngine_ : &kDefaultCategories;
@@ -400,6 +414,9 @@ void TreemapView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFact
 
     for (size_t idx = 0; idx < layout_.size(); ++idx) {
         const auto& rect = layout_[idx];
+        if (rect.node == nullptr) {
+            continue;
+        }
         const float rx = rect.x * scaleX;
         const float ry = rect.y * scaleY;
         const float rw = rect.width * scaleX;
@@ -432,9 +449,9 @@ void TreemapView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFact
                 }
                 tileColor = ffui::UiCategoryTileColor(m.matched ? m.categoryId.c_str() : L"other", darkTheme_);
             }
-            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> fillB;
-            if (SUCCEEDED(context->CreateSolidColorBrush(tileColor, &fillB)) && fillB) {
-                ffui::UiFillRoundedRect(context, drawRect, fillB.Get(), tileRadius);
+            auto& cachedBrush = tileColorBrushes_[PackD2DColor(tileColor)];
+            if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, tileColor, &cachedBrush)) && cachedBrush) {
+                ffui::UiFillRoundedRect(context, drawRect, cachedBrush.Get(), tileRadius);
             } else {
                 ffui::UiFillRoundedRect(context, drawRect, tileBrush_.Get(), tileRadius);
             }
@@ -442,11 +459,10 @@ void TreemapView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFact
             if (rect.node->isDirectory && rh > 28.0f && rw > 32.0f) {
                 D2D1_COLOR_F hdrCol = darkTheme_ ? D2D1::ColorF(0.20f, 0.32f, 0.48f, 0.85f)
                                                  : D2D1::ColorF(0.68f, 0.80f, 0.93f, 0.85f);
-                Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hdrB;
-                if (SUCCEEDED(context->CreateSolidColorBrush(hdrCol, &hdrB)) && hdrB) {
+                if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, hdrCol, &folderHeaderBrush_)) && folderHeaderBrush_) {
                     const float hdrH = (std::min)(22.0f, rh * 0.35f);
                     ffui::UiFillRoundedRect(context, D2D1::RectF(drawRect.left, drawRect.top, drawRect.right, drawRect.top + hdrH),
-                                            hdrB.Get(), tileRadius);
+                                            folderHeaderBrush_.Get(), tileRadius);
                 }
             }
         }
@@ -495,9 +511,9 @@ void TreemapView::Render(ID2D1DeviceContext* context, IDWriteFactory* dwriteFact
         if (tx + tipW > viewportSize.width - 8.0f) tx = (std::max)(8.0f, anchorX - tipW - 14.0f);
         if (ty + tipH > viewportSize.height - 8.0f) ty = (std::max)(8.0f, anchorY - tipH - 14.0f);
         const D2D1_RECT_F tipRect = D2D1::RectF(tx, ty, tx + tipW, ty + tipH);
-        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> tipBg;
-        if (SUCCEEDED(context->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_INFOBK)) : theme.surfaceElevated, &tipBg)) && tipBg) {
-            ffui::UiFillRoundedRect(context, tipRect, tipBg.Get(), 6.0f);
+        const D2D1_COLOR_F tipCol = highContrast ? ToD2DColor(GetSysColor(COLOR_INFOBK)) : theme.surfaceElevated;
+        if (SUCCEEDED(ffui::UiEnsureSolidBrush(context, tipCol, &tooltipBgBrush_)) && tooltipBgBrush_) {
+            ffui::UiFillRoundedRect(context, tipRect, tooltipBgBrush_.Get(), 6.0f);
         }
         ffui::UiDrawRoundedRect(context, tipRect, borderBrush_.Get(), 6.0f, 1.0f);
         const std::wstring& title = hoveredRect->node->name;
@@ -773,6 +789,45 @@ TreemapUiaItemInfo TreemapView::UiaTileHitTest(float normalizedX, float normaliz
         if (rect.node == node) return BuildTileInfoLocked(*rect.node, rect);
     }
     return {};
+}
+
+std::optional<TreemapUiaItemInfo> TreemapView::HitTestClientDipPoint(float dipX, float dipY) const {
+    std::lock_guard<std::recursive_mutex> lock(uiaMutex_);
+    if (!visible_.load(std::memory_order_acquire) || layout_.empty() ||
+        viewportSize_.width <= 0.0f || viewportSize_.height <= 0.0f) {
+        return std::nullopt;
+    }
+    TreemapNode* node = HitTestClientPoint(layout_, dipX, dipY, offsetX_, offsetY_,
+                                           viewportSize_.width, viewportSize_.height);
+    if (node == nullptr) return std::nullopt;
+    for (const auto& rect : layout_) {
+        if (rect.node == node) return BuildTileInfoLocked(*rect.node, rect);
+    }
+    return std::nullopt;
+}
+
+std::optional<TreemapUiaItemInfo> TreemapView::FocusedTileInfo() const {
+    std::lock_guard<std::recursive_mutex> lock(uiaMutex_);
+    if (!visible_.load(std::memory_order_acquire) || focusedIndex_ < 0 ||
+        static_cast<size_t>(focusedIndex_) >= layout_.size()) {
+        return std::nullopt;
+    }
+    const TreemapRect& rect = layout_[static_cast<size_t>(focusedIndex_)];
+    if (rect.node == nullptr) return std::nullopt;
+    return BuildTileInfoLocked(*rect.node, rect);
+}
+
+bool TreemapView::ClientDipRectForTile(const TreemapUiaItemInfo& tile, D2D1_RECT_F& outDip) const {
+    std::lock_guard<std::recursive_mutex> lock(uiaMutex_);
+    if (viewportSize_.width <= 0.0f || viewportSize_.height <= 0.0f) return false;
+    const float scaleX = viewportSize_.width / 100.0f;
+    const float scaleY = viewportSize_.height / 100.0f;
+    outDip = D2D1::RectF(
+        offsetX_ + tile.rectX * scaleX,
+        offsetY_ + tile.rectY * scaleY,
+        offsetX_ + (tile.rectX + tile.rectWidth) * scaleX,
+        offsetY_ + (tile.rectY + tile.rectHeight) * scaleY);
+    return true;
 }
 
 } // namespace ffui

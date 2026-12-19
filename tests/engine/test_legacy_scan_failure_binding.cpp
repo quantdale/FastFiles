@@ -406,6 +406,8 @@ void ExpectLegacySuccessStaysAuthoritative(ffprotocol::ProtocolVersion negotiate
 } // namespace
 
 int main() {
+    fftest::ScopedTestAppDataSandbox appDataSandbox;
+    Check(appDataSandbox.IsActive(), "legacy scan failure test isolates LOCALAPPDATA/APPDATA in temp sandbox");
     // Every supported negotiation exercises the invariant separately for a
     // setup failure (the real unmounted-volume path) and a mid-enumeration
     // failure (the real ScanOutput::Finish(enumerationFailed=true) path).

@@ -355,6 +355,34 @@ int main() {
         }
         logicalObj->Release();
     }
+    // SetPerformedDropEffect round-trip for optimized/async move (PERFORMED=NONE + LOGICAL=MOVE)
+    // and invalid-input rejection.
+    Check(!SetPerformedDropEffect(nullptr, DROPEFFECT_MOVE, DROPEFFECT_MOVE),
+          "SetPerformedDropEffect must reject null IDataObject");
+    IDataObject* asyncMoveObj = nullptr;
+    if (SUCCEEDED(CreateFileDataObject({L"C:\\async_move.txt"}, &asyncMoveObj))) {
+        Check(SetPerformedDropEffect(asyncMoveObj, DROPEFFECT_NONE, DROPEFFECT_MOVE),
+              "SetPerformedDropEffect must publish DROPEFFECT_NONE + logical DROPEFFECT_MOVE");
+        const auto performed = PerformedDropEffectFromDataObject(asyncMoveObj);
+        Check(performed.has_value() && *performed == DROPEFFECT_NONE,
+              "PerformedDropEffectFromDataObject must preserve DROPEFFECT_NONE after SetPerformedDropEffect");
+
+        const UINT logicalFmt = RegisterClipboardFormatW(CFSTR_LOGICALPERFORMEDDROPEFFECT);
+        FORMATETC logicalFe{static_cast<CLIPFORMAT>(logicalFmt), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        STGMEDIUM logicalMedium{};
+        Check(SUCCEEDED(asyncMoveObj->GetData(&logicalFe, &logicalMedium)) &&
+                  logicalMedium.tymed == TYMED_HGLOBAL && logicalMedium.hGlobal != nullptr,
+              "SetPerformedDropEffect must populate CFSTR_LOGICALPERFORMEDDROPEFFECT when logicalEffect != DROPEFFECT_NONE");
+        if (logicalMedium.hGlobal != nullptr) {
+            if (const auto* val = static_cast<const DWORD*>(GlobalLock(logicalMedium.hGlobal))) {
+                Check(*val == DROPEFFECT_MOVE,
+                      "CFSTR_LOGICALPERFORMEDDROPEFFECT must round-trip DROPEFFECT_MOVE");
+                GlobalUnlock(logicalMedium.hGlobal);
+            }
+            ReleaseStgMedium(&logicalMedium);
+        }
+        asyncMoveObj->Release();
+    }
     Check(DetermineDropEffect(0, DROPEFFECT_COPY | DROPEFFECT_MOVE, {}, L"C:\\target") == DROPEFFECT_NONE,
           "empty source list must produce DROPEFFECT_NONE");
     Check(DetermineDropEffect(MK_CONTROL, DROPEFFECT_COPY | DROPEFFECT_MOVE, {L"C:\\one.txt"}, L"") == DROPEFFECT_NONE,

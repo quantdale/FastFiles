@@ -52,9 +52,7 @@ std::vector<std::unique_ptr<OverlappedOperation>>& Quarantine() {
     return *operations;
 }
 
-void ReapQuarantinedOperations() noexcept {
-    std::lock_guard<std::mutex> lock(QuarantineMutex());
-    auto& operations = Quarantine();
+void ReapQuarantinedOperationsLocked(std::vector<std::unique_ptr<OverlappedOperation>>& operations) noexcept {
     for (auto it = operations.begin(); it != operations.end();) {
         if (WaitForSingleObject((*it)->event, 0) == WAIT_OBJECT_0) {
             CloseOperationEvent(*(*it));
@@ -65,12 +63,18 @@ void ReapQuarantinedOperations() noexcept {
     }
 }
 
+void ReapQuarantinedOperations() noexcept {
+    std::lock_guard<std::mutex> lock(QuarantineMutex());
+    ReapQuarantinedOperationsLocked(Quarantine());
+}
+
 // Returns false only when the bounded quarantine is full. In that case the
 // operation is intentionally leaked for process lifetime below: freeing its
 // buffer or event would be a use-after-free if the provider completes later.
 bool QuarantineOperation(std::unique_ptr<OverlappedOperation>& operation) noexcept {
     std::lock_guard<std::mutex> lock(QuarantineMutex());
     auto& operations = Quarantine();
+    ReapQuarantinedOperationsLocked(operations);
     if (operations.size() >= kMaximumQuarantinedOperations) {
         return false;
     }
@@ -262,7 +266,7 @@ bool WriteExact(HANDLE pipeHandle, const void* buffer, uint32_t size) noexcept {
     return true;
 }
 
-bool WriteExactOverlapped(HANDLE pipeHandle, const void* buffer, uint32_t size,
+bool WriteExactOverlapped(HANDLE pipeHandle, const void* buffer, uint32_t size, HANDLE shutdownEvent,
                           const std::chrono::steady_clock::time_point deadline) noexcept {
     ReapQuarantinedOperations();
     const uint8_t* cursor = static_cast<const uint8_t*>(buffer);
@@ -308,11 +312,14 @@ bool WriteExactOverlapped(HANDLE pipeHandle, const void* buffer, uint32_t size,
             if (error != ERROR_IO_PENDING) {
                 return false;
             }
-            const DWORD waitResult = WaitForSingleObject(operation->event, WaitMilliseconds(deadline));
+            const DWORD waitResult = WaitForOperation(operation->event, shutdownEvent, WaitMilliseconds(deadline));
             if (waitResult != WAIT_OBJECT_0) {
-                const bool timedOut = waitResult == WAIT_TIMEOUT;
+                const bool cancelledByShutdown = (waitResult == WAIT_OBJECT_0 + 1);
+                const bool timedOut = (waitResult == WAIT_TIMEOUT);
                 CollectCancelledOperation(pipeHandle, std::move(operation));
-                if (timedOut) {
+                if (cancelledByShutdown) {
+                    SetLastError(ERROR_OPERATION_ABORTED);
+                } else if (timedOut) {
                     // Mirror the read path: a write deadline expiry is a
                     // bounded-operation timeout, not a generic I/O error.
                     SetLastError(ERROR_TIMEOUT);
@@ -466,6 +473,7 @@ bool WriteFrame(HANDLE pipeHandle, uint16_t messageType) noexcept {
 }
 
 bool WriteFrameOverlapped(HANDLE pipeHandle, uint16_t messageType, const void* payload, uint32_t payloadSize,
+                          HANDLE shutdownEvent,
                           const std::chrono::steady_clock::time_point deadline) noexcept {
     const uint64_t totalLength64 = sizeof(ffprotocol::FrameHeader) + static_cast<uint64_t>(payloadSize);
     if (totalLength64 > ffprotocol::kMaxFrameSize) {
@@ -486,12 +494,23 @@ bool WriteFrameOverlapped(HANDLE pipeHandle, uint16_t messageType, const void* p
     if (payloadSize > 0) {
         std::memcpy(frame.data() + sizeof(header), payload, payloadSize);
     }
-    return WriteExactOverlapped(pipeHandle, frame.data(), static_cast<uint32_t>(frame.size()), deadline);
+    return WriteExactOverlapped(pipeHandle, frame.data(), static_cast<uint32_t>(frame.size()), shutdownEvent,
+                                deadline);
+}
+
+bool WriteFrameOverlapped(HANDLE pipeHandle, uint16_t messageType, const void* payload, uint32_t payloadSize,
+                          const std::chrono::steady_clock::time_point deadline) noexcept {
+    return WriteFrameOverlapped(pipeHandle, messageType, payload, payloadSize, nullptr, deadline);
 }
 
 bool WriteFrameOverlapped(HANDLE pipeHandle, uint16_t messageType, const void* payload, uint32_t payloadSize) noexcept {
-    return WriteFrameOverlapped(pipeHandle, messageType, payload, payloadSize,
+    return WriteFrameOverlapped(pipeHandle, messageType, payload, payloadSize, nullptr,
                                 std::chrono::steady_clock::time_point::max());
+}
+
+bool WriteFrameOverlapped(HANDLE pipeHandle, uint16_t messageType, HANDLE shutdownEvent,
+                          const std::chrono::steady_clock::time_point deadline) noexcept {
+    return WriteFrameOverlapped(pipeHandle, messageType, nullptr, 0, shutdownEvent, deadline);
 }
 
 bool WriteFrameOverlapped(HANDLE pipeHandle, uint16_t messageType) noexcept {
