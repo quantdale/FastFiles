@@ -320,7 +320,28 @@ function Test-Gate3HomeVisible {
 
 function Set-Gate3ActivePane {
     param($Driver, $Main, [string] $PaneId)
-    $pane = Find-UiaElement -Driver $Driver -AutomationId $PaneId -FromElement $Main -TimeoutMs 3000
+    $pane = $null
+    $columnView = $null
+    try {
+        $columnView = Find-UiaElement -Driver $Driver -AutomationId 'ColumnView' -FromElement $Main -TimeoutMs 3000
+    } catch { }
+    if ($columnView) {
+        $deadline = [DateTime]::UtcNow.AddMilliseconds(3000)
+        while ($null -eq $pane -and [DateTime]::UtcNow -lt $deadline) {
+            foreach ($child in @(Get-UiaChildren -Driver $Driver -Element $columnView)) {
+                $id = Get-UiaElementIdentity -Driver $Driver -Element $child
+                if ($id -and $id.AutomationId -eq $PaneId) {
+                    $pane = $child
+                    break
+                }
+            }
+            if ($null -eq $pane) {
+                Start-Sleep -Milliseconds 100
+            }
+        }
+    } else {
+        $pane = Find-UiaElement -Driver $Driver -AutomationId $PaneId -FromElement $Main -TimeoutMs 3000
+    }
     if (-not $pane) { return [pscustomobject]@{ Pass = $false; Detail = "$PaneId not found" } }
     try { $pane.SetFocus() } catch { }
     $br = Get-UiaElementProperty -Driver $Driver -Element $pane -Name 'BoundingRectangle'
