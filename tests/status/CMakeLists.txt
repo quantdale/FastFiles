@@ -7,5 +7,5 @@ if(FF_PWSH_EXECUTABLE)
     COMMAND "${FF_PWSH_EXECUTABLE}" -NoProfile -ExecutionPolicy Bypass -File
             "${PROJECT_SOURCE_DIR}/verify/status/tests/Test-ProjectStatus.ps1"
   )
-  set_tests_properties(ffproject_status_ps_tests PROPERTIES TIMEOUT 120)
+  set_tests_properties(ffproject_status_ps_tests PROPERTIES TIMEOUT 240 PROCESSORS 2)
 endif()

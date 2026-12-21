@@ -375,7 +375,10 @@ try {
                      "& cmd.exe /c 'exit 7'; & '$(Join-Path $repoRoot 'verify\status\Get-ProjectStatus.ps1')' -SkipCtest -OutputDirectory '$(Join-Path $exitFixtureDir 'inproc-status')' -Format json | Out-Null; exit `$LASTEXITCODE")
         }
     )
-    $exitResults = @($exitCases | ForEach-Object -ThrottleLimit 4 -Parallel {
+    # Cap nested pwsh concurrency to match CTest PROCESSORS 2 on 4-vCPU runners
+    # while preserving 4-way parallelism on larger workstations.
+    $parallelThrottle = [Math]::Max(2, [Math]::Min(4, [int]([Environment]::ProcessorCount / 2)))
+    $exitResults = @($exitCases | ForEach-Object -ThrottleLimit $parallelThrottle -Parallel {
         $c = $_
         & $using:pwshExe @($c.Args) 2>&1 | Out-Null
         [pscustomobject]@{ Label = $c.Label; ExpectedExit = $c.ExpectedExit; ActualExit = $LASTEXITCODE }
@@ -400,8 +403,8 @@ $liveLifecycleJson = Get-Content -LiteralPath (Join-Path $repoRoot 'openspec\lif
 $liveLifecycleSchema = Get-Content -LiteralPath (Join-Path $repoRoot 'verify\schemas\openspec-lifecycle.schema.json') -Raw | ConvertFrom-Json
 Check ((Test-JsonSchema -Data $liveLifecycleJson -Schema $liveLifecycleSchema).Valid) 'live lifecycle manifest validates against its schema'
 
-$liveGit = Invoke-ProjectStatusGit -RepoRoot $repoRoot
-$frontier = Get-ProjectStatusOpenSpecFrontier -RepoRoot $repoRoot
+$liveGit = $generatedStatus.git
+$frontier = $generatedStatus.openSpec
 Check ($liveGit.sha.Length -eq 40 -and $liveGit.branch.Length -gt 0) 'live Git evidence contains branch and SHA'
 
 $detachedFixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ("ff-detached-git-fixture-" + [Guid]::NewGuid().ToString('N'))
@@ -431,7 +434,7 @@ try {
     }
 }
 Check ($frontier.status -eq 'PASS' -and $null -ne $frontier.totalOpenTasks) 'live OpenSpec frontier parses all task ledgers'
-$liveProjection = Get-ProjectStatusFrontierProjection -OpenSpec $frontier
+$liveProjection = $generatedStatus.frontier
 Check (@($liveProjection.localOpen | Where-Object { $_.change -in @('nonblocking-indexed-read-plane', 'phase8-release-readiness-convergence', 'real-user-dogfooding-release-engineering', 'runtime-certification-and-verifier-convergence', 'ship-ready-ui-ux-hardening-convergence') }).Count -eq 0) 'historical and external campaign tasks do not reappear as active local work'
 Check ($liveProjection.localOpen.Count -eq $frontier.activeLocalOpenTasks) 'live local-open projection count matches frontier active-local count'
 $liveActiveMismatch = @($liveProjection.localOpen | Where-Object { $_.lifecycleState -ne 'active' }).Count
@@ -439,7 +442,7 @@ $liveDispositionMismatch = @($liveProjection.localOpen | Where-Object { $_.taskD
 Check (($liveActiveMismatch -eq 0) -and ($liveDispositionMismatch -eq 0)) 'live local-open tasks are lifecycle-active with active disposition'
 $liveCategoryMismatch = @($liveProjection.localOpen | Where-Object { $_.category -ne 'local' }).Count
 Check ($liveCategoryMismatch -eq 0) 'live local-open tasks are local category'
-$liveLifecycleModel = Get-ProjectStatusLifecycleModel -RepoRoot $repoRoot
+$liveLifecycleModel = $frontier.lifecycle
 Check ($liveLifecycleModel.status -eq 'PASS' -and $liveLifecycleModel.schemaVersion -eq 2 -and $liveLifecycleModel.integrity.status -eq 'PASS') 'live lifecycle model passes structural, evidence, and semantic integrity'
 $liveHostedEvidence = @($liveLifecycleModel.entries | Where-Object { $_.name -eq 'openspec-frontier-lifecycle-truthfulness' })[0].evidence | Where-Object { $_.kind -eq 'hosted-run' }
 Check ($liveHostedEvidence.valid -and $liveHostedEvidence.authoritative -and $liveHostedEvidence.record -and $liveHostedEvidence.sha.Length -eq 40) 'live hosted-run evidence is an exact-SHA durable binding'

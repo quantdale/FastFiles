@@ -9,7 +9,7 @@ if(FF_PWSH_EXECUTABLE)
     COMMAND "${FF_PWSH_EXECUTABLE}" -NoProfile -ExecutionPolicy Bypass -File
             "${PROJECT_SOURCE_DIR}/verify/core/tests/Test-ResultComposition.ps1"
   )
-  set_tests_properties(ffverify_result_composition_ps_tests PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+  set_tests_properties(ffverify_result_composition_ps_tests PROPERTIES TIMEOUT 240 PROCESSORS 2 SKIP_RETURN_CODE 77)
   add_test(
     NAME ffverify_uia_selection_ps_tests
     COMMAND "${FF_PWSH_EXECUTABLE}" -NoProfile -ExecutionPolicy Bypass -File
@@ -125,5 +125,5 @@ if(FF_PWSH_EXECUTABLE)
             "${PROJECT_SOURCE_DIR}/verify/certification/tests/run-all-tests.ps1"
             -RepoRoot "${PROJECT_SOURCE_DIR}" -HeadlessOnly
   )
-  set_tests_properties(ffverify_certification_contracts_ps_tests PROPERTIES TIMEOUT 180)
+  set_tests_properties(ffverify_certification_contracts_ps_tests PROPERTIES TIMEOUT 240 PROCESSORS 2)
 endif()

@@ -27,7 +27,7 @@ if(FF_PWSH_EXECUTABLE)
     COMMAND "${FF_PWSH_EXECUTABLE}" -NoProfile -ExecutionPolicy Bypass -File
             "${PROJECT_SOURCE_DIR}/tests/drift/test_source_provenance_fixtures.ps1"
   )
-  set_tests_properties(ffsource_provenance_fixture_tests PROPERTIES TIMEOUT 180)
+  set_tests_properties(ffsource_provenance_fixture_tests PROPERTIES TIMEOUT 240 PROCESSORS 2)
 
   # Build-identity freshness: prove the build-time identity script refreshes
   # PrivateBuild / kBuildIdentity when HEAD moves without a reconfigure, and
