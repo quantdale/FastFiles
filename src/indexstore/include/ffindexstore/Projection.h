@@ -293,12 +293,13 @@ public:
     // RemoveBatch's bulk accelerator maintenance.
     void RemoveVolume(VolumeRowId volumeRowId, bool keepFilenameIndexCurrent = true);
 
-#ifdef FF_INDEXSTORE_TESTING
     // large-index-lifecycle-and-search-scalability 4.2: benchmark-only
     // differential-isolation seam for the removal-cost attribution matrix
-    // (bench_rebuild_isolation). Compiled only into the isolation benchmark
-    // target via FF_INDEXSTORE_TESTING; production builds contain none of
-    // this. RemovalMaintenanceMode::Production (the default) preserves exact
+    // (bench_rebuild_isolation). The enum and member stay unconditional so
+    // sizeof(Projection) and member offsets remain identical across all
+    // translation units regardless of FF_INDEXSTORE_TESTING (ODR safety);
+    // production builds keep the setter and runtime branch compiled out.
+    // RemovalMaintenanceMode::Production (the default) preserves exact
     // production removal semantics; the other modes skip ONE kind of
     // per-entry secondary maintenance so the matrix can attribute removal
     // wall-time to filename-accelerator maintenance vs. parent/child unlink
@@ -309,6 +310,7 @@ public:
         SkipChildUnlink = 2,
         SkipBoth = 3,
     };
+#ifdef FF_INDEXSTORE_TESTING
     void SetRemovalMaintenanceMode(RemovalMaintenanceMode mode) noexcept {
         removalMaintenanceMode_ = mode;
     }
@@ -517,9 +519,11 @@ private:
     // tracks the bulk-scan state so scan end can revive the accelerator and
     // cold reloads do not resurrect it mid-scan.
     bool bulkScanActive_ = false;
-#ifdef FF_INDEXSTORE_TESTING
-    RemovalMaintenanceMode removalMaintenanceMode_ = RemovalMaintenanceMode::Production;
-#endif
+    // Kept unconditional so sizeof(Projection) and all member offsets stay
+    // identical across TUs regardless of FF_INDEXSTORE_TESTING (ODR safety).
+    // Production builds never mutate or branch on it.
+    [[maybe_unused]] RemovalMaintenanceMode removalMaintenanceMode_ =
+        RemovalMaintenanceMode::Production;
     size_t maximumMemoryBytes_ = kDefaultMaximumMemoryBytes;
     mutable uint64_t accessClock_ = 0;
     // performance-closure-and-multisurface-acceleration 8.3: one access

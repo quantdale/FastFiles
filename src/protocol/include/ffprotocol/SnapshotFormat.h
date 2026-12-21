@@ -103,9 +103,13 @@ using CaseInsensitiveSnapshotMap =
 
 // Serializes the given view of directories in path-sorted order (the
 // caller passes a std::map, which is already ordered) into the flat
-// format: [u32 directoryCount] { [len-prefixed path][u32 status][u32
-// entryCount] { [u8 isDirectory][u64 size][u64 allocatedSize][u8
-// allocatedSizeKnown][u32 attributes] [len-prefixed name] } }.
+// format: [u32 directoryCount] { [len-prefixed path][u32 status]
+// [i64 volumeRowId][u64 directoryIdLow][u64 directoryIdHigh]
+// [u64 parentIdLow][u64 parentIdHigh][u32 entryCount] { [u8 isDirectory]
+// [u64 sizeBytes][u64 allocatedSizeBytes][u8 allocatedSizeKnown]
+// [u32 attributes][u64 creationTime][u64 lastModifiedTime][i64 volumeRowId]
+// [u64 fileIdLow][u64 fileIdHigh][u64 parentIdLow][u64 parentIdHigh]
+// [len-prefixed name] } }.
 std::vector<uint8_t> SerializeSnapshot(const std::map<std::wstring, SnapshotDirectory>& directories);
 std::vector<uint8_t> SerializeSnapshot(const CaseInsensitiveSnapshotMap& directories);
 

@@ -30,6 +30,9 @@ add_executable(ffindexstore_store_projection_model_tests test_store_projection_m
 target_link_libraries(ffindexstore_store_projection_model_tests PRIVATE ffindexstore)
 add_test(NAME ffindexstore_store_projection_model_tests COMMAND ffindexstore_store_projection_model_tests)
 set_tests_properties(ffindexstore_store_projection_model_tests PROPERTIES TIMEOUT 120)
+if(CMAKE_CXX_FLAGS MATCHES "fsanitize[=:]address")
+  set_tests_properties(ffindexstore_store_projection_model_tests PROPERTIES TIMEOUT 300)
+endif()
 
 # Informational only (tasks.md 9.7) -- not registered with add_test, since
 # it reports a measurement rather than passing/failing.
@@ -42,7 +45,7 @@ target_link_libraries(ffindexstore_bench_projection_memory PRIVATE ffindexstore 
 # FF_INDEXSTORE_TESTING compiles the benchmark-only removal-maintenance seam
 # into this target's Projection.cpp only; the production ffindexstore build
 # contains no seam and behaves exactly as Production mode.
-add_executable(ffindexstore_bench_rebuild_isolation
+add_executable(ffindexstore_bench_rebuild_isolation EXCLUDE_FROM_ALL
   bench_rebuild_isolation.cpp
   ${CMAKE_SOURCE_DIR}/src/indexstore/src/Projection.cpp)
 target_compile_definitions(ffindexstore_bench_rebuild_isolation PRIVATE FF_INDEXSTORE_TESTING=1)
@@ -53,17 +56,20 @@ add_dependencies(ffindexstore_bench_rebuild_isolation fastfiles_build_identity)
 
 set_tests_properties(ffindexstore_store_tests ffindexstore_projection_tests ffindexstore_flat_hash_map_tests ffindexstore_read_session_tests
                      PROPERTIES TIMEOUT 120)
+if(CMAKE_CXX_FLAGS MATCHES "fsanitize[=:]address")
+  set_tests_properties(ffindexstore_projection_tests PROPERTIES TIMEOUT 180)
+endif()
 
 # durable-cold-search 4.2: candidate-index resource measurements (bench-only;
 # never a CTest gate). Runs the production Store schema with the maintenance
 # A/B seam.
-add_executable(ffindexstore_bench_candidate_resources bench_candidate_index_resources.cpp)
+add_executable(ffindexstore_bench_candidate_resources EXCLUDE_FROM_ALL bench_candidate_index_resources.cpp)
 target_link_libraries(ffindexstore_bench_candidate_resources PRIVATE ffindexstore sqlite3 psapi)
 
 # durable-cold-search 5.1: fresh-process Store::Open() phase profiling
 # (startup / host-fold signature campaign; bench-only, never a CTest gate).
 # Embeds ffsetup::kBuildIdentityAscii and a runtime-computed executable
 # SHA-256 so every artifact carries authoritative source/executable identity.
-add_executable(ffindexstore_bench_store_open bench_store_open.cpp)
+add_executable(ffindexstore_bench_store_open EXCLUDE_FROM_ALL bench_store_open.cpp)
 target_link_libraries(ffindexstore_bench_store_open PRIVATE ffindexstore ffsetup sqlite3 psapi bcrypt)
 add_dependencies(ffindexstore_bench_store_open fastfiles_build_identity)

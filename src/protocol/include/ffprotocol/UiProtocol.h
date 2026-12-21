@@ -54,9 +54,10 @@ enum class DirectoryErrorReason : uint16_t {
     AccessDenied = 1,
     NoLongerAvailable = 2,
     // recovery-degraded-browsing 4.1: the enumeration succeeded but the
-    // snapshot publish failed (e.g. slot capacity exceeded); the client must
-    // not keep showing stale data for this path. Additive value -- both
-    // peers ship together and the UI handles it explicitly.
+    // snapshot publish failed (e.g. snapshot payload budget exceeded or
+    // section creation failed); the client must not keep showing stale data
+    // for this path. Additive value -- both peers ship together and the UI
+    // handles it explicitly.
     PublishFailed = 3,
     EnumerationFailed = 4,
 };

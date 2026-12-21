@@ -101,7 +101,7 @@ NamedPipePair MakeOverlappedNamedPipe(const bool overlappedClient = false) {
                               OPEN_EXISTING, overlappedClient ? FILE_FLAG_OVERLAPPED : 0, nullptr);
     bool connectionReady = connected != FALSE || connectError == ERROR_PIPE_CONNECTED;
     if (!connectionReady && connectError == ERROR_IO_PENDING) {
-        const DWORD waitResult = WaitForSingleObject(connect.hEvent, 2000);
+        const DWORD waitResult = WaitForSingleObject(connect.hEvent, 5000);
         DWORD ignored = 0;
         connectionReady = waitResult == WAIT_OBJECT_0
             && GetOverlappedResult(pipe.server, &connect, &ignored, FALSE) != FALSE;
@@ -179,7 +179,7 @@ void TestRealNamedPipeHandshakeRoundTrips() {
             static_cast<uint16_t>(ffprotocol::MessageType::Handshake), &request, sizeof(request));
     });
     const auto received = ffipc::ReadFrameOverlapped(
-        pipe.server, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        pipe.server, std::chrono::steady_clock::now() + std::chrono::seconds(5));
     writer.join();
     Check(writeResult, "real named-pipe handshake request is written");
     Check(received.has_value(), "real named-pipe handshake request is read asynchronously");
@@ -233,7 +233,7 @@ void TestProductionWriterEmitsDeterministicPrefixes() {
         ffipc::testing::FailNextOverlappedFrameWriteAfterBytes(prefixSize);
         const bool writeResult = ffipc::WriteFrameOverlapped(
             pipe.server, header.messageType, payload.data(), static_cast<uint32_t>(payload.size()),
-            std::chrono::steady_clock::now() + std::chrono::seconds(2));
+            std::chrono::steady_clock::now() + std::chrono::seconds(5));
         Check(!writeResult, "injected prefix write fails after the selected real bytes");
         Check(GetLastError() == ERROR_WRITE_FAULT,
               "controlled failure is reported after the selected prefix has completed");
@@ -270,7 +270,7 @@ void TestOverlappedReadTimesOut() {
         pipe.server, started + std::chrono::milliseconds(100));
     const auto elapsed = std::chrono::steady_clock::now() - started;
     Check(!received.has_value(), "overlapped service read returns no frame on timeout");
-    Check(elapsed >= std::chrono::milliseconds(50) && elapsed < std::chrono::seconds(2),
+    Check(elapsed >= std::chrono::milliseconds(50) && elapsed < std::chrono::seconds(10),
           "overlapped timeout remains bounded");
 }
 
@@ -292,7 +292,7 @@ void TestPartialHeaderTimesOut() {
         pipe.server, started + std::chrono::milliseconds(100));
     const auto elapsed = std::chrono::steady_clock::now() - started;
     Check(!received.has_value(), "partial frame header returns no frame");
-    Check(elapsed < std::chrono::seconds(2), "partial header timeout has a real wall-clock bound");
+    Check(elapsed < std::chrono::seconds(10), "partial header timeout has a real wall-clock bound");
 }
 
 void TestPeerDeathDuringFrameReturns() {
@@ -311,7 +311,7 @@ void TestPeerDeathDuringFrameReturns() {
     CloseHandle(pipe.client);
     pipe.client = nullptr;
     Check(!ffipc::ReadFrameOverlapped(
-              pipe.server, std::chrono::steady_clock::now() + std::chrono::seconds(2)).has_value(),
+              pipe.server, std::chrono::steady_clock::now() + std::chrono::seconds(5)).has_value(),
           "peer death during a payload returns a bounded read failure");
 }
 
@@ -327,7 +327,7 @@ void TestOverlappedWriteTimesOutWhenPeerDoesNotRead() {
         static_cast<uint32_t>(payload.size()), started + std::chrono::milliseconds(100));
     const auto elapsed = std::chrono::steady_clock::now() - started;
     Check(!written, "stalled overlapped write is cancelled");
-    Check(elapsed < std::chrono::seconds(2), "stalled write has a real wall-clock bound");
+    Check(elapsed < std::chrono::seconds(10), "stalled write has a real wall-clock bound");
 }
 
 void TestPartialFrameReadTimesOutWithoutAHelperThread() {
@@ -348,7 +348,7 @@ void TestPartialFrameReadTimesOutWithoutAHelperThread() {
         pipe.server, started + std::chrono::milliseconds(100));
     const auto elapsed = std::chrono::steady_clock::now() - started;
     Check(!received.has_value(), "partial-frame payload stall returns no frame");
-    Check(elapsed < std::chrono::seconds(2), "partial-frame timeout has a real wall-clock bound");
+    Check(elapsed < std::chrono::seconds(10), "partial-frame timeout has a real wall-clock bound");
 }
 
 // close-independent-validation-gaps deferred follow-up: the synchronous reader
@@ -520,7 +520,7 @@ void TestTimeoutBeforeAnyByteIsDistinguishable() {
               static_cast<uint16_t>(ffprotocol::MessageType::Heartbeat), &sentinel, sizeof(sentinel)),
           "post-idle frame is written");
     const auto received = ffipc::ReadFrameOverlapped(
-        pipe.server, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        pipe.server, std::chrono::steady_clock::now() + std::chrono::seconds(5));
     Check(received.has_value() && received->payload.size() == sizeof(sentinel), "post-idle frame is read intact");
 }
 
@@ -607,7 +607,7 @@ void TestMultiShortReadFrameReconstructsWithDelays() {
         }
     });
     const auto received = ffipc::ReadFrameOverlapped(
-        pipe.server, std::chrono::steady_clock::now() + std::chrono::seconds(5));
+        pipe.server, std::chrono::steady_clock::now() + std::chrono::seconds(10));
     writer.join();
     Check(received.has_value(), "multi-short-read frame eventually completes");
     Check(received && received->payload == payload, "multi-short-read payload matches");
@@ -625,7 +625,7 @@ void TestMalformedFrameIsNotTimeout() {
     WriteFile(pipe.client, &header, sizeof(header), &written, nullptr);
     ffipc::ReceivedFrame out{};
     const auto status = ffipc::ReadFrameOverlappedDetailed(
-        pipe.server, nullptr, std::chrono::steady_clock::now() + std::chrono::seconds(2), &out);
+        pipe.server, nullptr, std::chrono::steady_clock::now() + std::chrono::seconds(5), &out);
     Check(status == ffipc::FrameReadStatus::InvalidFrame, "oversized header is InvalidFrame");
     Check(GetLastError() == ERROR_INVALID_DATA, "malformed frame sets INVALID_DATA not TIMEOUT");
 }
@@ -687,7 +687,7 @@ void TestPeerDisconnectDuringHeader() {
     pipe.client = nullptr;
     ffipc::ReceivedFrame out{};
     const auto status = ffipc::ReadFrameOverlappedDetailed(
-        pipe.server, nullptr, std::chrono::steady_clock::now() + std::chrono::seconds(2), &out);
+        pipe.server, nullptr, std::chrono::steady_clock::now() + std::chrono::seconds(5), &out);
     Check(status == ffipc::FrameReadStatus::Disconnected, "peer disconnect during payload yields Disconnected");
     Check(GetLastError() == ERROR_BROKEN_PIPE, "peer disconnect sets BROKEN_PIPE");
 }

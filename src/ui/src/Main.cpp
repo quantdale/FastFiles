@@ -1,9 +1,10 @@
-// FastFiles: the UI shell (Column View browsing).
+// FastFiles: native Windows desktop shell (Direct2D/DirectComposition).
 //
-// Direct2D/DirectComposition window shell, Engine control-pipe client, and
-// Finder-style multi-column navigation reading through the engine's
-// degraded-mode directory listing (design.md D5). See
-// openspec/changes/establish-architecture-foundation.
+// Connects to FastFilesEngine over the UI control pipe and reads immutable
+// generation-named snapshots in-process (supporting both indexed NTFS
+// snapshots and degraded-mode fallback), providing Home/Quick Access,
+// multi-view browsing (Column, Details, List, Tiles), indexed search,
+// file preview/Quick Look, storage analysis, and shell file operations.
 #include <windows.h>
 #include <objbase.h>
 #include <cstdio>

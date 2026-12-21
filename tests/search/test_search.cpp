@@ -212,7 +212,8 @@ int main() {
     Check(logicalAsc.results[0].candidate.name == L"d.txt" && logicalAsc.results[0].candidate.sizeBytes == 25,
           "logical Size sort (ascending) first by logical bytes, independent of allocated");
 
-    const auto historyPath = std::filesystem::temp_directory_path() / L"fastfiles-search-tests" / L"history.txt";
+    const auto tempDir = UniqueTempDir(L"fastfiles-search-tests");
+    const auto historyPath = tempDir / L"history.txt";
     ffsearch::SearchHistory history;
     Check(history.Record(L"first query", historyPath) && history.Record(L"second query", historyPath),
           "search history records locally");
@@ -230,7 +231,7 @@ int main() {
     // Non-ASCII round-trip (workstream E): the history file must persist
     // wide characters as UTF-8, not truncate them to one byte via the
     // default-C-locale wofstream path.
-    const auto unicodeHistoryPath = std::filesystem::temp_directory_path() / L"fastfiles-search-tests" / L"history-unicode.txt";
+    const auto unicodeHistoryPath = tempDir / L"history-unicode.txt";
     ffsearch::SearchHistory unicodeHistory;
     Check(unicodeHistory.Record(L"résumé データ", unicodeHistoryPath)
               && unicodeHistory.Record(L"café", unicodeHistoryPath),
@@ -241,7 +242,7 @@ int main() {
               && unicodeReloaded.Queries().back() == L"résumé データ",
           "non-ASCII history round-trips through UTF-8 without truncation");
 
-    const auto boundedHistoryPath = std::filesystem::temp_directory_path() / L"fastfiles-search-tests" / L"history-bounded.txt";
+    const auto boundedHistoryPath = tempDir / L"history-bounded.txt";
     ffsearch::SearchHistory boundedHistory;
     const std::wstring maximumQuery(ffprotocol::kMaxIndexedSearchQueryLengthChars, L'x');
     Check(boundedHistory.Record(maximumQuery, boundedHistoryPath),
@@ -255,7 +256,7 @@ int main() {
     Check(!std::filesystem::exists(boundedHistoryPath.wstring() + L".tmp"),
           "search history atomic save removes its temporary file after commit");
 
-    const auto malformedHistoryPath = std::filesystem::temp_directory_path() / L"fastfiles-search-tests" / L"history-malformed.txt";
+    const auto malformedHistoryPath = tempDir / L"history-malformed.txt";
     {
         std::ofstream malformed(malformedHistoryPath, std::ios::binary | std::ios::trunc);
         malformed << "1\tvalid query\n2\t";
@@ -313,6 +314,6 @@ int main() {
     }
 
     std::error_code cleanupError;
-    std::filesystem::remove(historyPath.parent_path(), cleanupError);
+    std::filesystem::remove_all(tempDir, cleanupError);
     return fftest::FailureCount() == 0 ? 0 : 1;
 }

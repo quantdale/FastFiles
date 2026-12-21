@@ -4,10 +4,10 @@
 
 namespace ffprotocol {
 
-// The only StructVersion this build understands. There is exactly one
-// wire layout per message type today; D6's additive-minor-version scheme
-// (older readers skip trailing fields they don't recognize) is a forward
-// extension point, not yet exercised by any message in this change.
+// The only StructVersion this build understands. Wire evolution across
+// negotiated protocol versions ({2,1}, {2,2}, {2,3} in Version.h and
+// Commands.h) uses additive MessageType values rather than changing
+// StructVersion, so each message type retains a single exact-length layout.
 constexpr uint16_t kCurrentStructVersion = 1;
 
 enum class FrameValidationResult {

@@ -1,19 +1,20 @@
-// SDDL-level assertions on the five ffsetup security-descriptor builders
-// (src/setup/src/SecurityDescriptors.cpp). Zero coverage existed for these;
-// a regression adding Everyone or WRITE_DAC to any ACL would pass all tests.
+// SDDL- and binary-DACL-level assertions on the ffsetup security-descriptor
+// builders (src/setup/src/SecurityDescriptors.cpp).
 //
 // Each builder returns a self-contained absolute security descriptor; the
-// test converts it to SDDL and asserts on the SDDL text, which is robust
-// against internal ACL layout details:
-//   (a) no Everyone (S-1-1-0) or Authenticated Users (S-1-5-11) SID appears
-//       in any built descriptor;
+// test converts it to SDDL, resolves every ACE SID through ConvertStringSidToSidW
+// + EqualSid (handling canonical SDDL aliases such as BU, SY, WD, AU, and LA),
+// and cross-checks binary DACL entries:
+//   (a) no Everyone (S-1-1-0 / WD) or Authenticated Users (S-1-5-11 / AU) SID
+//       appears in any built descriptor (both SDDL and binary DACL);
 //   (b) the client group (FastFilesUsers) gets read+write on the Ctrl/Data
-//       pipes but never WRITE_DAC (WD)/WRITE_OWNER (WO);
+//       pipes but never FILE_CREATE_PIPE_INSTANCE, WRITE_DAC (WD), or WRITE_OWNER (WO);
 //   (c) the client group gets query-only rights on the service object --
 //       SERVICE_QUERY_CONFIG (CC)/SERVICE_QUERY_STATUS (LC), never start
 //       (DT)/stop (WO)/change (DC)/user-defined-control (RP);
 //   (d) the install dir grants the client group read+execute, never write;
-//   (e) the admin-only dirs never contain the client group SID.
+//   (e) the admin-only dirs never contain the client group SID;
+//   (f) the current-user pipe DACL allow-lists strictly SYSTEM and the current user.
 //
 // The client group and service virtual account are created at install time,
 // so neither is guaranteed to exist on a clean hosted runner. The test uses
@@ -28,6 +29,7 @@
 #include <cstdlib>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ffsetup/SecurityDescriptors.h"
@@ -36,6 +38,41 @@
 using namespace fftest;
 
 namespace {
+
+struct LocalSid {
+    PSID sid = nullptr;
+
+    LocalSid() = default;
+    explicit LocalSid(PSID value) noexcept : sid(value) {}
+    LocalSid(const LocalSid&) = delete;
+    LocalSid& operator=(const LocalSid&) = delete;
+    LocalSid(LocalSid&& other) noexcept : sid(std::exchange(other.sid, nullptr)) {}
+    LocalSid& operator=(LocalSid&& other) noexcept {
+        if (this != &other) {
+            if (sid != nullptr) {
+                LocalFree(sid);
+            }
+            sid = std::exchange(other.sid, nullptr);
+        }
+        return *this;
+    }
+    ~LocalSid() {
+        if (sid != nullptr) {
+            LocalFree(sid);
+        }
+    }
+};
+
+std::optional<LocalSid> ParseSddlSid(const std::wstring& sidToken) {
+    if (sidToken.empty()) {
+        return std::nullopt;
+    }
+    PSID rawSid = nullptr;
+    if (!ConvertStringSidToSidW(sidToken.c_str(), &rawSid) || rawSid == nullptr) {
+        return std::nullopt;
+    }
+    return LocalSid(rawSid);
+}
 
 std::optional<std::wstring> ToSddl(const ffsetup::OwnedSecurityDescriptor& sd) {
     LPWSTR text = nullptr;
@@ -73,12 +110,15 @@ std::optional<ffsetup::OwnedSid> WellKnownSid(WELL_KNOWN_SID_TYPE type) {
 // Splits an SDDL string into its parenthesized ACE segments, e.g.
 // "(A;;FA;;;S-1-5-18)(A;;GRGW;;;S-1-5-21-...)" ->
 // {"A;;FA;;;S-1-5-18", "A;;GRGW;;;S-1-5-21-..."}.
+// Any unclosed '(' appends an empty sentinel segment so downstream parsing
+// fails closed.
 std::vector<std::wstring> AceSegments(const std::wstring& sddl) {
     std::vector<std::wstring> segments;
     size_t start = sddl.find(L'(');
     while (start != std::wstring::npos) {
         const size_t end = sddl.find(L')', start);
         if (end == std::wstring::npos) {
+            segments.emplace_back();
             break;
         }
         segments.push_back(sddl.substr(start + 1, end - start - 1));
@@ -87,26 +127,124 @@ std::vector<std::wstring> AceSegments(const std::wstring& sddl) {
     return segments;
 }
 
-// Returns the rights field of the ACE whose SID is sidString. SDDL ACE
-// layout: aceType;aceFlags;rights;objectGuid;inheritGuid;sid -- the SID is
-// the final ';'-delimited field.
-std::optional<std::wstring> RightsForSid(const std::vector<std::wstring>& segments,
-                                         const std::wstring& sidString) {
+struct ParsedSddlAce {
+    std::wstring rights;
+    LocalSid sid;
+};
+
+// Parses a standard 6-field SDDL ACE segment:
+//   aceType;aceFlags;rights;objectGuid;inheritGuid;sid
+// Resolves the final SID token (alias or S-1-...) through ConvertStringSidToSidW,
+// rejecting malformed segments or unparseable SID tokens.
+std::optional<ParsedSddlAce> ParseSddlAceSegment(const std::wstring& segment) {
+    std::vector<std::wstring> fields;
+    fields.reserve(6);
+    size_t pos = 0;
+    while (true) {
+        const size_t next = segment.find(L';', pos);
+        if (next == std::wstring::npos) {
+            fields.push_back(segment.substr(pos));
+            break;
+        }
+        fields.push_back(segment.substr(pos, next - pos));
+        pos = next + 1;
+    }
+    if (fields.size() != 6 || fields[0].empty() || fields[2].empty() || fields[5].empty()) {
+        return std::nullopt;
+    }
+    auto parsedSid = ParseSddlSid(fields[5]);
+    if (!parsedSid.has_value()) {
+        return std::nullopt;
+    }
+    ParsedSddlAce ace{};
+    ace.rights = std::move(fields[2]);
+    ace.sid = std::move(*parsedSid);
+    return ace;
+}
+
+// Counts ACE segments matching expectedSid via EqualSid. Returns std::nullopt
+// if expectedSid is null or any ACE segment fails SID parsing.
+std::optional<size_t> CountAcesForSid(const std::vector<std::wstring>& segments, PSID expectedSid) {
+    if (expectedSid == nullptr) {
+        return std::nullopt;
+    }
+    size_t matchCount = 0;
     for (const auto& segment : segments) {
-        if (segment.size() > sidString.size() &&
-            segment[segment.size() - sidString.size() - 1] == L';' &&
-            segment.compare(segment.size() - sidString.size(), sidString.size(), sidString) == 0) {
-            const size_t first = segment.find(L';');
-            const size_t second =
-                first == std::wstring::npos ? std::wstring::npos : segment.find(L';', first + 1);
-            const size_t third =
-                second == std::wstring::npos ? std::wstring::npos : segment.find(L';', second + 1);
-            if (third != std::wstring::npos) {
-                return segment.substr(second + 1, third - second - 1);
-            }
+        const auto parsed = ParseSddlAceSegment(segment);
+        if (!parsed.has_value()) {
+            return std::nullopt;
+        }
+        if (EqualSid(parsed->sid.sid, expectedSid) != FALSE) {
+            ++matchCount;
         }
     }
-    return std::nullopt;
+    return matchCount;
+}
+
+// Returns the rights field of the unique ACE whose parsed SID matches
+// expectedSid via EqualSid. Rejects missing matches (matchCount == 0),
+// duplicate ACEs (matchCount > 1), and any segment with an unparseable SID.
+std::optional<std::wstring> RightsForSid(const std::vector<std::wstring>& segments,
+                                         PSID expectedSid,
+                                         size_t* outMatchCount = nullptr) {
+    if (outMatchCount != nullptr) {
+        *outMatchCount = 0;
+    }
+    if (expectedSid == nullptr) {
+        return std::nullopt;
+    }
+    std::optional<std::wstring> matchedRights;
+    size_t matchCount = 0;
+    for (const auto& segment : segments) {
+        const auto parsed = ParseSddlAceSegment(segment);
+        if (!parsed.has_value()) {
+            return std::nullopt;
+        }
+        if (EqualSid(parsed->sid.sid, expectedSid) != FALSE) {
+            ++matchCount;
+            matchedRights = parsed->rights;
+        }
+    }
+    if (outMatchCount != nullptr) {
+        *outMatchCount = matchCount;
+    }
+    if (matchCount != 1) {
+        return std::nullopt;
+    }
+    return matchedRights;
+}
+
+struct ForbiddenPrincipalCheck {
+    bool allSegmentsParsed = false;
+    bool hasEveryone = false;
+    bool hasAuthenticatedUsers = false;
+};
+
+ForbiddenPrincipalCheck CheckSddlForForbiddenPrincipals(const std::wstring& sddl) {
+    ForbiddenPrincipalCheck result{};
+    const auto worldSid = WellKnownSid(WinWorldSid);
+    const auto authUsersSid = WellKnownSid(WinAuthenticatedUserSid);
+    if (!worldSid.has_value() || !authUsersSid.has_value()) {
+        return result;
+    }
+    const auto segments = AceSegments(sddl);
+    if (segments.empty()) {
+        return result;
+    }
+    for (const auto& segment : segments) {
+        const auto parsed = ParseSddlAceSegment(segment);
+        if (!parsed.has_value()) {
+            return result;
+        }
+        if (EqualSid(parsed->sid.sid, worldSid->Get()) != FALSE) {
+            result.hasEveryone = true;
+        }
+        if (EqualSid(parsed->sid.sid, authUsersSid->Get()) != FALSE) {
+            result.hasAuthenticatedUsers = true;
+        }
+    }
+    result.allSegmentsParsed = true;
+    return result;
 }
 
 // Bit groups for the SDDL-derived access masks. The builders grant generic
@@ -174,16 +312,89 @@ std::optional<DWORD> SddlRightsToMask(const std::wstring& rights) {
     return mask;
 }
 
-void AssertNoEveryoneOrAuthenticatedUsers(const std::wstring& sddl, const char* which) {
-    char description[160];
-    std::snprintf(description, sizeof(description), "%s: DACL contains no Everyone SID (S-1-1-0)", which);
-    Check(sddl.find(L"S-1-1-0") == std::wstring::npos, description);
+void AssertNoEveryoneOrAuthenticatedUsers(const ffsetup::OwnedSecurityDescriptor& sd,
+                                          const std::wstring& sddl,
+                                          const char* which) {
+    char description[192];
+    const auto sddlCheck = CheckSddlForForbiddenPrincipals(sddl);
     std::snprintf(description, sizeof(description),
-                  "%s: DACL contains no Authenticated Users SID (S-1-5-11)", which);
-    Check(sddl.find(L"S-1-5-11") == std::wstring::npos, description);
+                  "%s: every SDDL ACE SID parses cleanly via ConvertStringSidToSidW", which);
+    Check(sddlCheck.allSegmentsParsed, description);
+    std::snprintf(description, sizeof(description),
+                  "%s: SDDL DACL contains no Everyone SID (S-1-1-0 / WD)", which);
+    Check(sddlCheck.allSegmentsParsed && !sddlCheck.hasEveryone, description);
+    std::snprintf(description, sizeof(description),
+                  "%s: SDDL DACL contains no Authenticated Users SID (S-1-5-11 / AU)", which);
+    Check(sddlCheck.allSegmentsParsed && !sddlCheck.hasAuthenticatedUsers, description);
+
+    const auto worldSid = WellKnownSid(WinWorldSid);
+    const auto authUsersSid = WellKnownSid(WinAuthenticatedUserSid);
+    std::snprintf(description, sizeof(description),
+                  "%s: well-known Everyone and Authenticated Users SIDs resolve", which);
+    Check(worldSid.has_value() && authUsersSid.has_value(), description);
+    if (!worldSid.has_value() || !authUsersSid.has_value()) {
+        return;
+    }
+
+    BOOL present = FALSE;
+    BOOL defaulted = FALSE;
+    PACL acl = nullptr;
+    const bool haveAcl = GetSecurityDescriptorDacl(
+        sd.attributes.lpSecurityDescriptor, &present, &acl, &defaulted) && present && acl != nullptr;
+    std::snprintf(description, sizeof(description),
+                  "%s: binary security descriptor has an explicit DACL", which);
+    Check(haveAcl, description);
+    if (!haveAcl) {
+        return;
+    }
+    ACL_SIZE_INFORMATION sizeInfo{};
+    const bool haveSize = GetAclInformation(acl, &sizeInfo, sizeof(sizeInfo), AclSizeInformation) != FALSE;
+    std::snprintf(description, sizeof(description),
+                  "%s: binary DACL size information resolves", which);
+    Check(haveSize, description);
+    if (!haveSize) {
+        return;
+    }
+    bool binaryHasEveryone = false;
+    bool binaryHasAuthUsers = false;
+    bool allBinaryAcesRecognized = true;
+    for (DWORD i = 0; i < sizeInfo.AceCount; ++i) {
+        void* rawAce = nullptr;
+        if (!GetAce(acl, i, &rawAce) || rawAce == nullptr) {
+            allBinaryAcesRecognized = false;
+            continue;
+        }
+        const auto* header = static_cast<const ACE_HEADER*>(rawAce);
+        PSID aceSid = nullptr;
+        if (header->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+            const auto* allowAce = static_cast<const ACCESS_ALLOWED_ACE*>(rawAce);
+            aceSid = reinterpret_cast<PSID>(const_cast<DWORD*>(&allowAce->SidStart));
+        } else if (header->AceType == ACCESS_DENIED_ACE_TYPE) {
+            const auto* denyAce = static_cast<const ACCESS_DENIED_ACE*>(rawAce);
+            aceSid = reinterpret_cast<PSID>(const_cast<DWORD*>(&denyAce->SidStart));
+        } else {
+            allBinaryAcesRecognized = false;
+            continue;
+        }
+        if (EqualSid(aceSid, worldSid->Get()) != FALSE) {
+            binaryHasEveryone = true;
+        }
+        if (EqualSid(aceSid, authUsersSid->Get()) != FALSE) {
+            binaryHasAuthUsers = true;
+        }
+    }
+    std::snprintf(description, sizeof(description),
+                  "%s: binary DACL ACEs all inspect cleanly", which);
+    Check(allBinaryAcesRecognized, description);
+    std::snprintf(description, sizeof(description),
+                  "%s: binary DACL contains no Everyone SID (S-1-1-0)", which);
+    Check(!binaryHasEveryone, description);
+    std::snprintf(description, sizeof(description),
+                  "%s: binary DACL contains no Authenticated Users SID (S-1-5-11)", which);
+    Check(!binaryHasAuthUsers, description);
 }
 
-void TestPipeDescriptor(PSID clientGroupSid, const std::wstring& clientSidString) {
+void TestPipeDescriptor(PSID clientGroupSid) {
     const auto sd = ffsetup::BuildPipeSecurityDescriptor(clientGroupSid);
     Check(sd.has_value(), "pipe: BuildPipeSecurityDescriptor succeeds");
     if (!sd.has_value()) {
@@ -195,12 +406,12 @@ void TestPipeDescriptor(PSID clientGroupSid, const std::wstring& clientSidString
         return;
     }
     std::printf("pipe SDDL: %ls\n", sddl->c_str());
-    AssertNoEveryoneOrAuthenticatedUsers(*sddl, "pipe");
+    AssertNoEveryoneOrAuthenticatedUsers(*sd, *sddl, "pipe");
 
-    Check(sddl->find(clientSidString) != std::wstring::npos,
-          "pipe: DACL contains the client group SID");
-    const auto rights = RightsForSid(AceSegments(*sddl), clientSidString);
-    Check(rights.has_value(), "pipe: client group has exactly one ACE");
+    const auto segments = AceSegments(*sddl);
+    size_t matchCount = 0;
+    const auto rights = RightsForSid(segments, clientGroupSid, &matchCount);
+    Check(rights.has_value() && matchCount == 1, "pipe: client group has exactly one ACE");
     if (!rights.has_value()) {
         return;
     }
@@ -240,7 +451,7 @@ void TestPipeDescriptor(PSID clientGroupSid, const std::wstring& clientSidString
           "pipe: client group ACE text contains no WRITE_OWNER (WO)");
 }
 
-void TestServiceObjectDescriptor(PSID clientGroupSid, const std::wstring& clientSidString) {
+void TestServiceObjectDescriptor(PSID clientGroupSid) {
     const auto sd = ffsetup::BuildServiceObjectSecurityDescriptor(clientGroupSid);
     Check(sd.has_value(), "service object: BuildServiceObjectSecurityDescriptor succeeds");
     if (!sd.has_value()) {
@@ -252,10 +463,11 @@ void TestServiceObjectDescriptor(PSID clientGroupSid, const std::wstring& client
         return;
     }
     std::printf("service SDDL: %ls\n", sddl->c_str());
-    AssertNoEveryoneOrAuthenticatedUsers(*sddl, "service object");
+    AssertNoEveryoneOrAuthenticatedUsers(*sd, *sddl, "service object");
 
-    const auto rights = RightsForSid(AceSegments(*sddl), clientSidString);
-    Check(rights.has_value(), "service object: client group has exactly one ACE");
+    size_t matchCount = 0;
+    const auto rights = RightsForSid(AceSegments(*sddl), clientGroupSid, &matchCount);
+    Check(rights.has_value() && matchCount == 1, "service object: client group has exactly one ACE");
     if (!rights.has_value()) {
         return;
     }
@@ -291,8 +503,7 @@ void TestServiceObjectDescriptor(PSID clientGroupSid, const std::wstring& client
           "service object: client group ACE grants no SERVICE_ALL_ACCESS (SD)");
 }
 
-void TestInstallDirDescriptor(PSID clientGroupSid, PSID serviceSid,
-                              const std::wstring& clientSidString) {
+void TestInstallDirDescriptor(PSID clientGroupSid, PSID serviceSid) {
     const auto sd = ffsetup::BuildInstallDirSecurityDescriptorForSids(clientGroupSid, serviceSid);
     Check(sd.has_value(), "install dir: BuildInstallDirSecurityDescriptor succeeds");
     if (!sd.has_value()) {
@@ -304,10 +515,11 @@ void TestInstallDirDescriptor(PSID clientGroupSid, PSID serviceSid,
         return;
     }
     std::printf("install dir SDDL: %ls\n", sddl->c_str());
-    AssertNoEveryoneOrAuthenticatedUsers(*sddl, "install dir");
+    AssertNoEveryoneOrAuthenticatedUsers(*sd, *sddl, "install dir");
 
-    const auto rights = RightsForSid(AceSegments(*sddl), clientSidString);
-    Check(rights.has_value(), "install dir: client group has exactly one ACE");
+    size_t matchCount = 0;
+    const auto rights = RightsForSid(AceSegments(*sddl), clientGroupSid, &matchCount);
+    Check(rights.has_value() && matchCount == 1, "install dir: client group has exactly one ACE");
     if (!rights.has_value()) {
         return;
     }
@@ -322,7 +534,7 @@ void TestInstallDirDescriptor(PSID clientGroupSid, PSID serviceSid,
     }
 }
 
-void TestAdminOnlyDescriptor(PSID serviceSid, const std::wstring& clientSidString) {
+void TestAdminOnlyDescriptor(PSID serviceSid, PSID clientGroupSid) {
     const auto sd = ffsetup::BuildAdminOnlySecurityDescriptorForSid(serviceSid);
     Check(sd.has_value(), "admin-only: BuildAdminOnlySecurityDescriptor succeeds");
     if (!sd.has_value()) {
@@ -334,10 +546,11 @@ void TestAdminOnlyDescriptor(PSID serviceSid, const std::wstring& clientSidStrin
         return;
     }
     std::printf("admin-only SDDL: %ls\n", sddl->c_str());
-    AssertNoEveryoneOrAuthenticatedUsers(*sddl, "admin-only");
+    AssertNoEveryoneOrAuthenticatedUsers(*sd, *sddl, "admin-only");
 
-    if (!clientSidString.empty()) {
-        Check(sddl->find(clientSidString) == std::wstring::npos,
+    if (clientGroupSid != nullptr) {
+        const auto clientAceCount = CountAcesForSid(AceSegments(*sddl), clientGroupSid);
+        Check(clientAceCount.has_value() && *clientAceCount == 0,
               "admin-only: DACL contains no client group SID");
     }
 }
@@ -354,7 +567,7 @@ void TestCurrentUserPipeDescriptor() {
         return;
     }
     std::printf("current-user pipe SDDL: %ls\n", sddl->c_str());
-    AssertNoEveryoneOrAuthenticatedUsers(*sddl, "current-user pipe");
+    AssertNoEveryoneOrAuthenticatedUsers(*sd, *sddl, "current-user pipe");
 
     HANDLE token = nullptr;
     Check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) != FALSE,
@@ -373,7 +586,11 @@ void TestCurrentUserPipeDescriptor() {
     }
     PSID userSid = reinterpret_cast<const TOKEN_USER*>(tokenUserBuffer.data())->User.Sid;
     const auto systemSid = WellKnownSid(WinLocalSystemSid);
-    const bool userIsSystem = systemSid && EqualSid(userSid, systemSid->Get()) != FALSE;
+    Check(systemSid.has_value(), "current-user pipe: LocalSystem SID resolves");
+    if (!systemSid.has_value()) {
+        return;
+    }
+    const bool userIsSystem = EqualSid(userSid, systemSid->Get()) != FALSE;
 
     BOOL present = FALSE;
     BOOL defaulted = FALSE;
@@ -381,23 +598,42 @@ void TestCurrentUserPipeDescriptor() {
     const bool haveAcl = GetSecurityDescriptorDacl(sd->attributes.lpSecurityDescriptor, &present, &acl, &defaulted)
         && present && acl != nullptr;
     Check(haveAcl, "current-user pipe: descriptor has an explicit DACL");
-    if (haveAcl && !userIsSystem) {
+    if (haveAcl) {
         ACL_SIZE_INFORMATION sizeInfo{};
         Check(GetAclInformation(acl, &sizeInfo, sizeof(sizeInfo), AclSizeInformation) != FALSE,
               "current-user pipe: DACL size information resolves");
+        const DWORD expectedAceCount = userIsSystem ? 1u : 2u;
+        Check(sizeInfo.AceCount == expectedAceCount,
+              "current-user pipe: DACL ACE count matches exact allow-list (SYSTEM + current user only)");
+        bool foundSystemAce = false;
         bool foundUserAce = false;
+        bool allAccessAllowedType = true;
+        bool allAllowedPrincipals = true;
         for (DWORD i = 0; i < sizeInfo.AceCount; ++i) {
             void* rawAce = nullptr;
             if (!GetAce(acl, i, &rawAce) || rawAce == nullptr) {
+                allAccessAllowedType = false;
+                allAllowedPrincipals = false;
                 continue;
             }
             const auto* header = static_cast<const ACE_HEADER*>(rawAce);
             if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+                allAccessAllowedType = false;
                 continue;
             }
             const auto* allowAce = static_cast<const ACCESS_ALLOWED_ACE*>(rawAce);
             const PSID aceSid = reinterpret_cast<PSID>(const_cast<DWORD*>(&allowAce->SidStart));
-            if (EqualSid(aceSid, userSid) != FALSE) {
+            const bool isSystem = EqualSid(aceSid, systemSid->Get()) != FALSE;
+            const bool isUser = EqualSid(aceSid, userSid) != FALSE;
+            if (!isSystem && !isUser) {
+                allAllowedPrincipals = false;
+            }
+            if (isSystem) {
+                foundSystemAce = true;
+                Check((allowAce->Mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS,
+                      "current-user pipe: SYSTEM ACE retains FILE_ALL_ACCESS");
+            }
+            if (isUser && !userIsSystem) {
                 foundUserAce = true;
                 Check((allowAce->Mask & (FILE_READ_DATA | FILE_WRITE_DATA)) == (FILE_READ_DATA | FILE_WRITE_DATA),
                       "current-user pipe: user ACE grants read-data and write-data");
@@ -407,27 +643,98 @@ void TestCurrentUserPipeDescriptor() {
                       "current-user pipe: user ACE grants no WRITE_DAC/WRITE_OWNER");
             }
         }
-        Check(foundUserAce, "current-user pipe: DACL contains an explicit ACE for the current user");
+        Check(allAccessAllowedType,
+              "current-user pipe: every DACL ACE is an ACCESS_ALLOWED_ACE");
+        Check(allAllowedPrincipals,
+              "current-user pipe: every DACL ACE principal is strictly SYSTEM or the current user");
+        Check(foundSystemAce,
+              "current-user pipe: DACL contains an explicit ACE for SYSTEM");
+        if (!userIsSystem) {
+            Check(foundUserAce, "current-user pipe: DACL contains an explicit ACE for the current user");
+        }
     }
 
     if (!userIsSystem) {
-        const auto userSidStr = SidToString(userSid);
-        Check(userSidStr.has_value(), "current-user pipe: user SID converts to string");
-        if (userSidStr.has_value()) {
-            const auto rights = RightsForSid(AceSegments(*sddl), *userSidStr);
-            Check(rights.has_value(), "current-user pipe: user SID has an ACE in SDDL");
-            if (rights.has_value()) {
-                const auto mask = SddlRightsToMask(*rights);
-                Check(mask.has_value(), "current-user pipe: user ACE rights decode to an access mask");
-                if (mask.has_value()) {
-                    Check((*mask & kReadBits) != 0, "current-user pipe: user ACE grants read");
-                    Check((*mask & kWriteBits) != 0, "current-user pipe: user ACE grants write");
-                    Check((*mask & (kWriteDac | kWriteOwner)) == 0,
-                          "current-user pipe: SDDL mask grants no WRITE_DAC/WRITE_OWNER");
-                }
+        size_t matchCount = 0;
+        const auto rights = RightsForSid(AceSegments(*sddl), userSid, &matchCount);
+        Check(rights.has_value() && matchCount == 1,
+              "current-user pipe: user SID has exactly one ACE in SDDL");
+        if (rights.has_value()) {
+            const auto mask = SddlRightsToMask(*rights);
+            Check(mask.has_value(), "current-user pipe: user ACE rights decode to an access mask");
+            if (mask.has_value()) {
+                Check((*mask & kReadBits) != 0, "current-user pipe: user ACE grants read");
+                Check((*mask & kWriteBits) != 0, "current-user pipe: user ACE grants write");
+                Check((*mask & (kWriteDac | kWriteOwner)) == 0,
+                      "current-user pipe: SDDL mask grants no WRITE_DAC/WRITE_OWNER");
             }
         }
     }
+}
+
+void TestSddlAliasAndNegativeControls() {
+    // Regression (a): hosted CI runneradmin (RID -500) is canonicalized by
+    // ConvertSecurityDescriptorToStringSecurityDescriptorW to SDDL alias "LA"
+    // rather than "S-1-5-21-...-500". SID-aware parsing must match "LA"
+    // against the machine local-admin SID with matchCount == 1 and reject
+    // duplicate ACEs (matchCount == 2) as well as unparseable SID tokens.
+    const auto localAdminSid = ParseSddlSid(L"LA");
+    Check(localAdminSid.has_value(),
+          "sddl-regression: ConvertStringSidToSidW resolves LA alias to local-admin SID");
+    if (localAdminSid.has_value()) {
+        const auto localAdminSidStr = SidToString(localAdminSid->sid);
+        Check(localAdminSidStr.has_value() && localAdminSidStr->ends_with(L"-500"),
+              "sddl-regression: LA resolves to a RID -500 administrator SID");
+
+        const std::wstring laSddl = L"D:(A;;FA;;;SY)(A;;0x12019f;;;LA)";
+        size_t matchCount = 0;
+        const auto rights = RightsForSid(AceSegments(laSddl), localAdminSid->sid, &matchCount);
+        Check(rights.has_value() && *rights == L"0x12019f" && matchCount == 1,
+              "sddl-regression: RightsForSid resolves LA alias to 0x12019f with matchCount == 1");
+
+        const std::wstring duplicateAliasSddl = L"D:(A;;FA;;;SY)(A;;0x12019f;;;LA)(A;;0x12019f;;;LA)";
+        size_t dupAliasCount = 0;
+        const auto dupAliasRights = RightsForSid(
+            AceSegments(duplicateAliasSddl), localAdminSid->sid, &dupAliasCount);
+        Check(!dupAliasRights.has_value() && dupAliasCount == 2,
+              "sddl-regression: RightsForSid rejects duplicate LA ACEs (matchCount == 2)");
+
+        if (localAdminSidStr.has_value()) {
+            const std::wstring duplicateMixedSddl =
+                L"D:(A;;FA;;;SY)(A;;0x12019f;;;LA)(A;;0x12019f;;;" + *localAdminSidStr + L")";
+            size_t dupMixedCount = 0;
+            const auto dupMixedRights = RightsForSid(
+                AceSegments(duplicateMixedSddl), localAdminSid->sid, &dupMixedCount);
+            Check(!dupMixedRights.has_value() && dupMixedCount == 2,
+                  "sddl-regression: RightsForSid rejects duplicate LA + numeric SID ACEs (matchCount == 2)");
+        }
+
+        const std::wstring badSidSddl = L"D:(A;;FA;;;SY)(A;;0x12019f;;;NOT_A_VALID_SID)";
+        Check(!RightsForSid(AceSegments(badSidSddl), localAdminSid->sid).has_value(),
+              "sddl-regression: RightsForSid fails closed on unparseable SID tokens");
+        const auto badSidCheck = CheckSddlForForbiddenPrincipals(badSidSddl);
+        Check(!badSidCheck.allSegmentsParsed,
+              "sddl-regression: forbidden-principal check fails closed on unparseable SID tokens");
+    }
+
+    // Regression (b): negative controls proving Everyone (WD / S-1-1-0) and
+    // Authenticated Users (AU / S-1-5-11) are reliably detected in SDDL form.
+    const auto wdCheck = CheckSddlForForbiddenPrincipals(L"D:(A;;FA;;;SY)(A;;GR;;;WD)");
+    Check(wdCheck.allSegmentsParsed && wdCheck.hasEveryone && !wdCheck.hasAuthenticatedUsers,
+          "sddl-regression: negative control catches SDDL containing Everyone alias (WD)");
+
+    const auto auCheck = CheckSddlForForbiddenPrincipals(L"D:(A;;FA;;;SY)(A;;GR;;;AU)");
+    Check(auCheck.allSegmentsParsed && !auCheck.hasEveryone && auCheck.hasAuthenticatedUsers,
+          "sddl-regression: negative control catches SDDL containing Authenticated Users alias (AU)");
+
+    const auto numericCheck = CheckSddlForForbiddenPrincipals(
+        L"D:(A;;FA;;;SY)(A;;GR;;;S-1-1-0)(A;;GR;;;S-1-5-11)");
+    Check(numericCheck.allSegmentsParsed && numericCheck.hasEveryone && numericCheck.hasAuthenticatedUsers,
+          "sddl-regression: negative control catches numeric S-1-1-0 and S-1-5-11 SIDs");
+
+    const auto cleanCheck = CheckSddlForForbiddenPrincipals(L"D:(A;;FA;;;SY)(A;;0x12019f;;;LA)");
+    Check(cleanCheck.allSegmentsParsed && !cleanCheck.hasEveryone && !cleanCheck.hasAuthenticatedUsers,
+          "sddl-regression: clean SY+LA SDDL passes forbidden-principal check");
 }
 
 }  // namespace
@@ -450,28 +757,21 @@ int main() {
     std::fprintf(stderr,
                  "INFO: security-descriptor test uses WinBuiltinUsersSid and WinLocalServiceSid fixtures\n");
 
-    std::wstring clientSidString;
     if (clientGroup != nullptr) {
         const auto sidString = SidToString(clientGroup);
-        Check(sidString.has_value(), "client group SID converts to a string");
-        if (sidString.has_value()) {
-            Check(*sidString == L"S-1-5-32-545",
-                  "client group fixture is the expected well-known Users SID");
-            // ConvertSecurityDescriptorToStringSecurityDescriptorW emits
-            // WinBuiltinUsersSid using its canonical SDDL alias (BU), not
-            // the expanded SID text returned by ConvertSidToStringSidW.
-            clientSidString = L"BU";
-        }
+        Check(sidString.has_value() && *sidString == L"S-1-5-32-545",
+              "client group fixture is the expected well-known Users SID");
     }
 
+    TestSddlAliasAndNegativeControls();
     if (serviceAccount != nullptr) {
-        TestAdminOnlyDescriptor(serviceAccount, clientSidString);
+        TestAdminOnlyDescriptor(serviceAccount, clientGroup);
     }
     TestCurrentUserPipeDescriptor();
-    if (clientGroup != nullptr && serviceAccount != nullptr && !clientSidString.empty()) {
-        TestPipeDescriptor(clientGroup, clientSidString);
-        TestServiceObjectDescriptor(clientGroup, clientSidString);
-        TestInstallDirDescriptor(clientGroup, serviceAccount, clientSidString);
+    if (clientGroup != nullptr && serviceAccount != nullptr) {
+        TestPipeDescriptor(clientGroup);
+        TestServiceObjectDescriptor(clientGroup);
+        TestInstallDirDescriptor(clientGroup, serviceAccount);
     }
 
     return fftest::FailureCount() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

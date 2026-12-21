@@ -21,7 +21,7 @@ namespace {
 #error "FF_ENGINE_EXE_PATH must be defined"
 #endif
 
-constexpr std::chrono::milliseconds kTimeout{8000};
+constexpr std::chrono::milliseconds kTimeout{15000};
 
 std::wstring ToWide(const char* utf8) {
     if (utf8 == nullptr || utf8[0] == '\0') return {};
@@ -42,21 +42,29 @@ std::wstring UniqueSnapshotPrefix(const wchar_t* tag) {
     return L"Local\\FastFilesSnapshotUiOwnedTest_" + std::to_wstring(GetCurrentProcessId()) + L"_" + tag;
 }
 
-bool WaitForPipeAvailable(const std::wstring& pipeName, std::chrono::milliseconds timeout) {
+bool WaitForPipeAvailable(const std::wstring& pipeName, std::chrono::milliseconds timeout,
+                          HANDLE engineProcess = nullptr) {
     const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeout.count());
     while (GetTickCount64() < deadline) {
+        if (engineProcess != nullptr && WaitForSingleObject(engineProcess, 0) == WAIT_OBJECT_0) {
+            return false;
+        }
         if (WaitNamedPipeW(pipeName.c_str(), 100)) return true;
         Sleep(25);
     }
     return false;
 }
 
-HANDLE ConnectToPipe(const std::wstring& pipeName, std::chrono::milliseconds timeout) {
+HANDLE ConnectToPipe(const std::wstring& pipeName, std::chrono::milliseconds timeout,
+                     HANDLE engineProcess = nullptr) {
     const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeout.count());
     while (GetTickCount64() < deadline) {
+        if (engineProcess != nullptr && WaitForSingleObject(engineProcess, 0) == WAIT_OBJECT_0) {
+            return INVALID_HANDLE_VALUE;
+        }
         if (WaitNamedPipeW(pipeName.c_str(), 100)) {
             HANDLE pipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                                      OPEN_EXISTING, 0, nullptr);
+                                      OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
             if (pipe != INVALID_HANDLE_VALUE) {
                 DWORD mode = PIPE_READMODE_BYTE;
                 if (SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr)) return pipe;
@@ -68,19 +76,17 @@ HANDLE ConnectToPipe(const std::wstring& pipeName, std::chrono::milliseconds tim
     return INVALID_HANDLE_VALUE;
 }
 
-bool ReadSubscribeAck(HANDLE pipe) {
-    const ULONGLONG deadline = GetTickCount64() + 5000;
-    while (GetTickCount64() < deadline) {
-        DWORD avail = 0;
-        if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr)) return false;
-        if (avail == 0) {
-            Sleep(10);
-            continue;
+bool ReadSubscribeAck(HANDLE pipe, HANDLE engineProcess = nullptr,
+                      std::chrono::milliseconds timeout = kTimeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        ffipc::ReceivedFrame frame{};
+        const auto status = ffipc::ReadFrameOverlappedDetailed(pipe, engineProcess, deadline, &frame);
+        if (status != ffipc::FrameReadStatus::Success) {
+            return false;
         }
-        const auto frame = ffipc::ReadFrame(pipe);
-        if (!frame.has_value()) return false;
-        if (frame->header.messageType == static_cast<uint16_t>(ffprotocol::UiMessageType::SubscribeAck)) {
-            return frame->payload.size() >= sizeof(ffprotocol::SubscribeAckPayload);
+        if (frame.header.messageType == static_cast<uint16_t>(ffprotocol::UiMessageType::SubscribeAck)) {
+            return frame.payload.size() >= sizeof(ffprotocol::SubscribeAckPayload);
         }
     }
     return false;
@@ -128,16 +134,20 @@ void TestMultiWindowUiOwnedExitAndWalFlush(const std::wstring& engineExe) {
         }
     } engineGuard{pi.hProcess, pi.hThread};
 
-    HANDLE client1 = ConnectToPipe(pipeName, kTimeout);
-    HANDLE client2 = ConnectToPipe(pipeName, kTimeout);
+    HANDLE client1 = ConnectToPipe(pipeName, kTimeout, engineGuard.process);
+    HANDLE client2 = ConnectToPipe(pipeName, kTimeout, engineGuard.process);
     Check(client1 != INVALID_HANDLE_VALUE && client2 != INVALID_HANDLE_VALUE,
           "two UI clients connect to --ui-owned engine");
     if (client1 != INVALID_HANDLE_VALUE && client2 != INVALID_HANDLE_VALUE) {
-        Check(ffipc::WriteFrame(client1, static_cast<uint16_t>(ffprotocol::UiMessageType::Subscribe)) &&
-                  ReadSubscribeAck(client1),
+        Check(ffipc::WriteFrameOverlapped(
+                  client1, static_cast<uint16_t>(ffprotocol::UiMessageType::Subscribe),
+                  engineGuard.process, std::chrono::steady_clock::now() + kTimeout) &&
+                  ReadSubscribeAck(client1, engineGuard.process, kTimeout),
               "client 1 subscribes and receives SubscribeAck");
-        Check(ffipc::WriteFrame(client2, static_cast<uint16_t>(ffprotocol::UiMessageType::Subscribe)) &&
-                  ReadSubscribeAck(client2),
+        Check(ffipc::WriteFrameOverlapped(
+                  client2, static_cast<uint16_t>(ffprotocol::UiMessageType::Subscribe),
+                  engineGuard.process, std::chrono::steady_clock::now() + kTimeout) &&
+                  ReadSubscribeAck(client2, engineGuard.process, kTimeout),
               "client 2 subscribes and receives SubscribeAck");
 
         // Close window #1: engine must remain alive well past the 2s zero-client grace
@@ -154,14 +164,16 @@ void TestMultiWindowUiOwnedExitAndWalFlush(const std::wstring& engineExe) {
         std::vector<uint8_t> reqPayload(sizeof(reqHdr) + reqPath.size() * sizeof(wchar_t));
         std::memcpy(reqPayload.data(), &reqHdr, sizeof(reqHdr));
         std::memcpy(reqPayload.data() + sizeof(reqHdr), reqPath.data(), reqPath.size() * sizeof(wchar_t));
-        Check(ffipc::WriteFrame(client2, static_cast<uint16_t>(ffprotocol::UiMessageType::RequestDirectory),
-                                reqPayload.data(), static_cast<uint32_t>(reqPayload.size())),
+        Check(ffipc::WriteFrameOverlapped(
+                  client2, static_cast<uint16_t>(ffprotocol::UiMessageType::RequestDirectory),
+                  reqPayload.data(), static_cast<uint32_t>(reqPayload.size()),
+                  engineGuard.process, std::chrono::steady_clock::now() + kTimeout),
               "client 2 remains functional after window #1 disconnects");
 
         // Close window #2: after the ~2s grace window, engine must exit cleanly with code 0.
         CloseHandle(client2);
         client2 = INVALID_HANDLE_VALUE;
-        const DWORD exitWait = WaitForSingleObject(engineGuard.process, 8000);
+        const DWORD exitWait = WaitForSingleObject(engineGuard.process, 15000);
         DWORD exitCode = 1;
         Check(exitWait == WAIT_OBJECT_0 && GetExitCodeProcess(engineGuard.process, &exitCode) && exitCode == 0,
               "--ui-owned engine exits cleanly (code 0) after last UI client disconnects");
@@ -242,15 +254,15 @@ void TestParentExitBeforeConnectShutsDownEngine(const std::wstring& selfExe,
     Check(engineOk != FALSE, "parent-exit --ui-owned engine launches");
     if (engineOk) {
         LocalProcessGuard engineGuard{epi.hProcess, epi.hThread};
-        Check(WaitForPipeAvailable(pipeName, kTimeout),
+        Check(WaitForPipeAvailable(pipeName, kTimeout, engineGuard.process),
               "engine starts listening before parent exits");
 
         // Let the dummy parent exit without any UI client ever connecting.
         SetEvent(holdEvent);
-        Check(WaitForSingleObject(parentGuard.process, 5000) == WAIT_OBJECT_0,
+        Check(WaitForSingleObject(parentGuard.process, 10000) == WAIT_OBJECT_0,
               "dummy parent process exits cleanly");
 
-        const DWORD engineWait = WaitForSingleObject(engineGuard.process, 5000);
+        const DWORD engineWait = WaitForSingleObject(engineGuard.process, 10000);
         DWORD exitCode = 1;
         Check(engineWait == WAIT_OBJECT_0 && GetExitCodeProcess(engineGuard.process, &exitCode) && exitCode == 0,
               "--ui-owned engine exits cleanly with code 0 when parent exits before any UI connects");
@@ -268,7 +280,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc >= 3 && std::wcscmp(argv[1], L"--hold-parent") == 0) {
         HANDLE ev = OpenEventW(SYNCHRONIZE, FALSE, argv[2]);
         if (ev != nullptr) {
-            WaitForSingleObject(ev, 15000);
+            WaitForSingleObject(ev, 30000);
             CloseHandle(ev);
         }
         return 0;

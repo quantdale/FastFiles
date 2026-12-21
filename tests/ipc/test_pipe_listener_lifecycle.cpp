@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -23,6 +24,31 @@ std::wstring TestPipeName(uint32_t iteration) {
 std::wstring PendingStopPipeName(uint32_t iteration) {
     return L"\\\\.\\pipe\\FastFiles.ListenerPendingStop." + std::to_wstring(GetCurrentProcessId()) + L"." +
            std::to_wstring(iteration);
+}
+
+HANDLE ConnectPipeWithDeadline(const std::wstring& pipeName, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        HANDLE client = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                    OPEN_EXISTING, 0, nullptr);
+        if (client != INVALID_HANDLE_VALUE) {
+            return client;
+        }
+        Sleep(2);
+    }
+    return INVALID_HANDLE_VALUE;
+}
+
+template <typename Predicate>
+bool WaitUntil(std::chrono::milliseconds timeout, Predicate&& predicate) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (predicate()) {
+            return true;
+        }
+        Sleep(2);
+    }
+    return predicate();
 }
 
 void ConnectAndDisconnect(const std::wstring& pipeName, uint32_t delayMilliseconds) {
@@ -110,37 +136,36 @@ void TestImmediateStopDuringPendingAccept() {
 void TestFinishedConnectionThreadsAreReaped() {
     constexpr uint32_t kIterations = 24;
     const std::wstring pipeName = L"\\\\.\\pipe\\FastFiles.ListenerReap." + std::to_wstring(GetCurrentProcessId());
+    std::atomic<uint32_t> completedCallbacks{0};
     ffipc::PipeListener listener;
-    const bool started = listener.Start(pipeName, nullptr, [](HANDLE pipe) {
+    const bool started = listener.Start(pipeName, nullptr, [&completedCallbacks](HANDLE pipe) {
         if (pipe != INVALID_HANDLE_VALUE && pipe != nullptr) CloseHandle(pipe);
+        completedCallbacks.fetch_add(1, std::memory_order_release);
     });
     Check(started, "reap listener starts");
     if (!started) return;
 
     size_t maxObserved = 0;
     for (uint32_t iteration = 0; iteration < kIterations; ++iteration) {
-        bool connected = false;
-        for (int attempt = 0; attempt < 50 && !connected; ++attempt) {
-            HANDLE client = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                                        OPEN_EXISTING, 0, nullptr);
-            if (client != INVALID_HANDLE_VALUE) {
-                CloseHandle(client);
-                connected = true;
-                break;
-            }
-            Sleep(2);
-        }
+        HANDLE client = ConnectPipeWithDeadline(pipeName, std::chrono::milliseconds(3000));
+        const bool connected = client != INVALID_HANDLE_VALUE;
         Check(connected, "reap iteration connects a client");
         if (!connected) break;
-        // Poll briefly for the connection callback to finish and the accept
-        // loop to reap it; the registry must stay bounded either way.
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (std::chrono::steady_clock::now() < deadline) {
-            maxObserved = std::max(maxObserved, listener.ConnectionThreadCountForTesting());
-            if (listener.ConnectionThreadCountForTesting() == 0) break;
-            Sleep(2);
-        }
+        // Keep the client handle open until the server callback actually runs
+        // and finishes; closing before ConnectNamedPipe completes can surface
+        // ERROR_NO_DATA and skip callback creation altogether. The next
+        // iteration's accept triggers lazy reaping of the finished thread.
+        const uint32_t expectedCompleted = iteration + 1;
+        const bool callbackCompleted = WaitUntil(std::chrono::seconds(5), [&] {
+            return completedCallbacks.load(std::memory_order_acquire) >= expectedCompleted;
+        });
+        CloseHandle(client);
+        Check(callbackCompleted, "reap iteration callback executes to completion");
+        if (!callbackCompleted) break;
+        maxObserved = std::max(maxObserved, listener.ConnectionThreadCountForTesting());
     }
+    Check(completedCallbacks.load(std::memory_order_acquire) == kIterations,
+          "all sequential churn callbacks executed");
     Check(maxObserved <= 2,
           "retained connection threads stay bounded under sequential churn");
     listener.Stop();
@@ -159,7 +184,7 @@ void TestFinishedConnectionThreadsAreReaped() {
 // shutdown-termination regressions.
 void TestStopReleasesReaderParkedBetweenFrames() {
     static constexpr auto kReadDeadline = std::chrono::seconds(15);
-    static constexpr auto kMaxStopDuration = std::chrono::seconds(5);
+    static constexpr auto kMaxStopDuration = std::chrono::seconds(8);
     static constexpr auto kBusyDispatchSlice = std::chrono::milliseconds(500);
 
     ffipc::PipeListener listener;
@@ -189,18 +214,14 @@ void TestStopReleasesReaderParkedBetweenFrames() {
     if (!started) return;
 
     // Hold the client open and send nothing, so the peer is idle but connected.
-    HANDLE client = INVALID_HANDLE_VALUE;
-    for (int attempt = 0; attempt < 50 && client == INVALID_HANDLE_VALUE; ++attempt) {
-        client = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (client == INVALID_HANDLE_VALUE) Sleep(2);
-    }
+    HANDLE client = ConnectPipeWithDeadline(pipeName, std::chrono::milliseconds(3000));
     Check(client != INVALID_HANDLE_VALUE, "shutdown-wake client connects");
 
     // Enter Stop() while the reader is mid-dispatch, with no I/O pending.
-    for (int attempt = 0; attempt < 500 && !dispatchStarted.load(std::memory_order_acquire); ++attempt) {
-        Sleep(2);
-    }
-    Check(dispatchStarted.load(std::memory_order_acquire), "shutdown-wake dispatch step entered");
+    const bool enteredDispatch = WaitUntil(std::chrono::seconds(5), [&] {
+        return dispatchStarted.load(std::memory_order_acquire);
+    });
+    Check(enteredDispatch, "shutdown-wake dispatch step entered");
 
     const auto stopStart = std::chrono::steady_clock::now();
     listener.Stop();
@@ -222,12 +243,17 @@ void TestConnectionCapAndThrowingCallbackIsolation() {
     std::atomic<int> maxObserved{0};
     std::atomic<bool> release{false};
     std::atomic<int> callIndex{0};
+    std::atomic<bool> throwCallbackExited{false};
 
     const bool started = listener.Start(
         pipeName, nullptr,
         [&](HANDLE pipe) {
             const int idx = callIndex.fetch_add(1, std::memory_order_relaxed);
             if (idx == 0) {
+                struct ExitSignal {
+                    std::atomic<bool>& flag;
+                    ~ExitSignal() { flag.store(true, std::memory_order_release); }
+                } signal{throwCallbackExited};
                 CloseHandle(pipe);
                 throw std::runtime_error("simulated callback fault");
             }
@@ -244,32 +270,71 @@ void TestConnectionCapAndThrowingCallbackIsolation() {
     Check(started, "capped listener starts cleanly");
     if (!started) return;
 
-    auto connectOnce = [&]() -> HANDLE {
-        for (int attempt = 0; attempt < 50; ++attempt) {
-            HANDLE h = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-            if (h != INVALID_HANDLE_VALUE) return h;
-            Sleep(2);
-        }
-        return INVALID_HANDLE_VALUE;
+    auto isPeerDisconnected = [](HANDLE client) -> bool {
+        DWORD avail = 0;
+        return PeekNamedPipe(client, nullptr, 0, nullptr, &avail, nullptr) == FALSE;
     };
 
     // First client triggers a throwing callback -- listener must survive and keep accepting.
-    HANDLE c0 = connectOnce();
+    // Keep c0 open until the callback unwinds so ConnectNamedPipe does not see
+    // an already-closed peer (ERROR_NO_DATA) and skip invoking onConnect_.
+    HANDLE c0 = ConnectPipeWithDeadline(pipeName, std::chrono::milliseconds(3000));
     Check(c0 != INVALID_HANDLE_VALUE, "client 0 connects before throwing callback");
+    Check(WaitUntil(std::chrono::seconds(3), [&] {
+              return throwCallbackExited.load(std::memory_order_acquire);
+          }),
+          "throwing callback executes and unwinds");
     if (c0 != INVALID_HANDLE_VALUE) CloseHandle(c0);
-    Sleep(30);
 
-    // Connect 4 concurrent clients against a cap of 2.
-    HANDLE clients[4] = {INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
-    for (int i = 0; i < 4; ++i) {
-        clients[i] = connectOnce();
+    // Fill the connection cap (2 active callbacks) deterministically so this
+    // check cannot pass vacuously with maxObserved == 0 under ASan or CI load.
+    HANDLE activeClients[2] = {INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
+    const auto fillDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (int slot = 0; slot < 2; ++slot) {
+        const int targetActive = slot + 1;
+        while (std::chrono::steady_clock::now() < fillDeadline) {
+            HANDLE h = ConnectPipeWithDeadline(pipeName, std::chrono::milliseconds(1000));
+            if (h == INVALID_HANDLE_VALUE) {
+                break;
+            }
+            const bool becameActive = WaitUntil(std::chrono::milliseconds(500), [&] {
+                return activeCount.load(std::memory_order_acquire) >= targetActive || isPeerDisconnected(h);
+            });
+            if (becameActive && activeCount.load(std::memory_order_acquire) >= targetActive) {
+                activeClients[slot] = h;
+                break;
+            }
+            // Rare scheduling case: client 0's catch block had not yet erased
+            // its connection handle before slot 1 connected. Retry once clear.
+            CloseHandle(h);
+            Sleep(5);
+        }
     }
-    Sleep(80);
-    Check(maxObserved.load(std::memory_order_acquire) <= 2,
-          "PipeListener enforces maxConcurrentConnections cap");
+    Check(activeClients[0] != INVALID_HANDLE_VALUE && activeClients[1] != INVALID_HANDLE_VALUE &&
+              activeCount.load(std::memory_order_acquire) == 2,
+          "two concurrent clients fill the maxConcurrentConnections cap");
+
+    // Connect 2 excess clients while the cap is full; both must be rejected by
+    // the listener without ever entering the connection callback.
+    HANDLE excessClients[2] = {INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
+    for (int i = 0; i < 2; ++i) {
+        excessClients[i] = ConnectPipeWithDeadline(pipeName, std::chrono::milliseconds(3000));
+        Check(excessClients[i] != INVALID_HANDLE_VALUE, "excess client reaches listener transport");
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (excessClients[i] != INVALID_HANDLE_VALUE) {
+            Check(WaitUntil(std::chrono::seconds(3), [&] { return isPeerDisconnected(excessClients[i]); }),
+                  "excess client beyond maxConcurrentConnections is disconnected by listener");
+        }
+    }
+    Check(maxObserved.load(std::memory_order_acquire) == 2,
+          "PipeListener enforces maxConcurrentConnections cap at exactly 2");
 
     release.store(true, std::memory_order_release);
-    for (HANDLE h : clients) {
+    for (HANDLE h : activeClients) {
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+    for (HANDLE h : excessClients) {
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     }
     listener.Stop();

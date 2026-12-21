@@ -41,10 +41,13 @@ constexpr bool ProtocolSupportsAllocatedSize(ProtocolVersion v) noexcept {
     return v.major > 2 || (v.major == 2 && v.minor >= 1);
 }
 
-// index-durability-false-success-closure D1: true when a peer that negotiated
-// `v` understands the additive ScanFailed terminal message. The single gate
-// the service checks before substituting ScanFailed for ScanComplete; every
-// older negotiation keeps today's terminal byte-for-byte.
+// index-durability-false-success-closure D1, corrected by
+// legacy-protocol-correctness-and-raw-volume-cancellation-closure D3: true
+// when a peer that negotiated `v` understands the additive ScanFailed
+// terminal message. Successful scans still emit ScanComplete for every
+// version; for a failed scan, peers < {2,2} cannot parse ScanFailed, so the
+// service emits no terminal and closes the connection instead of sending a
+// false-success ScanComplete.
 constexpr bool ProtocolSupportsScanFailure(ProtocolVersion v) noexcept {
     return v.major > 2 || (v.major == 2 && v.minor >= 2);
 }

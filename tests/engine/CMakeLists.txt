@@ -103,9 +103,9 @@ add_dependencies(ffengine_authenticode_verification_tests ffengine_authenticode_
 add_test(NAME ffengine_authenticode_verification_tests COMMAND ffengine_authenticode_verification_tests)
 
 # Privileged CurrentUser\Root trust-store integration suite: opt-in only, not
-# part of the default CTest run. See AGENTS.md "Normal FastFiles development"
-# and verify/run_privileged_trust_tests.ps1. The option is declared once in
-# the top-level CMakeLists.txt.
+# part of the default CTest run. See AGENTS.md "Normal Development vs.
+# Privileged Trust-Store Validation" and verify/run_privileged_trust_tests.ps1.
+# The option is declared once in the top-level CMakeLists.txt.
 if(FASTFILES_ENABLE_PRIVILEGED_TRUST_TESTS)
   add_executable(ffengine_authenticode_wintrust_integration_tests
     test_authenticode_wintrust_integration.cpp
@@ -305,7 +305,7 @@ add_dependencies(ffengine_bench_large_index_scalability fastfiles_build_identity
 
 # Same deterministic production ingestion path, but NO global new/delete
 # probe and NO stage-timing define. Historical instrumented target is kept.
-add_executable(ffengine_bench_ingestion_uninstrumented
+add_executable(ffengine_bench_ingestion_uninstrumented EXCLUDE_FROM_ALL
   bench_ingestion_uninstrumented.cpp
   ${CMAKE_SOURCE_DIR}/src/engine/src/IndexPipeline.cpp
   ${CMAKE_SOURCE_DIR}/src/engine/src/VolumeIdentity.cpp
@@ -333,10 +333,11 @@ add_dependencies(ffengine_bench_identity_ordering_oracle fastfiles_build_identit
 # default CTest workload.
 add_test(NAME ffengine_identity_ordering_oracle_self_tests
   COMMAND ffengine_bench_identity_ordering_oracle --self-test)
+set_tests_properties(ffengine_identity_ordering_oracle_self_tests PROPERTIES TIMEOUT 120)
 
 # Diagnostic profile of the exact production ingestion fixture, with per-batch
 # stage timing compiled out of every other target (including the engine).
-add_executable(ffengine_bench_ingestion_profile
+add_executable(ffengine_bench_ingestion_profile EXCLUDE_FROM_ALL
   bench_ingestion_profile.cpp
   ${CMAKE_SOURCE_DIR}/src/engine/src/IndexPipeline.cpp
   ${CMAKE_SOURCE_DIR}/src/engine/src/VolumeIdentity.cpp
@@ -351,7 +352,7 @@ add_dependencies(ffengine_bench_ingestion_profile fastfiles_build_identity)
 # against the canonical matcher. It is intentionally not registered with
 # CTest because its scales are selected for engineering evidence, not a
 # wall-clock gate.
-add_executable(ffengine_bench_secondary_filename_index
+add_executable(ffengine_bench_secondary_filename_index EXCLUDE_FROM_ALL
   bench_secondary_filename_index.cpp
 )
 target_link_libraries(ffengine_bench_secondary_filename_index PRIVATE ffsearch sqlite3 psapi)
@@ -362,7 +363,7 @@ target_link_libraries(ffengine_bench_secondary_filename_index PRIVATE ffsearch s
 # parse) that the existing benches do not cover. Intentionally not registered
 # with CTest: a wall-clock gate on a pipe/UI snapshot publication would be a
 # flake factory.
-add_executable(ffengine_bench_first_generation_publish
+add_executable(ffengine_bench_first_generation_publish EXCLUDE_FROM_ALL
   bench_first_generation_publish.cpp
   ${CMAKE_SOURCE_DIR}/src/engine/src/IndexPipeline.cpp
   ${CMAKE_SOURCE_DIR}/src/engine/src/VolumeIdentity.cpp
@@ -379,20 +380,27 @@ target_link_libraries(ffengine_bench_first_generation_publish PRIVATE ffindexsto
 # registered with CTest, and it links only the production protocol serializer
 # so the treatment arms can prove byte-identical payloads without touching any
 # production source or the wire format.
-add_executable(ffengine_bench_allocation_isolation
+add_executable(ffengine_bench_allocation_isolation EXCLUDE_FROM_ALL
   bench_allocation_isolation.cpp)
 target_link_libraries(ffengine_bench_allocation_isolation PRIVATE ffprotocol)
 
 set_tests_properties(ffengine_legacy_scan_failure_binding_tests PROPERTIES TIMEOUT 180)
 set_tests_properties(ffengine_index_pipeline_tests ffengine_volume_session_manager_tests ffengine_degraded_special_files_tests ffengine_directory_watcher_tests ffengine_idle_manager_tests ffengine_ui_server_lifecycle_tests ffengine_snapshot_publisher_tests ffengine_subtree_gating_tests ffengine_client_handshake_tests ffengine_active_path_resilience_tests ffengine_seeded_indexed_mode_tests ffengine_index_pipeline_concurrency_tests ffengine_pooled_snapshot_lifetime_tests PROPERTIES TIMEOUT 120)
+if(CMAKE_CXX_FLAGS MATCHES "fsanitize[=:]address")
+  set_tests_properties(ffengine_index_pipeline_tests PROPERTIES TIMEOUT 180)
+endif()
 set_tests_properties(ffengine_authenticode_verification_tests PROPERTIES TIMEOUT 600)
+set_tests_properties(ffengine_client_handshake_tests ffengine_active_path_resilience_tests
+  PROPERTIES RESOURCE_LOCK "fastfiles_ui_ctrl_pipe")
+set_tests_properties(ffengine_volume_session_manager_tests
+  PROPERTIES RESOURCE_LOCK "fastfiles_svc_ctrl_pipe")
 
 # durable-cold-search-index-and-hybrid-residency 1.2: Alternative-A prototype
 # probe (FTS5 candidate generation), bench-only and never registered with
 # CTest. It compiles its OWN copy of the vendored SQLite amalgamation WITH
 # SQLITE_ENABLE_FTS5 (the production sqlite3 target deliberately does not
 # enable FTS5) and keeps the vendored /W0 warning posture for that source.
-add_executable(ffengine_bench_fts5_candidate_probe
+add_executable(ffengine_bench_fts5_candidate_probe EXCLUDE_FROM_ALL
   bench_fts5_candidate_probe.cpp
   ${CMAKE_SOURCE_DIR}/third_party/sqlite/sqlite3.c
 )

@@ -22,13 +22,12 @@ enum class MessageType : uint16_t {
     Heartbeat = 12,
     HeartbeatAck = 13,
 
-    // index-storage-and-scanning: additive streaming responses for
-    // StartVolumeScan/OpenUsnJournal
-    // (design.md "Migration Plan" -- greenfield, no deployed clients to
-    // stay wire-compatible with yet, so these are plain new values rather
-    // than a versioned/negotiated extension). Streamed asynchronously by
-    // the service on the same Ctrl connection the request arrived on,
-    // interleaved with Heartbeat/Stop/Close traffic from the client.
+    // index-storage-and-scanning: streaming responses for
+    // StartVolumeScan/OpenUsnJournal, streamed asynchronously by the service
+    // on the same Ctrl connection the request arrived on and interleaved with
+    // Heartbeat/Stop/Close traffic from the client. Subsequent wire additions
+    // ({2,1}, {2,2}, {2,3} below) are gated by negotiated ProtocolVersion
+    // capabilities in Version.h.
     ScanRecordBatch = 14,  // service -> client, zero or more per scan
     ScanComplete = 15,     // service -> client, exactly once per scan that runs to
                            // completion; a scan that cannot run to completion sends

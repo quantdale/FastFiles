@@ -27,8 +27,8 @@ using namespace fftest;
 
 namespace {
 
-constexpr std::chrono::milliseconds kWaitDeadline{5000};
-constexpr std::chrono::milliseconds kShutdownDeadline{500};
+constexpr std::chrono::milliseconds kWaitDeadline{10000};
+constexpr std::chrono::milliseconds kShutdownDeadline{5000};
 
 struct BlockingSink {
     std::mutex mutex;

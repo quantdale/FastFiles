@@ -124,7 +124,8 @@ void TestPersistence() {
     ffui::RegisterBaselineCommands(registry, CountingHandlers(invocations, lastCommand));
     ffui::ShortcutMap shortcuts;
     shortcuts.ResetDefaults(registry);
-    const auto path = std::filesystem::temp_directory_path() / L"fastfiles-command-tests" / L"shortcuts.json";
+    const auto tempDir = UniqueTempDir(L"fastfiles-command-tests");
+    const auto path = tempDir / L"shortcuts.json";
     std::error_code error;
     std::filesystem::remove(path, error);
     ffui::ShortcutMap defaultOnly;
@@ -174,8 +175,7 @@ void TestPersistence() {
     Check(loaded.FindByCommand(L"search.focus") != nullptr &&
               loaded.FindByCommand(L"search.focus")->chord == ffui::KeyChord{'F', ffui::ModifierControl},
           "malformed shortcut configuration falls back to defaults");
-    std::filesystem::remove(path, error);
-    std::filesystem::remove(path.parent_path(), error);
+    std::filesystem::remove_all(tempDir, error);
 }
 
 void TestLegacyMigrationAndChordValidation() {
@@ -292,9 +292,7 @@ void TestAlternateWorkspaceTargets() {
     Check(registry.Invoke(L"file.paste", multiBrowse, {}), "paste enabled with multi-selection");
     Check(registry.Invoke(L"item.properties", multiBrowse, {}), "item.properties enabled with multi-selection");
 
-    const auto root = std::filesystem::temp_directory_path() /
-        (L"FastFiles-command-targets-" + std::to_wstring(GetCurrentProcessId()));
-    std::filesystem::create_directories(root);
+    const auto root = UniqueTempDir(L"fastfiles-command-targets");
     const auto browse = root / L"browse-sentinel.txt";
     const auto storage = root / L"storage-target.txt";
     { std::ofstream a(browse); a << "untouched browse sentinel"; }
@@ -320,9 +318,8 @@ void TestAlternateWorkspaceTargets() {
     Check(!ffui::ResolveExistingSelection(std::vector<std::wstring>{L""}), "empty explicit path is invalid");
     Check(std::filesystem::exists(browse) && std::filesystem::file_size(browse) == 25,
           "browse sentinel remains untouched by alternate command dispatch");
-    std::filesystem::remove(storage);
-    std::filesystem::remove(browse);
-    std::filesystem::remove(root);
+    std::error_code cleanupError;
+    std::filesystem::remove_all(root, cleanupError);
 }
 
 void TestCancelOperationsDiscovery() {

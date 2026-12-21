@@ -130,7 +130,10 @@ set(FF_UI_PRESENTATION_SOURCES
 set(FF_UI_PUBLIC_HEADERS
   include/ffui/AddressBarFocus.h
   include/ffui/AsyncResultGate.h
+  include/ffui/AsyncWorkAdmission.h
   include/ffui/ChromeLayout.h
+  include/ffui/ChromeTabTraversal.h
+  include/ffui/ColumnVisibility.h
   include/ffui/DetailsAggregateState.h
   include/ffui/DetailsLayout.h
   include/ffui/DialogFocusReturn.h
@@ -145,19 +148,27 @@ set(FF_UI_PUBLIC_HEADERS
   include/ffui/SearchFiltersDisclosure.h
   include/ffui/SearchLayout.h
   include/ffui/SearchResultMetadata.h
+  include/ffui/SearchRowLayout.h
   include/ffui/SearchSnapshotRefresh.h
   include/ffui/SearchTabOrder.h
   include/ffui/SelectionDiagnostics.h
   include/ffui/SelectionIdentity.h
+  include/ffui/SettingsPages.h
+  include/ffui/ShellLayout.h
+  include/ffui/SidebarDestinations.h
+  include/ffui/SnapshotAggregate.h
+  include/ffui/SnapshotFreshness.h
+  include/ffui/SnapshotPathLookup.h
   include/ffui/StorageLayout.h
   include/ffui/StoragePercentage.h
   include/ffui/StorageRadioState.h
-  include/ffui/StorageVisibility.h
   include/ffui/StorageRanking.h
+  include/ffui/StorageVisibility.h
   include/ffui/TreemapLayout.h
   include/ffui/TreemapSemantics.h
   include/ffui/UiaEvents.h
   include/ffui/UiaIdentity.h
+  include/ffui/UiaLifetime.h
   include/ffui/UiaSurface.h
 )
 

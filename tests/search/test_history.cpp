@@ -6,18 +6,8 @@
 
 using namespace fftest;
 
-namespace {
-
-const std::filesystem::path TempDir() {
-    return std::filesystem::temp_directory_path() / L"ffsearch_history_tests";
-}
-
-} // namespace
-
 int main() {
-    const auto dir = TempDir();
-    std::filesystem::remove_all(dir);
-    std::filesystem::create_directories(dir);
+    const auto dir = UniqueTempDir(L"ffsearch_history_tests");
     const auto path = dir / L"history.txt";
 
     // Case-insensitive dedup on record (matches the search's own
@@ -53,7 +43,8 @@ int main() {
 
     // RecordQuery mutates memory only; the disk flush is the caller's decision
     // so a UI thread can coalesce writes.
-    std::filesystem::remove(path);
+    std::error_code removeError;
+    std::filesystem::remove(path, removeError);
     {
         ffsearch::SearchHistory deferred;
         deferred.RecordQuery(L"in memory only");
@@ -70,6 +61,7 @@ int main() {
         Check(disabled.Queries().empty(), "recording disabled keeps the store empty");
     }
 
-    std::filesystem::remove_all(dir);
+    std::error_code cleanupError;
+    std::filesystem::remove_all(dir, cleanupError);
     return fftest::FailureCount() == 0 ? 0 : 1;
 }

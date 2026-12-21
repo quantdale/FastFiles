@@ -37,8 +37,8 @@ add_test(NAME ffsetup_package_trust_tests COMMAND ffsetup_package_trust_tests)
 set_tests_properties(ffsetup_package_trust_tests PROPERTIES TIMEOUT 300)
 
 # Privileged CurrentUser\Root RFC3161 detached-CMS integration suite: opt-in
-# only, not part of the default CTest run. See AGENTS.md "Normal FastFiles
-# development" and verify/run_privileged_trust_tests.ps1.
+# only, not part of the default CTest run. See AGENTS.md "Normal Development
+# vs. Privileged Trust-Store Validation" and verify/run_privileged_trust_tests.ps1.
 if(FASTFILES_ENABLE_PRIVILEGED_TRUST_TESTS)
   add_executable(ffsetup_package_trust_wintrust_integration_tests test_package_trust_wintrust_integration.cpp)
   target_link_libraries(ffsetup_package_trust_wintrust_integration_tests PRIVATE ffsetup)

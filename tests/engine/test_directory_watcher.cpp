@@ -394,8 +394,13 @@ void TestWatcherGivesUpAfterEightInjectedOverflows() {
             return std::optional<ffengine::DirectoryWatcher::TestCompletion>{completion};
         });
         watcher.Watch(root.wstring(), [&](const std::wstring&) { ++callbacks; });
-        for (int attempt = 0; attempt < 50 && callbacks.load() < 8; ++attempt) Sleep(10);
-        Check(callbacks.load() == 8, "watcher invokes re-enumeration for each consecutive overflow");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+        while (callbacks.load(std::memory_order_acquire) < 8 &&
+               std::chrono::steady_clock::now() < deadline) {
+            Sleep(10);
+        }
+        Check(callbacks.load(std::memory_order_acquire) == 8,
+              "watcher invokes re-enumeration for each consecutive overflow");
         watcher.Unwatch(root.wstring());
     }
 
