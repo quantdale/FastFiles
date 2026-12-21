@@ -56,8 +56,12 @@ try {
 
 # Test 2: Unsigned candidate with expected thumbprint fails Authenticode signature check
 Write-Host "  Test 2: Unsigned binary fails Authenticode validation..."
-$unsignedTarget = Join-Path $RepoRoot "build\debug\src\ui\FastFiles.exe"
-if (Test-Path -LiteralPath $unsignedTarget) {
+$unsignedCandidates = @(
+    (Join-Path $RepoRoot "build\debug\src\ui\FastFiles.exe"),
+    (Join-Path $RepoRoot "build\release-test\src\ui\FastFiles.exe")
+)
+$unsignedTarget = $unsignedCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if ($unsignedTarget) {
     $tempJson2 = [IO.Path]::GetTempFileName()
     try {
         $res = & (Get-Command pwsh).Source -NoProfile -NonInteractive -File $runner `
@@ -66,6 +70,7 @@ if (Test-Path -LiteralPath $unsignedTarget) {
             -OutputPath $tempJson2 `
             -RepoRoot $RepoRoot
 
+        if ($LASTEXITCODE -ne 0) { throw "Runner failed on unsigned binary with exit code $LASTEXITCODE" }
         Assert-ResultSchema -JsonPath $tempJson2
         $json2 = Get-Content -LiteralPath $tempJson2 -Raw | ConvertFrom-Json
         if ($json2.status -ne 'FAIL') {
@@ -74,13 +79,13 @@ if (Test-Path -LiteralPath $unsignedTarget) {
         if ($json2.disposition -ne 'FAIL') {
             throw "Expected disposition FAIL, got $($json2.disposition)"
         }
-        Write-Host "    PASS (Correctly rejected unsigned candidate as FAIL)" -ForegroundColor Green
+        Write-Host "    PASS (Correctly rejected unsigned candidate as FAIL: $unsignedTarget)" -ForegroundColor Green
     } finally {
         if (Test-Path -LiteralPath $tempJson2) { Remove-Item -LiteralPath $tempJson2 -Force -ErrorAction SilentlyContinue }
         if (Test-Path -LiteralPath "$tempJson2.sha256") { Remove-Item -LiteralPath "$tempJson2.sha256" -Force -ErrorAction SilentlyContinue }
     }
 } else {
-    Write-Host "    SKIPPED (Unsigned test candidate not found at $unsignedTarget; covered synthetically in Test 3)" -ForegroundColor Yellow
+    Write-Host "    SKIPPED (Unsigned test candidate not found in build\debug or build\release-test; covered synthetically in Test 3)" -ForegroundColor Yellow
 }
 
 # Test 3: Synthetic unsigned artifact is recognized and rejected; wrong pin => FAIL.
@@ -105,6 +110,7 @@ try {
         -OutputPath $tempJson3 `
         -RepoRoot $RepoRoot
 
+    if ($LASTEXITCODE -ne 0) { throw "Runner failed on synthetic unsigned artifact with exit code $LASTEXITCODE" }
     Assert-ResultSchema -JsonPath $tempJson3
     $json3 = Get-Content -LiteralPath $tempJson3 -Raw | ConvertFrom-Json
     if ($json3.status -ne 'FAIL') { throw "Unsigned artifact with wrong pin must yield FAIL, got $($json3.status)" }

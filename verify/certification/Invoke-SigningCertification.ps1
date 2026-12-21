@@ -22,10 +22,16 @@ $ErrorActionPreference = 'Stop'
 $startUtc = [DateTime]::UtcNow
 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
-# 1. Capture Git Provenance
-$headSha = (& git -C $RepoRoot rev-parse HEAD 2>&1).ToString().Trim()
-$treeSha = (& git -C $RepoRoot write-tree 2>&1).ToString().Trim()
-$porcelain = @(& git -C $RepoRoot status --porcelain 2>&1 | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' })
+# 1. Capture Git Provenance (read-only / lock-free so parallel test runs never contend on .git/index)
+$headSha = ((& git --no-optional-locks -C $RepoRoot rev-parse HEAD 2>$null) | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $headSha -notmatch '^[0-9a-fA-F]{40}$') {
+    throw "Failed to resolve git HEAD SHA at '$RepoRoot' (exit $LASTEXITCODE)."
+}
+$treeSha = ((& git --no-optional-locks -C $RepoRoot rev-parse 'HEAD^{tree}' 2>$null) | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $treeSha -notmatch '^[0-9a-fA-F]{40}$') {
+    throw "Failed to resolve git HEAD^{tree} SHA at '$RepoRoot' (exit $LASTEXITCODE)."
+}
+$porcelain = @(& git --no-optional-locks -C $RepoRoot status --porcelain 2>$null | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' })
 $isDirty = ($porcelain.Count -gt 0)
 
 if ($RequireExactTree -and $isDirty) {

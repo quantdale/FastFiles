@@ -10,19 +10,69 @@ Write-Host "Running Test-ImportCertificationEvidence.ps1..." -ForegroundColor Cy
 $importer = Join-Path $RepoRoot 'verify\certification\Import-CertificationEvidence.ps1'
 if (-not (Test-Path -LiteralPath $importer)) { throw "Importer not found at $importer" }
 
-# Test 1: Valid import on valid long-run result
+# Test 1: Valid import on self-contained schema-valid long-run result + matching sidecar
 Write-Host "  Test 1: Valid import of long-run result..."
-$validArtifact = Join-Path $RepoRoot "openspec\changes\external-certification-readiness-and-evidence-convergence\evidence\long-run-handshake-100.json"
-if (Test-Path -LiteralPath $validArtifact) {
-    $res = & (Get-Command pwsh).Source -NoProfile -NonInteractive -File $importer `
-        -EvidenceBundlePath $validArtifact `
-        -CheckStalenessOnly `
-        -RepoRoot $RepoRoot
+$validJson = [IO.Path]::GetTempFileName()
+$validSidecar = "$validJson.sha256"
+try {
+    $headSha = (& git -C $RepoRoot rev-parse HEAD 2>&1).ToString().Trim()
+    if ($LASTEXITCODE -ne 0 -or $headSha -notmatch '^[0-9a-fA-F]{40}$') {
+        throw "Unable to resolve HEAD commit SHA for Test 1 fixture (exit $LASTEXITCODE): $headSha"
+    }
+    $treeSha = (& git -C $RepoRoot rev-parse 'HEAD^{tree}' 2>&1).ToString().Trim()
+    if ($LASTEXITCODE -ne 0 -or $treeSha -notmatch '^[0-9a-fA-F]{40}$') {
+        throw "Unable to resolve HEAD tree SHA for Test 1 fixture (exit $LASTEXITCODE): $treeSha"
+    }
+    $validPayload = [ordered]@{
+        schemaVersion = 1
+        testId = "long-run-handshake-fixture"
+        category = "ipc-lifecycle"
+        command = "ffipc_tests.exe"
+        commit = $headSha
+        tree = $treeSha
+        exactTreeBound = $true
+        environment = [ordered]@{
+            os = "Windows"
+            architecture = "AMD64"
+        }
+        startUtc = "2026-01-01T00:00:00Z"
+        endUtc = "2026-01-01T00:01:00Z"
+        requestedIterations = 100
+        completedIterations = 100
+        passed = 100
+        failed = 0
+        timedOut = 0
+        skipped = 0
+        minDurationMs = 1.0
+        medianDurationMs = 2.0
+        p95DurationMs = 4.0
+        maxDurationMs = 5.0
+        firstFailure = $null
+        artifactHashes = @{}
+        disposition = "PASS"
+    } | ConvertTo-Json -Depth 10
+    Set-Content -LiteralPath $validJson -Value $validPayload -Encoding utf8NoBOM
+    $validBytes = [IO.File]::ReadAllBytes($validJson)
+    $validHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($validBytes)).Replace('-', '').ToLowerInvariant()
+    Set-Content -LiteralPath $validSidecar -Value "$validHash  $([IO.Path]::GetFileName($validJson))" -Encoding utf8NoBOM
 
-    if ($LASTEXITCODE -ne 0) { throw "Importer failed on valid artifact with exit $LASTEXITCODE" }
-    Write-Host "    PASS (Valid artifact verified and checked for staleness)" -ForegroundColor Green
-} else {
-    Write-Host "    SKIP (Artifact not found)" -ForegroundColor Yellow
+    $res = & (Get-Command pwsh).Source -NoProfile -NonInteractive -File $importer `
+        -EvidenceBundlePath $validJson `
+        -CheckStalenessOnly `
+        -RepoRoot $RepoRoot 2>&1
+
+    if ($LASTEXITCODE -ne 0) { throw "Importer failed on valid artifact with exit $LASTEXITCODE`: $($res -join ' ')" }
+    $resText = $res -join "`n"
+    if ($resText -notmatch 'Sidecar hash check: PASS') {
+        throw "Expected sidecar hash check PASS in importer output, got: $resText"
+    }
+    if ($resText -notmatch 'Schema check: PASS') {
+        throw "Expected schema check PASS in importer output, got: $resText"
+    }
+    Write-Host "    PASS (Valid artifact verified, checksummed, schema-checked, and checked for staleness)" -ForegroundColor Green
+} finally {
+    if (Test-Path -LiteralPath $validJson) { Remove-Item -LiteralPath $validJson -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $validSidecar) { Remove-Item -LiteralPath $validSidecar -Force -ErrorAction SilentlyContinue }
 }
 
 # Test 2: Secret leakage fails closed

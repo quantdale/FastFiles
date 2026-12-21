@@ -48,7 +48,7 @@ $script:ParityWorkflowJobs = @('build', 'asan', 'hygiene', 'release-qualificatio
 if (-not $EvidenceRoot) {
     $EvidenceRoot = Join-Path $repoRoot 'verify\runs\ci-parity'
 }
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$stamp = "$(Get-Date -Format 'yyyyMMdd-HHmmss')-$PID"
 $runDir = Join-Path $EvidenceRoot $stamp
 New-Item -ItemType Directory -Path $runDir -Force | Out-Null
 $ciStatusDir = Join-Path $runDir 'ci-status'
@@ -150,7 +150,7 @@ $sourceBinding = Get-RepoBinding
 
 # ---- Step 1: preflight (hosted: toolchain discovery in every build job) ----
 $toolchainOk = $true
-$pfStatus = Invoke-ParityStep -Id 'preflight' -HostedRef 'ci.yml:37-45 toolchain discovery' -NeedsToolchain -UnavailableExitCode -Command @'
+$pfStatus = Invoke-ParityStep -Id 'preflight' -HostedRef 'ci.yml:41-49 toolchain discovery' -NeedsToolchain -UnavailableExitCode -Command @'
 $toolchain = Find-VSToolchain
 if (-not $toolchain) { Write-Host 'no VC toolchain'; exit 2 }
 Write-Host "VS $($toolchain.InstallationVersion); cmake=$($toolchain.CMakeExe)"
@@ -166,7 +166,7 @@ if (-not $toolchainOk) {
     Write-Host 'SKIPPED: no VC toolchain -- no build/test parity step could run.'
 } else {
     # ---- Step 2: policy gates (hosted pre-steps of build/asan/hygiene) ----
-    Invoke-ParityStep -Id 'policy' -HostedRef 'ci.yml:26-32,75-81,126-132 markers + diagnostic policy + drift + diff-check' -Command @'
+    Invoke-ParityStep -Id 'policy' -HostedRef 'ci.yml:30-36,79-85,151-157 markers + diagnostic policy + drift + diff-check' -Command @'
 & '{ROOT}\verify\check_source_markers.ps1'
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & '{ROOT}\verify\check_diagnostic_policy.ps1'
@@ -181,7 +181,7 @@ exit 0
 '@ | Out-Null
 
     # ---- Step 3: OpenSpec strict (hosted hygiene job) ----
-    Invoke-ParityStep -Id 'openspec' -HostedRef 'ci.yml:134-136 openspec validate --all --strict' -UnavailableExitCode -UnavailableReason 'REQUIRED-BUT-UNAVAILABLE: openspec CLI/network fetch unavailable on this host' -Command @'
+    Invoke-ParityStep -Id 'openspec' -HostedRef 'ci.yml:159-161 openspec validate --all --strict' -UnavailableExitCode -UnavailableReason 'REQUIRED-BUT-UNAVAILABLE: openspec CLI/network fetch unavailable on this host' -Command @'
 & '{ROOT}\verify\Invoke-OpenSpecStrict.ps1' -RepoRoot '{ROOT}'
 exit $LASTEXITCODE
 '@ | Out-Null
@@ -195,7 +195,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $t.CMakeExe --build --preset __PRESET__
 exit $LASTEXITCODE
 '@ -replace '__PRESET__', $preset
-        Invoke-ParityStep -Id "build-$preset" -HostedRef "ci.yml:9-63 build[$preset]" -NeedsToolchain -Command $cmd | Out-Null
+        Invoke-ParityStep -Id "build-$preset" -HostedRef "ci.yml:13-67 build[$preset]" -NeedsToolchain -Command $cmd | Out-Null
     }
 
     # ---- Step 5: CTest matrix (debug + release-test; analyze has no test preset) ----
@@ -205,17 +205,37 @@ Set-Location '{ROOT}'
 & $t.CTestExe --preset __PRESET__ --output-on-failure
 exit $LASTEXITCODE
 '@ -replace '__PRESET__', $preset
-        Invoke-ParityStep -Id "ctest-$preset" -HostedRef "ci.yml:51-63 ctest --preset $preset" -NeedsToolchain -Command $cmd | Out-Null
+        Invoke-ParityStep -Id "ctest-$preset" -HostedRef "ci.yml:55-67 ctest --preset $preset" -NeedsToolchain -Command $cmd | Out-Null
     }
 
     # ---- Step 6: ASAN slice (exact hosted target/test list) ----
-    Invoke-ParityStep -Id 'asan-slice' -HostedRef 'ci.yml:83-114 asan 14 targets + 14 tests' -NeedsToolchain -Command @'
+    Invoke-ParityStep -Id 'asan-slice' -HostedRef 'ci.yml:87-139 asan 14 targets + 14 tests' -NeedsToolchain -Command @'
 Set-Location '{ROOT}'
 & $t.CMakeExe --preset asan
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $t.CMakeExe --build --preset asan --target ffprotocol_fuzz_tests ffprotocol_tests ffipc_framing_tests ffipc_listener_lifecycle_tests ffvolumescanner_terminal_tests ffmftparser_tests ffusnrecord_tests ffsetup_package_trust_tests ffsetup_pipe_access_tests ffindexstore_projection_tests ffindexstore_flat_hash_map_tests ffindexstore_store_projection_model_tests ffengine_snapshot_publisher_tests ffengine_index_pipeline_tests
+$asanTargets = @(
+    'ffprotocol_fuzz_tests', 'ffprotocol_tests',
+    'ffipc_framing_tests', 'ffipc_listener_lifecycle_tests',
+    'ffvolumescanner_terminal_tests', 'ffmftparser_tests', 'ffusnrecord_tests',
+    'ffsetup_package_trust_tests', 'ffsetup_pipe_access_tests',
+    'ffindexstore_projection_tests', 'ffindexstore_flat_hash_map_tests',
+    'ffindexstore_store_projection_model_tests',
+    'ffengine_snapshot_publisher_tests', 'ffengine_index_pipeline_tests'
+)
+& $t.CMakeExe --build --preset asan --target @asanTargets
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $t.CTestExe --test-dir build/asan -R '^(ffprotocol_fuzz_tests|ffprotocol_tests|ffipc_framing_tests|ffipc_listener_lifecycle_tests|ffvolumescanner_terminal_tests|ffmftparser_tests|ffusnrecord_tests|ffsetup_package_trust_tests|ffsetup_pipe_access_tests|ffindexstore_projection_tests|ffindexstore_flat_hash_map_tests|ffindexstore_store_projection_model_tests|ffengine_snapshot_publisher_tests|ffengine_index_pipeline_tests)$' --output-on-failure
+$asanRegex = '^(' + ($asanTargets -join '|') + ')$'
+$discoveryJson = (& $t.CTestExe --test-dir build/asan -R $asanRegex --show-only=json-v1 | Out-String)
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$discoveredTests = @((ConvertFrom-Json -InputObject $discoveryJson).tests | ForEach-Object { [string]$_.name } | Sort-Object -Unique)
+$expectedTests = @($asanTargets | Sort-Object -Unique)
+$missingTests = @($expectedTests | Where-Object { $_ -notin $discoveredTests })
+$unexpectedTests = @($discoveredTests | Where-Object { $_ -notin $expectedTests })
+if ($discoveredTests.Count -eq 0 -or $missingTests.Count -gt 0 -or $unexpectedTests.Count -gt 0) {
+    Write-Host "ASan CTest discovery mismatch: discovered=$($discoveredTests.Count)/$($expectedTests.Count); missing=[$($missingTests -join ', ')]; unexpected=[$($unexpectedTests -join ', ')]"
+    exit 1
+}
+& $t.CTestExe --test-dir build/asan -R $asanRegex --output-on-failure --no-tests=error
 exit $LASTEXITCODE
 '@ | Out-Null
 
@@ -236,9 +256,11 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & '{ROOT}\verify\certification\tests\run-all-tests.ps1' -HeadlessOnly
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Get-ChildItem -Path (Join-Path '{ROOT}' 'verify\visual\tests\*.ps1') | ForEach-Object {
-    & $_.FullName
-    if ($LASTEXITCODE -ne 0) { throw "visual contract $($_.Name) failed" }
+$visualTests = @(Get-ChildItem -Path (Join-Path '{ROOT}' 'verify\visual\tests\*.ps1'))
+if ($visualTests.Count -eq 0) { throw 'No visual contract tests matched verify\visual\tests\*.ps1' }
+foreach ($visualTest in $visualTests) {
+    & $visualTest.FullName
+    if ($LASTEXITCODE -ne 0) { throw "visual contract $($visualTest.Name) failed" }
 }
 $qualification = Join-Path $statusDir 'exact-tree-qualification.json'
 & '{ROOT}\verify\qualification\Invoke-ExactTreeQualification.ps1' -OutputPath $qualification -Format human
@@ -248,10 +270,10 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & '{ROOT}\verify\status\New-ReleaseReadinessReport.ps1' -SkipCtest -OutputDirectory $statusDir -VerificationRunResultPath $qualification -Format human
 exit $LASTEXITCODE
 '@
-    Invoke-ParityStep -Id 'hygiene-suite' -HostedRef 'ci.yml:116-181 status + contracts + visual + exact-tree' -Command $hygieneCommand | Out-Null
+    Invoke-ParityStep -Id 'hygiene-suite' -HostedRef 'ci.yml:141-210 status + contracts + visual + exact-tree' -Command $hygieneCommand | Out-Null
 
     # ---- Step 8: unsigned release qualification (retained evidence assertions) ----
-    Invoke-ParityStep -Id 'release-candidate' -HostedRef 'ci.yml:183-224 unsigned release qualification' -NeedsToolchain -Command @'
+    Invoke-ParityStep -Id 'release-candidate' -HostedRef 'ci.yml:212-253 unsigned release qualification' -NeedsToolchain -Command @'
 Set-Location '{ROOT}'
 & $t.CMakeExe --preset release-test
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

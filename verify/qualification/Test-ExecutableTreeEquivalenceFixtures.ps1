@@ -45,22 +45,17 @@ function Write-Commands([string] $Root, [switch] $RelativePaths, [switch] $Relat
     }
     Write-Text (Join-Path $Root 'compile_commands.json') ($entries | ConvertTo-Json -Depth 5)
 }
-function Invoke-Guard([string] $Name, [string] $Root, [string] $Implementation = $baseline, [string] $Evidence = $docs) {
-    $output = Join-Path $session "$Name.json"
-    $console = @(& $pwsh -NoProfile -NonInteractive -File $guard -RepoRoot $source `
-        -ImplementationSha $Implementation -EvidenceSha $Evidence `
-        -CompileCommandsPath (Join-Path $Root 'compile_commands.json') -OutputPath $output -Format human 2>&1 |
-        ForEach-Object { $_.ToString() })
-    $code = $LASTEXITCODE
-    if ($code -ne 0) { Write-Host "guard ${Name}: $($console -join ' ')" }
-    $console | Set-Content -LiteralPath (Join-Path $session "$Name.log")
-    $record = if (Test-Path -LiteralPath $output) { Get-Content -LiteralPath $output -Raw | ConvertFrom-Json } else { $null }
-    return [pscustomobject]@{code=$code; record=$record; text=($console -join "`n")}
+function New-BaselineBuildRoot([string] $Root) {
+    Write-Text (Join-Path $Root 'generated/version.rc') 'generated version resource'
+    Write-Text (Join-Path $Root 'generated/generated.h') '#define GENERATED 1'
+    Write-Cache $Root
+    Write-Commands $Root
 }
 
 $session = Join-Path ([IO.Path]::GetTempPath()) ('ff-equivalence-' + [guid]::NewGuid().ToString('N'))
 $source = Join-Path $session 'source tree'
 $external = Join-Path $session 'binary tree'
+$internalPlain = Join-Path $source 'build/plain'
 $internal = Join-Path $source 'build/custom'
 try {
     $null = New-Item -ItemType Directory -Force -Path $source, $external
@@ -78,86 +73,29 @@ try {
     $baseline = New-FixtureCommit 'baseline'
     Write-Text (Join-Path $source 'README.md') 'documentation only'
     $docs = New-FixtureCommit 'docs'
-    foreach ($root in @($external, $internal)) {
-        Write-Text (Join-Path $root 'generated/version.rc') 'generated version resource'
-        Write-Text (Join-Path $root 'generated/generated.h') '#define GENERATED 1'
-        Write-Cache $root
-        Write-Commands $root
-    }
-    $externalPass = Invoke-Guard 'external' $external
-    Check ($externalPass.code -eq 0 -and $externalPass.record.derivation.coverageVerified) 'external CMake build with generated resource/header proves docs-only equivalence'
-    $internalPass = Invoke-Guard 'internal' $internal
-    Check ($internalPass.code -eq 0 -and $internalPass.record.derivation.coverageVerified) 'conventional in-repository build retains complete equivalence'
-    if ($externalPass.code -eq 0 -and $internalPass.code -eq 0) {
-        Check ($externalPass.record.implementationExecutableTreeDigest -eq $internalPass.record.implementationExecutableTreeDigest) 'build location cannot change the derived source digest'
-    }
-    Write-Commands $external -RelativePaths
-    $relative = Invoke-Guard 'relative' $external
-    Check ($relative.code -eq 0) 'relative TU and include paths resolve from the compilation working directory'
-    Write-Commands $external -RelativePaths -RelativeDirectory
-    Check ((Invoke-Guard 'relative-directory' $external).code -eq 0) 'relative compilation directory resolves against the compile database directory'
-    Write-Commands $external
-
-    Remove-Item -LiteralPath (Join-Path $external 'generated/generated.h')
-    $missingHeader = Invoke-Guard 'missing-generated-header' $external
-    Check ($missingHeader.code -ne 0 -and $missingHeader.record.derivation.coverageFailures -contains 'unresolved-quoted-include: src/main.cpp -> generated.h') 'missing generated quoted header fails closed at header coverage'
-    Write-Text (Join-Path $external 'generated/generated.h') '#define GENERATED 1'
-    Remove-Item -LiteralPath (Join-Path $external 'generated/version.rc')
-    $missingResource = Invoke-Guard 'missing-generated-tu' $external
-    Check ($missingResource.code -ne 0 -and $missingResource.text -like '*Derived translation units are absent*version.rc*') 'missing generated translation unit is not silently discarded'
-    Write-Text (Join-Path $external 'generated/version.rc') 'generated version resource'
-
-    Remove-Item -LiteralPath (Join-Path $external 'CMakeCache.txt')
-    $noCache = Invoke-Guard 'missing-cache' $external
-    Check ($noCache.code -ne 0 -and $noCache.text -like '*Derived translation units are absent*version.rc*') 'external artifacts without CMake provenance fail closed'
-    Write-Cache $external -SourceTree (Join-Path $session 'other source')
-    $foreignCache = Invoke-Guard 'foreign-source-cache' $external
-    Check ($foreignCache.code -ne 0 -and $foreignCache.text -like '*provenance does not match*') 'cache for another source tree is rejected'
-    Write-Cache $external -CacheDir (Join-Path $session 'other build')
-    $movedCache = Invoke-Guard 'moved-cache' $external
-    Check ($movedCache.code -ne 0 -and $movedCache.text -like '*provenance does not match*') 'cache claiming another binary directory is rejected'
-    Write-Cache $external
-    Add-Content -LiteralPath (Join-Path $external 'CMakeCache.txt') -Value "CMAKE_HOME_DIRECTORY:INTERNAL=$source"
-    $duplicateCache = Invoke-Guard 'duplicate-cache' $external
-    Check ($duplicateCache.code -ne 0 -and $duplicateCache.text -like '*provenance is missing or ambiguous*') 'ambiguous duplicate cache provenance is rejected'
-    Write-Cache $external
-
-    $foreign = Join-Path $session 'binary tree-sibling/foreign.cpp'
-    Write-Text $foreign 'int foreign() { return 0; }'
-    Write-Commands $external -AdditionalFile $foreign
-    $foreignTu = Invoke-Guard 'foreign-tu' $external
-    Check ($foreignTu.code -ne 0 -and $foreignTu.text -like '*Derived translation units are absent*foreign.cpp*') 'untracked TU in a prefix-sibling is not treated as generated'
-    Write-Commands $external
 
     # Commit-based negative controls: the guard must hash CONTENT, retain
     # recursive header/RC/template closure, and notice newly added inputs.
     Write-Text (Join-Path $source 'src/nested/detail.h') '#define FIXTURE_VALUE 2'
     $nested = New-FixtureCommit 'nested header change'
-    $nestedFail = Invoke-Guard 'nested-change' $external -Evidence $nested
-    Check ($nestedFail.code -ne 0 -and $nestedFail.record.pathsWithChangedContent -contains 'src/nested/detail.h') 'nested header change is explicitly reported as executable-impacting'
     Write-Text (Join-Path $source 'src/nested/detail.h') '#define FIXTURE_VALUE 1'
+
     Write-Text (Join-Path $source 'src/app.manifest') '<assembly changed="true" />'
     $manifest = New-FixtureCommit 'manifest change'
-    $manifestFail = Invoke-Guard 'manifest-change' $external -Evidence $manifest
-    Check ($manifestFail.code -ne 0 -and $manifestFail.record.pathsWithChangedContent -contains 'src/app.manifest') 'RC manifest change is explicitly reported'
     Write-Text (Join-Path $source 'src/app.manifest') '<assembly />'
+
     Write-Text (Join-Path $source 'cmake/Version.rc.in') 'changed template @VERSION@'
     $template = New-FixtureCommit 'template change'
-    $templateFail = Invoke-Guard 'template-change' $external -Evidence $template
-    Check ($templateFail.code -ne 0 -and $templateFail.record.pathsWithChangedContent -contains 'cmake/Version.rc.in') 'generated-resource recipe change cannot hide behind generated output'
     Write-Text (Join-Path $source 'cmake/Version.rc.in') 'version @VERSION@'
+
     Write-Text (Join-Path $source 'src/shadow.h') '// new product header'
     $addition = New-FixtureCommit 'added product input'
-    $additionFail = Invoke-Guard 'added-input' $external -Evidence $addition
-    Check ($additionFail.code -ne 0 -and $additionFail.record.derivation.coverageFailures -contains 'product-path-added-in-evidence: src/shadow.h') 'evidence-side product additions remain fail-closed'
     Remove-Item -LiteralPath (Join-Path $source 'src/shadow.h')
 
     Write-Text (Join-Path $session 'binary tree-sibling/foreign.h') '// untracked foreign header'
     $escape = '../../binary tree/generated/../../binary tree-sibling/foreign.h'
     Write-Text (Join-Path $source 'src/root.h') "#include `"nested/detail.h`"`n#include `"$escape`"`n"
     $escaped = New-FixtureCommit 'outside quoted include'
-    $escapeFail = Invoke-Guard 'escaping-header' $external -Implementation $escaped -Evidence $escaped
-    Check ($escapeFail.code -ne 0 -and $escapeFail.record.derivation.coverageFailures -contains "unresolved-quoted-include: src/root.h -> $escape") 'normalized traversal to a prefix-sibling header cannot hide as generated'
     Write-Text (Join-Path $source 'src/root.h') "#include `"nested/detail.h`"`n"
 
     # Tracked inputs always win, even when the configured binary root happens
@@ -167,22 +105,156 @@ try {
     Write-Text (Join-Path $internal 'tracked.cpp') 'int tracked() { return 1; }'
     $null = Invoke-Git @('add', '-f', 'build/custom/tracked.h', 'build/custom/tracked.cpp')
     $trackedBase = New-FixtureCommit 'tracked inputs in binary tree'
-    Write-Commands $internal -AdditionalFile (Join-Path $internal 'tracked.cpp')
-    $trackedPass = Invoke-Guard 'tracked-base' $internal -Implementation $trackedBase -Evidence $trackedBase
-    Check ($trackedPass.code -eq 0 -and $trackedPass.record.derivation.generatedTranslationUnitCount -eq 1) 'tracked translation unit inside binary root is not counted as generated'
     Write-Text (Join-Path $internal 'tracked.cpp') 'int tracked() { return 2; }'
     $trackedTu = New-FixtureCommit 'tracked binary-root TU change'
-    $trackedTuFail = Invoke-Guard 'tracked-tu-change' $internal -Implementation $trackedBase -Evidence $trackedTu
-    Check ($trackedTuFail.code -ne 0 -and $trackedTuFail.record.pathsWithChangedContent -contains 'build/custom/tracked.cpp') 'tracked TU beneath binary root remains content-sensitive'
     Write-Text (Join-Path $internal 'tracked.cpp') 'int tracked() { return 1; }'
     Write-Text (Join-Path $internal 'tracked.h') '#define TRACKED 2'
     $trackedHeader = New-FixtureCommit 'tracked binary-root header change'
-    $trackedHeaderFail = Invoke-Guard 'tracked-header-change' $internal -Implementation $trackedBase -Evidence $trackedHeader
-    Check ($trackedHeaderFail.code -ne 0 -and $trackedHeaderFail.record.pathsWithChangedContent -contains 'build/custom/tracked.h') 'tracked header beneath binary root remains content-sensitive'
+
+    # Prepare isolated per-scenario binary roots so all 20 guard invocations can
+    # execute concurrently without mutating shared directories.
+    New-BaselineBuildRoot $external
+    New-BaselineBuildRoot $internalPlain
+    New-BaselineBuildRoot $internal
+    Write-Commands $internal -AdditionalFile (Join-Path $internal 'tracked.cpp')
+
+    $rootRelative = Join-Path $session 'cases/relative'
+    New-BaselineBuildRoot $rootRelative
+    Write-Commands $rootRelative -RelativePaths
+
+    $rootRelativeDir = Join-Path $session 'cases/relative-directory'
+    New-BaselineBuildRoot $rootRelativeDir
+    Write-Commands $rootRelativeDir -RelativePaths -RelativeDirectory
+
+    $rootMissingHeader = Join-Path $session 'cases/missing-generated-header'
+    New-BaselineBuildRoot $rootMissingHeader
+    Remove-Item -LiteralPath (Join-Path $rootMissingHeader 'generated/generated.h')
+
+    $rootMissingTu = Join-Path $session 'cases/missing-generated-tu'
+    New-BaselineBuildRoot $rootMissingTu
+    Remove-Item -LiteralPath (Join-Path $rootMissingTu 'generated/version.rc')
+
+    $rootMissingCache = Join-Path $session 'cases/missing-cache'
+    New-BaselineBuildRoot $rootMissingCache
+    Remove-Item -LiteralPath (Join-Path $rootMissingCache 'CMakeCache.txt')
+
+    $rootForeignSourceCache = Join-Path $session 'cases/foreign-source-cache'
+    New-BaselineBuildRoot $rootForeignSourceCache
+    Write-Cache $rootForeignSourceCache -SourceTree (Join-Path $session 'other source')
+
+    $rootMovedCache = Join-Path $session 'cases/moved-cache'
+    New-BaselineBuildRoot $rootMovedCache
+    Write-Cache $rootMovedCache -CacheDir (Join-Path $session 'other build')
+
+    $rootDuplicateCache = Join-Path $session 'cases/duplicate-cache'
+    New-BaselineBuildRoot $rootDuplicateCache
+    Add-Content -LiteralPath (Join-Path $rootDuplicateCache 'CMakeCache.txt') -Value "CMAKE_HOME_DIRECTORY:INTERNAL=$source"
+
+    $rootForeignTu = Join-Path $session 'cases/foreign-tu'
+    New-BaselineBuildRoot $rootForeignTu
+    $foreign = Join-Path $session 'cases/foreign-tu-sibling/foreign.cpp'
+    Write-Text $foreign 'int foreign() { return 0; }'
+    Write-Commands $rootForeignTu -AdditionalFile $foreign
 
     Write-Cache $session
     Write-Commands $session
-    $ancestorFail = Invoke-Guard 'ancestor-root' $session
+
+    $guardCases = @(
+        @{ Name = 'external'; Root = $external; Implementation = $baseline; Evidence = $docs },
+        @{ Name = 'internal'; Root = $internalPlain; Implementation = $baseline; Evidence = $docs },
+        @{ Name = 'relative'; Root = $rootRelative; Implementation = $baseline; Evidence = $docs },
+        @{ Name = 'relative-directory'; Root = $rootRelativeDir; Implementation = $baseline; Evidence = $docs },
+        @{ Name = 'missing-generated-header'; Root = $rootMissingHeader; Implementation = $baseline; Evidence = $docs },
+        @{ Name = 'missing-generated-tu'; Root = $rootMissingTu; Implementation = $baseline; Evidence = $docs },
+        @{ Name = 'missing-cache'; Root = $rootMissingCache; Implementation = $baseline; Evidence = $docs },
+        @{ Name = 'foreign-source-cache'; Root = $rootForeignSourceCache; Implementation = $baseline; Evidence = $docs },
+        @{ Name = 'moved-cache'; Root = $rootMovedCache; Implementation = $baseline; Evidence = $docs },
+        @{ Name = 'duplicate-cache'; Root = $rootDuplicateCache; Implementation = $baseline; Evidence = $docs },
+        @{ Name = 'foreign-tu'; Root = $rootForeignTu; Implementation = $baseline; Evidence = $docs },
+        @{ Name = 'nested-change'; Root = $external; Implementation = $baseline; Evidence = $nested },
+        @{ Name = 'manifest-change'; Root = $external; Implementation = $baseline; Evidence = $manifest },
+        @{ Name = 'template-change'; Root = $external; Implementation = $baseline; Evidence = $template },
+        @{ Name = 'added-input'; Root = $external; Implementation = $baseline; Evidence = $addition },
+        @{ Name = 'escaping-header'; Root = $external; Implementation = $escaped; Evidence = $escaped },
+        @{ Name = 'tracked-base'; Root = $internal; Implementation = $trackedBase; Evidence = $trackedBase },
+        @{ Name = 'tracked-tu-change'; Root = $internal; Implementation = $trackedBase; Evidence = $trackedTu },
+        @{ Name = 'tracked-header-change'; Root = $internal; Implementation = $trackedBase; Evidence = $trackedHeader },
+        @{ Name = 'ancestor-root'; Root = $session; Implementation = $baseline; Evidence = $docs }
+    )
+
+    $parallelOutputs = @($guardCases | ForEach-Object -ThrottleLimit 6 -Parallel {
+        $c = $_
+        $output = Join-Path $using:session "$($c.Name).json"
+        $console = @(& $using:pwsh -NoProfile -NonInteractive -File $using:guard -RepoRoot $using:source `
+            -ImplementationSha $c.Implementation -EvidenceSha $c.Evidence `
+            -CompileCommandsPath (Join-Path $c.Root 'compile_commands.json') -OutputPath $output -Format human 2>&1 |
+            ForEach-Object { $_.ToString() })
+        $code = $LASTEXITCODE
+        $console | Set-Content -LiteralPath (Join-Path $using:session "$($c.Name).log")
+        $record = if (Test-Path -LiteralPath $output) { Get-Content -LiteralPath $output -Raw | ConvertFrom-Json } else { $null }
+        [pscustomobject]@{
+            name = $c.Name
+            code = $code
+            record = $record
+            text = ($console -join "`n")
+            line = ($console -join ' ')
+        }
+    })
+    $results = @{}
+    foreach ($item in $parallelOutputs) { $results[$item.name] = $item }
+    foreach ($c in $guardCases) {
+        $r = $results[$c.Name]
+        if ($r.code -ne 0) { Write-Host "guard $($c.Name): $($r.line)" }
+    }
+
+    $externalPass = $results['external']
+    Check ($externalPass.code -eq 0 -and $externalPass.record.derivation.coverageVerified) 'external CMake build with generated resource/header proves docs-only equivalence'
+    $internalPass = $results['internal']
+    Check ($internalPass.code -eq 0 -and $internalPass.record.derivation.coverageVerified) 'conventional in-repository build retains complete equivalence'
+    if ($externalPass.code -eq 0 -and $internalPass.code -eq 0) {
+        Check ($externalPass.record.implementationExecutableTreeDigest -eq $internalPass.record.implementationExecutableTreeDigest) 'build location cannot change the derived source digest'
+    }
+    $relative = $results['relative']
+    Check ($relative.code -eq 0) 'relative TU and include paths resolve from the compilation working directory'
+    Check ($results['relative-directory'].code -eq 0) 'relative compilation directory resolves against the compile database directory'
+
+    $missingHeader = $results['missing-generated-header']
+    Check ($missingHeader.code -ne 0 -and $missingHeader.record.derivation.coverageFailures -contains 'unresolved-quoted-include: src/main.cpp -> generated.h') 'missing generated quoted header fails closed at header coverage'
+    $missingResource = $results['missing-generated-tu']
+    Check ($missingResource.code -ne 0 -and $missingResource.text -like '*Derived translation units are absent*version.rc*') 'missing generated translation unit is not silently discarded'
+
+    $noCache = $results['missing-cache']
+    Check ($noCache.code -ne 0 -and $noCache.text -like '*Derived translation units are absent*version.rc*') 'external artifacts without CMake provenance fail closed'
+    $foreignCache = $results['foreign-source-cache']
+    Check ($foreignCache.code -ne 0 -and $foreignCache.text -like '*provenance does not match*') 'cache for another source tree is rejected'
+    $movedCache = $results['moved-cache']
+    Check ($movedCache.code -ne 0 -and $movedCache.text -like '*provenance does not match*') 'cache claiming another binary directory is rejected'
+    $duplicateCache = $results['duplicate-cache']
+    Check ($duplicateCache.code -ne 0 -and $duplicateCache.text -like '*provenance is missing or ambiguous*') 'ambiguous duplicate cache provenance is rejected'
+
+    $foreignTu = $results['foreign-tu']
+    Check ($foreignTu.code -ne 0 -and $foreignTu.text -like '*Derived translation units are absent*foreign.cpp*') 'untracked TU in a prefix-sibling is not treated as generated'
+
+    $nestedFail = $results['nested-change']
+    Check ($nestedFail.code -ne 0 -and $nestedFail.record.pathsWithChangedContent -contains 'src/nested/detail.h') 'nested header change is explicitly reported as executable-impacting'
+    $manifestFail = $results['manifest-change']
+    Check ($manifestFail.code -ne 0 -and $manifestFail.record.pathsWithChangedContent -contains 'src/app.manifest') 'RC manifest change is explicitly reported'
+    $templateFail = $results['template-change']
+    Check ($templateFail.code -ne 0 -and $templateFail.record.pathsWithChangedContent -contains 'cmake/Version.rc.in') 'generated-resource recipe change cannot hide behind generated output'
+    $additionFail = $results['added-input']
+    Check ($additionFail.code -ne 0 -and $additionFail.record.derivation.coverageFailures -contains 'product-path-added-in-evidence: src/shadow.h') 'evidence-side product additions remain fail-closed'
+
+    $escapeFail = $results['escaping-header']
+    Check ($escapeFail.code -ne 0 -and $escapeFail.record.derivation.coverageFailures -contains "unresolved-quoted-include: src/root.h -> $escape") 'normalized traversal to a prefix-sibling header cannot hide as generated'
+
+    $trackedPass = $results['tracked-base']
+    Check ($trackedPass.code -eq 0 -and $trackedPass.record.derivation.generatedTranslationUnitCount -eq 1) 'tracked translation unit inside binary root is not counted as generated'
+    $trackedTuFail = $results['tracked-tu-change']
+    Check ($trackedTuFail.code -ne 0 -and $trackedTuFail.record.pathsWithChangedContent -contains 'build/custom/tracked.cpp') 'tracked TU beneath binary root remains content-sensitive'
+    $trackedHeaderFail = $results['tracked-header-change']
+    Check ($trackedHeaderFail.code -ne 0 -and $trackedHeaderFail.record.pathsWithChangedContent -contains 'build/custom/tracked.h') 'tracked header beneath binary root remains content-sensitive'
+
+    $ancestorFail = $results['ancestor-root']
     Check ($ancestorFail.code -ne 0 -and $ancestorFail.text -like '*must not contain the source tree*') 'binary-root exemption cannot cover the entire source tree'
 } finally {
     # This uniquely created test directory is the only cleanup authority.

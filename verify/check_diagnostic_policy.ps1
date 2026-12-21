@@ -44,8 +44,61 @@ Check ($uiTestText -match 'if\(FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED\)' -and
        $uiTestText -match 'target_compile_definitions\(ffengine_discovery_tests PRIVATE FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED\)') `
     'the only additional definition is explicitly scoped to the disposable Debug discovery test'
 Check ($rootCMakeText -notmatch 'target_compile_definitions\([^)]*FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED' -and
+       @($setupText -split "`r?`n" | Where-Object { $_ -match 'target_compile_definitions\(' -and $_ -notmatch 'target_compile_definitions\(ffsetup\b' -and $_ -match 'FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED' }).Count -eq 0 -and
        @($uiTestText -split "`r?`n" | Where-Object { $_ -match 'target_compile_definitions\(' -and $_ -notmatch 'ffengine_discovery_tests' -and $_ -match 'FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED' }).Count -eq 0) `
     'no unrelated application target receives the diagnostic definition'
+
+$repoRootFull = [System.IO.Path]::GetFullPath($RepoRoot)
+$allowedCmakeFiles = @(
+    'CMakeLists.txt',
+    'src/setup/CMakeLists.txt',
+    'tests/ui/CMakeLists.txt'
+)
+$skippedDirs = @('.git', '.local', 'build', 'out', 'third_party')
+$skippedRelDirs = @('verify/runs', 'verify/baselines', 'verify/.signing')
+$unexpectedCmakeHits = [System.Collections.Generic.List[string]]::new()
+$dirQueue = [System.Collections.Generic.Queue[string]]::new()
+$dirQueue.Enqueue($repoRootFull)
+while ($dirQueue.Count -gt 0) {
+    $currentDir = $dirQueue.Dequeue()
+    foreach ($subDir in [System.IO.Directory]::EnumerateDirectories($currentDir)) {
+        $leaf = [System.IO.Path]::GetFileName($subDir)
+        if ($skippedDirs -contains $leaf) { continue }
+        $relDir = [System.IO.Path]::GetRelativePath($repoRootFull, $subDir).Replace('\', '/')
+        if ($skippedRelDirs -contains $relDir) { continue }
+        $dirQueue.Enqueue($subDir)
+    }
+    $cmakeFile = Join-Path $currentDir 'CMakeLists.txt'
+    if ([System.IO.File]::Exists($cmakeFile)) {
+        $rel = [System.IO.Path]::GetRelativePath($repoRootFull, $cmakeFile).Replace('\', '/')
+        if ($allowedCmakeFiles -notcontains $rel) {
+            $text = [System.IO.File]::ReadAllText($cmakeFile)
+            if ($text.IndexOf('FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED', [System.StringComparison]::Ordinal) -ge 0) {
+                $unexpectedCmakeHits.Add($rel)
+            }
+        }
+    }
+}
+Check ($unexpectedCmakeHits.Count -eq 0) `
+    ("no non-allowlisted CMakeLists.txt references FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED" + $(if ($unexpectedCmakeHits.Count -gt 0) { " (found: $($unexpectedCmakeHits -join ', '))" } else { '' }))
+
+$allowedSrcFiles = @(
+    'src/setup/src/AuthenticodeVerification.cpp'
+)
+$unexpectedSrcHits = [System.Collections.Generic.List[string]]::new()
+$srcRoot = Join-Path $repoRootFull 'src'
+foreach ($srcFile in [System.IO.Directory]::EnumerateFiles($srcRoot, '*', [System.IO.SearchOption]::AllDirectories)) {
+    $ext = [System.IO.Path]::GetExtension($srcFile)
+    if ($ext -ne '.cpp' -and $ext -ne '.h' -and $ext -ne '.hpp' -and $ext -ne '.c') { continue }
+    $rel = [System.IO.Path]::GetRelativePath($repoRootFull, $srcFile).Replace('\', '/')
+    if ($allowedSrcFiles -contains $rel) { continue }
+    $text = [System.IO.File]::ReadAllText($srcFile)
+    if ($text.IndexOf('FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED', [System.StringComparison]::Ordinal) -ge 0) {
+        $unexpectedSrcHits.Add($rel)
+    }
+}
+Check ($unexpectedSrcHits.Count -eq 0) `
+    ("no non-allowlisted source file under src/ references FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED" + $(if ($unexpectedSrcHits.Count -gt 0) { " (found: $($unexpectedSrcHits -join ', '))" } else { '' }))
 
 $presets = Get-Content -LiteralPath (Join-Path $RepoRoot 'CMakePresets.json') -Raw | ConvertFrom-Json
 foreach ($presetName in @('release', 'release-test')) {

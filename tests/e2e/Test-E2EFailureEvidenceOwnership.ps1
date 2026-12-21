@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $module = Import-Module (Join-Path $repo 'verify/e2e/FastFilesE2E.psm1') -Force -PassThru
-$parent = [IO.Path]::GetFullPath((Join-Path $repo 'build/e2e-failure-ownership'))
+$parent = [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) 'FastFiles-e2e-failure-ownership'))
 $root = Join-Path $parent ([guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $root
 $marker = Join-Path $root '.owned-e2e-failure-ownership'
@@ -311,6 +311,10 @@ try {
         [IO.Path]::GetFileName($resolvedRoot) -notmatch '^[0-9a-f]{32}$' -or
         -not (Test-Path -LiteralPath $marker -PathType Leaf)) { throw 'Refusing cleanup outside the uniquely owned marked test root.' }
     Remove-Item -LiteralPath $resolvedRoot -Recurse -Force
+    if ((Test-Path -LiteralPath $parent -PathType Container) -and
+        @([System.IO.Directory]::EnumerateFileSystemEntries($parent)).Count -eq 0) {
+        Remove-Item -LiteralPath $parent -Force -ErrorAction SilentlyContinue
+    }
 }
 if ($failures) { throw "$failures E2E failure-evidence ownership checks failed." }
 Write-Host 'PASS: E2E failure-evidence ownership checks completed.'

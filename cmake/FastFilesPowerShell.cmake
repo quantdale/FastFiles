@@ -25,6 +25,15 @@ function(ff_resolve_powershell out_variable)
                 "PowerShell executable used by native CTest children")
         else()
             unset(${out_variable} CACHE)
+            set(${out_variable} "")
+            get_property(_ff_pwsh_missing_warned GLOBAL PROPERTY FF_POWERSHELL_MISSING_WARNED)
+            if(NOT _ff_pwsh_missing_warned)
+                set_property(GLOBAL PROPERTY FF_POWERSHELL_MISSING_WARNED TRUE)
+                message(WARNING
+                    "PowerShell 7 (pwsh) was not found; skipping PowerShell-gated CTest suites "
+                    "(drift, governance, status, providers, verification, uia-driver, e2e). "
+                    "Install PowerShell 7 (pwsh) or pass -D${out_variable}=<path/to/pwsh.exe> to enable them.")
+            endif()
         endif()
     endif()
 

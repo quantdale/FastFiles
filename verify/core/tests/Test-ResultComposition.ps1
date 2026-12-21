@@ -20,7 +20,7 @@ function Test-WorkerBoundaryAvailable {
     try {
         $probe = Start-Process -FilePath $pwsh.Source -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'exit 0') `
             -PassThru -WindowStyle Hidden -ErrorAction Stop
-        if (-not $probe.WaitForExit(5000)) {
+        if (-not $probe.WaitForExit(15000)) {
             try { $probe.Kill() } catch { }
             try { $probe.WaitForExit() } catch { }
             return $false
@@ -52,7 +52,7 @@ function Test-FixtureAvailability { [pscustomobject]@{ Available = $true; Reason
 function Invoke-Fixture {
     param($RunContext, $Fingerprint, [string]$ArtifactsDir, [hashtable]$Options)
     $mode = [string]$Options.FixtureMode
-    if ($mode -eq 'timeout') { Start-Sleep -Seconds 35 }
+    if ($mode -eq 'timeout') { Start-Sleep -Seconds 30 }
     if ($mode -eq 'crash') { throw 'simulated capability crash' }
     if ($mode -eq 'cancel') {
         return [pscustomobject]@{
@@ -203,28 +203,61 @@ Export-ModuleMember -Function Test-FixtureAvailability, Invoke-Fixture, Get-Fixt
             Check ($passEnvelope.status -eq 'PASS' -and $passEnvelope.runId -eq $passContext.RunId -and $passEnvelope.invocationId -eq $passContext.InvocationId) 'worker pass is identity-bound and persisted as one envelope'
             Check (@($passEnvelope.subResults).Count -eq 1 -and $passEnvelope.subResults[0].scenarioId -eq 'fixture-scenario') 'worker pass preserves a stable child scenario'
 
-            foreach ($case in @(
-                @{ Name = 'multi'; Mode = 'multi'; Status = 'FAIL'; Classification = 'HARNESS_ERROR'; Label = 'multiple worker results are harness failure' },
-                @{ Name = 'missing'; Mode = 'missing'; Status = 'FAIL'; Classification = 'HARNESS_ERROR'; Label = 'missing worker result is harness failure' },
-                @{ Name = 'badstatus'; Mode = 'badstatus'; Status = 'FAIL'; Classification = 'HARNESS_ERROR'; Label = 'unsupported result status is harness failure' },
-                @{ Name = 'timeout'; Mode = 'timeout'; Status = 'FAIL'; Classification = 'TIMEOUT'; Label = 'worker timeout is terminal TIMEOUT' },
-                @{ Name = 'crash'; Mode = 'crash'; Status = 'FAIL'; Classification = 'HARNESS_ERROR'; Label = 'worker crash is terminal HARNESS_ERROR' },
-                @{ Name = 'cancel'; Mode = 'cancel'; Status = 'FAIL'; Classification = 'CANCELLED'; Label = 'worker cancellation is terminal CANCELLED' }
-            )) {
-                $context = New-FixtureRunContext -Name $case.Name
-                $envelope = Invoke-Capability -Capability $capability -RunContext $context -Fingerprint $fingerprint -Options @{ FixtureMode = $case.Mode }
-                Write-Host ("fixture {0} observed status={1} classification={2} reason={3} summary={4}" -f $case.Mode, $envelope.status, $envelope.classification, $envelope.reason, $envelope.summary)
-                Check ($envelope.status -eq $case.Status -and $envelope.classification -eq $case.Classification) $case.Label
+            $cases = @(
+                @{ Name = 'multi'; Mode = 'multi'; Status = 'FAIL'; Classification = 'HARNESS_ERROR'; Label = 'multiple worker results are harness failure'; TimeoutSeconds = 30 },
+                @{ Name = 'missing'; Mode = 'missing'; Status = 'FAIL'; Classification = 'HARNESS_ERROR'; Label = 'missing worker result is harness failure'; TimeoutSeconds = 30 },
+                @{ Name = 'badstatus'; Mode = 'badstatus'; Status = 'FAIL'; Classification = 'HARNESS_ERROR'; Label = 'unsupported result status is harness failure'; TimeoutSeconds = 30 },
+                @{ Name = 'timeout'; Mode = 'timeout'; Status = 'FAIL'; Classification = 'TIMEOUT'; Label = 'worker timeout is terminal TIMEOUT'; TimeoutSeconds = 8 },
+                @{ Name = 'crash'; Mode = 'crash'; Status = 'FAIL'; Classification = 'HARNESS_ERROR'; Label = 'worker crash is terminal HARNESS_ERROR'; TimeoutSeconds = 30 },
+                @{ Name = 'cancel'; Mode = 'cancel'; Status = 'FAIL'; Classification = 'CANCELLED'; Label = 'worker cancellation is terminal CANCELLED'; TimeoutSeconds = 30 },
+                @{ Name = 'single-artifact'; Mode = 'single-artifact'; Status = 'PASS'; Classification = 'PASS'; Label = 'a single capability artifact still composes one PASS envelope'; TimeoutSeconds = 30 }
+            )
+            $casePlans = @($cases | ForEach-Object {
+                [pscustomobject]@{
+                    Case = $_
+                    Context = New-FixtureRunContext -Name $_.Name
+                }
+            })
+            $runnerModulePath = Join-Path $repoRoot 'verify\core\CapabilityRunner.psm1'
+            $parallelResults = @($casePlans | ForEach-Object -ThrottleLimit 3 -Parallel {
+                $ErrorActionPreference = 'Stop'
+                Import-Module $using:runnerModulePath -Force
+                $plan = $_
+                $caseCap = [pscustomobject]@{
+                    Id = 'fixture'
+                    InterfaceVersion = '1.0.0'
+                    Tier = 0
+                    TimeoutSeconds = [int]$plan.Case.TimeoutSeconds
+                }
+                $envResult = Invoke-Capability -Capability $caseCap -RunContext $plan.Context -Fingerprint $using:fingerprint -Options @{ FixtureMode = $plan.Case.Mode }
+                [pscustomobject]@{
+                    Name = $plan.Case.Name
+                    Mode = $plan.Case.Mode
+                    Status = $plan.Case.Status
+                    Classification = $plan.Case.Classification
+                    Label = $plan.Case.Label
+                    Envelope = $envResult
+                }
+            })
+            $resultByName = @{}
+            foreach ($item in $parallelResults) { $resultByName[$item.Name] = $item }
+
+            foreach ($case in $cases) {
+                $item = $resultByName[$case.Name]
+                $envelope = $item.Envelope
+                if ($case.Name -eq 'single-artifact') {
+                    # Regression: a capability emitting exactly ONE artifact used to
+                    # unwrap to a scalar and make `$rawArtifacts + $workerArtifacts`
+                    # throw PSObject op_Addition, turning a real PASS into a
+                    # result-envelope-composition-failed HARNESS_ERROR.
+                    Write-Host ("fixture single-artifact observed status={0} classification={1} artifacts={2}" -f $envelope.status, $envelope.classification, @($envelope.artifacts).Count)
+                    Check ($envelope.status -eq 'PASS' -and $envelope.classification -eq 'PASS') 'a single capability artifact still composes one PASS envelope'
+                    Check (@($envelope.artifacts).Count -eq 3) 'the single capability artifact is preserved alongside the worker artifacts'
+                } else {
+                    Write-Host ("fixture {0} observed status={1} classification={2} reason={3} summary={4}" -f $case.Mode, $envelope.status, $envelope.classification, $envelope.reason, $envelope.summary)
+                    Check ($envelope.status -eq $case.Status -and $envelope.classification -eq $case.Classification) $case.Label
+                }
             }
-            # Regression: a capability emitting exactly ONE artifact used to
-            # unwrap to a scalar and make `$rawArtifacts + $workerArtifacts`
-            # throw PSObject op_Addition, turning a real PASS into a
-            # result-envelope-composition-failed HARNESS_ERROR.
-            $singleContext = New-FixtureRunContext -Name 'single-artifact'
-            $singleEnvelope = Invoke-Capability -Capability $capability -RunContext $singleContext -Fingerprint $fingerprint -Options @{ FixtureMode = 'single-artifact' }
-            Write-Host ("fixture single-artifact observed status={0} classification={1} artifacts={2}" -f $singleEnvelope.status, $singleEnvelope.classification, @($singleEnvelope.artifacts).Count)
-            Check ($singleEnvelope.status -eq 'PASS' -and $singleEnvelope.classification -eq 'PASS') 'a single capability artifact still composes one PASS envelope'
-            Check (@($singleEnvelope.artifacts).Count -eq 3) 'the single capability artifact is preserved alongside the worker artifacts'
         }
     } else {
         $script:WorkerBoundarySkipped = $true

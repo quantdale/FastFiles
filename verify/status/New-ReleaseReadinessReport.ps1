@@ -162,4 +162,5 @@ if ($Format -eq 'json') { $frontierReport | ConvertTo-Json -Depth 25 } else {
     Write-Host "JSON: $jsonPath"
     Write-Host "Markdown: $markdownPath"
 }
-if ($status.openSpec.status -eq 'FAIL' -or $selectedVerificationFailure) { exit 1 }
+if ($overall -eq 'FAIL') { exit 1 }
+exit 0

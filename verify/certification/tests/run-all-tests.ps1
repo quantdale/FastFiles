@@ -21,7 +21,42 @@ $passed = 0
 $failed = 0
 $pwshPath = (Get-Command pwsh).Source
 
-foreach ($t in $testFiles) {
+$parallelTests = @($testFiles | Where-Object { $_.Name -notin $buildDependentTests })
+$sequentialTests = @($testFiles | Where-Object { $_.Name -in $buildDependentTests })
+
+if ($parallelTests.Count -gt 0) {
+    $parallelResults = @($parallelTests | ForEach-Object -ThrottleLimit 4 -Parallel {
+        $t = $_
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $output = @(& $using:pwshPath -NoProfile -NonInteractive -File $t.FullName -RepoRoot $using:RepoRoot 2>&1 |
+            ForEach-Object { $_.ToString() })
+        $exit = $LASTEXITCODE
+        $sw.Stop()
+        [pscustomobject]@{
+            Name = $t.Name
+            ExitCode = $exit
+            ElapsedSeconds = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
+            Output = $output
+        }
+    })
+    $resultsByName = @{}
+    foreach ($r in $parallelResults) { $resultsByName[$r.Name] = $r }
+
+    foreach ($t in $parallelTests) {
+        $r = $resultsByName[$t.Name]
+        Write-Host "`n>>> Running: $($t.Name) <<<" -ForegroundColor Yellow
+        foreach ($line in $r.Output) { Write-Host $line }
+        if ($r.ExitCode -eq 0) {
+            $passed++
+            Write-Host "PASS: $($t.Name) in $($r.ElapsedSeconds)s" -ForegroundColor Green
+        } else {
+            $failed++
+            Write-Host "FAIL: $($t.Name) exited $($r.ExitCode) in $($r.ElapsedSeconds)s" -ForegroundColor Red
+        }
+    }
+}
+
+foreach ($t in $sequentialTests) {
     Write-Host "`n>>> Running: $($t.Name) <<<" -ForegroundColor Yellow
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     & $pwshPath -NoProfile -NonInteractive -File $t.FullName -RepoRoot $RepoRoot

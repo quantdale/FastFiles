@@ -47,3 +47,4 @@ if ($Format -eq 'json') {
     Write-Host "Markdown: $($status.markdownPath)"
 }
 if ($status.openSpec.status -eq 'FAIL' -or $status.verification.status -eq 'FAIL') { exit 1 }
+exit 0

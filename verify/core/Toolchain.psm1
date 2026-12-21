@@ -99,11 +99,17 @@ function Find-VSToolchain {
         (Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe'),
         (Join-Path ${env:ProgramFiles(x86)} 'CMake\bin\cmake.exe')
     )
-    $ninjaExe = Resolve-ToolExecutable -Names @('ninja.exe', 'ninja') -Candidates @(
-        $ninjaLocal,
-        (Join-Path $env:ProgramFiles 'Ninja\ninja.exe'),
-        (Join-Path ${env:ProgramFiles(x86)} 'Ninja\ninja.exe')
-    )
+    $ninjaExe = $null
+    if (-not [string]::IsNullOrWhiteSpace($env:FASTFILES_NINJA_EXE) -and
+        (Test-Path -LiteralPath $env:FASTFILES_NINJA_EXE -PathType Leaf)) {
+        $ninjaExe = [IO.Path]::GetFullPath($env:FASTFILES_NINJA_EXE)
+    } else {
+        $ninjaExe = Resolve-ToolExecutable -Names @('ninja.exe', 'ninja') -Candidates @(
+            $ninjaLocal,
+            (Join-Path $env:ProgramFiles 'Ninja\ninja.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Ninja\ninja.exe')
+        )
+    }
     if (-not $cmakeExe -or -not $ninjaExe) {
         return $null
     }
@@ -136,6 +142,48 @@ function Find-VSToolchain {
     }
 }
 
+function Merge-ProcessPathEntries {
+    [CmdletBinding()]
+    param(
+        [string[]] $PrependDirectories = @(),
+        [string] $CurrentPath = ''
+    )
+
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $result = [System.Collections.Generic.List[string]]::new()
+
+    $addEntry = {
+        param([string] $Entry)
+        if ([string]::IsNullOrWhiteSpace($Entry)) {
+            return
+        }
+        $trimmed = $Entry.Trim()
+        if ([string]::IsNullOrWhiteSpace($trimmed)) {
+            return
+        }
+        $key = if ($trimmed -match '^[A-Za-z]:\\$' -or $trimmed -eq '\') {
+            $trimmed
+        } else {
+            $trimmed.TrimEnd('\')
+        }
+        if ($seen.Add($key)) {
+            $result.Add($trimmed)
+        }
+    }
+
+    foreach ($dir in $PrependDirectories) {
+        & $addEntry $dir
+    }
+
+    if (-not [string]::IsNullOrEmpty($CurrentPath)) {
+        foreach ($entry in ($CurrentPath -split ';')) {
+            & $addEntry $entry
+        }
+    }
+
+    return ($result -join ';')
+}
+
 function Enter-DevEnvironment {
     [CmdletBinding()]
     param(
@@ -143,32 +191,64 @@ function Enter-DevEnvironment {
         [string] $Arch = 'x64'
     )
 
-    $marker = '___FASTFILES_VERIFY_ENV_BEGIN___'
-    $cmdLine = "call `"$($Toolchain.VcVarsAllPath)`" $Arch >nul 2>&1 && echo $marker && set"
-    $output = & cmd.exe /c $cmdLine
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to activate Developer environment via vcvarsall.bat (exit $LASTEXITCODE)"
+    $vsKeyBase = if ($Toolchain.PSObject.Properties['InstallationPath'] -and
+                     -not [string]::IsNullOrWhiteSpace([string]$Toolchain.InstallationPath)) {
+        [IO.Path]::GetFullPath([string]$Toolchain.InstallationPath).TrimEnd('\')
+    } else {
+        [IO.Path]::GetFullPath([string]$Toolchain.VcVarsAllPath)
     }
+    $expectedDevEnvKey = "$vsKeyBase|$Arch"
 
-    $idx = -1
-    for ($i = 0; $i -lt $output.Count; $i++) {
-        if ($output[$i].ToString().Trim() -eq $marker) { $idx = $i; break }
-    }
-    if ($idx -lt 0) {
-        throw 'vcvarsall.bat did not produce the expected environment marker; activation failed.'
-    }
-
-    foreach ($line in $output[($idx + 1)..($output.Count - 1)]) {
-        if ($line -match '^([^=]+)=(.*)$') {
-            Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2]
+    $clCommand = Get-Command -Name 'cl.exe' -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    $alreadyActive = $false
+    if ($null -ne $clCommand) {
+        if ([string]::Equals($env:FASTFILES_DEVENV_ACTIVE, $expectedDevEnvKey, [StringComparison]::OrdinalIgnoreCase)) {
+            $alreadyActive = $true
+        } elseif (-not [string]::IsNullOrWhiteSpace($env:VSINSTALLDIR) -and
+                  -not [string]::IsNullOrWhiteSpace($env:VSCMD_ARG_TGT_ARCH)) {
+            $activeVsDir = [IO.Path]::GetFullPath($env:VSINSTALLDIR).TrimEnd('\')
+            if ([string]::Equals($activeVsDir, $vsKeyBase, [StringComparison]::OrdinalIgnoreCase) -and
+                [string]::Equals($env:VSCMD_ARG_TGT_ARCH, $Arch, [StringComparison]::OrdinalIgnoreCase)) {
+                $alreadyActive = $true
+            }
         }
     }
+
+    if (-not $alreadyActive) {
+        $marker = '___FASTFILES_VERIFY_ENV_BEGIN___'
+        $cmdLine = "call `"$($Toolchain.VcVarsAllPath)`" $Arch >nul 2>&1 && echo $marker && set"
+        $output = & cmd.exe /c $cmdLine
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to activate Developer environment via vcvarsall.bat (exit $LASTEXITCODE)"
+        }
+
+        $idx = -1
+        for ($i = 0; $i -lt $output.Count; $i++) {
+            if ($output[$i].ToString().Trim() -eq $marker) { $idx = $i; break }
+        }
+        if ($idx -lt 0) {
+            throw 'vcvarsall.bat did not produce the expected environment marker; activation failed.'
+        }
+
+        foreach ($line in $output[($idx + 1)..($output.Count - 1)]) {
+            if ($line -match '^([^=]+)=(.*)$') {
+                Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2]
+            }
+        }
+    }
+    $env:FASTFILES_DEVENV_ACTIVE = $expectedDevEnvKey
 
     # Re-resolve after vcvarsall in case the tools are supplied by a developer
     # environment path rather than the pre-activation process. This keeps the
     # returned object useful to the verification harness as well as to CI.
     $cmakeExe = Resolve-ToolExecutable -Names @('cmake.exe', 'cmake') -Candidates @($Toolchain.CMakeExe)
-    $ninjaExe = Resolve-ToolExecutable -Names @('ninja.exe', 'ninja') -Candidates @($Toolchain.NinjaExe)
+    $ninjaExe = if (-not [string]::IsNullOrWhiteSpace($env:FASTFILES_NINJA_EXE) -and
+                    (Test-Path -LiteralPath $env:FASTFILES_NINJA_EXE -PathType Leaf)) {
+        [IO.Path]::GetFullPath($env:FASTFILES_NINJA_EXE)
+    } else {
+        Resolve-ToolExecutable -Names @('ninja.exe', 'ninja') -Candidates @($Toolchain.NinjaExe)
+    }
     $ctestCandidates = @($Toolchain.CTestExe)
     if ($cmakeExe) {
         $ctestCandidates += Join-Path (Split-Path $cmakeExe -Parent) 'ctest.exe'
@@ -185,8 +265,8 @@ function Enter-DevEnvironment {
         (Split-Path $cmakeExe -Parent),
         (Split-Path $ninjaExe -Parent),
         (Split-Path $ctestExe -Parent)
-    ) | Select-Object -Unique
-    $env:PATH = (($toolDirectories -join ';') + ";$env:PATH")
+    )
+    $env:PATH = Merge-ProcessPathEntries -PrependDirectories $toolDirectories -CurrentPath $env:PATH
 
     # GetTempPathW can reject an 8.3-form TEMP/TMP value on this host even when
     # the corresponding long directory exists. Canonicalize only existing
@@ -208,9 +288,8 @@ function Enter-DevEnvironment {
         }
     }
 
-    # Preserve the optional compatibility variable for older local scripts.
-    # Current CMakePresets.json deliberately uses normal CMake/Ninja discovery;
-    # the base preset does not require or consume this variable.
+    # Export the resolved Ninja executable path (honored above when supplied as
+    # an override by the caller, and preserved for scripts that read it).
     $env:FASTFILES_NINJA_EXE = $Toolchain.NinjaExe
 }
 

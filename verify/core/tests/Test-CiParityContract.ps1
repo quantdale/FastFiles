@@ -20,17 +20,20 @@ $workflowPath = Join-Path $repoRoot '.github\workflows\ci.yml'
 $orchestratorPath = Join-Path $repoRoot 'verify\Invoke-CiParity.ps1'
 $openSpecPath = Join-Path $repoRoot 'verify\Invoke-OpenSpecStrict.ps1'
 $classificationPath = Join-Path $repoRoot 'verify\core\CiParity.psm1'
+$composePath = Join-Path $repoRoot 'verify\release\ReleaseReadinessCompose.psm1'
 Check (Test-Path -LiteralPath $workflowPath) 'current workflow file exists'
 Check (Test-Path -LiteralPath $orchestratorPath) 'local parity orchestrator exists'
 Check (Test-Path -LiteralPath $openSpecPath) 'standalone OpenSpec child exists'
 Check (Test-Path -LiteralPath $classificationPath) 'CI-parity classification module exists'
-if (-not (Test-Path -LiteralPath $workflowPath) -or -not (Test-Path -LiteralPath $orchestratorPath)) {
+Check (Test-Path -LiteralPath $composePath) 'release readiness compose module exists'
+if (-not (Test-Path -LiteralPath $workflowPath) -or -not (Test-Path -LiteralPath $orchestratorPath) -or -not (Test-Path -LiteralPath $composePath)) {
     if ($failures -gt 0) { exit 1 } else { exit 0 }
 }
 
 $workflow = Get-Content -LiteralPath $workflowPath -Raw
 $orchestrator = Get-Content -LiteralPath $orchestratorPath -Raw
 $openSpec = Get-Content -LiteralPath $openSpecPath -Raw
+$compose = Get-Content -LiteralPath $composePath -Raw
 
 # Canonical extraction: job ids are the indent-2 keys under the top-level
 # `jobs:` mapping (two-space indent, no deeper). Not a raw-text hash --
@@ -61,13 +64,73 @@ $joinedManifest = $manifestJobs -join '|'
 Check (($joinedWorkflow -eq $joinedManifest)) ("job manifest matches current workflow (workflow=[" + ($workflowJobs -join ',') + "] orchestrator=[" + ($manifestJobs -join ',') + "]")
 Check ($orchestrator -match 'ffvolumescanner_terminal_tests' -and $orchestrator -match '14 targets \+ 14 tests') 'local ASan parity includes the expanded 14-target suite from hosted CI'
 
+# Structural ASan target parity, exact --show-only=json-v1 discovery, and
+# --no-tests=error enforcement across ci.yml, Invoke-CiParity.ps1, and
+# ReleaseReadinessCompose.psm1.
+function Get-AsanTargetArray {
+    param([string] $Text)
+    $m = [regex]::Match($Text, '(?s)\$asanTargets\s*=\s*@\((?<body>[^)]*)\)')
+    if (-not $m.Success) { return @() }
+    $targets = @()
+    foreach ($t in [regex]::Matches($m.Groups['body'].Value, "'([^']+)'")) {
+        $targets += $t.Groups[1].Value
+    }
+    return $targets
+}
+function Test-HasAsanExactDiscovery {
+    param([string] $Text)
+    $hasShowOnly = ($Text -match '--show-only=json-v1')
+    $hasRegexFromTargets = ($Text -match '\$asanRegex\s*=\s*''\^\(''\s*\+\s*\(\$asanTargets\s*-join\s*''\|''\)\s*\+\s*''\)\$''')
+    $hasMissingCheck = ($Text -match '\$missingTests') -and ($Text -match '\$unexpectedTests') -and ($Text -match '\$discoveredTests\.Count\s*-eq\s*0')
+    return ($hasShowOnly -and $hasRegexFromTargets -and $hasMissingCheck)
+}
+function Test-HasAsanBuildFromTargets {
+    param([string] $Text)
+    return ($Text -match '--build\s+--preset\s+asan\s+--target\s+@asanTargets') -or
+           ($Text -match '''--build'',\s*''--preset'',\s*''asan'',\s*''--target''\)\s*\+\s*\$asanTargets')
+}
+function Test-HasAsanNoTestsError {
+    param([string] $Text)
+    return ($Text -match '(?m)CTestExe\s+--test-dir\s+build/asan\s+-R\s+\$asanRegex\b[^\r\n]*--no-tests=error') -or
+           ($Text -match '(?m)''--test-dir'',\s*\$asanBuildDir,\s*''-R'',\s*\$asanRegex,\s*''--output-on-failure'',\s*''--no-tests=error''')
+}
+
+$ciAsanTargets = @(Get-AsanTargetArray -Text $workflow)
+$parityAsanTargets = @(Get-AsanTargetArray -Text $orchestrator)
+$composeAsanTargets = @(Get-AsanTargetArray -Text $compose)
+
+$ciAsanUnique = @($ciAsanTargets | Sort-Object -Unique)
+$parityAsanUnique = @($parityAsanTargets | Sort-Object -Unique)
+$composeAsanUnique = @($composeAsanTargets | Sort-Object -Unique)
+
+Check ($ciAsanTargets.Count -gt 0 -and $ciAsanTargets.Count -eq $ciAsanUnique.Count) "ci.yml ASan target list extracted with no duplicates (count=$($ciAsanTargets.Count))"
+Check ($parityAsanTargets.Count -gt 0 -and $parityAsanTargets.Count -eq $parityAsanUnique.Count) "Invoke-CiParity.ps1 ASan target list extracted with no duplicates (count=$($parityAsanTargets.Count))"
+Check ($composeAsanTargets.Count -gt 0 -and $composeAsanTargets.Count -eq $composeAsanUnique.Count) "ReleaseReadinessCompose.psm1 ASan target list extracted with no duplicates (count=$($composeAsanTargets.Count))"
+
+Check (Test-HasAsanBuildFromTargets -Text $workflow) 'ci.yml ASan build uses $asanTargets directly'
+Check (Test-HasAsanBuildFromTargets -Text $orchestrator) 'Invoke-CiParity.ps1 ASan build uses $asanTargets directly'
+Check (Test-HasAsanBuildFromTargets -Text $compose) 'ReleaseReadinessCompose.psm1 ASan build uses $asanTargets directly'
+
+$ciParityEqual = ($ciAsanTargets.Count -eq $parityAsanTargets.Count) -and (($ciAsanUnique -join '|') -eq ($parityAsanUnique -join '|'))
+$ciComposeEqual = ($ciAsanTargets.Count -eq $composeAsanTargets.Count) -and (($ciAsanUnique -join '|') -eq ($composeAsanUnique -join '|'))
+Check ($ciParityEqual -and $ciComposeEqual) ("ASan target sets are identical across ci.yml ($($ciAsanTargets.Count)), Invoke-CiParity.ps1 ($($parityAsanTargets.Count)), and ReleaseReadinessCompose.psm1 ($($composeAsanTargets.Count))")
+
+Check (Test-HasAsanExactDiscovery -Text $workflow) 'ci.yml verifies exact ASan target discovery via --show-only=json-v1 before running tests'
+Check (Test-HasAsanExactDiscovery -Text $orchestrator) 'Invoke-CiParity.ps1 verifies exact ASan target discovery via --show-only=json-v1 before running tests'
+Check (Test-HasAsanExactDiscovery -Text $compose) 'ReleaseReadinessCompose.psm1 verifies exact ASan target discovery via --show-only=json-v1 before running tests'
+
+Check (Test-HasAsanNoTestsError -Text $workflow) 'ci.yml ASan ctest invocation passes --no-tests=error'
+Check (Test-HasAsanNoTestsError -Text $orchestrator) 'Invoke-CiParity.ps1 ASan ctest invocation passes --no-tests=error'
+Check (Test-HasAsanNoTestsError -Text $compose) 'ReleaseReadinessCompose.psm1 ASan ctest invocation passes --no-tests=error'
+Check ($compose -match "'-R',\s*'\^ffdoc_drift_tests\$',\s*'--output-on-failure',\s*'--no-tests=error'") 'ReleaseReadinessCompose.psm1 ffdoc_drift_tests ctest invocation passes --no-tests=error'
+
 # Every job must be cited by hosted line-range reference in the orchestrator
 # (the parity mapping itself, not just the names).
 $jobCitations = @{
-    'build'               = 'ci.yml:9-63'
-    'asan'                = 'ci.yml:83-114'
-    'hygiene'             = 'ci.yml:116-181'
-    'release-qualification' = 'ci.yml:183-224'
+    'build'                 = 'ci.yml:13-67'
+    'asan'                  = 'ci.yml:87-139'
+    'hygiene'               = 'ci.yml:141-210'
+    'release-qualification' = 'ci.yml:212-253'
 }
 foreach ($job in $workflowJobs) {
     if ($jobCitations.ContainsKey($job)) {

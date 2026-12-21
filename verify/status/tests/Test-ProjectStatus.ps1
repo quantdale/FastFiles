@@ -333,6 +333,60 @@ if ($LASTEXITCODE -eq 0) {
 }
 Remove-Item -LiteralPath $frontierOutput -Recurse -Force -ErrorAction SilentlyContinue
 
+$exitFixtureDir = Join-Path ([IO.Path]::GetTempPath()) ('FastFiles-status-exit-' + [guid]::NewGuid().ToString('N'))
+try {
+    New-Item -ItemType Directory -Path $exitFixtureDir -Force | Out-Null
+    $pwshExe = (Get-Command pwsh.exe).Source
+
+    $failingReleasePath = Join-Path $exitFixtureDir 'failing-release-composition.json'
+    [pscustomobject]@{
+        overall = 'FAIL'
+        gates = @([pscustomobject]@{ id = 'asan-protocol-ipc'; status = 'FAIL'; reason = 'asan-fuzz-tests-failed'; detail = 'fixture failure' })
+    } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $failingReleasePath -Encoding utf8NoBOM
+
+    $failingVerifyPath = Join-Path $exitFixtureDir 'failing-run-result.json'
+    [pscustomobject]@{
+        runId = 'run-exit-fail'; invocationId = 'inv-exit-fail'; status = 'FAIL'; classification = 'ASSERTION_FAILURE'
+        capabilities = @([pscustomobject]@{ capabilityId = 'fixture'; status = 'FAIL'; classification = 'ASSERTION_FAILURE'; reason = 'fixture-failed' })
+    } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $failingVerifyPath -Encoding utf8NoBOM
+
+    $exitCases = @(
+        @{
+            Label = 'New-ReleaseReadinessReport.ps1 exits 1 when release projection overall is FAIL'
+            ExpectedExit = 1
+            Args = @('-NoProfile', '-NonInteractive', '-File', (Join-Path $repoRoot 'verify\status\New-ReleaseReadinessReport.ps1'),
+                     '-OutputDirectory', (Join-Path $exitFixtureDir 'frontier-fail'), '-ReleaseReportPath', $failingReleasePath, '-SkipCtest', '-Format', 'json')
+        },
+        @{
+            Label = 'verify.ps1 status exits 1 when selected verification run result is FAIL'
+            ExpectedExit = 1
+            Args = @('-NoProfile', '-NonInteractive', '-File', (Join-Path $repoRoot 'verify\verify.ps1'), 'status',
+                     '-OutputDirectory', (Join-Path $exitFixtureDir 'verify-status-fail'), '-VerificationRunResultPath', $failingVerifyPath, '-SkipTests', '-Format', 'json')
+        },
+        @{
+            Label = 'verify.ps1 exits 3 (HARNESS ERROR) on invalid usage / uncaught harness exception'
+            ExpectedExit = 3
+            Args = @('-NoProfile', '-NonInteractive', '-File', (Join-Path $repoRoot 'verify\verify.ps1'), 'gate', '-Change', 'ad-hoc')
+        },
+        @{
+            Label = 'Get-ProjectStatus.ps1 clears stale non-zero LASTEXITCODE when invoked in-process'
+            ExpectedExit = 0
+            Args = @('-NoProfile', '-NonInteractive', '-Command',
+                     "& cmd.exe /c 'exit 7'; & '$(Join-Path $repoRoot 'verify\status\Get-ProjectStatus.ps1')' -SkipCtest -OutputDirectory '$(Join-Path $exitFixtureDir 'inproc-status')' -Format json | Out-Null; exit `$LASTEXITCODE")
+        }
+    )
+    $exitResults = @($exitCases | ForEach-Object -ThrottleLimit 4 -Parallel {
+        $c = $_
+        & $using:pwshExe @($c.Args) 2>&1 | Out-Null
+        [pscustomobject]@{ Label = $c.Label; ExpectedExit = $c.ExpectedExit; ActualExit = $LASTEXITCODE }
+    })
+    foreach ($res in $exitResults) {
+        Check ($res.ActualExit -eq $res.ExpectedExit) "$($res.Label) (observed=$($res.ActualExit))"
+    }
+} finally {
+    Remove-Item -LiteralPath $exitFixtureDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 $timestampSchema = [pscustomobject]@{ type = 'string' }
 $timestampValue = [DateTime]::UtcNow
 $timestampResult = Test-JsonSchema -Data $timestampValue -Schema $timestampSchema
@@ -353,14 +407,22 @@ Check ($liveGit.sha.Length -eq 40 -and $liveGit.branch.Length -gt 0) 'live Git e
 $detachedFixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ("ff-detached-git-fixture-" + [Guid]::NewGuid().ToString('N'))
 try {
     New-Item -ItemType Directory -Force -Path $detachedFixtureRoot | Out-Null
-    & git -C $detachedFixtureRoot init --quiet
-    & git -C $detachedFixtureRoot config user.name 'FastFiles Test'
-    & git -C $detachedFixtureRoot config user.email 'test@fastfiles.local'
+    $invokeFixtureGit = {
+        param([string[]] $GitArgs)
+        $out = @(& git -C $detachedFixtureRoot @GitArgs 2>&1 | ForEach-Object { $_.ToString() })
+        if ($LASTEXITCODE -ne 0) {
+            throw "Detached fixture git command failed (exit $LASTEXITCODE): git $($GitArgs -join ' '): $($out -join ' ')"
+        }
+        return ($out -join "`n").Trim()
+    }
+    $null = & $invokeFixtureGit @('init', '--quiet')
+    $null = & $invokeFixtureGit @('config', 'user.name', 'FastFiles Test')
+    $null = & $invokeFixtureGit @('config', 'user.email', 'test@fastfiles.local')
     'fixture' | Set-Content -LiteralPath (Join-Path $detachedFixtureRoot 'README.txt') -Encoding utf8
-    & git -C $detachedFixtureRoot add README.txt
-    & git -C $detachedFixtureRoot commit -m 'fixture commit' --quiet
-    $fixtureSha = ((& git -C $detachedFixtureRoot rev-parse HEAD) | Out-String).Trim()
-    & git -C $detachedFixtureRoot checkout --detach --quiet HEAD
+    $null = & $invokeFixtureGit @('add', 'README.txt')
+    $null = & $invokeFixtureGit @('commit', '-m', 'fixture commit', '--quiet')
+    $fixtureSha = & $invokeFixtureGit @('rev-parse', 'HEAD')
+    $null = & $invokeFixtureGit @('checkout', '--detach', '--quiet', 'HEAD')
     $detachedGit = Invoke-ProjectStatusGit -RepoRoot $detachedFixtureRoot
     Check ($detachedGit.branch -eq 'detached' -and $detachedGit.sha -eq $fixtureSha -and -not $detachedGit.dirty) 'detached HEAD resolves explicitly as detached with exact SHA provenance'
 } finally {

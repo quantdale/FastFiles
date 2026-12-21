@@ -5,11 +5,15 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   build:
     name: ${{ matrix.preset }}
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -94,9 +98,30 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $toolchain.CMakeExe --preset asan
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $toolchain.CMakeExe --build --preset asan --target ffprotocol_fuzz_tests ffprotocol_tests ffipc_framing_tests ffipc_listener_lifecycle_tests ffvolumescanner_terminal_tests ffmftparser_tests ffusnrecord_tests ffsetup_package_trust_tests ffsetup_pipe_access_tests ffindexstore_projection_tests ffindexstore_flat_hash_map_tests ffindexstore_store_projection_model_tests ffengine_snapshot_publisher_tests ffengine_index_pipeline_tests
+          $asanTargets = @(
+            'ffprotocol_fuzz_tests', 'ffprotocol_tests',
+            'ffipc_framing_tests', 'ffipc_listener_lifecycle_tests',
+            'ffvolumescanner_terminal_tests', 'ffmftparser_tests', 'ffusnrecord_tests',
+            'ffsetup_package_trust_tests', 'ffsetup_pipe_access_tests',
+            'ffindexstore_projection_tests', 'ffindexstore_flat_hash_map_tests',
+            'ffindexstore_store_projection_model_tests',
+            'ffengine_snapshot_publisher_tests', 'ffengine_index_pipeline_tests'
+          )
+          & $toolchain.CMakeExe --build --preset asan --target @asanTargets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $ctestOutput = @(& $toolchain.CTestExe --test-dir build/asan -R "^(ffprotocol_fuzz_tests|ffprotocol_tests|ffipc_framing_tests|ffipc_listener_lifecycle_tests|ffvolumescanner_terminal_tests|ffmftparser_tests|ffusnrecord_tests|ffsetup_package_trust_tests|ffsetup_pipe_access_tests|ffindexstore_projection_tests|ffindexstore_flat_hash_map_tests|ffindexstore_store_projection_model_tests|ffengine_snapshot_publisher_tests|ffengine_index_pipeline_tests)$" --output-on-failure 2>&1 | ForEach-Object { $_.ToString() })
+          $asanRegex = '^(' + ($asanTargets -join '|') + ')$'
+          $discoveryJson = (& $toolchain.CTestExe --test-dir build/asan -R $asanRegex --show-only=json-v1 | Out-String)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $discoveredTests = @((ConvertFrom-Json -InputObject $discoveryJson).tests | ForEach-Object { [string]$_.name } | Sort-Object -Unique)
+          $expectedTests = @($asanTargets | Sort-Object -Unique)
+          $missingTests = @($expectedTests | Where-Object { $_ -notin $discoveredTests })
+          $unexpectedTests = @($discoveredTests | Where-Object { $_ -notin $expectedTests })
+          if ($discoveredTests.Count -eq 0 -or $missingTests.Count -gt 0 -or $unexpectedTests.Count -gt 0) {
+            $detail = "ASan CTest discovery mismatch: discovered=$($discoveredTests.Count)/$($expectedTests.Count); missing=[$($missingTests -join ', ')]; unexpected=[$($unexpectedTests -join ', ')]"
+            Write-Output "::error title=ASan test discovery failure::$detail"
+            exit 1
+          }
+          $ctestOutput = @(& $toolchain.CTestExe --test-dir build/asan -R $asanRegex --output-on-failure --no-tests=error 2>&1 | ForEach-Object { $_.ToString() })
           $ctestExit = $LASTEXITCODE
           $ctestOutput | ForEach-Object { Write-Host $_ }
           if ($ctestExit -ne 0) {
@@ -157,10 +182,10 @@ jobs:
       - name: Visual intelligence contract tests
         shell: pwsh
         run: |
-          Get-ChildItem -Path verify/visual/tests/*.ps1 | ForEach-Object {
-            Write-Host "Running $($_.Name)..."
-            & $_.FullName
-            if ($LASTEXITCODE -ne 0) { throw "Visual contract test $($_.Name) failed" }
+          $visualTests = @(Get-ChildItem -Path verify/visual/tests/*.ps1)
+          if ($visualTests.Count -eq 0) { throw 'No visual contract tests matched verify/visual/tests/*.ps1' }
+          foreach ($visualTest in $visualTests) {
+            Write-Host "Running $($visualTest.Name)..."; & $visualTest.FullName; if ($LASTEXITCODE -ne 0) { throw "Visual contract test $($visualTest.Name) failed" }
           }
 
       - name: Exact committed-tree qualification

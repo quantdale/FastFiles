@@ -62,7 +62,7 @@ try {
 
     $captured = if ($UseLaunchPathNegativeControl) { $aliasIdentity } else { $identity }
     Check (Test-CurrentIdentity $captured) 'captured fixture identity verifies against the actual live process'
-    Check ($child.WaitForExit(10000)) 'identity fixture child exits naturally within its bound'
+    Check ($child.WaitForExit(15000)) 'identity fixture child exits naturally within its bound'
     Check (-not (Test-CurrentIdentity $identity)) 'naturally exited child no longer verifies as the captured identity'
 } finally {
     # Never terminate this fixture: its command has a bounded natural lifetime.

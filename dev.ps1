@@ -5,7 +5,7 @@ test, run, fixture, and diagnostics commands in one place.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('doctor', 'setup', 'bootstrap', 'configure', 'build', 'run',
+    [ValidateSet('help', 'doctor', 'check', 'setup', 'bootstrap', 'configure', 'build', 'run',
                  'deploy-local', 'install-local', 'install-local-service', 'uninstall-local-service',
                  'verify-live-service',
                  'test', 'test-fast', 'test-e2e', 'test-full',
@@ -38,17 +38,27 @@ if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'CMakeLists.txt') -PathTyp
 }
 
 $toolchainModule = Join-Path $repoRoot 'verify/core/Toolchain.psm1'
-if (-not (Test-Path -LiteralPath $toolchainModule -PathType Leaf)) {
-    throw "Toolchain discovery module is missing: '$toolchainModule'."
-}
-Import-Module $toolchainModule -Force
-
 $toolchain = $null
+$script:PendingExitCode = $null
+
+function Stop-FastFilesWithExitCode {
+    param(
+        [Parameter(Mandatory)] [int] $ExitCode,
+        [Parameter(Mandatory)] [string] $Message
+    )
+    $script:PendingExitCode = if ($ExitCode -ne 0) { $ExitCode } else { 1 }
+    throw $Message
+}
 
 function Initialize-FastFilesToolchain {
     if ($null -ne $script:toolchain) {
         return $script:toolchain
     }
+
+    if (-not (Test-Path -LiteralPath $toolchainModule -PathType Leaf)) {
+        throw "Toolchain discovery module is missing: '$toolchainModule'."
+    }
+    Import-Module $toolchainModule -Force
 
     $found = Find-VSToolchain
     if ($null -eq $found) {
@@ -67,9 +77,10 @@ function Invoke-FastFilesTool {
         [Parameter(Mandatory)] [string] $Label
     )
 
-    & $FilePath @Arguments | Out-Host
-    if ($LASTEXITCODE -ne 0) {
-        throw "$Label failed with exit code $LASTEXITCODE."
+    & $FilePath @Arguments
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) {
+        Stop-FastFilesWithExitCode -ExitCode $exitCode -Message "$Label failed with exit code $exitCode."
     }
 }
 
@@ -114,11 +125,12 @@ function Ensure-FastFilesConfigured {
 function Build-FastFiles {
     param(
         [Parameter(Mandatory)] [string] $BuildPreset,
-        [string] $BuildTarget = ''
+        [string[]] $BuildTarget = @()
     )
+    $requestedTargets = @($BuildTarget | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     if ($BuildPreset -eq 'local-release') {
-        $targets = if (-not [string]::IsNullOrWhiteSpace($BuildTarget)) {
-            @($BuildTarget)
+        $targets = if ($requestedTargets.Count -gt 0) {
+            $requestedTargets
         } else {
             @('FastFiles', 'FastFilesEngine', 'FastFilesIndexSvc')
         }
@@ -127,8 +139,8 @@ function Build-FastFiles {
     }
     Ensure-FastFilesConfigured -BuildPreset $BuildPreset
     $arguments = @('--build', '--preset', $BuildPreset)
-    if (-not [string]::IsNullOrWhiteSpace($BuildTarget)) {
-        $arguments += @('--target', $BuildTarget)
+    if ($requestedTargets.Count -gt 0) {
+        $arguments += @('--target') + $requestedTargets
     }
     if ($Parallel -gt 0) {
         $arguments += @('--parallel', [string]$Parallel)
@@ -137,24 +149,222 @@ function Build-FastFiles {
     Invoke-FastFilesCMake -Arguments $arguments
 }
 
+function Get-FastFilesBuildTargets {
+    param([Parameter(Mandatory)] [string] $BuildPreset)
+    Ensure-FastFilesConfigured -BuildPreset $BuildPreset | Out-Host
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        if ($BuildPreset -eq 'local-release') {
+            $buildDirectory = Get-FastFilesBuildDirectory -BuildPreset 'local-release'
+            $help = & $script:toolchain.CMakeExe '--build' $buildDirectory '--target' 'help' 2>&1
+        } else {
+            $help = & $script:toolchain.CMakeExe '--build' '--preset' $BuildPreset '--target' 'help' 2>&1
+        }
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($exitCode -ne 0) {
+        Stop-FastFilesWithExitCode -ExitCode $exitCode -Message "Could not inspect the '$BuildPreset' build targets."
+    }
+    $targets = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($line in @($help)) {
+        $m = [regex]::Match([string]$line, '^\s*([^\s:]+)(?:\s|:|$)')
+        if ($m.Success) {
+            $null = $targets.Add($m.Groups[1].Value)
+        }
+    }
+    return ,$targets
+}
+
 function Test-FastFilesBuildTarget {
     param(
         [Parameter(Mandatory)] [string] $BuildPreset,
         [Parameter(Mandatory)] [string] $BuildTarget
     )
-    Ensure-FastFilesConfigured -BuildPreset $BuildPreset
-    if ($BuildPreset -eq 'local-release') {
-        $buildDirectory = Get-FastFilesBuildDirectory -BuildPreset 'local-release'
-        $help = & $script:toolchain.CMakeExe '--build' $buildDirectory '--target' 'help' 2>&1
+    $targets = Get-FastFilesBuildTargets -BuildPreset $BuildPreset
+    return $targets.Contains($BuildTarget)
+}
+
+function Get-FastFilesCTestParallelCount {
+    if ($Parallel -gt 0) {
+        return $Parallel
+    }
+    return [Math]::Min(8, [Math]::Max(2, [Environment]::ProcessorCount))
+}
+
+function Get-FastFilesMatchingCTestNames {
+    param(
+        [Parameter(Mandatory)] [string] $TestDirectory,
+        [Parameter(Mandatory)] [string] $TestFilter
+    )
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $lines = @(& $script:toolchain.CTestExe '--test-dir' $TestDirectory '-N' '-R' $TestFilter 2>&1)
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($exitCode -ne 0) {
+        return @()
+    }
+    $names = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($line in $lines) {
+        $m = [regex]::Match([string]$line, '^\s*Test\s+#\d+:\s+(.+?)\s*$')
+        if ($m.Success) {
+            $names.Add($m.Groups[1].Value.Trim())
+        }
+    }
+    return $names.ToArray()
+}
+
+function Test-IsCTestOnlyPowerShellTest {
+    param([Parameter(Mandatory)] [string] $TestName)
+    return ($TestName -match '(_ps_tests$|^ffdoc_.*_tests$|^ffsource_provenance_.*|^ffbuild_identity_freshness_tests$)')
+}
+
+function Invoke-FastFilesCTest {
+    param(
+        [Parameter(Mandatory)] [string] $BuildPreset,
+        [string] $TestFilter = '',
+        [string] $Label = ''
+    )
+    $testDirectory = Get-FastFilesBuildDirectory -BuildPreset $BuildPreset
+    $jobs = Get-FastFilesCTestParallelCount
+    $ctestArgs = @('--test-dir', $testDirectory, '-j', [string]$jobs, '--output-on-failure', '--no-tests=error')
+    if (-not [string]::IsNullOrWhiteSpace($TestFilter)) {
+        $ctestArgs += @('-R', $TestFilter)
+    }
+    $effectiveLabel = if (-not [string]::IsNullOrWhiteSpace($Label)) {
+        $Label
+    } elseif (-not [string]::IsNullOrWhiteSpace($TestFilter)) {
+        "CTest '$BuildPreset' ($TestFilter)"
     } else {
-        $help = & $script:toolchain.CMakeExe '--build' '--preset' $BuildPreset '--target' 'help' 2>&1
+        "CTest '$BuildPreset'"
     }
-    if ($LASTEXITCODE -ne 0) {
-        throw "Could not inspect the '$BuildPreset' build targets."
+
+    $captured = New-Object 'System.Collections.Generic.List[string]'
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $script:toolchain.CTestExe @ctestArgs 2>&1 | ForEach-Object {
+            $line = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.ToString() } else { [string]$_ }
+            $captured.Add($line)
+            $line
+        }
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
     }
-    $helpText = $help -join "`n"
-    $escapedTarget = [regex]::Escape($BuildTarget)
-    return $helpText -match "(?m)^\s*$escapedTarget(?:\s|:|$)"
+
+    if ($exitCode -ne 0) {
+        $failedTests = New-Object 'System.Collections.Generic.List[string]'
+        $inFailedSection = $false
+        foreach ($line in $captured) {
+            if ($line -match '^\s*The following tests FAILED:\s*$') {
+                $inFailedSection = $true
+                continue
+            }
+            if ($inFailedSection) {
+                $m = [regex]::Match($line, '^\s*\d+\s*-\s*([^\s(]+)')
+                if ($m.Success) {
+                    $testName = $m.Groups[1].Value
+                    if (-not $failedTests.Contains($testName)) {
+                        $failedTests.Add($testName)
+                    }
+                }
+            }
+        }
+        if ($failedTests.Count -eq 0) {
+            foreach ($line in $captured) {
+                $m = [regex]::Match($line, 'Test\s+#\d+:\s+([^\s]+)\s+\.*\*+Failed')
+                if ($m.Success) {
+                    $testName = $m.Groups[1].Value
+                    if (-not $failedTests.Contains($testName)) {
+                        $failedTests.Add($testName)
+                    }
+                }
+            }
+        }
+        foreach ($failedName in $failedTests) {
+            $escapedName = [regex]::Escape($failedName)
+            Write-Host "Repro: .\dev.ps1 test-fast -Preset $BuildPreset -SkipBuild -Filter '^$escapedName`$'" -ForegroundColor Yellow
+        }
+        Stop-FastFilesWithExitCode -ExitCode $exitCode -Message "$effectiveLabel failed with exit code $exitCode."
+    }
+}
+
+function Show-FastFilesHelp {
+    @(
+        'FastFiles developer entry point (.\dev.ps1 <command> [options])'
+        ''
+        'Common commands:'
+        '  help        Show this command cheat sheet (plain pwsh, no toolchain init)'
+        '  doctor      Check VS/MSVC, Windows SDK, CMake, Ninja, CTest, PowerShell 7, and git'
+        '  check       Run fast standalone policy & doc-drift gates (markers, diagnostic policy, doc drift)'
+        '  build       Configure (if needed) and build [-Preset debug] [-Target <name>] [-Parallel <N>]'
+        '  test-fast   Smart focused build + CTest [-Target <name>] [-Filter <regex>] [-SkipBuild] [-Parallel <N>]'
+        '  test        Build (unless -SkipBuild) and run CTest [-Preset debug] [-Filter <regex>] [-Parallel <N>]'
+        '  test-e2e    Build (unless -SkipBuild) and run desktop UIA E2E [-Preset debug-diagnostic] [-Filter <scenario>]'
+        '  test-full   Run CTest + desktop UIA E2E [-Preset debug] [-Filter <regex>] [-SkipBuild] [-Parallel <N>]'
+        '  logs        Show diagnostics.log, service.log, and latest build\e2e-artifacts\* log paths'
+        '  clean       Stop dev processes and remove build\<preset> [-Preset debug]'
+        '  stop        Stop FastFiles development processes under build\'
+        ''
+        'Examples:'
+        '  .\dev.ps1 check'
+        '  .\dev.ps1 test-fast -Target ffprotocol_tests'
+        '  .\dev.ps1 test-fast -SkipBuild -Filter "^ffdoc_drift_tests$"'
+        '  .\dev.ps1 test -SkipBuild -Parallel 8 -Filter "ffprotocol"'
+    )
+}
+
+function Invoke-FastFilesQuickChecks {
+    $shell = Get-FastFilesPowerShell
+    if ($null -eq $shell) {
+        Stop-FastFilesWithExitCode -ExitCode 3 -Message 'PowerShell was not found.'
+    }
+    $checks = @(
+        [pscustomobject]@{ Name = 'source-markers';    Path = Join-Path $repoRoot 'verify\check_source_markers.ps1' },
+        [pscustomobject]@{ Name = 'diagnostic-policy'; Path = Join-Path $repoRoot 'verify\check_diagnostic_policy.ps1' },
+        [pscustomobject]@{ Name = 'doc-drift';         Path = Join-Path $repoRoot 'tests\drift\check_doc_drift.ps1' }
+    )
+    $passed = 0
+    $failed = 0
+    $firstFailureExit = 0
+    foreach ($check in $checks) {
+        Write-Host "==> check: $($check.Name)" -ForegroundColor Cyan
+        if (-not (Test-Path -LiteralPath $check.Path -PathType Leaf)) {
+            Write-Host "FAIL: $($check.Name) (missing script: $($check.Path))" -ForegroundColor Red
+            $failed++
+            if ($firstFailureExit -eq 0) { $firstFailureExit = 3 }
+            continue
+        }
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $shell -NoProfile -File $check.Path
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($exitCode -eq 0) {
+            $passed++
+        } else {
+            Write-Host "FAIL: $($check.Name) exited with code $exitCode" -ForegroundColor Red
+            $failed++
+            if ($firstFailureExit -eq 0) { $firstFailureExit = $exitCode }
+        }
+    }
+    $total = $checks.Count
+    if ($failed -eq 0) {
+        Write-Host "Quick checks summary: PASS ($passed/$total)" -ForegroundColor Green
+    } else {
+        Write-Host "Quick checks summary: FAIL ($passed/$total passed, $failed failed)" -ForegroundColor Red
+        Stop-FastFilesWithExitCode -ExitCode $firstFailureExit -Message "One or more quick checks failed ($failed/$total)."
+    }
 }
 
 function Get-FastFilesPowerShell {
@@ -180,9 +390,10 @@ function Invoke-FastFilesPowerShellScript {
     if ($null -eq $shell) {
         throw 'PowerShell was not found. Install PowerShell 7 from https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows.'
     }
-    & $shell -NoProfile -File $ScriptPath @Arguments | Out-Host
-    if ($LASTEXITCODE -ne 0) {
-        throw "PowerShell helper '$ScriptPath' failed with exit code $LASTEXITCODE."
+    & $shell -NoProfile -File $ScriptPath @Arguments
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) {
+        Stop-FastFilesWithExitCode -ExitCode $exitCode -Message "PowerShell helper '$ScriptPath' failed with exit code $exitCode."
     }
 }
 
@@ -239,6 +450,22 @@ function Show-FastFilesDoctor {
         Write-Host "PowerShell 7: found at $($pwsh.Path)"
     } else {
         Write-Host 'PowerShell 7: missing (PowerShell-gated tests will be unavailable)' -ForegroundColor Yellow
+    }
+    $gitCmd = Get-Command -Name 'git.exe' -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($null -ne $gitCmd) {
+        $gitVersion = (& $gitCmd.Path --version 2>$null | Select-Object -First 1)
+        $gitVersionText = if ($gitVersion) { " ($(([string]$gitVersion).Trim()))" } else { '' }
+        Write-Host "Git: found at $($gitCmd.Path)$gitVersionText"
+        $hooksPath = (& $gitCmd.Path -C $repoRoot config --get core.hooksPath 2>$null | Select-Object -First 1)
+        $global:LASTEXITCODE = 0
+        if (-not [string]::IsNullOrWhiteSpace([string]$hooksPath)) {
+            Write-Host "Git core.hooksPath: $(([string]$hooksPath).Trim())"
+        } else {
+            Write-Host 'Git core.hooksPath: <default (.git/hooks)>'
+        }
+    } else {
+        Write-Host 'Git: missing (informational)' -ForegroundColor Yellow
     }
     Write-Host "Build tree: $(Join-Path $repoRoot 'build')"
     $ready = ($null -ne $compiler) -and $sdkReady
@@ -484,7 +711,7 @@ function Invoke-PrepareLocalServiceBuild {
             '-G', 'Ninja',
             '-DCMAKE_BUILD_TYPE=Release',
             '-C', $paths.PinPath
-        )
+        ) | Out-Host
     }
 
     if ($ConfigureOnly) {
@@ -521,7 +748,7 @@ function Invoke-PrepareLocalServiceBuild {
             $buildArgs += @('--parallel', [string]$Parallel)
         }
         Write-Host "Building 'local-release' ($($Targets -join ', '))..." -ForegroundColor Yellow
-        Invoke-FastFilesCMake -Arguments $buildArgs
+        Invoke-FastFilesCMake -Arguments $buildArgs | Out-Host
     }
 
     if ($requestedBinaryPaths.Count -gt 0) {
@@ -835,7 +1062,7 @@ function Invoke-UninstallLocalService {
             ) -join ' '
             $proc = Start-Process -FilePath $shell -ArgumentList $argList -Verb RunAs -Wait -PassThru
             if ($proc.ExitCode -ne 0) {
-                throw "Elevated uninstall-local-service failed with exit code $($proc.ExitCode)."
+                Stop-FastFilesWithExitCode -ExitCode $proc.ExitCode -Message "Elevated uninstall-local-service failed with exit code $($proc.ExitCode)."
             }
             return
         }
@@ -1062,8 +1289,8 @@ function Deploy-FastFilesLocal {
         $null = Invoke-PrepareLocalServiceBuild -Targets @('FastFiles', 'FastFilesEngine')
     } else {
         if (-not $SkipBuild) {
-            Build-FastFiles -BuildPreset $localPreset -BuildTarget 'FastFiles'
-            Build-FastFiles -BuildPreset $localPreset -BuildTarget 'FastFilesEngine'
+            Build-FastFiles -BuildPreset $localPreset -BuildTarget 'FastFiles' | Out-Host
+            Build-FastFiles -BuildPreset $localPreset -BuildTarget 'FastFilesEngine' | Out-Host
         }
     }
     Stop-FastFilesDevelopmentProcesses
@@ -1109,13 +1336,23 @@ function Invoke-FastFilesE2E {
     Invoke-FastFilesPowerShellScript -ScriptPath $e2eScript -Arguments $arguments
 }
 
+$script:ExitCode = 0
+$pushedLocation = $false
 try {
     Push-Location $repoRoot
+    $pushedLocation = $true
+    $script:PendingExitCode = $null
     $buildPreset = Get-FastFilesBuildPreset
 
     switch ($Command) {
+        'help' {
+            Show-FastFilesHelp
+        }
         'doctor' {
-            if (-not (Show-FastFilesDoctor)) { exit 1 }
+            if (-not (Show-FastFilesDoctor)) { $script:ExitCode = 1 }
+        }
+        'check' {
+            Invoke-FastFilesQuickChecks
         }
         { $_ -in @('setup', 'bootstrap') } {
             $null = Initialize-FastFilesToolchain
@@ -1181,7 +1418,7 @@ try {
                 ) -join ' '
                 $proc = Start-Process -FilePath $shell -ArgumentList $argList -Verb RunAs -Wait -PassThru
                 if ($proc.ExitCode -ne 0) {
-                    throw "Elevated install-local-service failed with exit code $($proc.ExitCode)."
+                    Stop-FastFilesWithExitCode -ExitCode $proc.ExitCode -Message "Elevated install-local-service failed with exit code $($proc.ExitCode)."
                 }
                 $paths = if ($null -ne $prep) { $prep.Paths } else { Get-LocalWorkstationPaths }
                 $expectedThumbprint = if ($null -ne $prep) { $prep.Thumbprint } else { Get-LocalWorkstationPinThumbprint }
@@ -1242,19 +1479,17 @@ try {
         }
         'test' {
             $null = Initialize-FastFilesToolchain
-            Build-FastFiles -BuildPreset $buildPreset
-            $testDirectory = Get-FastFilesBuildDirectory -BuildPreset $buildPreset
-            Invoke-FastFilesTool -FilePath $toolchain.CTestExe `
-                -Arguments @('--test-dir', $testDirectory, '--output-on-failure') `
-                -Label "CTest '$buildPreset'"
+            if (-not $SkipBuild) {
+                Build-FastFiles -BuildPreset $buildPreset
+            }
+            Invoke-FastFilesCTest -BuildPreset $buildPreset -TestFilter $Filter
         }
         'test-full' {
             $null = Initialize-FastFilesToolchain
-            Build-FastFiles -BuildPreset $buildPreset
-            $testDirectory = Get-FastFilesBuildDirectory -BuildPreset $buildPreset
-            Invoke-FastFilesTool -FilePath $toolchain.CTestExe `
-                -Arguments @('--test-dir', $testDirectory, '--output-on-failure') `
-                -Label "CTest '$buildPreset'"
+            if (-not $SkipBuild) {
+                Build-FastFiles -BuildPreset $buildPreset
+            }
+            Invoke-FastFilesCTest -BuildPreset $buildPreset -TestFilter $Filter
             $e2eFilter = if ($Filter) { $Filter } else { 'all' }
             $e2ePreset = if (-not [string]::IsNullOrWhiteSpace($Preset)) { $Preset } else { 'debug-diagnostic' }
             Invoke-FastFilesE2E -ScenarioFilter $e2eFilter -E2EPreset $e2ePreset
@@ -1266,29 +1501,54 @@ try {
         }
         'test-fast' {
             $null = Initialize-FastFilesToolchain
-            $focusedTarget = if (-not [string]::IsNullOrWhiteSpace($Target)) { $Target } else { $Filter }
-            if ([string]::IsNullOrWhiteSpace($focusedTarget)) { $focusedTarget = 'ffpreview_tests' }
-            $testFilter = if (-not [string]::IsNullOrWhiteSpace($Filter)) { $Filter } else { $focusedTarget }
-            if (-not $SkipBuild) {
-                if (Test-FastFilesBuildTarget -BuildPreset $buildPreset -BuildTarget $focusedTarget) {
-                    Build-FastFiles -BuildPreset $buildPreset -BuildTarget $focusedTarget
-                } else {
-                    # PowerShell-only CTest entries are registered without a
-                    # corresponding Ninja target; build the preset, then run
-                    # the requested CTest filter instead of treating that as a
-                    # broken product target.
-                    Write-Host "'$focusedTarget' is CTest-only; building the full '$buildPreset' preset..." -ForegroundColor Yellow
-                    Build-FastFiles -BuildPreset $buildPreset
-                }
-            }
             $testDirectory = Get-FastFilesBuildDirectory -BuildPreset $buildPreset
-            Invoke-FastFilesTool -FilePath $toolchain.CTestExe `
-                -Arguments @('--test-dir', $testDirectory, '-R', $testFilter, '--output-on-failure') `
-                -Label "Focused CTest '$testFilter'"
+            if (-not [string]::IsNullOrWhiteSpace($Target)) {
+                $testFilter = if (-not [string]::IsNullOrWhiteSpace($Filter)) {
+                    $Filter
+                } else {
+                    '^' + [regex]::Escape($Target) + '$'
+                }
+                if (-not $SkipBuild) {
+                    Build-FastFiles -BuildPreset $buildPreset -BuildTarget $Target
+                }
+                Invoke-FastFilesCTest -BuildPreset $buildPreset -TestFilter $testFilter -Label "Focused CTest '$testFilter'"
+            } elseif (-not [string]::IsNullOrWhiteSpace($Filter)) {
+                if (-not $SkipBuild) {
+                    $availableTargets = Get-FastFilesBuildTargets -BuildPreset $buildPreset
+                    if ($availableTargets.Contains($Filter)) {
+                        Build-FastFiles -BuildPreset $buildPreset -BuildTarget $Filter
+                    } else {
+                        $matchedTests = @(Get-FastFilesMatchingCTestNames -TestDirectory $testDirectory -TestFilter $Filter)
+                        if ($matchedTests.Count -gt 0) {
+                            $nonPsTests = @($matchedTests | Where-Object { -not (Test-IsCTestOnlyPowerShellTest -TestName $_) })
+                            if ($nonPsTests.Count -eq 0) {
+                                Write-Host "Skipping C++ build: all $($matchedTests.Count) matching CTest test(s) for '$Filter' are CTest-only PowerShell tests." -ForegroundColor Cyan
+                            } else {
+                                $matchedTargets = @($nonPsTests | Where-Object { $availableTargets.Contains($_) })
+                                if ($matchedTargets.Count -eq $nonPsTests.Count) {
+                                    Build-FastFiles -BuildPreset $buildPreset -BuildTarget $matchedTargets
+                                } else {
+                                    Write-Host "Some matching CTest tests for '$Filter' are not direct Ninja targets; building the '$buildPreset' preset..." -ForegroundColor Yellow
+                                    Build-FastFiles -BuildPreset $buildPreset
+                                }
+                            }
+                        } else {
+                            Write-Host "No CTest tests match filter '$Filter' in '$testDirectory'; skipping build so CTest reports discovery failure." -ForegroundColor Yellow
+                        }
+                    }
+                }
+                Invoke-FastFilesCTest -BuildPreset $buildPreset -TestFilter $Filter -Label "Focused CTest '$Filter'"
+            } else {
+                $defaultTarget = 'ffpreview_tests'
+                if (-not $SkipBuild) {
+                    Build-FastFiles -BuildPreset $buildPreset -BuildTarget $defaultTarget
+                }
+                Invoke-FastFilesCTest -BuildPreset $buildPreset -TestFilter '^ffpreview_tests$' -Label "Focused CTest '^ffpreview_tests$'"
+            }
         }
         'clean' {
-            $null = Initialize-FastFilesToolchain
             $buildDirectory = Assert-FastFilesBuildTarget -BuildPreset $buildPreset
+            Stop-FastFilesDevelopmentProcesses
             if (Test-Path -LiteralPath $buildDirectory) {
                 Remove-Item -LiteralPath $buildDirectory -Recurse -Force
                 Write-Host "Removed generated build tree: $buildDirectory"
@@ -1314,12 +1574,58 @@ try {
             Write-Host "FastFiles.exe: $(Join-Path (Get-FastFilesBuildDirectory -BuildPreset $buildPreset) 'src/ui/FastFiles.exe')"
         }
         'logs' {
-            $logPath = Join-Path (Join-Path $env:LOCALAPPDATA 'FastFiles') 'logs/diagnostics.log'
+            $logPath = Join-Path (Join-Path $env:LOCALAPPDATA 'FastFiles') 'logs\diagnostics.log'
             Write-Host "Diagnostics: $logPath"
             if (Test-Path -LiteralPath $logPath -PathType Leaf) {
                 Get-Content -LiteralPath $logPath -Tail 80
             } else {
                 Write-Host 'No diagnostic log has been created yet.'
+            }
+
+            $serviceLogPath = Join-Path $env:ProgramData 'FastFiles\Logs\service.log'
+            Write-Host ''
+            Write-Host "Service log: $serviceLogPath"
+            try {
+                if (Test-Path -LiteralPath $serviceLogPath -PathType Leaf -ErrorAction Stop) {
+                    Get-Content -LiteralPath $serviceLogPath -Tail 40 -ErrorAction Stop
+                } else {
+                    Write-Host 'No service log found.'
+                }
+            } catch [System.UnauthorizedAccessException] {
+                Write-Host 'Service log path is access-restricted from an unprivileged shell (read from an elevated shell if needed).' -ForegroundColor Yellow
+            } catch {
+                if ($_.Exception.Message -match 'Access.*denied') {
+                    Write-Host 'Service log path is access-restricted from an unprivileged shell (read from an elevated shell if needed).' -ForegroundColor Yellow
+                } else {
+                    Write-Host "Service log could not be read: $($_.Exception.Message)" -ForegroundColor Yellow
+                }
+            }
+
+            $e2eArtifactsRoot = Join-Path $repoRoot 'build\e2e-artifacts'
+            Write-Host ''
+            Write-Host "E2E artifacts: $e2eArtifactsRoot"
+            if (Test-Path -LiteralPath $e2eArtifactsRoot -PathType Container) {
+                $latestRun = Get-ChildItem -LiteralPath $e2eArtifactsRoot -Directory -ErrorAction SilentlyContinue |
+                    Sort-Object -Property LastWriteTimeUtc -Descending |
+                    Select-Object -First 1
+                if ($null -ne $latestRun) {
+                    Write-Host "Latest E2E run: $($latestRun.FullName)"
+                    $artifactLogs = @(Get-ChildItem -LiteralPath $latestRun.FullName -Recurse -File -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Name -match '(summary|fail|error|diagnostic|log|report)' } |
+                        Sort-Object -Property FullName |
+                        Select-Object -First 10)
+                    if ($artifactLogs.Count -gt 0) {
+                        foreach ($artifactLog in $artifactLogs) {
+                            Write-Host "  - $($artifactLog.FullName)"
+                        }
+                    } else {
+                        Write-Host '  No summary or failure log files found in latest E2E artifact directory.'
+                    }
+                } else {
+                    Write-Host 'No E2E artifact runs found.'
+                }
+            } else {
+                Write-Host 'No E2E artifacts directory exists yet.'
             }
         }
         'stop' {
@@ -1358,8 +1664,16 @@ try {
         }
     }
 } catch {
-    Write-Error $_.Exception.Message
-    exit 1
+    $script:ExitCode = if ($null -ne $script:PendingExitCode -and $script:PendingExitCode -ne 0) {
+        $script:PendingExitCode
+    } else {
+        1
+    }
+    $script:PendingExitCode = $null
+    Write-Error $_.Exception.Message -ErrorAction Continue
 } finally {
-    Pop-Location
+    if ($pushedLocation) {
+        Pop-Location
+    }
 }
+exit $script:ExitCode

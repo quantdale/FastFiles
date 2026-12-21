@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     FastFiles autonomous runtime-verification harness — entry point.
 
@@ -71,6 +71,7 @@ $ExitSkipped = 2
 $ExitError = 3
 $ExitNotImplemented = 10
 
+try {
 Import-Module (Join-Path $VerifyRoot 'core\Fingerprint.psm1') -Force
 Import-Module (Join-Path $VerifyRoot 'core\Providers.psm1') -Force
 Import-Module (Join-Path $VerifyRoot 'core\RunTree.psm1') -Force
@@ -82,8 +83,30 @@ Import-Module (Join-Path $VerifyRoot 'core\Gate.psm1') -Force
 Import-Module (Join-Path $VerifyRoot 'core\ProjectStatus.psm1') -Force
 
 function ConvertTo-ProcessArgument {
-    param([Parameter(Mandatory)] [string] $Value)
-    '"' + ($Value -replace '(\\*)"', '$1$1\\"') + '"'
+    param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Value)
+    $sb = [System.Text.StringBuilder]::new()
+    [void]$sb.Append([char]'"')
+    $backslashes = 0
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq [char]'\') {
+            $backslashes++
+        } elseif ($ch -eq [char]'"') {
+            [void]$sb.Append([char]'\', $backslashes * 2 + 1)
+            [void]$sb.Append([char]'"')
+            $backslashes = 0
+        } else {
+            if ($backslashes -gt 0) {
+                [void]$sb.Append([char]'\', $backslashes)
+                $backslashes = 0
+            }
+            [void]$sb.Append($ch)
+        }
+    }
+    if ($backslashes -gt 0) {
+        [void]$sb.Append([char]'\', $backslashes * 2)
+    }
+    [void]$sb.Append([char]'"')
+    return $sb.ToString()
 }
 
 if ($Elevate -and -not $ElevatedChild -and -not (Test-IsElevated)) {
@@ -384,7 +407,7 @@ function Write-RunReports {
 switch ($Verb) {
     'status' {
         $statusDirectory = if ($OutputDirectory) { $OutputDirectory } else { Join-Path $VerifyRoot 'status\generated' }
-        $status = New-ProjectStatus -RepoRoot $RepoRoot -OutputDirectory $statusDirectory -VerificationRunResultPath $VerificationRunResultPath
+        $status = New-ProjectStatus -RepoRoot $RepoRoot -OutputDirectory $statusDirectory -VerificationRunResultPath $VerificationRunResultPath -SkipCtest:$SkipTests
         if ($Format -eq 'json') {
             $status | ConvertTo-Json -Depth 20
         } else {
@@ -395,7 +418,7 @@ switch ($Verb) {
             Write-Host "JSON: $($status.jsonPath)"
             Write-Host "Markdown: $($status.markdownPath)"
         }
-        if ($status.openSpec.status -eq 'FAIL') { exit $ExitFail }
+        if ($status.openSpec.status -eq 'FAIL' -or $status.verification.status -eq 'FAIL') { exit $ExitFail }
         exit $ExitPass
     }
     'release-candidate' {
@@ -568,4 +591,8 @@ switch ($Verb) {
         Write-Host "Gate verdict: $(if ($verdict.Passed) { 'PASS' } else { 'FAIL' })"
         exit $(if ($verdict.Passed) { $ExitPass } else { $ExitFail })
     }
+}
+} catch {
+    Write-Host "HARNESS ERROR: $($_.Exception.Message)" -ForegroundColor Red
+    exit $ExitError
 }

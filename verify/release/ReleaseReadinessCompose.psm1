@@ -249,16 +249,46 @@ function Invoke-DirectCMakeAsanGate {
             -DurationMs ($configure.durationMs + $build.durationMs) -Required $true -Detail 'ASAN expanded security/parser/store/engine target build failed' `
             -Artifacts @($configure.logPath, $build.logPath)
     }
+    $asanBuildDir = Join-Path $RepoRoot 'build\asan'
     $asanRegex = '^(' + ($asanTargets -join '|') + ')$'
+    $discover = Invoke-ReadinessProcess -FilePath $CTestPath `
+        -Arguments @('--test-dir', $asanBuildDir, '-R', $asanRegex, '--show-only=json-v1') `
+        -LogPath (Join-Path $LogDirectory 'asan-discover.log') -TimeoutSeconds 120
+    if ($discover.status -ne 'PASS') {
+        return New-ReadinessGate -Id 'asan-protocol-ipc' -Status 'FAIL' -Reason 'asan-test-discovery-failed' `
+            -DurationMs ($configure.durationMs + $build.durationMs + $discover.durationMs) -Required $true `
+            -Detail 'ASAN CTest discovery (--show-only=json-v1) failed' `
+            -Artifacts @($configure.logPath, $build.logPath, $discover.logPath)
+    }
+    $discoveredTests = @()
+    try {
+        $discoverObj = ConvertFrom-Json -InputObject $discover.stdout -ErrorAction Stop
+        $discoveredTests = @($discoverObj.tests | ForEach-Object { [string]$_.name } | Sort-Object -Unique)
+    } catch {
+        return New-ReadinessGate -Id 'asan-protocol-ipc' -Status 'FAIL' -Reason 'asan-test-discovery-invalid-json' `
+            -DurationMs ($configure.durationMs + $build.durationMs + $discover.durationMs) -Required $true `
+            -Detail "ASAN CTest discovery JSON parse failed: $($_.Exception.Message)" `
+            -Artifacts @($configure.logPath, $build.logPath, $discover.logPath)
+    }
+    $expectedTests = @($asanTargets | Sort-Object -Unique)
+    $missingTests = @($expectedTests | Where-Object { $_ -notin $discoveredTests })
+    $unexpectedTests = @($discoveredTests | Where-Object { $_ -notin $expectedTests })
+    if ($discoveredTests.Count -eq 0 -or $missingTests.Count -gt 0 -or $unexpectedTests.Count -gt 0) {
+        $mismatchDetail = "ASan CTest discovery mismatch: discovered=$($discoveredTests.Count)/$($expectedTests.Count); missing=[$($missingTests -join ', ')]; unexpected=[$($unexpectedTests -join ', ')]"
+        return New-ReadinessGate -Id 'asan-protocol-ipc' -Status 'FAIL' -Reason 'asan-test-discovery-mismatch' `
+            -DurationMs ($configure.durationMs + $build.durationMs + $discover.durationMs) -Required $true `
+            -Detail $mismatchDetail `
+            -Artifacts @($configure.logPath, $build.logPath, $discover.logPath)
+    }
     $tests = Invoke-ReadinessProcess -FilePath $CTestPath `
-        -Arguments @('--test-dir', (Join-Path $RepoRoot 'build\asan'), '-R', $asanRegex, '--output-on-failure') `
+        -Arguments @('--test-dir', $asanBuildDir, '-R', $asanRegex, '--output-on-failure', '--no-tests=error') `
         -LogPath (Join-Path $LogDirectory 'asan-tests.log') -TimeoutSeconds 600
     $asanReason = if ($tests.status -eq 'PASS') { $null } else { 'asan-fuzz-tests-failed' }
     New-ReadinessGate -Id 'asan-protocol-ipc' -Status (Get-ProcessGateStatus -ProcessResult $tests) `
         -Reason $asanReason `
-        -DurationMs ($configure.durationMs + $build.durationMs + $tests.durationMs) -Required $true `
+        -DurationMs ($configure.durationMs + $build.durationMs + $discover.durationMs + $tests.durationMs) -Required $true `
         -Detail 'MSVC AddressSanitizer expanded protocol, IPC, NTFS parser, setup trust/ACL, SQLite/store, and engine targets' `
-        -Artifacts @($configure.logPath, $build.logPath, $tests.logPath)
+        -Artifacts @($configure.logPath, $build.logPath, $discover.logPath, $tests.logPath)
 }
 
 function Get-ReadinessGitState {
@@ -381,7 +411,7 @@ function Invoke-ReleaseReadinessComposition {
     }
 
     $docDrift = if ($buildRun.Gate.status -eq 'PASS' -and $toolchain) {
-        Invoke-ReadinessProcess -FilePath $toolchain.CTestExe -Arguments @('--test-dir', (Join-Path $repoRootFull 'build\debug'), '-R', '^ffdoc_drift_tests$', '--output-on-failure') `
+        Invoke-ReadinessProcess -FilePath $toolchain.CTestExe -Arguments @('--test-dir', (Join-Path $repoRootFull 'build\debug'), '-R', '^ffdoc_drift_tests$', '--output-on-failure', '--no-tests=error') `
             -LogPath (Join-Path $logDirectory 'doc-drift.log') -TimeoutSeconds 180
     } else { $null }
     if ($docDrift) {
