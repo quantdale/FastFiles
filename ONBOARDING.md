@@ -21,13 +21,13 @@ Credentials, API keys, signing material, account logins, licensed models/assets,
 
 **Required machine tools**
 - Git
-- Visual Studio 2022 Build Tools/IDE with MSVC C++20 and Windows SDK
-- CMake + a supported generator (Ninja or Visual Studio)
-- PowerShell
+- Visual Studio 2022+ Build Tools/IDE with the **Desktop development with C++** workload (MSVC C++20, Windows SDK, CMake tools for Windows, and Ninja)
+- PowerShell 7+ (`pwsh`) — required by `.\dev.ps1`, the verification harness, and pwsh-gated CTest suites
 - Node.js/npm for repository-local MCP/OpenSpec tooling
 - Python for the committed fetch MCP
 
 **Task-dependent / optional tools**
+- `clangd` on `PATH` (optional if using Visual Studio or another C++ IDE)
 - Windows service/elevation capability for privileged-index integration tests
 - signing material only for real production release qualification
 
@@ -44,25 +44,26 @@ Credentials, API keys, signing material, account logins, licensed models/assets,
 
 ## 4. Bootstrap
 
-Run the repository's pinned bootstrap, not an improvised dependency upgrade:
+In a plain PowerShell (`pwsh`) shell, `cmake`, `ctest`, `ninja`, and `cl` are **not** on `PATH`. Lead with `.\dev.ps1`, which auto-discovers Visual Studio's MSVC/CMake/Ninja/CTest toolchain via `vswhere` (`FASTFILES_NINJA_EXE` is honored by `verify/core/Toolchain.psm1` when set), or enter a Visual Studio x64 Developer PowerShell first:
 
 ```powershell
-cmake --version
-ninja --version
-cl
-npm --version
-cmake --preset debug
-cmake --build --preset debug
+.\dev.ps1 help                                # command reference (no VS init)
+.\dev.ps1 doctor                              # verify VS/MSVC, Windows SDK, CMake, Ninja, CTest, pwsh, git & core.hooksPath
+.\dev.ps1 check                               # fast standalone policy & doc-drift checks (~2-3s, no VS init)
+.\dev.ps1 build                               # configure (if needed) and build Debug (build/debug)
+.\dev.ps1 test-fast -Target ffprotocol_tests  # build & run one focused C++ test target
+.\dev.ps1 test -Preset debug                  # build + full parallel CTest
 ```
+
+Inside a loaded Visual Studio x64 Developer PowerShell, direct `cmake --preset debug` / `cmake --build --preset debug` / `ctest --preset debug` commands also work.
 
 FastFiles has privileged/unprivileged process boundaries. Never bypass the service/engine/UI architecture or release signature checks just to make a new machine convenient.
 
 To run the desktop application locally (no admin, no service, no certificate):
 
 ```powershell
-cmake --preset debug-diagnostic
-cmake --build --preset debug-diagnostic
-.\build\debug-diagnostic\src\ui\FastFiles.exe
+.\dev.ps1 run                                 # configures & builds debug-diagnostic, launches build\debug-diagnostic\src\ui\FastFiles.exe
+.\dev.ps1 stop                                # stops only repository-built FastFiles processes
 ```
 
 Use `debug-diagnostic` for local runs: a plain `debug` UI fails closed when launching its unsigned engine while the Authenticode pins remain placeholders. `README.md` ("Building", "Running FastFiles") is the detailed build/run/troubleshooting guide.
@@ -70,21 +71,21 @@ Use `debug-diagnostic` for local runs: a plain `debug` UI fails closed when laun
 
 ## 5. Editor/LSP baseline
 
-Prefer Visual Studio's C++ language service or clangd configured against CMake compile commands. CMake diagnostics and MSVC `/W4 /WX` are authoritative; keep Windows SDK symbols available.
+All CMake presets inherit `base` with `CMAKE_EXPORT_COMPILE_COMMANDS=ON`, generating `build/<preset>/compile_commands.json` automatically for `.clangd` (configured for `build/debug`). Prefer Visual Studio's C++ language service or `clangd` configured against those compile commands (`clangd` on `PATH` is optional if using Visual Studio or another C++ IDE). CMake diagnostics and MSVC `/W4 /WX` are authoritative; keep Windows SDK symbols available.
 
-The editor is optional; the language servers are not. Agents should have diagnostics/type information available before editing non-trivial code.
+The editor is optional; diagnostics/type information before editing non-trivial code are strongly recommended.
 
 ## 6. Baseline verification
 
 ```powershell
-cmake --preset debug
-cmake --build --preset debug
-ctest --preset debug
+.\dev.ps1 check                               # fast standalone source-marker, diagnostic-policy & doc-drift checks
+.\dev.ps1 test -Preset debug                  # build + full parallel Debug CTest suite (-j default up to 8)
+.\dev.ps1 test-fast -Filter '^ffdoc_drift_tests$' # CTest-only PowerShell check without C++ rebuild
 # Use release-test for optimized unsigned regression/performance work:
-cmake --preset release-test
-cmake --build --preset release-test
-ctest --preset release-test
+.\dev.ps1 test -Preset release-test
 ```
+
+OpenSpec navigation: `openspec/changes/` retains historical directories in-tree alongside active work. Always filter active vs completed/superseded/external-evidence-only changes through `openspec/lifecycle.json` (or `pwsh ./verify/verify.ps1 status`) before starting implementation.
 
 A fresh machine is considered **development-ready** only when the applicable non-external gates above pass. Hardware/device/signing/account gates may remain explicitly blocked if the repository already classifies them that way.
 

@@ -613,5 +613,235 @@ function Get-DocTruthFindings {
     return @($findings | Sort-Object -Property Code, Surface, Detail)
 }
 
-Export-ModuleMember -Function Get-DocTruthFindings
+# ---------------------------------------------------------------------------
+# Repository-hygiene & architectural boundary guardrails
+# ---------------------------------------------------------------------------
+
+$script:CmakeBracketCommentRegex = [regex]::new('#\[\[.*?\]\]',
+    [System.Text.RegularExpressions.RegexOptions]::Singleline)
+$script:CmakeLineCommentRegex = [regex]::new('#[^\r\n]*',
+    [System.Text.RegularExpressions.RegexOptions]::Multiline)
+$script:CmakeAddTestNameRegex = [regex]::new('\badd_test\s*\(\s*NAME\s+(?<name>"[^"]+"|[^\s\)]+)',
+    [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor
+    [System.Text.RegularExpressions.RegexOptions]::Singleline)
+$script:CmakeSetTestsPropsRegex = [regex]::new('\bset_tests_properties\s*\((?<body>(?:[^()"]+|"(?:[^"\\]|\\.)*"|\((?<d>)|\)(?<-d>))*(?(d)(?!)))\)',
+    [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor
+    [System.Text.RegularExpressions.RegexOptions]::Singleline)
+$script:CmakeFfuiHeadersRegex = [regex]::new('\bset\s*\(\s*FF_UI_PUBLIC_HEADERS\b(?<body>(?:[^()"]+|"(?:[^"\\]|\\.)*"|\((?<d>)|\)(?<-d>))*(?(d)(?!)))\)',
+    [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor
+    [System.Text.RegularExpressions.RegexOptions]::Singleline)
+$script:CmakePropertiesKeywordRegex = [regex]::new('\bPROPERTIES\b',
+    [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+$script:CmakeTokenRegex = [regex]::new('"(?:[^"\\]|\\.)*"|[^\s]+')
+$script:CBlockCommentRegex = [regex]::new('/\*.*?\*/',
+    [System.Text.RegularExpressions.RegexOptions]::Singleline)
+$script:FfuiRendererIncludeRegex = [regex]::new('^\s*#\s*include\s*[<"](?<hdr>(?:d2d1|dwrite|dcomp|d3d11)[^>"]*)[>"]',
+    [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor
+    [System.Text.RegularExpressions.RegexOptions]::Multiline)
+$script:ForbiddenUiIndexStoreRegex = [regex]::new('\bffindexstore\b',
+    [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+$script:ForbiddenSvcSearchRegex = [regex]::new('\bffsearch\b',
+    [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+
+function Remove-CmakeComments {
+    param([string] $Text)
+    $noBlock = if ($Text.IndexOf('#[[', [System.StringComparison]::Ordinal) -ge 0) {
+        $script:CmakeBracketCommentRegex.Replace($Text, '')
+    } else {
+        $Text
+    }
+    return $script:CmakeLineCommentRegex.Replace($noBlock, '')
+}
+
+function Test-RepoCtestTimeouts {
+    param(
+        [string] $RepoRoot,
+        [System.Collections.Generic.List[object]] $Findings
+    )
+    $testsDir = Resolve-TruthRepoPath -RepoRoot $RepoRoot -Relative 'tests'
+    if (-not [System.IO.Directory]::Exists($testsDir)) {
+        [void]$Findings.Add((New-TruthFinding -Code 'GUARDRAIL_MISSING_INPUT' -Surface 'tests' -Detail 'tests directory is missing'))
+        return
+    }
+    $foundAny = $false
+    foreach ($file in [System.IO.Directory]::EnumerateFiles($testsDir, 'CMakeLists.txt', [System.IO.SearchOption]::AllDirectories)) {
+        $foundAny = $true
+        $raw = [System.IO.File]::ReadAllText($file)
+        if ($raw.IndexOf('add_test', [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        $rel = [System.IO.Path]::GetRelativePath($RepoRoot, $file).Replace('\', '/')
+        $clean = Remove-CmakeComments -Text $raw
+
+        $registered = [System.Collections.Generic.List[string]]::new()
+        $seenNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($m in $script:CmakeAddTestNameRegex.Matches($clean)) {
+            $name = $m.Groups['name'].Value.Trim('"')
+            if ($name.Length -gt 0 -and $seenNames.Add($name)) {
+                [void]$registered.Add($name)
+            }
+        }
+        if ($registered.Count -eq 0) { continue }
+
+        $withTimeout = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($pm in $script:CmakeSetTestsPropsRegex.Matches($clean)) {
+            $body = $pm.Groups['body'].Value
+            if ($body.IndexOf('TIMEOUT', [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+            $propMatch = $script:CmakePropertiesKeywordRegex.Match($body)
+            if (-not $propMatch.Success) { continue }
+            $namesPart = $body.Substring(0, $propMatch.Index)
+            $propsPart = $body.Substring($propMatch.Index + $propMatch.Length)
+
+            $propTokens = $script:CmakeTokenRegex.Matches($propsPart)
+            $setsTimeout = $false
+            for ($idx = 0; $idx + 1 -lt $propTokens.Count; $idx += 2) {
+                $key = $propTokens[$idx].Value.Trim('"')
+                $val = $propTokens[$idx + 1].Value.Trim('"')
+                if ($key.Equals('TIMEOUT', [System.StringComparison]::OrdinalIgnoreCase) -and $val.Length -gt 0) {
+                    $setsTimeout = $true
+                    break
+                }
+            }
+            if (-not $setsTimeout) { continue }
+
+            $nameTokens = $script:CmakeTokenRegex.Matches($namesPart)
+            for ($idx = 0; $idx -lt $nameTokens.Count; $idx++) {
+                $tok = $nameTokens[$idx].Value.Trim('"')
+                if ($tok.Equals('DIRECTORY', [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $idx++ # skip directory argument
+                    continue
+                }
+                if ($tok.Length -gt 0) {
+                    [void]$withTimeout.Add($tok)
+                }
+            }
+        }
+
+        foreach ($testName in $registered) {
+            if (-not $withTimeout.Contains($testName)) {
+                [void]$Findings.Add((New-TruthFinding -Code 'CTEST_TIMEOUT_MISSING' -Surface $rel -Detail ("add_test(NAME " + $testName + ") has no TIMEOUT property in this CMakeLists.txt")))
+            }
+        }
+    }
+    if (-not $foundAny) {
+        [void]$Findings.Add((New-TruthFinding -Code 'GUARDRAIL_MISSING_INPUT' -Surface 'tests' -Detail 'no tests/**/CMakeLists.txt files found'))
+    }
+}
+
+function Test-RepoProcessBoundaryLinkage {
+    param(
+        [string] $RepoRoot,
+        [System.Collections.Generic.List[object]] $Findings
+    )
+    $uiCmakeRel = 'src/ui/CMakeLists.txt'
+    $uiCmakePath = Resolve-TruthRepoPath -RepoRoot $RepoRoot -Relative $uiCmakeRel
+    if (-not [System.IO.File]::Exists($uiCmakePath)) {
+        [void]$Findings.Add((New-TruthFinding -Code 'GUARDRAIL_MISSING_INPUT' -Surface $uiCmakeRel -Detail 'file is missing'))
+    } else {
+        $uiClean = Remove-CmakeComments -Text ([System.IO.File]::ReadAllText($uiCmakePath))
+        if ($script:ForbiddenUiIndexStoreRegex.IsMatch($uiClean)) {
+            [void]$Findings.Add((New-TruthFinding -Code 'PROCESS_BOUNDARY_VIOLATION' -Surface $uiCmakeRel -Detail 'desktop shell (FastFiles) must not link or reference ffindexstore (D1/D5)'))
+        }
+    }
+
+    $svcCmakeRel = 'src/indexsvc/CMakeLists.txt'
+    $svcCmakePath = Resolve-TruthRepoPath -RepoRoot $RepoRoot -Relative $svcCmakeRel
+    if (-not [System.IO.File]::Exists($svcCmakePath)) {
+        [void]$Findings.Add((New-TruthFinding -Code 'GUARDRAIL_MISSING_INPUT' -Surface $svcCmakeRel -Detail 'file is missing'))
+    } else {
+        $svcClean = Remove-CmakeComments -Text ([System.IO.File]::ReadAllText($svcCmakePath))
+        if ($script:ForbiddenUiIndexStoreRegex.IsMatch($svcClean)) {
+            [void]$Findings.Add((New-TruthFinding -Code 'PROCESS_BOUNDARY_VIOLATION' -Surface $svcCmakeRel -Detail 'privileged service (FastFilesIndexSvc) must not link or reference ffindexstore (D1)'))
+        }
+        if ($script:ForbiddenSvcSearchRegex.IsMatch($svcClean)) {
+            [void]$Findings.Add((New-TruthFinding -Code 'PROCESS_BOUNDARY_VIOLATION' -Surface $svcCmakeRel -Detail 'privileged service (FastFilesIndexSvc) must not link or reference ffsearch (D1)'))
+        }
+    }
+}
+
+function Test-RepoFfuiSeamPurity {
+    param(
+        [string] $RepoRoot,
+        [System.Collections.Generic.List[object]] $Findings
+    )
+    $uiRoot = Resolve-TruthRepoPath -RepoRoot $RepoRoot -Relative 'src/ui'
+    $ffuiDir = Resolve-TruthRepoPath -RepoRoot $RepoRoot -Relative 'src/ui/include/ffui'
+    if (-not [System.IO.Directory]::Exists($ffuiDir)) {
+        [void]$Findings.Add((New-TruthFinding -Code 'GUARDRAIL_MISSING_INPUT' -Surface 'src/ui/include/ffui' -Detail 'headless ffui header directory is missing'))
+        return
+    }
+
+    $uiCmakeRel = 'src/ui/CMakeLists.txt'
+    $uiCmakePath = Resolve-TruthRepoPath -RepoRoot $RepoRoot -Relative $uiCmakeRel
+    $listedHeaders = $null
+    if ([System.IO.File]::Exists($uiCmakePath)) {
+        $uiClean = Remove-CmakeComments -Text ([System.IO.File]::ReadAllText($uiCmakePath))
+        $matchesFound = $script:CmakeFfuiHeadersRegex.Matches($uiClean)
+        if ($matchesFound.Count -eq 0) {
+            [void]$Findings.Add((New-TruthFinding -Code 'FFUI_HEADER_LIST_MISSING' -Surface $uiCmakeRel -Detail 'FF_UI_PUBLIC_HEADERS variable declaration not found'))
+        } else {
+            $listedHeaders = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            foreach ($hm in $matchesFound) {
+                foreach ($tok in $script:CmakeTokenRegex.Matches($hm.Groups['body'].Value)) {
+                    $entry = $tok.Value.Trim('"').Replace('\', '/')
+                    if ($entry.Length -gt 0) {
+                        [void]$listedHeaders.Add($entry)
+                    }
+                }
+            }
+        }
+    }
+
+    $headerCount = 0
+    foreach ($file in [System.IO.Directory]::EnumerateFiles($ffuiDir, '*.h', [System.IO.SearchOption]::AllDirectories)) {
+        $headerCount++
+        $relFromRepo = [System.IO.Path]::GetRelativePath($RepoRoot, $file).Replace('\', '/')
+        $relFromUi = [System.IO.Path]::GetRelativePath($uiRoot, $file).Replace('\', '/')
+
+        if ($null -ne $listedHeaders -and (-not $listedHeaders.Contains($relFromUi))) {
+            [void]$Findings.Add((New-TruthFinding -Code 'FFUI_HEADER_UNLISTED' -Surface $relFromRepo -Detail ("header is not listed in FF_UI_PUBLIC_HEADERS in src/ui/CMakeLists.txt: " + $relFromUi)))
+        }
+
+        $text = [System.IO.File]::ReadAllText($file)
+        if ($text.IndexOf('include', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            $scanText = if ($text.IndexOf('/*', [System.StringComparison]::Ordinal) -ge 0) {
+                $script:CBlockCommentRegex.Replace($text, '')
+            } else {
+                $text
+            }
+            foreach ($m in $script:FfuiRendererIncludeRegex.Matches($scanText)) {
+                [void]$Findings.Add((New-TruthFinding -Code 'FFUI_RENDERER_INCLUDE' -Surface $relFromRepo -Detail ("headless ffui header must not include renderer header: " + $m.Groups['hdr'].Value)))
+            }
+        }
+    }
+
+    if ($headerCount -eq 0) {
+        [void]$Findings.Add((New-TruthFinding -Code 'GUARDRAIL_MISSING_INPUT' -Surface 'src/ui/include/ffui' -Detail 'no .h files found under src/ui/include/ffui'))
+    }
+}
+
+function Get-RepoGuardrailFindings {
+    <#
+    .SYNOPSIS
+        Runs deterministic repository-hygiene and architectural boundary checks
+        against the repository at $RepoRoot.
+    .OUTPUTS
+        Deterministic list of finding objects (Code/Surface/Detail), sorted.
+    #>
+    param(
+        [Parameter(Mandatory)]
+        [string] $RepoRoot
+    )
+    $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
+    $findings = New-Object 'System.Collections.Generic.List[object]'
+
+    Test-RepoCtestTimeouts -RepoRoot $RepoRoot -Findings $findings
+    Test-RepoProcessBoundaryLinkage -RepoRoot $RepoRoot -Findings $findings
+    Test-RepoFfuiSeamPurity -RepoRoot $RepoRoot -Findings $findings
+
+    if ($findings.Count -le 1) {
+        return $findings.ToArray()
+    }
+    return @($findings | Sort-Object -Property Code, Surface, Detail)
+}
+
+Export-ModuleMember -Function Get-DocTruthFindings, Get-RepoGuardrailFindings
 Export-ModuleMember -Variable TruthSurfaces

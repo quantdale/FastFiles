@@ -334,6 +334,144 @@ activeSlot flip. The current campaign was alpha; it is closed now.
     } finally {
         if (Test-Path -LiteralPath $redRoot) { Remove-Item -LiteralPath $redRoot -Recurse -Force }
     }
+
+    # ---- Guardrail fixtures (Get-RepoGuardrailFindings) ---------------------
+    function New-GuardrailFixtureTree {
+        param([string] $Root)
+        foreach ($d in @('tests/sample', 'src/ui/include/ffui', 'src/indexsvc')) {
+            New-Item -ItemType Directory -Path (Join-Path $Root $d) -Force | Out-Null
+        }
+        Set-Content -LiteralPath (Join-Path $Root 'tests/sample/CMakeLists.txt') -Encoding UTF8 -Value @'
+add_test(NAME ffsample_one COMMAND ffsample_one)
+add_test(NAME ffsample_two COMMAND ffsample_two)
+add_test(NAME ffsample_three COMMAND ffsample_three)
+set_tests_properties(ffsample_one ffsample_two PROPERTIES TIMEOUT 60)
+set_tests_properties(ffsample_three PROPERTIES RESOURCE_LOCK "sample_lock" TIMEOUT 120)
+'@
+        Set-Content -LiteralPath (Join-Path $Root 'src/ui/CMakeLists.txt') -Encoding UTF8 -Value @'
+set(FF_UI_PUBLIC_HEADERS
+  include/ffui/CleanSeam.h
+)
+add_executable(FastFiles WIN32 ${FF_UI_PUBLIC_HEADERS})
+target_link_libraries(FastFiles PRIVATE ffprotocol ffipc ffsetup ffsearch)
+'@
+        Set-Content -LiteralPath (Join-Path $Root 'src/indexsvc/CMakeLists.txt') -Encoding UTF8 -Value @'
+add_executable(FastFilesIndexSvc src/Main.cpp)
+target_link_libraries(FastFilesIndexSvc PRIVATE ffprotocol ffipc ffsetup)
+'@
+        Set-Content -LiteralPath (Join-Path $Root 'src/ui/include/ffui/CleanSeam.h') -Encoding UTF8 -Value @'
+#pragma once
+#include <cstdint>
+#include <string>
+namespace ffui { struct CleanSeam { uint32_t value = 0; }; }
+'@
+    }
+
+    function Assert-GuardrailCodesPresent {
+        param([string] $CaseId, $Findings, [string[]] $ExpectedSubstrings)
+        foreach ($expected in $ExpectedSubstrings) {
+            $hit = @($Findings | Where-Object { ("[guardrail:{0}] {1} :: {2}" -f $_.Code, $_.Surface, $_.Detail).StartsWith($expected, [System.StringComparison]::Ordinal) }).Count
+            if ($hit -eq 0) {
+                $got = ($Findings | ForEach-Object { "[guardrail:{0}] {1} :: {2}" -f $_.Code, $_.Surface, $_.Detail }) -join '; '
+                return @{ Ok = $false; Why = ("expected finding not emitted: " + $expected + " | got: " + $got) }
+            }
+        }
+        return @{ Ok = $true; Why = '' }
+    }
+
+    $guardrailGreen = Join-Path ([System.IO.Path]::GetTempPath()) ("ffguard-green-" + [guid]::NewGuid().ToString('N'))
+    try {
+        New-GuardrailFixtureTree -Root $guardrailGreen
+
+        $gFirst = @(Get-RepoGuardrailFindings -RepoRoot $guardrailGreen)
+        $gSecond = @(Get-RepoGuardrailFindings -RepoRoot $guardrailGreen)
+        $ga = ($gFirst | ForEach-Object { "{0}|{1}|{2}" -f $_.Code, $_.Surface, $_.Detail }) -join "`n"
+        $gb = ($gSecond | ForEach-Object { "{0}|{1}|{2}" -f $_.Code, $_.Surface, $_.Detail }) -join "`n"
+        Write-CaseResult -CaseId 'guardrail-positive-control-deterministic' -Ok (($gFirst.Count -eq 0) -and ($ga -eq $gb)) -Why ("green guardrail tree emitted findings: " + $ga)
+
+        function Test-GuardrailMutant {
+            param(
+                [string] $CaseId,
+                [scriptblock] $Mutate,
+                [string[]] $Expect
+            )
+            $root = Join-Path ([System.IO.Path]::GetTempPath()) ("ffguard-" + [guid]::NewGuid().ToString('N'))
+            try {
+                Copy-GreenTree -Source $guardrailGreen -Dest $root
+                & $Mutate $root
+                $findings = @(Get-RepoGuardrailFindings -RepoRoot $root)
+                $res = Assert-GuardrailCodesPresent -CaseId $CaseId -Findings $findings -ExpectedSubstrings $Expect
+                Write-CaseResult -CaseId $CaseId -Ok $res.Ok -Why $res.Why
+            } finally {
+                if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+            }
+        }
+
+        Test-GuardrailMutant -CaseId 'guardrail-ctest-timeout-missing' `
+            -Expect @('[guardrail:CTEST_TIMEOUT_MISSING] tests/sample/CMakeLists.txt :: add_test(NAME ffmissing_timeout_tests)') -Mutate {
+            param($root)
+            $p = Join-Path $root 'tests/sample/CMakeLists.txt'
+            $t = [IO.File]::ReadAllText($p) + "`nadd_test(NAME ffmissing_timeout_tests COMMAND ffmissing_timeout_tests)`nset_tests_properties(ffmissing_timeout_tests PROPERTIES RESOURCE_LOCK `"sample_lock`")`n"
+            Set-Content -LiteralPath $p -Encoding UTF8 -Value $t -NoNewline
+        }
+
+        Test-GuardrailMutant -CaseId 'guardrail-ui-links-ffindexstore' `
+            -Expect @('[guardrail:PROCESS_BOUNDARY_VIOLATION] src/ui/CMakeLists.txt :: desktop shell (FastFiles) must not link or reference ffindexstore') -Mutate {
+            param($root)
+            $p = Join-Path $root 'src/ui/CMakeLists.txt'
+            $t = [IO.File]::ReadAllText($p).Replace('ffsearch)', 'ffsearch ffindexstore)')
+            Set-Content -LiteralPath $p -Encoding UTF8 -Value $t -NoNewline
+        }
+
+        Test-GuardrailMutant -CaseId 'guardrail-indexsvc-links-forbidden' `
+            -Expect @(
+                '[guardrail:PROCESS_BOUNDARY_VIOLATION] src/indexsvc/CMakeLists.txt :: privileged service (FastFilesIndexSvc) must not link or reference ffindexstore',
+                '[guardrail:PROCESS_BOUNDARY_VIOLATION] src/indexsvc/CMakeLists.txt :: privileged service (FastFilesIndexSvc) must not link or reference ffsearch'
+            ) -Mutate {
+            param($root)
+            $p = Join-Path $root 'src/indexsvc/CMakeLists.txt'
+            $t = [IO.File]::ReadAllText($p).Replace('ffsetup)', 'ffsetup ffindexstore ffsearch)')
+            Set-Content -LiteralPath $p -Encoding UTF8 -Value $t -NoNewline
+        }
+
+        Test-GuardrailMutant -CaseId 'guardrail-ffui-renderer-include' `
+            -Expect @('[guardrail:FFUI_RENDERER_INCLUDE] src/ui/include/ffui/Bad.h :: headless ffui header must not include renderer header: d2d1_1.h') -Mutate {
+            param($root)
+            Set-Content -LiteralPath (Join-Path $root 'src/ui/include/ffui/Bad.h') -Encoding UTF8 -Value @'
+#pragma once
+#include <d2d1_1.h>
+'@
+            $p = Join-Path $root 'src/ui/CMakeLists.txt'
+            $t = [IO.File]::ReadAllText($p).Replace('include/ffui/CleanSeam.h', "include/ffui/CleanSeam.h`n  include/ffui/Bad.h")
+            Set-Content -LiteralPath $p -Encoding UTF8 -Value $t -NoNewline
+        }
+
+        Test-GuardrailMutant -CaseId 'guardrail-ffui-header-unlisted' `
+            -Expect @('[guardrail:FFUI_HEADER_UNLISTED] src/ui/include/ffui/Unlisted.h :: header is not listed in FF_UI_PUBLIC_HEADERS in src/ui/CMakeLists.txt: include/ffui/Unlisted.h') -Mutate {
+            param($root)
+            Set-Content -LiteralPath (Join-Path $root 'src/ui/include/ffui/Unlisted.h') -Encoding UTF8 -Value @'
+#pragma once
+#include <cstdint>
+'@
+        }
+
+        # Guardrail diagnostics redaction check
+        $gRedRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("ffguard-" + [guid]::NewGuid().ToString('N'))
+        try {
+            Copy-GreenTree -Source $guardrailGreen -Dest $gRedRoot
+            Set-Content -LiteralPath (Join-Path $gRedRoot 'src/ui/include/ffui/Unlisted.h') -Encoding UTF8 -Value '#pragma once'
+            $gFindings = @(Get-RepoGuardrailFindings -RepoRoot $gRedRoot)
+            $gSerialized = ($gFindings | ForEach-Object { "{0}|{1}|{2}" -f $_.Code, $_.Surface, $_.Detail }) -join "`n"
+            $gLeak = ($gFindings.Count -eq 0) -or [regex]::IsMatch($gSerialized, '[A-Za-z]:\\') -or $gSerialized.Contains('\')
+            Write-CaseResult -CaseId 'guardrail-diagnostics-redacted' -Ok (-not $gLeak) -Why ('redaction failed or no finding emitted: ' + $gSerialized)
+        } finally {
+            if (Test-Path -LiteralPath $gRedRoot) { Remove-Item -LiteralPath $gRedRoot -Recurse -Force }
+        }
+    } finally {
+        if (Test-Path -LiteralPath $guardrailGreen) {
+            Remove-Item -LiteralPath $guardrailGreen -Recurse -Force
+        }
+    }
 } finally {
     if (Test-Path -LiteralPath $script:green) {
         Remove-Item -LiteralPath $script:green -Recurse -Force

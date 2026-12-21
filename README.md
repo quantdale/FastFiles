@@ -25,14 +25,18 @@ The whole product rests on one deliberately early architectural decision — a *
 
 ## Quick start
 
-From an ordinary PowerShell opened at the repository root:
+In a plain PowerShell (`pwsh`) shell, `cmake`, `ctest`, `ninja`, and `cl` are **not** on `PATH`. Use `.\dev.ps1` (which auto-discovers Visual Studio's MSVC/CMake/Ninja/CTest toolchain via `vswhere`; `FASTFILES_NINJA_EXE` is honored by `verify/core/Toolchain.psm1` when set) or enter a Visual Studio x64 developer shell first:
 
 ```powershell
 git clone https://github.com/quantdale/FastFiles.git
 cd FastFiles
 
-# Inspect the machine and build prerequisites.
+# Command cheat sheet (no VS init) and machine prerequisite check.
+.\dev.ps1 help
 .\dev.ps1 doctor
+
+# Fast standalone policy + doc-drift checks (~2-3s, no VS init).
+.\dev.ps1 check
 
 # Configure, build, and launch the disposable local UI run (no admin, no
 # service, and no production certificate required).
@@ -54,19 +58,19 @@ repository, then open the printed path in FastFiles with `Ctrl+L`:
 .\dev.ps1 fixture-clean       # marker-validated cleanup when finished
 ```
 
-For day-to-day test builds use the wrapper instead of memorizing presets:
+For day-to-day builds and tests use the wrapper instead of memorizing presets:
 
 ```powershell
-.\dev.ps1 build
-.\dev.ps1 test
-.\dev.ps1 test-e2e
-.\dev.ps1 test-fast -Target ffpreview_tests
+.\dev.ps1 build                                   # configure + build Debug
+.\dev.ps1 test-fast -Target ffpreview_tests       # build & run one focused C++ test (^<target>$, --no-tests=error)
+.\dev.ps1 test-fast -Filter '^ffdoc_drift_tests$' # run CTest-only PowerShell tests without C++ rebuild
+.\dev.ps1 test -Preset debug                      # build + full parallel CTest (-j default up to 8; honors -SkipBuild, -Filter, -Parallel)
+.\dev.ps1 test-e2e                                # real desktop UIA E2E flows
 .\dev.ps1 clean
 .\dev.ps1 rebuild
 ```
 
-`test-fast` also accepts `-Filter <CTest name>`; it detects CTest-only
-PowerShell entries and builds the selected preset before running that filter.
+When `-Filter` matches only CTest-only PowerShell tests, `test-fast` skips C++ compilation automatically; when it matches C++ targets, it builds only the matched targets (falling back to the preset build if a matched test is flag-invoked) before running CTest with `--no-tests=error`.
 
 Advanced users can still invoke CMake presets directly from a loaded Visual
 Studio developer environment. The compatibility helper at
@@ -266,20 +270,23 @@ All of this is disposable development state; deleting `%LOCALAPPDATA%\FastFiles`
 
 ## Testing
 
-Tests are plain C++ executables registered with CTest — no gtest/catch. They use the shared `Check(condition, description)` helper in `tests/TestSupport.h` (a few older tests keep a local exit-on-first-failure variant) and return a non-zero exit code on failure. Test names equal their CMake target names, so `ctest -R <substring>` is reliable.
+Tests are plain C++20 executables registered with CTest — no gtest/catch. They share `tests/TestSupport.h`: `fftest::Check(condition, description)` prints automatic C++20 `[file:line]` failure diagnostics, tracks atomic pass/failure counts with a compact `PASS: N checks` summary by default (`FASTFILES_TEST_VERBOSE=1` enables per-check `ok:` lines), and provides per-process temp isolation (`fftest::FreshDbPath`, `fftest::UniqueTempDir`, `fftest::ScopedTestAppDataSandbox`). Standard C++ test names equal their CMake target names.
+
+From a plain `pwsh` shell (where `cmake`/`ctest`/`ninja`/`cl` are not on `PATH`), lead with `.\dev.ps1`:
+
+```powershell
+.\dev.ps1 check                                   # fast standalone policy & doc-drift checks (~2-3s, no VS init)
+.\dev.ps1 test-fast -Target ffprotocol_fuzz_tests # build & run ONE focused C++ test (^<target>$, --no-tests=error)
+.\dev.ps1 test-fast -Filter '^ffdoc_drift_tests$' # run CTest-only PowerShell test without C++ rebuild
+.\dev.ps1 test -Preset debug                      # build + full parallel CTest (-j default up to 8; supports -SkipBuild, -Filter, -Parallel)
+```
+
+Inside a Visual Studio x64 developer PowerShell, direct `ctest` commands also work:
 
 ```powershell
 ctest --preset debug                        # full Debug suite
 ctest --test-dir build/debug -R indexstore  # focused subset (any substring)
-ctest --test-dir build/debug -R ffprotocol_fuzz_tests --output-on-failure
 ctest --test-dir build/debug -N             # list registered tests
-```
-
-Tight edit/test loop for one target:
-
-```powershell
-cmake --build --preset debug --target ffprotocol_fuzz_tests
-ctest --test-dir build/debug -R ffprotocol_fuzz_tests --output-on-failure
 ```
 
 CTest presets exist for `debug`, `release`, and `release-test` only:
@@ -288,18 +295,19 @@ CTest presets exist for `debug`, `release`, and `release-test` only:
 `debug`, `release`, `release-test`
 <!-- /ff-truth:test-presets-all -->
 
-There is **no test preset** for `analyze`, `asan`, or `debug-diagnostic`; point CTest at the directory instead, for example `ctest --test-dir build/debug-diagnostic`.
+There is **no test preset** for `analyze`, `asan`, or `debug-diagnostic`; point CTest at the directory instead (e.g., `ctest --test-dir build/debug-diagnostic`) or pass `-Preset <preset>` to `.\dev.ps1`.
 
 Notes:
 
 - The default suite is fully portable: no Administrator, no certificate, and no trust-store mutation are required to build or test FastFiles normally.
-- ASan fuzz/parser runs: `cmake --preset asan && cmake --build --preset asan --target ffprotocol_fuzz_tests`, then `ctest --test-dir build/asan -R ffprotocol`.
+- **Parallel & multi-agent isolation**: `fftest::FreshDbPath` and `fftest::UniqueTempDir` isolate per-process temp files, and global pipe/clipboard tests declare CTest `RESOURCE_LOCK` (`fastfiles_ui_ctrl_pipe`, `fastfiles_svc_ctrl_pipe`, `fastfiles_desktop_clipboard`). Concurrent UI/E2E runs still share the session desktop and UI pipe unless serialized.
+- ASan fuzz/parser runs: `.\dev.ps1 test-fast -Preset asan -Target ffprotocol_fuzz_tests`.
 - The opt-in privileged trust-store suite runs only through `pwsh ./verify/run_privileged_trust_tests.ps1` (registered under the `privileged-trust` label when `FASTFILES_ENABLE_PRIVILEGED_TRUST_TESTS=ON`); it is never part of the default `ctest` run or CI.
-- `ffdoc_drift_tests` guards the guidance docs (banned superseded claims, mixed line endings in `src/`/`tests/`, machine-checked truth contracts). Run it after editing root docs: `pwsh -NoProfile -File tests/drift/check_doc_drift.ps1`.
+- `.\dev.ps1 check` runs the fast standalone source-marker, diagnostic-policy, and doc-drift checks (`tests/drift/check_doc_drift.ps1`). The full drift/identity/status CTest group (`ffdoc_drift_tests`, `ffdoc_truth_fixture_tests`, `ffsource_provenance_fixture_tests`, `ffbuild_identity_freshness_tests`, `ffbuild_identity_binding_tests`, `ffproject_status_ps_tests`) guards guidance docs, semantic truth contracts, provenance, and build-identity binding.
 - `tests/protocol/test_fuzz.cpp` must be updated whenever protocol parsing changes (frames, records, snapshot format).
 - Do **not** launch the app or a UIA probe while `verify.ps1 build` is running — a concurrent launch has made the gate report spurious assertion failures.
 
-See `tests/README.md` for conventions and per-component coverage.
+See `tests/README.md` for conventions, `TIMEOUT`/`RESOURCE_LOCK` rules, and per-component coverage.
 
 ## Real E2E verification
 
@@ -387,14 +395,23 @@ FastFiles splits into three executables plus an installer, over shared static li
 | **FastFiles** | `src/ui/` | The UI shell (`WIN32` GUI target). Direct2D/DirectComposition compositor (`d3d11 dxgi d2d1 dwrite dcomp`) rendering the Column View; any number of windows. |
 | **FastFilesSetup** | `src/installer/` | Installer/setup entry point driving `ffsetup`. |
 
-Shared static libraries:
+Shared static libraries (9 first-party `STATIC` targets):
 
-- **`ffprotocol`** (`src/protocol/`) — the wire protocol: frame format, closed command enum, record layouts, dispatch, version negotiation, and the memory-mapped snapshot format. Depended on by everything.
+<!-- ff-truth:shared-libs-subset -->
+- **`ffprotocol`** (`src/protocol/`) — the wire protocol: frame format, closed command enum, record layouts, dispatch, version negotiation, Windows path helpers, settings, diagnostics, and the memory-mapped snapshot format. Depended on by everything.
 - **`ffipc`** (`src/ipc/`) — named-pipe framing and listener (`PipeFraming`, `PipeListener`).
 - **`ffindexstore`** (`src/indexstore/`) — SQLite-backed durable store plus in-memory projection with WAL checkpointing, integrity verification, and crash-recovery.
-- **`ffsearch`** (`src/search/`) — instant-search query parsing and history.
-- **`ffsetup`** (`src/setup/`) — privileged install-time operations: service registration, group setup, install-dir ACLs, scheduled-task registration, Authenticode verification, security descriptors.
-- **`fftest`** (`src/fftest/`) — a probe binary for privilege diagnostics against the running service.
+- **`ffsearch`** (`src/search/`) — instant-search query parsing, scoped search execution, path helpers, and history.
+- **`ffsetup`** (`src/setup/`) — privileged install-time operations: service registration, group setup, install-dir ACLs, hardened directories, scheduled-task registration, Authenticode/package-trust verification, and security descriptors.
+- **`ffmftparser`** (`src/indexsvc/`) — Win32-free raw MFT record byte-parsing (`MftParser`), split out for unit testing without the service executable.
+- **`ffusnparser`** (`src/indexsvc/`) — Win32-free raw USN journal record byte-parsing (`UsnRecordParser`).
+- **`ffindexsvcprobes`** (`src/indexsvc/`) — privilege verification, volume enumeration, and client-authentication probes shared by the service and the diagnostics probe binary.
+- **`ffntfsobserve`** (`src/fftest/`) — read-only MFT/USN certification observer reusing production ioctl sequences plus `ffmftparser` and `ffusnparser`.
+<!-- /ff-truth:shared-libs-subset -->
+
+Diagnostic executable (not a static library):
+
+- **`fftest`** (`src/fftest/`) — read-only privilege, ACL, snapshot-mapping, degraded-walk, index-aggregate, and NTFS observation probe binary.
 
 ## Security model
 

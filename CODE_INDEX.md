@@ -8,7 +8,7 @@ file documents *what is where and how it wires together*.
 Naming rule: each `src/<name>/` is one CMake target (or a small group). Public
 headers live in `src/<name>/include/ff<name>/`; implementations in
 `src/<name>/src/`. UI/engine headers that are internal to their own executable
-live directly in `src/<name>/src/` (no `include/` dir) — those are not public.
+live directly in `src/<name>/src/` — those are not public.
 
 ## Targets and dependencies
 
@@ -18,31 +18,35 @@ Static libraries (no `main`):
 | --- | --- | --- |
 | `ffprotocol` | `src/protocol` | — (depends on nothing) |
 | `ffipc` | `src/ipc` | `ffprotocol` |
-| `ffsetup` | `src/setup` | advapi32 netapi32 ole32 oleaut32 wintrust crypt32 taskschd comsuppw |
+| `ffsetup` | `src/setup` | `advapi32 netapi32 ole32 oleaut32 wintrust crypt32 bcrypt version taskschd comsuppw` |
 | `ffindexstore` | `src/indexstore` | `sqlite3` (vendored) |
 | `ffsearch` | `src/search` | `ffprotocol` |
 | `ffmftparser` | `src/indexsvc` (lib only) | — |
-| `ffindexsvcprobes` | `src/indexsvc` (lib only) | `ffprotocol` `ffsetup` |
+| `ffusnparser` | `src/indexsvc` (lib only) | — |
+| `ffindexsvcprobes` | `src/indexsvc` (lib only) | `ffprotocol ffsetup` |
+| `ffntfsobserve` | `src/fftest` (lib only) | `ffindexsvcprobes ffmftparser ffusnparser` |
 
-Executables (have a `main`):
+Executables (have a `main` / `wmain` / `wWinMain`):
 
 | Target | Dir | Type | Links (PRIVATE) | Entry |
 | --- | --- | --- | --- | --- |
-| `FastFilesIndexSvc` | `src/indexsvc` | console/service | `ffprotocol ffipc ffsetup ffmftparser ffindexsvcprobes` | `src/Main.cpp` |
-| `FastFilesEngine` | `src/engine` | console | `ffprotocol ffipc ffsetup ffindexstore Rpcrt4 Shell32 Ole32` | `src/Main.cpp` |
-| `FastFiles` | `src/ui` | `WIN32` GUI | `ffprotocol ffipc ffsetup ffsearch` + d3d11 dxgi d2d1 dwrite dcomp windowscodecs shell32 ole32 comctl32 | `src/Main.cpp` |
-| `FastFilesSetup` | `src/installer` | console | `ffsetup wer` | `src/Main.cpp` |
-| `fftest` | `src/fftest` | console (probe) | `ffprotocol ffipc ffsetup ffindexsvcprobes` | `src/Main.cpp` |
+| `FastFilesIndexSvc` | `src/indexsvc` | console/service | `ffprotocol ffipc ffsetup ffmftparser ffusnparser ffindexsvcprobes` | `src/indexsvc/src/Main.cpp` |
+| `FastFilesEngine` | `src/engine` | `WIN32` (`/ENTRY:wmainCRTStartup`) | `ffprotocol ffipc ffsetup ffindexstore ffsearch Advapi32 Rpcrt4 Shell32 Ole32` | `src/engine/src/Main.cpp` |
+| `FastFiles` | `src/ui` | `WIN32` GUI | `ffprotocol ffipc ffsetup ffsearch` + `d3d11 dxgi d2d1 dwrite dcomp windowscodecs cldapi shell32 ole32 comctl32 comdlg32 rstrtmgr uiautomationcore` | `src/ui/src/Main.cpp` |
+| `FastFilesSetup` | `src/installer` | console | `ffsetup ffprotocol wer ole32 shell32` | `src/installer/src/Main.cpp` |
+| `fftest` | `src/fftest` | console (probe) | `ffprotocol ffipc ffsetup ffindexsvcprobes ffindexstore ffntfsobserve` | `src/fftest/src/Main.cpp` |
 
 Dependency layering (arrows = "depends on"):
 ```
-ffprotocol ◀── ffipc ◀── FastFilesIndexSvc
-              ◀── ffsetup ◀── ffindexsvcprobes ◀── FastFilesIndexSvc
-                            ◀── FastFilesSetup, fftest, FastFilesEngine, FastFiles
+ffprotocol ◀── ffipc ◀── FastFilesIndexSvc, FastFilesEngine, FastFiles, fftest
+           ◀── ffsetup ◀── ffindexsvcprobes ◀── FastFilesIndexSvc, ffntfsobserve, fftest
+                       ◀── FastFilesSetup, fftest, FastFilesEngine, FastFiles
+           ◀── ffsearch ◀── FastFilesEngine, FastFiles
 
-ffindexstore (sqlite3) ◀── FastFilesEngine
-ffsearch (ffprotocol) ◀── FastFiles
-ffmftparser ◀── FastFilesIndexSvc
+ffindexstore (sqlite3) ◀── FastFilesEngine, fftest
+ffmftparser ◀── FastFilesIndexSvc, ffntfsobserve
+ffusnparser ◀── FastFilesIndexSvc, ffntfsobserve
+ffntfsobserve ◀── fftest
 ```
 
 `ffprotocol` is the leaf everything depends on; `ffindexstore` is intentionally
@@ -79,6 +83,10 @@ Public headers in `src/protocol/include/ffprotocol/`. Namespace `ffprotocol`.
   `SerializeSnapshot`/`ParseSnapshot`. Same-tree private format, not a
   versioned wire protocol. The obsolete fixed two-slot design is historical.
 - `Version.h` — `ProtocolVersion` (major/minor) + negotiation.
+- `WindowsPath.h` — `WindowsPathEqual`, `CaseInsensitivePathLess`,
+  `NormalizeWindowsPathForPrefixMatch`, `IsSameOrDescendantWindowsPath`
+  (locale-independent ordinal Windows path comparisons and `\\?\` / `\\?\UNC\`
+  normalization).
 - `IndexHealth.h`, `Settings.h`, `Diagnostics.h` — index-health reporting,
   settings (settings.json schema, `VolumeSetting`), and diagnostics payloads.
 
@@ -149,6 +157,8 @@ Public headers in `src/search/include/ffsearch/`. Namespace `ffsearch`. Links
 - `Search.h` — `SearchScope`, `MatchTier` (Exact/Prefix/Substring/PathOnly),
   `SortField`, `SearchRequest`/`SearchResponse`, `ExecuteSearch` (chunked,
   cancellable), `SortResults`, `ClassifyMatch`, `ReconstructPath`.
+- `Path.h` — `ParentPath`, `LeafName`, `SameVolume`, `VolumeId` (Windows
+  drive/UNC/extended-length path helpers).
 - `History.h` — `class SearchHistory`: load/save/clear/record to disk.
 
 ## `ffsetup` — privileged install-time operations
@@ -164,29 +174,41 @@ Public headers in `src/setup/include/ffsetup/`. Namespace `ffsetup`.
   `kUiCtrlPipeNameFormat` per-session `%u`), snapshot section name
   (`Local\FastFiles.IndexSnapshot.%u`), scheduled-task name, exe names used
   for image-path verification.
-- `ServiceRegistration.h`, `GroupSetup.h`, `InstallDirAcl.h`,
-  `SecurityDescriptors.h` (`OwnedSecurityDescriptor`), `ScheduledTaskRegistration.h`,
-  `AuthenticodeVerification.h` (`PinnedSignatures`), `SetupResult.h` — the
-  privileged operations the installer/service use to register, ACL, and
-  pin signatures.
+- `ServiceRegistration.h`, `ServiceStopPolicy.h` (bounded wait for
+  `SERVICE_STOPPED` and `ERROR_SERVICE_MARKED_FOR_DELETE` retry constants),
+  `GroupSetup.h`, `InstallDirAcl.h`, `HardenedDirectory.h` (`IsTrustedAdminSid`,
+  `EnsureHardenedDirectory`, `OpenConfinedLogFile`, `DeleteDirectoryTreeSafe`
+  — handle-based reparse-safe directory/log hardening), `SecurityDescriptors.h`
+  (`OwnedSecurityDescriptor`), `ScheduledTaskRegistration.h`,
+  `AuthenticodeVerification.h`, `PinnedSignatures.h`, `PeerImageMatch.h`
+  (`IsExpectedInstalledBinary` — symmetric exact-directory + filename peer
+  check), `PackageTrust.h` (schema-v2 authenticated package manifest & detached
+  CMS signature verification), `SetupResult.h` — the privileged operations the
+  installer/service/engine use to register, ACL, harden directories, and verify
+  pinned signatures.
 
-## `ffindexsvcprobes` & `ffmftparser` — service internals split out for testing
+## `ffmftparser`, `ffusnparser`, & `ffindexsvcprobes` — service internals split out for testing
 
 Internal headers live in `src/indexsvc/src/` (no public `include/`). The
-service's CMakeLists deliberately splits the Win32-free parts into their own
-static libs so they can be unit-tested without the Windows-only service exe.
+service's CMakeLists deliberately splits the Win32-free parsers and probe
+helpers into their own static libs so they can be unit-tested without the
+Windows-only service exe.
 
-- `ffmftparser` — `MftParser.cpp` only: raw MFT record byte-parsing with no
+- `ffmftparser` — `MftParser.cpp`/`.h`: raw MFT record byte-parsing with no
   DeviceIoControl dependency. Tested by `ffmftparser_tests`.
+- `ffusnparser` — `UsnRecordParser.cpp`/`.h`: raw USN journal record
+  byte-parsing with no DeviceIoControl dependency.
 - `ffindexsvcprobes` — `PrivilegeVerification.cpp`, `VolumeEnumeration.cpp`,
   `ClientAuthentication.cpp`: the privilege/identity/auth probes. Tested by
   `ffprivilege_diagnostics_tests`.
 - `FastFilesIndexSvc` (exe) — `Main.cpp` (SCM service entry, `SERVICE_STATUS`),
-  `ServiceConnection` (per-connection handler, the handshake + mutual-auth +
-  closed-command dispatch), `ConnectionRegistry` (connection-scoped handle
-  tracking), `VolumeScanner`, `UsnJournalReader`, `StalenessMonitor`
-  (self-directed binary-hash staleness check + SCM failure-action restart),
-  `DllHardening` (`SetDefaultDllDirectories`), `DiagnosticsHardening`.
+  `ServiceConnection` (per-connection handler, handshake + mutual-auth +
+  closed-command dispatch), `CommandSurface.h`, `ConnectionRegistry`
+  (connection-scoped handle tracking), `VolumeScanner`, `UsnJournalReader`,
+  `ScanAttemptBarrier.h`, `ScanWorkerBoundary.h`, `ServiceWorkerLifecycle.h`,
+  `WriteDeadline.h`, `StalenessMonitor` (self-directed binary-hash staleness
+  check + SCM failure-action restart), `DllHardening`
+  (`SetDefaultDllDirectories`), `DiagnosticsHardening`.
   `ServiceConnection` dispatches StartVolumeScan/OpenUsnJournal to real
   `VolumeScanner`/`UsnJournalReader` worker threads; the privileged path is
   inert in practice only because the Authenticode pins in
@@ -278,50 +300,76 @@ IPC per keystroke) + the control pipe — does **not** link `ffindexstore`.
   bounded, DPI-aware, off-thread icon cache and `ffui::IconLru` is its pure
   recency/eviction seam. No hardcoded `RGB`/`GetSysColor` literals except
   High-Contrast fallbacks.
-- `include/ffui/` — public, headless seam headers: pure geometry, layout
-  policy, and identity contracts compiled into tests without a renderer.
-  Workspace allocation (`ShellLayout.h`, `ResponsiveLayout.h`), layout policies
-  (`ChromeLayout.h` — the Narrow/Normal/Wide chrome policy consumed by
-  `NavigationChrome`; `DetailsLayout.h`, `HomeLayout.h`, `StorageLayout.h`,
-  `TreemapLayout.h`, `SearchLayout.h`), settings/UIA contracts
-  (`SettingsPages.h`, `UiaSurface.h`, `UiaIdentity.h`, `UiaEvents.h`), and the
-  focus/selection/drop seams. New testable policy belongs here.
+- `include/ffui/` — all **42** public, headless seam headers (pure geometry,
+  layout policy, focus, snapshot, selection, storage, and UIA contracts
+  compiled into tests without a renderer; new testable policy belongs here):
+  - *Layout & shell geometry (11)*: `ChromeLayout.h`, `ColumnVisibility.h`,
+    `DetailsLayout.h`, `DropFeedbackLayout.h`, `GuiShowCommand.h`,
+    `HomeLayout.h`, `NativeOverlayLayout.h`, `ResponsiveLayout.h`,
+    `SearchLayout.h`, `SearchRowLayout.h`, `ShellLayout.h`.
+  - *Focus & keyboard traversal (5)*: `AddressBarFocus.h`,
+    `ChromeTabTraversal.h`, `DialogFocusReturn.h`, `PaletteFocus.h`,
+    `SearchTabOrder.h`.
+  - *Async, snapshot & cache seams (7)*: `AsyncResultGate.h`,
+    `AsyncWorkAdmission.h`, `IconLru.h`, `SearchSnapshotRefresh.h`,
+    `SnapshotAggregate.h`, `SnapshotFreshness.h`, `SnapshotPathLookup.h`.
+  - *Selection, search, settings & navigation (8)*: `DetailsAggregateState.h`,
+    `DisplayPath.h`, `SearchFiltersDisclosure.h`, `SearchResultMetadata.h`,
+    `SelectionDiagnostics.h`, `SelectionIdentity.h`, `SettingsPages.h`,
+    `SidebarDestinations.h`.
+  - *Storage & treemap (7)*: `StorageLayout.h`, `StoragePercentage.h`,
+    `StorageRadioState.h`, `StorageRanking.h`, `StorageVisibility.h`,
+    `TreemapLayout.h`, `TreemapSemantics.h`.
+  - *UIA contracts (4)*: `UiaEvents.h`, `UiaIdentity.h`, `UiaLifetime.h`,
+    `UiaSurface.h`.
 - `UiStatePalette.h` — the shared visual-state resolver (hover/pressed/focused/
   selected/disabled/drop-target plus High-Contrast system fallbacks) consumed
   by browse rows, the sidebar, and the search list.
 - `WindowShell` — HWND creation, message loop, top-level wiring; composes all
-   the panels below. Owns `EngineClient`, `ColumnView`, `NavigationWorkspace`,
-   `Renderer`, `SearchPanel`, `CommandPalette`, `FileOperations`, `Preview`,
-   `StorageAnalysis`, `SettingsDialog`, `CategoryEngine`, `TreemapView`.
+  the panels below (owns `EngineClient`, `ColumnView`, `NavigationWorkspace`,
+  `Renderer`, `SearchPanel`, `CommandPalette`, `FileOperations`, `Preview`,
+  `QuickLookWindow`, `StorageAnalysis`, `SettingsDialog`, `CategoryEngine`,
+  `TreemapView`, `ThumbnailCache`). Supporting shell helpers in `src/ui/src/`:
+  `EngineDiscovery` (deterministic engine binary lookup & launch),
+  `EngineStatusPolicy.h`, `NativeChrome.h`, `NativeChromePaint.h`,
+  `UiComponents.h`, `OwnedMessageDrain.h`, `ShutdownDiagnostics.h`,
+  `ExtendedPath.h`.
 - `EngineClient` — UI-side client to the engine control pipe. Subscribes to
-   generation notifications, rejects stale/out-of-context generations, requests
-   directory enumeration/watching, maps and reads the shared-memory snapshot
-   directly (`ReadSnapshot`), and implements the "lazy start" (launches
-   `FastFilesEngine.exe` directly if unreachable). Reconnects replace the
-   mapping context before announcing a new baseline.
-- `AsyncResultGate` — pure request/source identity seam used by `SearchPanel`
-   to invalidate close, snapshot, and engine-connection work without allowing
-   late completions to become visible.
-- `ColumnView` — Finder-style multi-column model + Direct2D/DirectWrite
-   rendering; keyboard/mouse navigation; dual-pane; per-pane state save/restore.
-- `ColumnViewUiaProvider` — custom UIA fragment root and pane/column/item
-   providers. A separate fragment-generation token retires descendants when
-   dual-pane structure changes; stale providers fail safely, while fresh panes
-   retain pane-scoped AutomationIds and RuntimeIds.
-- `NavigationWorkspace` — tabs, dual-pane, back/forward history, address bar
-   (breadcrumb/editable), bookmarks, known-folder enumeration/re-resolution.
-   Plain UI state (no engine handles) — all contexts share the one
-   `EngineClient` snapshot.
-- `NavigationChrome`, `NavigationSidebar`, `SearchPanel`, `CommandSystem`,
-   `CommandPalette`, `QuickActions`, `Preview`, `Renderer`, `OleDragDrop`,
-   `FileOperations`, `FileOperationPolicy`, `ConflictDialog`, `SelectionModel`,
-   `StorageAnalysis`, `SettingsDialog`, `CategoryEngine`, `TreemapView`, `Util`
-   — the rest of the shell surface (storage-analysis drill
-   view consumes `RequestFolderAggregate` via `EngineClient`).
-- `SettingsDialog` — settings/appearance configuration dialog.
-- `CategoryEngine` — drives the category/treemap view mode.
-- `TreemapView` — treemap visualization rendering.
-- `Util` — shared UI utility functions.
+  generation notifications, rejects stale/out-of-context generations, requests
+  directory enumeration/watching, maps and reads the shared-memory snapshot
+  directly (`ReadSnapshot`), and implements lazy start via `EngineDiscovery`.
+  Reconnects replace the mapping context before announcing a new baseline.
+- `AsyncResultGate` (`include/ffui/AsyncResultGate.h`) — pure request/source
+  identity seam used by `SearchPanel` to invalidate close, snapshot, and
+  engine-connection work without allowing late completions to become visible.
+- `ColumnView` & `SelectionModel.h` — Finder-style multi-column model +
+  Direct2D/DirectWrite rendering; keyboard/mouse navigation; dual-pane;
+  per-pane state save/restore.
+- Accessibility (UIA providers) — `UiaProviderBase`, `UiaHostQuery`,
+  `ColumnViewUiaProvider` (fragment-generation token retires stale descendants
+  on dual-pane changes while fresh panes keep pane-scoped AutomationIds and
+  RuntimeIds), `SearchUiaProvider`, `SearchButtonUiaProvider`,
+  `TreemapUiaProvider`, plus `UiaGeometry.h`, `UiaNotifications.h`,
+  `UiaRuntimeIds.h`.
+- Navigation & Home — `NavigationWorkspace` (tabs, dual-pane, back/forward
+  history, breadcrumb/editable address bar, bookmarks, known-folder resolution;
+  plain UI state sharing one `EngineClient` snapshot), `RecentFolders`,
+  `NavigationChrome`, `NavigationSidebar`, `NavigationLocation.h`, `HomeData.h`.
+- File operations & shell integration — `FileOperations` (dedicated STA
+  `IFileOperation` worker + two-phase atomic Batch Rename), `NewFileWriter`,
+  `FileOperationPolicy`, `ConflictDialog`, `OleDragDrop`, `QuickActions`,
+  `ShellContextMenu`, `BatchRenameDialog` (modal dialog + `ComputeBatchRenamePlan`
+  planner), `ArchiveOperations`, `RestartManagerAttribution` (file-lock owner
+  diagnostics via `rstrtmgr`).
+- Preview & Quick Look — `Preview` (`PreviewController` async provider pipeline
+  with cloud-placeholder safety), `QuickLookWindow` (borderless Spacebar Quick
+  Look popup backed by `PreviewController`).
+- Search, storage, commands & presentation — `SearchPanel`, `CategoryEngine`,
+  `StorageAnalysis` (drill view consuming `RequestFolderAggregate` via
+  `EngineClient`), `TreemapFilter.h`, `TreemapView`, `CommandSystem`,
+  `CommandPalette`, `SettingsDialog`, `Gallery` (Debug-only `--gallery`
+  component gallery), `ThemeToggle.h`, `ThumbnailCache` (bounded off-thread
+  cloud-safe thumbnail cache), `DriveInfo.h`, `Renderer`, `Util`.
 
 ## Verification and release-readiness infrastructure
 
@@ -334,7 +382,7 @@ IPC per keystroke) + the control pipe — does **not** link `ffindexstore`.
   active lifecycle tasks can enter `frontier.localOpen`.
 - `verify/core/Providers.psm1` — versioned provider descriptor validation,
   reason-coded preflight, lifecycle dispatch, and cleanup-guaranteed contract
-  orchestration. the vendor-specific VM-provider adapter under `verify/providers/` is a real-provider adapter that stays
+  orchestration. The vendor-specific VM-provider adapter under `verify/providers/` is a real-provider adapter that stays
   unavailable until a lawful Windows image and host capability are supplied.
 - `verify/providers/tests/Test-ProviderContract.ps1` — fake-provider lifecycle
   contract tests; it proves orchestration semantics only and is not guest evidence.
@@ -356,12 +404,17 @@ IPC per keystroke) + the control pipe — does **not** link `ffindexstore`.
   filesystem outcomes, checks terminal UI state and DPI-aware geometry, and
   writes bounded failure evidence under ignored `build/e2e-artifacts/`.
 
-## `FastFilesSetup` (installer) & `fftest` (probe)
+## `FastFilesSetup` (installer) & `fftest` / `ffntfsobserve` (probe)
 
-- `src/installer/src/` — `Main.cpp`, `InstallSteps.cpp` (drives `ffsetup`),
-  `ScratchPath.cpp`. Links `wer` (Windows Error Reporting).
-- `src/fftest/src/Main.cpp` — privilege-diagnostics probe binary against the
-  running service; links `ffindexsvcprobes`.
+- `src/installer/` — `include/ffinstaller/InstallLifecycle.h` (pure install/
+  uninstall quiescence, rollback, and mutex state machines) plus `src/Main.cpp`,
+  `InstallSteps.cpp` (drives `ffsetup`), `ScratchPath.cpp`. Links `ffsetup`,
+  `ffprotocol`, `wer`, `ole32`, `shell32`.
+- `src/fftest/` — `ffntfsobserve` static lib (`src/NtfsObserve.cpp`/`.h`,
+  read-only MFT/USN certification observer reusing production ioctl sequences
+  plus `ffmftparser`/`ffusnparser`) and `fftest` probe binary (`src/Main.cpp`),
+  linking `ffprotocol`, `ffipc`, `ffsetup`, `ffindexsvcprobes`, `ffindexstore`,
+  `ffntfsobserve`.
 
 ## Data flow (the two seams + the shared-memory shortcut)
 
@@ -386,37 +439,44 @@ IPC per keystroke) + the control pipe — does **not** link `ffindexstore`.
 
 ## Tests
 
-Plain C++ executables registered with CTest (`Check(condition, description)`
-helper, non-zero exit on failure — no gtest/catch). Test dirs mirror
-components under `tests/`: `{commands, drift, engine, fileoperations,
-indexstore, indexsvc, ipc, navigation, preview, protocol, providers, search,
-setup, status, ui, uia-driver, verification}`.
+Plain C++20 executables registered with CTest using `tests/TestSupport.h`
+(`fftest::Check` with automatic `file:line`, atomic counters, compact PASS
+summary, per-process temp isolation — no gtest/catch). All **19** `tests/`
+subdirectories mirror components and governance/verification harnesses:
+`{commands, drift, e2e, engine, fileoperations, governance, indexstore,
+indexsvc, ipc, navigation, preview, protocol, providers, search, setup, status,
+ui, uia-driver, verification}`.
 Files named `test_<behavior>.cpp`; benchmarks `bench_<behavior>.cpp`.
 Campaign/lifecycle state authority: `openspec/lifecycle.json`.
 
-| Test target (`-R` matches this) | Source |
+The table below lists **key representative suites** (not exhaustive). Run
+`.\dev.ps1 test-fast -Target <name>` (or `ctest --test-dir build/debug -N` in a
+VS developer shell) to discover or run the full registered suite:
+
+| Representative test target (`-R` matches this) | Source & coverage |
 | --- | --- |
 | `ffprotocol_tests`, `ffprotocol_diagnostics_tests`, `ffprotocol_fuzz_tests` | `tests/protocol/test_protocol.cpp`, `test_diagnostics.cpp`, `test_fuzz.cpp` |
 | `ffipc_framing_tests` | `tests/ipc/test_pipe_framing.cpp` |
 | `ffindexstore_store_tests`, `ffindexstore_projection_tests` | `tests/indexstore/test_store.cpp`, `test_projection.cpp` |
-| `ffindexstore_bench_projection_memory` | `bench_projection_memory.cpp` (informational only, **not** `add_test`-registered) |
-| `ffmftparser_tests`, `ffprivilege_diagnostics_tests`, `ffcommand_surface_tests`, `ffconnection_registry_tests` | `tests/indexsvc/test_mft_parser.cpp`, `test_privilege_diagnostics.cpp`, `test_command_surface.cpp`, `test_connection_registry.cpp` |
+| `ffindexstore_bench_projection_memory` | `bench_projection_memory.cpp` (informational Windows `<psapi.h>` benchmark, **not** `add_test`-registered) |
+| `ffmftparser_tests`, `ffprivilege_diagnostics_tests`, `ffcommand_surface_tests`, `ffconnection_registry_tests` | `tests/indexsvc/` |
 | `ffengine_index_pipeline_tests`, `ffengine_volume_session_manager_tests`, `ffengine_authenticode_verification_tests`, `ffengine_degraded_special_files_tests`, `ffengine_directory_watcher_tests`, `ffengine_snapshot_publisher_tests`, `ffengine_ui_server_lifecycle_tests`, `ffengine_subtree_gating_tests` | `tests/engine/` |
 | `ffengine_client_handshake_tests`, `ffengine_active_path_resilience_tests` | `tests/engine/test_engine_client_handshake.cpp`, `test_active_path_resilience.cpp` — real control-pipe/snapshot convergence, stale-generation suppression, marked-fixture churn, and bounded server/client replacement |
 | `ffengine_seeded_indexed_mode_tests` | `tests/engine/test_seeded_indexed_mode.cpp` — deterministic seeded indexed-mode acceptance (population, restart, cold/evicted search, aggregates, mutations, reconciliation, cancellation, snapshot round-trip) |
 | `ffsearch_tests`, `ffsearch_scan_tests` | `tests/search/test_query.cpp`, `test_search.cpp` |
 | `ffnavigation_tests` | `tests/navigation/test_navigation_workspace.cpp` |
 | `ffcommand_tests` | `tests/commands/test_command_system.cpp` |
-| `fffileoperations_tests`, `fffileoperations_e2e_tests`, `ffselection_tests` | `tests/fileoperations/` |
-| `ffpreview_tests` | `tests/preview/test_preview.cpp` |
-| `fftreemap_layout_tests`, `ffui_style_tests` | `tests/ui/test_treemap_layout.cpp`, `test_ui_style.cpp` |
-| `ffasync_result_gate_tests`, `ffui_icon_lru_tests` | `tests/ui/test_async_result_gate.cpp`, `test_icon_lru.cpp` — deterministic query/source supersession and bounded icon-cache recency/eviction |
-| `ffuia_driver_ps_tests`, `ffintake_gate_ps_tests` | PowerShell; registered in `tests/uia-driver/CMakeLists.txt` → `verify/uia-driver/tests/*.ps1` |
-| `ffproject_status_ps_tests` | PowerShell; `verify/status/tests/Test-ProjectStatus.ps1` |
-| `ffprovider_contract_ps_tests` | PowerShell fake-provider lifecycle contract; `verify/providers/tests/Test-ProviderContract.ps1` |
+| `fffileoperations_tests`, `fffileoperations_e2e_tests`, `ffselection_tests` | `tests/fileoperations/` — `fffileoperations_e2e_tests` also covers two-phase atomic Batch Rename execution, undo, and rollback |
+| `ffpreview_tests` | `tests/preview/test_preview.cpp` — covers `PreviewController` (Quick Look's async backend) and cloud-placeholder safety |
+| `ffoverhaul_features_tests` | `tests/ui/test_overhaul_features.cpp` — covers Batch Rename planner (`ComputeBatchRenamePlan`), archive operations, and key-chord routing |
+| `fftreemap_layout_tests`, `ffui_style_tests`, `ffasync_result_gate_tests`, `ffui_icon_lru_tests`, `ffthumbnail_cloud_tests` | `tests/ui/` — headless layout/style/supersession/LRU/cloud-thumbnail seams and UIA provider suites (`ffcolumnview_uia_tests`, `ffsidebar_uia_tests`, `fftreemap_uia_tests`, etc.) |
+| `ffdoc_drift_tests`, `ffdoc_truth_fixture_tests`, `ffsource_provenance_fixture_tests`, `ffbuild_identity_freshness_tests`, `ffbuild_identity_binding_tests` | PowerShell (`tests/drift/`) — doc drift, semantic truth contracts, provenance, and build-identity freshness/binding |
+| `ffproject_status_ps_tests`, `ffprovider_contract_ps_tests`, `ffuia_driver_ps_tests`, `ffintake_gate_ps_tests` | PowerShell (`tests/status/`, `tests/providers/`, `tests/uia-driver/`) |
+| `ffreadonly_mode_ps_tests`, `ffgit_mutation_guard_ps_tests`, `ffmission_precedence_ps_tests`, `ffreadonly_terminal_ps_tests`, `ffhook_guard_ps_tests` | PowerShell (`tests/governance/`) — read-only mode, git mutation guards, and hook guards |
 
-The PowerShell tests are registered only when `find_program(pwsh)` finds
-`pwsh`, so the total test count varies by environment.
+The PowerShell tests are registered only when `ff_resolve_powershell` finds
+`pwsh`, so the total test count varies by environment. Run `.\dev.ps1 check`
+for fast standalone policy and doc-drift validation without VS toolchain init.
 
 Notable test pattern: `ffengine_*`, `fffileoperations_*`, `ffnavigation_tests`,
 `ffcommand_tests`, and `ffpreview_tests` compile

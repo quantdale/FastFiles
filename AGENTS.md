@@ -10,7 +10,7 @@ FastFiles is a Windows-only C++20 native file manager built around a persistent 
 - **`FastFilesEngine`** (`src/engine/`) — unprivileged per-logon-session process owning the SQLite index (`ffindexstore`) and privileged-connection lifecycle. Entry: `src/engine/src/Main.cpp`.
 - **`FastFiles`** (`src/ui/`) — desktop shell (`WIN32` GUI, Direct2D/DirectComposition Column View & Home/Quick Access). Never links `ffindexstore`; reads immutable generation-named memory-mapped snapshots in-process (zero IPC per keystroke).
 - **`FastFilesSetup`** (`src/installer/`) — setup driver over `ffsetup`.
-- **Shared libs**: `ffprotocol` (wire protocol, depended on by everything), `ffipc`, `ffindexstore`, `ffsearch`, `ffsetup`, `ffmftparser`, `ffindexsvcprobes`, plus `fftest` probe binary.
+- **Shared static libs**: `ffprotocol` (wire protocol, depended on by everything), `ffipc`, `ffindexstore`, `ffsearch`, `ffsetup`, `ffmftparser`, `ffusnparser`, `ffindexsvcprobes`, `ffntfsobserve` (plus `fftest` probe binary). See `CODE_INDEX.md` for the target/header map.
 - **Two named-pipe seams only**: (1) `Engine <-> Service` (hardened elevation boundary), (2) `Engine <-> UI` (same-privilege control plane).
 - **Scoped rules** under `.agents/rules/` load automatically by path:
   - `.agents/rules/ui-theme-and-uia.md` (`src/ui/**`) — Fluent design tokens (`UITheme.h`), headless `include/ffui/` seams, cloud-placeholder safety, and UIA provider conventions.
@@ -26,18 +26,22 @@ FastFiles is a Windows-only C++20 native file manager built around a persistent 
 
 ## Build & Test Commands
 
-Run from a Visual Studio developer PowerShell (or via `.\dev.ps1`, which discovers VS/CMake/Ninja via `vswhere`; `FASTFILES_NINJA_EXE` is optional):
+In a plain PowerShell (`pwsh`) shell, `cmake`, `ctest`, `ninja`, and `cl` are **not** on `PATH`. Use `.\dev.ps1` (auto-discovers VS/MSVC/CMake/Ninja/CTest via `vswhere`; `FASTFILES_NINJA_EXE` is honored by `verify/core/Toolchain.psm1` when set) or enter a Visual Studio x64 developer PowerShell first (see `ONBOARDING.md`):
 
 ```powershell
-cmake --preset debug
-cmake --build --preset debug
-ctest --preset debug
-ctest --test-dir build/debug -R ffprotocol_fuzz_tests --output-on-failure
-cmake --preset analyze && cmake --build --preset analyze
+.\dev.ps1 help                                    # command reference (no VS init)
+.\dev.ps1 doctor                                  # verify toolchain, pwsh, git & core.hooksPath
+.\dev.ps1 check                                   # fast standalone policy + doc-drift checks (~2-3s, no VS init)
+.\dev.ps1 test-fast -Target ffprotocol_fuzz_tests # build & run one focused C++ test (^<target>$, --no-tests=error)
+.\dev.ps1 test-fast -Filter '^ffdoc_drift_tests$' # run CTest-only PowerShell tests without C++ rebuild
+.\dev.ps1 test -Preset debug                      # build + parallel CTest (-j up to 8; supports -SkipBuild, -Filter, -Parallel)
+.\dev.ps1 build -Preset analyze                   # Debug + MSVC /analyze
 ```
 
+Inside a loaded VS x64 developer shell, direct presets work too (`cmake --preset debug`, `cmake --build --preset debug`, `ctest --preset debug`).
+
 <!-- ff-truth:configure-presets-all -->
-Presets: `debug`, `debug-diagnostic` (Debug-only disposable UIA/degraded validation seam), `release`, `release-test` (RelWithDebInfo unsigned test artifact), `analyze` (Debug + `/analyze` via `FASTFILES_STATIC_ANALYSIS=ON`), `asan` (Debug + ASan via `/fsanitize:address`).
+Presets: `debug`, `debug-diagnostic` (Debug-only disposable UIA/degraded validation seam), `release`, `release-test` (RelWithDebInfo unsigned test artifact), `analyze` (Debug + `/analyze` via `FASTFILES_STATIC_ANALYSIS=ON`), `asan` (Debug + ASan via `/fsanitize=address`).
 <!-- /ff-truth:configure-presets-all -->
 <!-- ff-truth:test-presets-all -->
 CTest presets exist for `debug`, `release`, and `release-test` only; no other configure preset defines a CTest preset.
@@ -45,8 +49,9 @@ CTest presets exist for `debug`, `release`, and `release-test` only; no other co
 
 Tests are on by default (`FASTFILES_BUILD_TESTS=ON`). Compiler/linker flags are strict (`/W4 /WX /permissive- /sdl /guard:cf /Zc:__cplusplus`; link `/DYNAMICBASE /NXCOMPAT /guard:cf`) — keep new code warning-clean and avoid incidental edits to `third_party/sqlite/`.
 
-- Plain C++ tests use `tests/TestSupport.h` (`fftest::Check`) and CTest (no gtest/catch); see `tests/README.md`. Update `tests/protocol/test_fuzz.cpp` when protocol parsing changes.
-- Real black-box UI tests live in `verify/e2e/` (`.\dev.ps1 test-e2e`). Run `ctest --test-dir build/debug -R "ffdoc_drift_tests|ffdoc_truth_fixture_tests|ffproject_status_ps_tests" --output-on-failure` after editing guidance docs.
+- Plain C++ tests use `tests/TestSupport.h` (`fftest::Check` with automatic `file:line`, compact PASS output unless `FASTFILES_TEST_VERBOSE=1`) and CTest (no gtest/catch); see `tests/README.md`. Update `tests/protocol/test_fuzz.cpp` when protocol parsing changes.
+- **Multi-agent isolation**: `fftest::FreshDbPath` and `fftest::UniqueTempDir` isolate per-process temp state; global pipe/clipboard tests use CTest `RESOURCE_LOCK` (`fastfiles_ui_ctrl_pipe`, `fastfiles_svc_ctrl_pipe`, `fastfiles_desktop_clipboard`). Concurrent UI/E2E runs still share the session desktop and UI pipe unless serialized.
+- Real black-box UI tests live in `verify/e2e/` (`.\dev.ps1 test-e2e`). After editing guidance docs or markers, run `.\dev.ps1 check` (or CTest: `.\dev.ps1 test-fast -Filter "^(ffdoc_drift_tests|ffdoc_truth_fixture_tests|ffsource_provenance_fixture_tests|ffbuild_identity_freshness_tests|ffbuild_identity_binding_tests|ffproject_status_ps_tests)$"`).
 
 ## Normal Development vs. Privileged Trust-Store Validation
 
@@ -71,6 +76,7 @@ Tier-1 verbs need `-Elevate`. `verify/intake.ps1` (`autonomous`, `status`, `arch
 
 ## Workflow, Lifecycle & Style
 
-- **OpenSpec & lifecycle authority**: Changes live under `openspec/changes/<name>/` (`tasks.md` holds raw checkboxes; completed changes are archived under `openspec/changes/archive/`). Change lifecycle states and task dispositions are owned by `openspec/lifecycle.json`; use the canonical `openspec-*` skills in `.agents/skills/`.
+- **OpenSpec & lifecycle authority**: Changes live under `openspec/changes/<name>/` (`tasks.md` holds raw checkboxes; completed changes are archived under `openspec/changes/archive/`, though historical directories may remain in `openspec/changes/`). Always filter change states and task dispositions via `openspec/lifecycle.json`; use the canonical `openspec-*` skills in `.agents/skills/`.
 - **C++ style**: 4-space indent, opening brace on same line, `PascalCase` types/public methods, `camelCase` locals/params, `member_` trailing underscore, `kPascalCase` constants, `ff<component>` namespaces, self-contained headers.
 - **Commits & UX/DX/AX**: Imperative, outcome-oriented commit subjects; check `git diff --check`. Cut taglines, helper text, and secondary labels; elevate UX, DX, and AX together without breaking invariants.
+- **Product First, Engineering Second**: During exploratory product discovery, prioritize live product feel, responsiveness, and bold UX or subsystem craft over process ceremony without weakening hard security boundaries. When integrating to `main`, apply full `/W4 /WX`, CTest, UIA/E2E, and doc-drift hardening so shipped craft stays durable.

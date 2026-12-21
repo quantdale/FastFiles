@@ -8,4 +8,8 @@ CompileFlags:
     - -Isrc/engine/src
     - -Isrc/indexstore/include
     - -Isrc/search/include
+    - -Isrc/ui/include
+    - -Isrc/ui/src
+    - -Isrc/fftest/src
+    - -Ithird_party/sqlite
     - -Ibuild/debug/generated

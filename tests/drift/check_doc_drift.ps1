@@ -29,6 +29,11 @@
 #      manifest states, snapshot publication source seam); stale
 #      current-campaign claims fail closed; orphaned fences fail closed.
 #      See openspec/changes/archive/2026-12-19-repository-truth-surface-and-doc-drift-convergence/.
+#  (e) Repository-hygiene & architectural boundary guardrails (DocTruth.psm1):
+#      CTest TIMEOUT enforcement across tests/**/CMakeLists.txt, process-boundary
+#      linkage restrictions for FastFiles (no ffindexstore) and FastFilesIndexSvc
+#      (no ffindexstore/ffsearch), headless src/ui/include/ffui/ renderer-include
+#      purity, and FF_UI_PUBLIC_HEADERS completeness in src/ui/CMakeLists.txt.
 #
 # Run standalone: pwsh -NoProfile -File tests/drift/check_doc_drift.ps1
 
@@ -71,23 +76,27 @@ function Test-LineEndings {
     $fileCount = 0
     $roots = @((Join-Path $repoRoot 'src'), (Join-Path $repoRoot 'tests'))
     foreach ($root in $roots) {
-        if (-not (Test-Path -LiteralPath $root)) {
+        if (-not [System.IO.Directory]::Exists($root)) {
             Write-Host "FAIL: expected source root is missing: $root"
             $failures++
+            continue
         }
-    }
-    Get-ChildItem -Path $roots -Recurse -File |
-        Where-Object { $_.Extension -in @('.cpp', '.h') } |
-        ForEach-Object {
+        foreach ($file in [System.IO.Directory]::EnumerateFiles($root, '*', [System.IO.SearchOption]::AllDirectories)) {
+            $ext = [System.IO.Path]::GetExtension($file)
+            if (-not ($ext.Equals('.cpp', [System.StringComparison]::OrdinalIgnoreCase) -or
+                      $ext.Equals('.h', [System.StringComparison]::OrdinalIgnoreCase))) {
+                continue
+            }
             $fileCount++
-            $text = [System.IO.File]::ReadAllText($_.FullName)
-            $crlfCount = ([regex]::Matches($text, "`r`n")).Count
-            $lfCount = ([regex]::Matches($text, "`n")).Count
-            if ($crlfCount -gt 0 -and $lfCount -gt $crlfCount) {
-                Write-Host "FAIL: mixed line endings (CRLF and lone LF): $($_.FullName)"
-                $failures++
+            $text = [System.IO.File]::ReadAllText($file)
+            if ($text.IndexOf("`r`n", [System.StringComparison]::Ordinal) -ge 0) {
+                if ($text.Replace("`r`n", '').IndexOf("`n", [System.StringComparison]::Ordinal) -ge 0) {
+                    Write-Host "FAIL: mixed line endings (CRLF and lone LF): $file"
+                    $failures++
+                }
             }
         }
+    }
     if ($failures -eq 0) {
         Write-Host "PASS: no mixed line endings in $fileCount .cpp/.h files under src/ or tests/"
     }
@@ -99,12 +108,16 @@ function Test-ExcludedProviderTerminology {
     # hyperv(?!isor) keeps the generic English word "hypervisor" legal while
     # forbidding the vendor technology name in all hyphenations/casings.
     # "VMware"/"VirtualBox" are vendor names outright.
-    $pattern = 'hyper[\s-]*v(?!isor)|vmware|virtualbox'
-    $scopeDirs = @('docs', 'openspec', 'verify', 'tests')
-    $rootDocs = @('README.md', 'AGENTS.md', 'CODE_INDEX.md')
+    $regex = [regex]::new('hyper[\s-]*v(?!isor)|vmware|virtualbox',
+        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor
+        [System.Text.RegularExpressions.RegexOptions]::Compiled)
     $tracked = @()
     try {
-        $tracked = @(git -C $repoRoot ls-files 2>$null | ForEach-Object { $_.ToString() })
+        $tracked = @(git -C $repoRoot ls-files -- ':(icase)docs/*.md' ':(icase)openspec/*.md' ':(icase)verify/*.md' ':(icase)tests/*.md' 'README.md' 'AGENTS.md' 'CODE_INDEX.md' 2>$null)
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host 'FAIL: excluded-provider scan could not enumerate tracked files (git ls-files failed)'
+            return 1
+        }
     } catch {
         Write-Host 'FAIL: excluded-provider scan could not enumerate tracked files (git ls-files failed)'
         return 1
@@ -113,21 +126,22 @@ function Test-ExcludedProviderTerminology {
         Write-Host 'FAIL: excluded-provider scan enumerated zero tracked files (fail-closed, not vacuous PASS)'
         return 1
     }
-    $candidates = @($tracked | Where-Object {
-        $f = $_.Replace('\', '/')
-        if ($f -notmatch '\.md$') { return $false }
-        foreach ($d in $scopeDirs) { if ($f -eq "$d" -or $f.StartsWith("$d/")) { return $true } }
-        foreach ($r in $rootDocs) { if ($f -eq $r) { return $true } }
-        return $false
-    })
-    foreach ($rel in $candidates) {
-        $path = Join-Path $repoRoot ($rel -replace '/', [System.IO.Path]::DirectorySeparatorChar)
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+    $sep = [System.IO.Path]::DirectorySeparatorChar
+    $basePrefix = $repoRoot.TrimEnd('\', '/') + $sep
+    foreach ($entry in $tracked) {
+        $f = $entry.ToString().Replace('\', '/')
+        $path = $basePrefix + $f.Replace('/', $sep)
+        if (-not [System.IO.File]::Exists($path)) { continue }
         $content = [System.IO.File]::ReadAllText($path)
-        $hits = @([regex]::Matches($content, $pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase))
-        foreach ($hit in $hits) {
-            $line = ($content.Substring(0, $hit.Index) -split "`n").Count
-            Write-Host ("FAIL: {0}:{1} names excluded vendor-specific VM technology: '{2}'" -f ($rel -replace '\\', '/'), $line, $hit.Value)
+        if (-not $regex.IsMatch($content)) { continue }
+        foreach ($hit in $regex.Matches($content)) {
+            $line = 1
+            $idx = 0
+            while (($idx = $content.IndexOf("`n", $idx)) -ge 0 -and $idx -lt $hit.Index) {
+                $line++
+                $idx++
+            }
+            Write-Host ("FAIL: {0}:{1} names excluded vendor-specific VM technology: '{2}'" -f $f, $line, $hit.Value)
             $failures++
         }
     }
@@ -137,8 +151,9 @@ function Test-ExcludedProviderTerminology {
     return $failures
 }
 
+Import-Module (Join-Path $PSScriptRoot 'DocTruth.psm1') -Force
+
 function Test-TruthContracts {
-    Import-Module (Join-Path $PSScriptRoot 'DocTruth.psm1') -Force
     $findings = @(Get-DocTruthFindings -RepoRoot $repoRoot)
     foreach ($finding in $findings) {
         Write-Host ("FAIL: [truth:{0}] {1} :: {2}" -f $finding.Code, $finding.Surface, $finding.Detail)
@@ -149,15 +164,27 @@ function Test-TruthContracts {
     return $findings.Count
 }
 
+function Test-RepoGuardrails {
+    $findings = @(Get-RepoGuardrailFindings -RepoRoot $repoRoot)
+    foreach ($finding in $findings) {
+        Write-Host ("FAIL: [guardrail:{0}] {1} :: {2}" -f $finding.Code, $finding.Surface, $finding.Detail)
+    }
+    if ($findings.Count -eq 0) {
+        Write-Host 'PASS: CTest TIMEOUT, process-boundary linkage, and headless ffui header guardrails'
+    }
+    return $findings.Count
+}
+
 $failures = 0
 $failures += Test-SupersededClaims
 $failures += Test-LineEndings
 $failures += Test-ExcludedProviderTerminology
 $failures += Test-TruthContracts
+$failures += Test-RepoGuardrails
 
 if ($failures -eq 0) {
-    Write-Host 'PASS: doc-drift, line-ending, and truth checks'
+    Write-Host 'PASS: doc-drift, line-ending, truth, and guardrail checks'
     exit 0
 }
-Write-Host "FAIL: $failures doc-drift/line-ending/truth check(s) failed"
+Write-Host "FAIL: $failures doc-drift/line-ending/truth/guardrail check(s) failed"
 exit 1

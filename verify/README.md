@@ -116,20 +116,22 @@ pwsh ./verify/verify.ps1 release-candidate -ReleaseMode unsigned-validation
 pwsh ./verify/status/New-ReleaseReadinessReport.ps1 -SkipCtest
 ```
 
-For fast test iteration:
+For fast test iteration from a plain `pwsh` shell (where `ctest` is not on `PATH`):
 
 ```powershell
+.\dev.ps1 check                                   # fast standalone policy & doc-drift checks
+.\dev.ps1 test-fast -Target <target>              # build & run one focused C++ test target
+.\dev.ps1 test-fast -Filter '^ffdoc_drift_tests$' # CTest-only PowerShell test without C++ rebuild
+# Or inside a Visual Studio x64 developer shell:
 ctest --test-dir build/debug -R <name> --output-on-failure
 ```
 
 Use production Release only in the authorized release workflow with real signing prerequisites.
 
-## FastFiles closure priorities
+## FastFiles lifecycle & frontier authority
 
-Local verification follows the lifecycle-active campaign recorded in
-`openspec/lifecycle.json`. The NTFS observer, visual-matrix, and soak-gate
-closure work is complete locally; the remaining frontier is external-only
-(elevated NTFS, physical display/DPI, provider/guest, production signing,
-clean-host).
+Live change lifecycle states (`active`, `completed`, `superseded`, `external-evidence-only`) and task dispositions are owned by `openspec/lifecycle.json` and projected by `pwsh ./verify/verify.ps1 status`. Do not hardcode frontier summaries here: `openspec/changes/` retains historical directories in-tree, so operators and agents must filter lifecycle states via `openspec/lifecycle.json` rather than inferring scope from directory presence.
+
+External-only prerequisites (elevated NTFS observation, physical display/DPI, clean-host install, production signing) remain tracked per change/task in `openspec/lifecycle.json` and are never inferred from unsigned local runs.
 
 Vendor-specific VM-provider testing is intentionally skipped and must not be reintroduced without an explicit owner scope change.

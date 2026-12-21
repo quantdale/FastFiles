@@ -114,6 +114,7 @@ $rcPath = Join-Path $outRoot 'ffsetup\BuildIdentity.rc.h'
 $notARepoHeader = Join-Path $notARepo 'gen\ffsetup\BuildIdentity.h'
 $notARepoRc = Join-Path $notARepo 'gen\ffsetup\BuildIdentity.rc.h'
 
+$originalBuildId = [Environment]::GetEnvironmentVariable('FASTFILES_BUILD_ID', 'Process')
 try {
     New-Item -ItemType Directory -Path $fixtureRoot -Force | Out-Null
     New-Item -ItemType Directory -Path $notARepo -Force | Out-Null
@@ -139,10 +140,11 @@ try {
     $headerShaAA = Get-FileSha $headerPath
     $rcShaAA = Get-FileSha $rcPath
     $headerWriteAA = (Get-Item -LiteralPath $headerPath).LastWriteTimeUtc
+    $rcWriteAA = (Get-Item -LiteralPath $rcPath).LastWriteTimeUtc
     Start-Sleep -Milliseconds 1100
     Check (Invoke-WriteIdentity -SourceDir $fixtureRoot -HeaderPath $headerPath -RcDefinesPath $rcPath) 'identity script re-run without a commit succeeds'
     Check ((Get-FileSha $headerPath) -eq $headerShaAA -and (Get-Item -LiteralPath $headerPath).LastWriteTimeUtc -eq $headerWriteAA) 'unchanged identity preserves header bytes and mtime'
-    Check ((Get-FileSha $rcPath) -eq $rcShaAA -and (Get-Item -LiteralPath $rcPath).LastWriteTimeUtc -eq (Get-Item -LiteralPath $headerPath).LastWriteTimeUtc -or (Get-FileSha $rcPath) -eq $rcShaAA) 'unchanged identity preserves rc-define bytes'
+    Check ((Get-FileSha $rcPath) -eq $rcShaAA -and (Get-Item -LiteralPath $rcPath).LastWriteTimeUtc -eq $rcWriteAA) 'unchanged identity preserves rc-define bytes and mtime'
 
     # 3. THE stale-identity regression: move HEAD without reconfigure, re-run only
     #    the build-time script (what an incremental build does) => identity becomes B.
@@ -203,7 +205,11 @@ try {
 finally {
     Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $notARepo -Recurse -Force -ErrorAction SilentlyContinue
-    if ($env:FASTFILES_BUILD_ID) { Remove-Item Env:FASTFILES_BUILD_ID -ErrorAction SilentlyContinue }
+    if ($null -ne $originalBuildId) {
+        $env:FASTFILES_BUILD_ID = $originalBuildId
+    } else {
+        Remove-Item Env:FASTFILES_BUILD_ID -ErrorAction SilentlyContinue
+    }
 }
 
 if ($failures -gt 0) {
