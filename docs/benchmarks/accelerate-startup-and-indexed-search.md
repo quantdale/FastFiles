@@ -77,6 +77,21 @@
 | Bounded pooled export (4,096 dirs, scalability) | 388.61 ms | 310.60 ms | **-20.1%** |
 | Export payload FNV-1a64 parity | `17376203612763246927` | `17376203612763246927` | **Bit-for-bit identical** |
 
+### 3.4 Live Three-Process Resource Footprint (`local-release` Option A Privileged MFT/USN Mode)
+
+Measured on the same `i5-13500HX` / 32 GiB host (`2026-12-25`) running the signed `local-release` (`Release`, static `/MT`, `/guard:cf`) three-process stack in an isolated `LOCALAPPDATA` sandbox connected to the live `LocalSystem` `FastFilesIndexSvc` service (`FFDIAG_ENGINE_CONNECT_SUCCEEDED` + `FFDIAG_ENGINE_STATUS_CHANGED state=active` reached in **1,737.2 ms** from cold process start):
+
+| Process | Stage | Working Set | Private Bytes | CPU Time (User+Kernel) | Handles | Threads |
+|---|---|---:|---:|---:|---:|---:|
+| **`FastFiles.exe`** (Direct2D/DComp UI) | Startup-Active | 99.96 MiB | 74.27 MiB | 1,062.5 ms | 590 | 38 |
+| **`FastFiles.exe`** (Direct2D/DComp UI) | Steady-Idle (+3 s) | 99.96 MiB | 74.27 MiB | 1,062.5 ms (**+0.0 ms idle delta**) | 590 | 38 |
+| **`FastFilesEngine.exe`** (Session Index Owner) | Startup-Active | 24.37 MiB | 12.66 MiB | 1,859.4 ms | 328 | 20 |
+| **`FastFilesEngine.exe`** (Session Index Owner) | Post-Ingest (+3 s) | 34.02 MiB | 23.23 MiB | 6,062.5 ms (initial scan ingest) | 328 | 20 |
+| **`FastFilesIndexSvc.exe`** (`LocalSystem` Broker) | Startup-Active | 9.46 MiB | 7.25 MiB | N/A (unprivileged query boundary) | 335 | 10 |
+| **`FastFilesIndexSvc.exe`** (`LocalSystem` Broker) | Steady-Idle (+3 s) | 9.66 MiB | 7.41 MiB | N/A (unprivileged query boundary) | 335 | 10 |
+
+The stateless `FastFilesIndexSvc` broker stays under **10 MiB** working set (`~7.4 MiB` private bytes), and the Direct2D UI consumes **0.0 ms** CPU while idle after initial presentation.
+
 ---
 
 ## 4. Semantic Parity & Safety Verification

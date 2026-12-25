@@ -3335,6 +3335,22 @@ function Invoke-UiaScenarioDragIn {
             return & $fail "test-owned Explorer source window not found; foreground='$($st.ForegroundTitle)'"
         }
         [void]$Context.ExplorerWindows.Add($win)
+        # Ensure FastFiles fits on the left half of the virtual screen so the
+        # side-by-side Explorer source window never clamps or overlaps FastFiles
+        # on 1080p / 125%-DPI displays.
+        try {
+            $initMainBr = Get-UiaElementProperty -Driver $driver -Element $main -Name 'BoundingRectangle'
+            if ($initMainBr -and $initMainBr.width -gt 0 -and $initMainBr.height -gt 0) {
+                $vScreenX = [FfNativeInput]::GetSystemMetrics(76)
+                $vScreenW = [FfNativeInput]::GetSystemMetrics(78)
+                $maxLeftEdge = $vScreenX + [int]($vScreenW * 0.50)
+                if (($initMainBr.x + $initMainBr.width) -gt $maxLeftEdge) {
+                    $leftWidth = [Math]::Max(720, [int]($vScreenW * 0.46))
+                    $null = Set-UiaWindowPosition -Driver $driver -Element $main -X ($vScreenX + 20) -Y $initMainBr.y -Width $leftWidth -Height $initMainBr.height
+                    $null = Wait-UiaStableRect -Driver $driver -Element $main -StableReads 2 -IntervalMs 200 -TimeoutMs 3000
+                }
+            }
+        } catch { }
         # stabilize-live-uia-e2e: position the source Explorer beside FastFiles
         # so the drag path never crosses an overlapping window.
         $null = Position-UiaExplorerBesideFastFiles -Driver $driver -Main $main -ExplorerWindow $win
@@ -3442,13 +3458,23 @@ function Invoke-UiaScenarioDragIn {
             }
             $sourceIdentity = Get-UiaElementIdentity -Driver $driver -Element $freshItem
             $src2 = [pscustomobject]@{ x = [int]($freshBr.x + $freshBr.width / 2); y = [int]($freshBr.y + $freshBr.height / 2) }
-            $mainPane = Find-UiaElement -Driver $driver -AutomationId 'Pane.0' -ProcessId $appPid -TimeoutMs 3000
             $dst2 = $null
-            if ($mainPane) {
-                try {
-                    $columns = @(Find-UiaElement -Driver $driver -ControlType 'List' -FromElement $mainPane -TimeoutMs 3000 -All)
-                    if ($columns.Count -gt 0) { $dst2 = Get-UiaElementCenter -Driver $driver -Element $columns[$columns.Count - 1] }
-                } catch { }
+            $columns = @(Get-UiaColumnListElements -Driver $driver -Main $main -PaneId 'Pane.0' -ProcessId $appPid)
+            $paneEl = Get-UiaColumnViewPane -Driver $driver -Main $main -PaneId 'Pane.0' -ProcessId $appPid
+            $paneBr = if ($paneEl) { try { Get-UiaElementProperty -Driver $driver -Element $paneEl -Name 'BoundingRectangle' } catch { $null } } else { $null }
+            if ($columns.Count -gt 0) {
+                $candidateCenter = try { Get-UiaElementCenter -Driver $driver -Element $columns[$columns.Count - 1] } catch { $null }
+                if ($candidateCenter -and $paneBr -and $paneBr.width -gt 0 -and $paneBr.height -gt 0) {
+                    $clampedX = [Math]::Min([int]($paneBr.x + $paneBr.width - 24), [Math]::Max([int]($paneBr.x + 24), [int]$candidateCenter.x))
+                    $clampedY = [Math]::Min([int]($paneBr.y + $paneBr.height - 24), [Math]::Max([int]($paneBr.y + 24), [int]$candidateCenter.y))
+                    $dst2 = [pscustomobject]@{ x = $clampedX; y = $clampedY }
+                } elseif ($candidateCenter) {
+                    $dst2 = $candidateCenter
+                }
+            }
+            if (-not $dst2 -and $paneBr -and $paneBr.width -gt 0 -and $paneBr.height -gt 0) {
+                # Single-pane right-half drop fallback inside Pane.0's visible column viewport.
+                $dst2 = [pscustomobject]@{ x = [int]($paneBr.x + ($paneBr.width * 0.70)); y = [int]($paneBr.y + ($paneBr.height * 0.50)) }
             }
             if (-not $dst2) {
                 $lastDragDetail = "attempt=$dragAttempts FastFiles target geometry was not reacquired"

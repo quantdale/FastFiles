@@ -1639,7 +1639,7 @@
     },
     {
       "name": "original-vision-journey-recovery",
-      "state": "active",
+      "state": "completed",
       "evidence": [
         {
           "kind": "repository-path",
@@ -1837,7 +1837,7 @@
     },
     {
       "name": "repair-fileops-safety-and-explorer-dragdrop",
-      "state": "active",
+      "state": "completed",
       "evidence": [
         {
           "kind": "repository-path",
@@ -1885,7 +1885,7 @@
     },
     {
       "name": "accelerate-startup-and-indexed-search-workloads",
-      "state": "active",
+      "state": "completed",
       "evidence": [
         {
           "kind": "repository-path",
@@ -1901,7 +1901,7 @@
     },
     {
       "name": "converge-distribution-crt-asan-and-release-qualification",
-      "state": "active",
+      "state": "completed",
       "evidence": [
         {
           "kind": "repository-path",
