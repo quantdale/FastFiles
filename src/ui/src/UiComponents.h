@@ -407,6 +407,216 @@ inline void UiGdiRoundedRect(HDC dc, RECT rect, COLORREF fill, int radiusPx) {
     DeleteObject(brush);
 }
 
+inline bool IsWin32CheckboxControl(HWND hwnd) noexcept {
+    if (hwnd == nullptr || !IsWindow(hwnd)) {
+        return false;
+    }
+    wchar_t className[32]{};
+    if (GetClassNameW(hwnd, className, static_cast<int>(std::size(className))) <= 0 ||
+        _wcsicmp(className, L"BUTTON") != 0) {
+        return false;
+    }
+    const LONG_PTR buttonType = GetWindowLongPtrW(hwnd, GWL_STYLE) & BS_TYPEMASK;
+    return buttonType == BS_CHECKBOX || buttonType == BS_AUTOCHECKBOX ||
+           buttonType == BS_3STATE || buttonType == BS_AUTO3STATE;
+}
+
+inline void PaintDarkThemedCheckbox(HWND hwnd, HDC dc, WNDPROC origProc) {
+    if (hwnd == nullptr || dc == nullptr || origProc == nullptr) {
+        return;
+    }
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    const int width = client.right - client.left;
+    const int height = client.bottom - client.top;
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+
+    HDC memDc = CreateCompatibleDC(dc);
+    HBITMAP backBuffer = memDc ? CreateCompatibleBitmap(dc, width, height) : nullptr;
+    HGDIOBJ oldBitmap = (memDc && backBuffer) ? SelectObject(memDc, backBuffer) : nullptr;
+    HDC targetDc = (memDc && backBuffer) ? memDc : dc;
+
+    UINT dpi = GetDpiForWindow(hwnd);
+    if (dpi == 0) {
+        dpi = 96;
+    }
+    const auto scalePx = [dpi](int dip) -> int { return MulDiv(dip, static_cast<int>(dpi), 96); };
+    const UiTheme theme = GetUiTheme(true);
+
+    HBRUSH bgBrush = CreateSolidBrush(ToColorRef(theme.background));
+    if (bgBrush != nullptr) {
+        const RECT localRect{0, 0, width, height};
+        FillRect(targetDc, &localRect, bgBrush);
+        DeleteObject(bgBrush);
+    }
+
+    const LRESULT checkState = CallWindowProcW(origProc, hwnd, BM_GETCHECK, 0, 0);
+    const LRESULT btnState = CallWindowProcW(origProc, hwnd, BM_GETSTATE, 0, 0);
+    const bool enabled = IsWindowEnabled(hwnd) != FALSE;
+    const bool checked = (checkState == BST_CHECKED || checkState == BST_INDETERMINATE);
+    const bool pushed = (btnState & BST_PUSHED) != 0;
+    const bool focused = (btnState & BST_FOCUS) != 0 || GetFocus() == hwnd;
+
+    const int boxSize = (std::max)(12, scalePx(16));
+    const int boxLeft = scalePx(2);
+    const int boxTop = (height - boxSize) / 2;
+    const RECT box{boxLeft, boxTop, boxLeft + boxSize, boxTop + boxSize};
+    const int radius = (std::max)(2, scalePx(3));
+
+    if (checked) {
+        const COLORREF boxFill =
+            ToColorRef(!enabled ? theme.surfaceSubtle : (pushed ? theme.accentHover : theme.accent));
+        UiGdiRoundedRect(targetDc, box, boxFill, radius);
+        const COLORREF markColor = ToColorRef(enabled ? theme.textOnAccent : theme.textDisabled);
+        const int penWidth = (std::max)(2, scalePx(2));
+        HPEN markPen = CreatePen(PS_SOLID, penWidth, markColor);
+        if (markPen != nullptr) {
+            HPEN oldPen = static_cast<HPEN>(SelectObject(targetDc, markPen));
+            if (checkState == BST_INDETERMINATE) {
+                const int midY = box.top + boxSize / 2;
+                const int x1 = box.left + (boxSize * 25) / 100;
+                const int x2 = box.left + (boxSize * 75) / 100;
+                MoveToEx(targetDc, x1, midY, nullptr);
+                LineTo(targetDc, x2 + 1, midY);
+            } else {
+                const int x1 = box.left + (boxSize * 23) / 100;
+                const int y1 = box.top + (boxSize * 52) / 100;
+                const int x2 = box.left + (boxSize * 43) / 100;
+                const int y2 = box.top + (boxSize * 73) / 100;
+                const int x3 = box.left + (boxSize * 78) / 100;
+                const int y3 = box.top + (boxSize * 28) / 100;
+                MoveToEx(targetDc, x1, y1, nullptr);
+                LineTo(targetDc, x2, y2);
+                LineTo(targetDc, x3, y3);
+                SetPixel(targetDc, x3, y3, markColor);
+            }
+            SelectObject(targetDc, oldPen);
+            DeleteObject(markPen);
+        }
+    } else {
+        const COLORREF borderCol = ToColorRef(!enabled ? theme.dividerSubtle : theme.textSecondary);
+        const COLORREF innerCol = ToColorRef(pushed ? theme.surfaceSubtle : theme.surfaceElevated);
+        UiGdiRoundedRect(targetDc, box, borderCol, radius);
+        const RECT innerBox{box.left + 1, box.top + 1, box.right - 1, box.bottom - 1};
+        if (innerBox.right > innerBox.left && innerBox.bottom > innerBox.top) {
+            UiGdiRoundedRect(targetDc, innerBox, innerCol, (std::max)(1, radius - 1));
+        }
+    }
+
+    const int textLen = GetWindowTextLengthW(hwnd);
+    if (textLen > 0) {
+        std::wstring label(static_cast<size_t>(textLen) + 1, L'\0');
+        const int copied = GetWindowTextW(hwnd, label.data(), textLen + 1);
+        if (copied > 0) {
+            label.resize(static_cast<size_t>(copied));
+            HFONT font = reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0));
+            HGDIOBJ oldFont = font ? SelectObject(targetDc, font) : nullptr;
+            SetBkMode(targetDc, TRANSPARENT);
+            SetTextColor(targetDc, ToColorRef(enabled ? theme.text : theme.textDisabled));
+            RECT textRect{box.right + scalePx(8), 0, width - scalePx(2), height};
+            DrawTextW(targetDc, label.c_str(), -1, &textRect,
+                      DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+            if (oldFont != nullptr && oldFont != HGDI_ERROR) {
+                SelectObject(targetDc, oldFont);
+            }
+        }
+    }
+
+    if (focused) {
+        HPEN focusPen = CreatePen(PS_SOLID, 1, ToColorRef(theme.focusStroke));
+        if (focusPen != nullptr) {
+            HPEN oldPen = static_cast<HPEN>(SelectObject(targetDc, focusPen));
+            HBRUSH hollow = static_cast<HBRUSH>(GetStockObject(NULL_BRUSH));
+            HBRUSH oldBrush = static_cast<HBRUSH>(SelectObject(targetDc, hollow));
+            const int focusRadius = scalePx(4);
+            RoundRect(targetDc, 0, 0, width, height, focusRadius * 2, focusRadius * 2);
+            SelectObject(targetDc, oldBrush);
+            SelectObject(targetDc, oldPen);
+            DeleteObject(focusPen);
+        }
+    }
+
+    if (targetDc == memDc) {
+        BitBlt(dc, 0, 0, width, height, memDc, 0, 0, SRCCOPY);
+        SelectObject(memDc, oldBitmap);
+    }
+    if (backBuffer != nullptr) {
+        DeleteObject(backBuffer);
+    }
+    if (memDc != nullptr) {
+        DeleteDC(memDc);
+    }
+}
+
+inline LRESULT CALLBACK DarkCheckboxWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    constexpr wchar_t kOrigProcProp[] = L"FastFiles.CheckboxOrigProc";
+    constexpr wchar_t kDarkActiveProp[] = L"FastFiles.CheckboxDark";
+    auto origProc = reinterpret_cast<WNDPROC>(GetPropW(hwnd, kOrigProcProp));
+    if (origProc == nullptr) {
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+    if (message == WM_NCDESTROY) {
+        RemovePropW(hwnd, kOrigProcProp);
+        RemovePropW(hwnd, kDarkActiveProp);
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origProc));
+        return CallWindowProcW(origProc, hwnd, message, wParam, lParam);
+    }
+    const bool darkActive = (GetPropW(hwnd, kDarkActiveProp) != nullptr) && !UiSystemHighContrast();
+    if (!darkActive) {
+        return CallWindowProcW(origProc, hwnd, message, wParam, lParam);
+    }
+    if (message == WM_ERASEBKGND) {
+        return 1;
+    }
+    if (message == WM_PAINT) {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(hwnd, &paint);
+        PaintDarkThemedCheckbox(hwnd, dc, origProc);
+        EndPaint(hwnd, &paint);
+        return 0;
+    }
+    if (message == WM_PRINTCLIENT) {
+        PaintDarkThemedCheckbox(hwnd, reinterpret_cast<HDC>(wParam), origProc);
+        return 0;
+    }
+    if (message == BM_SETCHECK || message == BM_SETSTATE || message == WM_SETTEXT ||
+        message == WM_ENABLE || message == WM_SETFOCUS || message == WM_KILLFOCUS ||
+        message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ||
+        message == WM_KEYDOWN || message == WM_KEYUP) {
+        const LRESULT result = CallWindowProcW(origProc, hwnd, message, wParam, lParam);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        if (message == BM_SETCHECK || message == WM_LBUTTONUP || message == WM_KEYUP) {
+            UpdateWindow(hwnd);
+        }
+        return result;
+    }
+    return CallWindowProcW(origProc, hwnd, message, wParam, lParam);
+}
+
+inline void AttachDarkThemedCheckbox(HWND hwnd, bool dark) {
+    if (!IsWin32CheckboxControl(hwnd)) {
+        return;
+    }
+    constexpr wchar_t kOrigProcProp[] = L"FastFiles.CheckboxOrigProc";
+    constexpr wchar_t kDarkActiveProp[] = L"FastFiles.CheckboxDark";
+    if (GetPropW(hwnd, kOrigProcProp) == nullptr) {
+        const LONG_PTR currentProc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if (currentProc != 0 &&
+            reinterpret_cast<WNDPROC>(currentProc) != &DarkCheckboxWndProc) {
+            SetPropW(hwnd, kOrigProcProp, reinterpret_cast<HANDLE>(currentProc));
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&DarkCheckboxWndProc));
+        }
+    }
+    if (dark && !UiSystemHighContrast()) {
+        SetPropW(hwnd, kDarkActiveProp, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(1)));
+    } else {
+        RemovePropW(hwnd, kDarkActiveProp);
+    }
+    InvalidateRect(hwnd, nullptr, TRUE);
+}
+
 // Applies the Windows Explorer or ComboFlyout visual style so remaining native
 // ListView/Tab/Combo/Edit chrome matches the tokenized shell. High Contrast
 // resets to the system theme. Loads uxtheme on demand (same pattern as DWM).
@@ -433,6 +643,7 @@ inline void ApplyNativeExplorerTheme(HWND hwnd, bool dark,
         return;
     }
     if (UiSystemHighContrast()) {
+        AttachDarkThemedCheckbox(hwnd, false);
         setWindowTheme(hwnd, L"", nullptr);
         return;
     }
@@ -440,6 +651,7 @@ inline void ApplyNativeExplorerTheme(HWND hwnd, bool dark,
                               ? (dark ? L"DarkMode_CFD" : L"CFD")
                               : (dark ? L"DarkMode_Explorer" : L"Explorer");
     setWindowTheme(hwnd, name, nullptr);
+    AttachDarkThemedCheckbox(hwnd, dark);
 }
 
 // Disables visual styles so NM_CUSTOMDRAW / owner-draw can paint the control.

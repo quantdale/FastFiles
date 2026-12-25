@@ -3931,7 +3931,6 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
                     engineClient_.RequestDirectory(dir);
                 }
                 fileOpInProgress_ = false;
-                UpdateWindowTitle();
                 columnView_.OnSnapshotUpdated();
                 // ui-overhaul phase 3: a completed move/delete invalidates the
                 // cut ghost for paths that no longer exist in place.
