@@ -1018,6 +1018,82 @@ int main(int argc, char** argv) {
     event = Run(operations, std::move(restore));
     Check(event->failures.empty() && std::filesystem::exists(source / L"recyclable.txt") && !event->reversibleOperation,
           "Recycle Bin restore failed");
+    {
+        // Multi-item real Recycle Bin Delete -> Undo/Restore (clean + multi-collision apply-to-all).
+        const auto multiRecycleDir = root / L"multi-recycle-bin";
+        std::filesystem::create_directories(multiRecycleDir);
+        const std::wstring suffix = std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+        std::vector<std::filesystem::path> multiPaths;
+        std::vector<std::wstring> multiSources;
+        for (int idx = 0; idx < 3; ++idx) {
+            const auto p = multiRecycleDir / (L"owned-multi-" + std::to_wstring(idx) + L"-" + suffix + L".txt");
+            WriteText(p, ("recycled-payload-" + std::to_string(idx)).c_str());
+            multiPaths.push_back(p);
+            multiSources.push_back(p.wstring());
+        }
+        auto multiDel = Run(operations, {ffui::FileOperationKind::Delete, multiSources, {}, {}, true});
+        Check(multiDel && multiDel->failures.empty() && multiDel->completed == 3 &&
+                  multiDel->reversibleOperation &&
+                  multiDel->reversibleOperation->kind == ffui::ReversibleOperationKind::RecycleDelete &&
+                  multiDel->reversibleOperation->paths.size() == 3,
+              "multi-item Recycle Bin delete captures all 3 items for undo");
+        for (const auto& p : multiPaths) {
+            Check(!std::filesystem::exists(p), "multi-item Recycle Bin delete removed source from disk");
+        }
+        if (multiDel && multiDel->reversibleOperation) {
+            for (const auto& rp : multiDel->reversibleOperation->paths) {
+                Check(!rp.shellItemId.empty(), "each recycled item retains a valid Shell PIDL");
+            }
+            ffui::FileOperationRequest multiRestore{};
+            multiRestore.kind = ffui::FileOperationKind::Restore;
+            multiRestore.sources = multiSources;
+            multiRestore.restorePaths = multiDel->reversibleOperation->paths;
+            multiRestore.recordHistory = false;
+            auto multiRestored = Run(operations, std::move(multiRestore));
+            Check(multiRestored && multiRestored->failures.empty() && multiRestored->completed == 3 &&
+                      !multiRestored->reversibleOperation,
+                  "multi-item Recycle Bin undo restores all 3 items cleanly");
+            for (int idx = 0; idx < 3; ++idx) {
+                Check(ReadText(multiPaths[idx]) == "recycled-payload-" + std::to_string(idx),
+                      "multi-item Recycle Bin undo preserves exact bytes");
+            }
+        }
+
+        // Delete all 3 again, plant 2 collisions, and verify single-prompt apply-to-all KeepBoth on real Recycle Bin items.
+        auto multiDel2 = Run(operations, {ffui::FileOperationKind::Delete, multiSources, {}, {}, true});
+        Check(multiDel2 && multiDel2->failures.empty() && multiDel2->reversibleOperation &&
+                  multiDel2->reversibleOperation->paths.size() == 3,
+              "second multi-item Recycle Bin delete captured all 3 items");
+        if (multiDel2 && multiDel2->reversibleOperation) {
+            WriteText(multiPaths[0], "collision-existing-0");
+            WriteText(multiPaths[1], "collision-existing-1");
+            conflictQuestionCount = 0;
+            bool promptSourceReadable = false;
+            conflictObserver = [&](const ffui::FileOperationConflictQuestion& question) {
+                promptSourceReadable =
+                    GetFileAttributesW(ffui::ExtendedLengthPath(question.source).c_str()) != INVALID_FILE_ATTRIBUTES;
+                return ffui::ConflictDecision{ffui::ConflictChoice::KeepBoth, true};
+            };
+            ffui::FileOperationRequest collideRestore{};
+            collideRestore.kind = ffui::FileOperationKind::Restore;
+            collideRestore.sources = multiSources;
+            collideRestore.restorePaths = multiDel2->reversibleOperation->paths;
+            collideRestore.recordHistory = false;
+            auto collideEv = Run(operations, std::move(collideRestore));
+            conflictObserver = {};
+            Check(collideEv && collideEv->failures.empty() && collideEv->completed == 3 &&
+                      collideEv->skipped == 0 && conflictQuestionCount == 1 && promptSourceReadable,
+                  "real multi-item Recycle Bin Restore honors single-prompt apply-to-all with readable incoming metadata");
+            const auto keepBoth0 = multiRecycleDir / (multiPaths[0].stem().wstring() + L" (2).txt");
+            const auto keepBoth1 = multiRecycleDir / (multiPaths[1].stem().wstring() + L" (2).txt");
+            Check(ReadText(multiPaths[0]) == "collision-existing-0" &&
+                      ReadText(keepBoth0) == "recycled-payload-0" &&
+                      ReadText(multiPaths[1]) == "collision-existing-1" &&
+                      ReadText(keepBoth1) == "recycled-payload-1" &&
+                      ReadText(multiPaths[2]) == "recycled-payload-2",
+                  "real multi-item Recycle Bin KeepBoth Restore preserves existing files and restores exact recycled bytes");
+        }
+    }
     CheckRestoreConflictBatches(operations, root);
 
     WriteText(source / L"permanent.txt", "gone");

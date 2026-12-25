@@ -1,5 +1,6 @@
 #include "FileOperationPolicy.h"
 #include "ConflictDialog.h"
+#include "ExtendedPath.h"
 #include "OleDragDrop.h"
 
 #include <cstdlib>
@@ -238,6 +239,19 @@ int main() {
     const auto rename = history.Pop();
     Check(rename && rename->kind == ReversibleOperationKind::Rename && history.Empty(), "rename history wrong");
 
+    Check(ResolveConflictIncomingDisplayName(
+              L"C:\\$Recycle.Bin\\S-1-5-21-1000\\$R7A8B9C.txt", L"D:\\Docs\\report.txt") == L"report.txt",
+          "Recycle Bin backing $R filename displays the restored target filename");
+    Check(ResolveConflictIncomingDisplayName(
+              L"\\\\?\\c:\\$recycle.bin\\S-1-5-21-1000\\$rabcdef", L"C:\\Docs\\notes") == L"notes",
+          "extended-length Recycle Bin backing path displays the restored target filename");
+    Check(ResolveConflictIncomingDisplayName(
+              L"C:\\source\\kept (2).txt", L"D:\\target\\kept.txt") == L"kept (2).txt",
+          "non-Recycle-Bin move undo retains actual incoming filename");
+    Check(ResolveConflictIncomingDisplayName(
+              L"C:\\normal\\$Rnotbin.txt", L"D:\\target\\other.txt") == L"$Rnotbin.txt",
+          "regular $R filename outside $Recycle.Bin is preserved");
+
     std::thread dialogDriver([] {
         HWND dialog = nullptr;
         for (int attempt = 0; attempt < 100 && dialog == nullptr; ++attempt) {
@@ -257,6 +271,93 @@ int main() {
     dialogDriver.join();
     Check(dialogDecision.choice == ConflictChoice::KeepBoth && dialogDecision.applyToAllRemaining,
           "custom conflict dialog result wrong");
+
+    {
+        const std::filesystem::path longBase = UniqueTempDir(L"conflict-long");
+        std::wstring deepDir = ExtendedLengthPath(longBase.wstring());
+        std::vector<std::wstring> createdDirs{deepDir};
+        const std::wstring segment(55, L'c');
+        for (int depth = 0; depth < 5; ++depth) {
+            deepDir += L"\\" + segment;
+            Check(CreateDirectoryW(deepDir.c_str(), nullptr) != FALSE, "create deep conflict fixture segment");
+            createdDirs.push_back(deepDir);
+        }
+        const std::wstring deepRecycleParent = deepDir + L"\\$Recycle.Bin";
+        const std::wstring deepRecycleSid = deepRecycleParent + L"\\S-1-5-21-999";
+        Check(CreateDirectoryW(deepRecycleParent.c_str(), nullptr) != FALSE &&
+                  CreateDirectoryW(deepRecycleSid.c_str(), nullptr) != FALSE,
+              "create deep simulated Recycle.Bin hierarchy");
+        createdDirs.push_back(deepRecycleParent);
+        createdDirs.push_back(deepRecycleSid);
+
+        const std::wstring deepRecycledFile = deepRecycleSid + L"\\$R123456.txt";
+        const std::wstring deepDestFile = deepDir + L"\\restored-long.txt";
+        auto writeExtended = [](const std::wstring& extFile, const char* bytes, DWORD len) {
+            HANDLE h = CreateFileW(extFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            Check(h != INVALID_HANDLE_VALUE, "create deep conflict file");
+            if (h != INVALID_HANDLE_VALUE) {
+                DWORD written = 0;
+                WriteFile(h, bytes, len, &written, nullptr);
+                CloseHandle(h);
+            }
+        };
+        writeExtended(deepRecycledFile, "recycled-long-21bytes", 21);
+        writeExtended(deepDestFile, "existing-13by", 13);
+        Check(StripExtendedLengthPrefix(deepDestFile).size() > 260, "conflict dialog fixture exceeds MAX_PATH");
+
+        std::vector<std::wstring> staticLabels;
+        std::thread longDialogDriver([&staticLabels] {
+            HWND dialog = nullptr;
+            for (int attempt = 0; attempt < 100 && dialog == nullptr; ++attempt) {
+                const HWND candidate = FindWindowW(L"FastFilesConflictDialog", nullptr);
+                if (candidate != nullptr && IsWindowVisible(candidate) &&
+                    GetDlgItem(candidate, 1002) != nullptr) {
+                    dialog = candidate;
+                } else {
+                    Sleep(10);
+                }
+            }
+            Check(dialog != nullptr, "long-path conflict dialog appeared");
+            if (dialog != nullptr) {
+                for (HWND child = FindWindowExW(dialog, nullptr, L"STATIC", nullptr);
+                     child != nullptr;
+                     child = FindWindowExW(dialog, child, L"STATIC", nullptr)) {
+                    wchar_t text[512]{};
+                    GetWindowTextW(child, text, static_cast<int>(std::size(text)));
+                    staticLabels.emplace_back(text);
+                }
+                PostMessageW(dialog, WM_COMMAND, 1002, 0);
+            }
+        });
+        const auto longDecision = ShowConflictDialog(
+            GetDesktopWindow(), StripExtendedLengthPrefix(deepRecycledFile), StripExtendedLengthPrefix(deepDestFile));
+        longDialogDriver.join();
+        Check(longDecision.choice == ConflictChoice::Skip && !longDecision.applyToAllRemaining,
+              "long-path conflict dialog Skip returned cleanly");
+        bool saw21Bytes = false;
+        bool saw13Bytes = false;
+        bool sawSizeUnknown = false;
+        bool sawMangledRName = false;
+        int restoredNameCount = 0;
+        for (const auto& label : staticLabels) {
+            if (label.find(L"21 B") != std::wstring::npos) saw21Bytes = true;
+            if (label.find(L"13 B") != std::wstring::npos) saw13Bytes = true;
+            if (label.find(L"Size unknown") != std::wstring::npos) sawSizeUnknown = true;
+            if (label.find(L"$R123456") != std::wstring::npos) sawMangledRName = true;
+            if (label == L"restored-long.txt") ++restoredNameCount;
+        }
+        Check(saw21Bytes && saw13Bytes && !sawSizeUnknown,
+              "ConflictDialog resolves file sizes past MAX_PATH without Size unknown");
+        Check(restoredNameCount == 2 && !sawMangledRName,
+              "ConflictDialog renders restored filename on both columns instead of $R mangled name");
+
+        DeleteFileW(deepRecycledFile.c_str());
+        DeleteFileW(deepDestFile.c_str());
+        for (auto it = createdDirs.rbegin(); it != createdDirs.rend(); ++it) {
+            RemoveDirectoryW(it->c_str());
+        }
+    }
 
     IDataObject* dataObject = nullptr;
     Check(SUCCEEDED(CreateFileDataObject({L"C:\\source\\one.txt", L"C:\\source\\two.txt"}, &dataObject)),

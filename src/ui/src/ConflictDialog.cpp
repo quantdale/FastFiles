@@ -1,9 +1,11 @@
 #include "ConflictDialog.h"
 
+#include <cwctype>
 #include <filesystem>
 #include <string>
 #include <utility>
 
+#include "ExtendedPath.h"
 #include "UITheme.h"
 #include "UiComponents.h"
 
@@ -220,6 +222,24 @@ void ApplyFont(HWND window, HFONT font) {
 
 } // namespace
 
+std::wstring ResolveConflictIncomingDisplayName(const std::wstring& source, const std::wstring& destination) {
+    const std::wstring cleanSource = StripExtendedLengthPrefix(source);
+    const std::wstring cleanDestination = StripExtendedLengthPrefix(destination);
+    const std::wstring sourceLeaf = std::filesystem::path(cleanSource).filename().wstring();
+    const std::wstring destinationLeaf = std::filesystem::path(cleanDestination).filename().wstring();
+    if (sourceLeaf.size() > 2 && sourceLeaf[0] == L'$' && (sourceLeaf[1] == L'R' || sourceLeaf[1] == L'r') &&
+        !destinationLeaf.empty()) {
+        std::wstring lowered = cleanSource;
+        for (wchar_t& ch : lowered) {
+            ch = static_cast<wchar_t>(std::towlower(ch));
+        }
+        if (lowered.find(L"\\$recycle.bin\\") != std::wstring::npos) {
+            return destinationLeaf;
+        }
+    }
+    return sourceLeaf.empty() ? destinationLeaf : sourceLeaf;
+}
+
 ConflictDecision ShowConflictDialog(HWND owner, const std::wstring& source, const std::wstring& destination) {
     static bool registered = false;
     if (!registered) {
@@ -279,10 +299,11 @@ ConflictDecision ShowConflictDialog(HWND owner, const std::wstring& source, cons
     // ui-v3 conflict dialog: identify the conflicting item by name, then lay
     // both sides out side-by-side with aligned label/value typography so the
     // decision is readable at a glance.
-    const std::wstring sourceName = std::filesystem::path(source).filename().wstring();
-    const std::wstring destinationName = std::filesystem::path(destination).filename().wstring();
+    const std::wstring destinationName =
+        std::filesystem::path(StripExtendedLengthPrefix(destination)).filename().wstring();
+    const std::wstring sourceName = ResolveConflictIncomingDisplayName(source, destination);
     const std::wstring headline =
-        L"‘" + destinationName + L"’ already exists in the destination folder.";
+        L"\u2018" + destinationName + L"\u2019 already exists in the destination folder.";
     HWND headlineLabel = CreateWindowExW(0, L"STATIC", headline.c_str(), WS_CHILD | WS_VISIBLE,
                                          ScaleInt(24), ScaleInt(16), width - ScaleInt(48),
                                          ScaleInt(24), dialog,
@@ -303,7 +324,9 @@ ConflictDecision ShowConflictDialog(HWND owner, const std::wstring& source, cons
     };
     auto describeSide = [&](const std::wstring& path) -> std::pair<std::wstring, std::wstring> {
         WIN32_FILE_ATTRIBUTE_DATA data{};
-        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+        const std::wstring extPath = ExtendedLengthPath(path);
+        if (!GetFileAttributesExW(extPath.c_str(), GetFileExInfoStandard, &data) &&
+            !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
             return {L"Size unknown", L""};
         }
         const std::wstring modified = formatFileTime(data.ftLastWriteTime);

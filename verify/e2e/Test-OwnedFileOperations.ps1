@@ -1,8 +1,8 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$RepoRoot=(Resolve-Path (Join-Path $PSScriptRoot '../..')).Path,
     [Parameter(Mandatory)][string]$ArtifactsDir,
-    [ValidateSet('all','cancellation')][string]$Filter='all',
+    [ValidateSet('all','cancellation','multi-recycle-undo')][string]$Filter='all',
     [ValidateSet('Escape','Palette')][string]$CancellationRoute='Escape',
     [ValidateSet(512,1024,4096)][int]$BatchItems=512
 )
@@ -26,7 +26,7 @@ $terminalObservations=[Collections.Generic.List[object]]::new()
 $copySamples=[Collections.Generic.List[object]]::new()
 $copyObservation=[pscustomobject]@{polls=0;last=$null}
 $cancelInput=$null; $idleCancelInput=$null
-$ctx=$null; $failure=$null; $lock=$null; $cleanup=$null; $recyclePending=$false
+$ctx=$null; $failure=$null; $lock=$null; $cleanup=$null; $recyclePending=$false; $multiRecyclePending=@()
 $titleObserver=$null; $script:operationTitleVersion=0L
 $script:phase='startup'
 function Set-Phase([string]$Name) {
@@ -346,6 +346,125 @@ try {
     Check ((Hash $sentinel) -eq $sentinelHash) 'Recovery altered sentinel.'
     [void]$cases.Add(@{id='error-manual-recovery';pass=$true;terminal=$terminal;errorText=$texts;recovery=$recovery;hashes=$hashes})
     }
+    if($Filter -eq 'multi-recycle-undo') {
+        Set-Phase multi-recycle-delete-undo
+        $multiRoot=Assert-E2EPathWithinRoot -Root $fixture.Root -Path (Join-Path $fixture.Root 'MultiRecycle')
+        $null=New-Item -ItemType Directory -Path $multiRoot
+        $multiPaths=@()
+        $multiHashes=@{}
+        for($m=0;$m -lt 3;$m++) {
+            $mp=Join-Path $multiRoot ('owned-'+[guid]::NewGuid().ToString('N')+'.txt')
+            [IO.File]::WriteAllText($mp,("Owned multi-item recycle payload #$m bytes"))
+            $multiPaths+=$mp
+            $multiHashes[$mp]=Hash $mp
+            Check (@(Get-OwnedRecycleMatch $mp).Count -eq 0) 'Multi-recycle fixture already exists in bin.'
+        }
+        $multiLeafNames=@($multiPaths | ForEach-Object { [IO.Path]::GetFileName($_) })
+        Navigate $multiRoot
+        Select-One $multiLeafNames[0]
+        foreach($leaf in $multiLeafNames[1..2]) {
+            $item=& $e2e {param($c,$n) Get-E2EItem -Context $c -Name $n} $ctx $leaf
+            $null=Invoke-UiaPattern -Driver $ctx.Driver -Element $item -PatternName SelectionItem -Method AddToSelection
+        }
+        $validation=Get-Module UiAutomationValidation
+        $columns=@(& $validation {param($c) Get-UiaColumnListElements -Driver $c.Driver -Main $c.Main -PaneId 'Pane.0' -ProcessId $ctx.Launched.Id} $ctx)
+        Check ($columns.Count -gt 0) 'No terminal column for multi-recycle.'
+        $selected=@(Invoke-UiaPattern -Driver $ctx.Driver -Element $columns[-1] -PatternName Selection -Method GetSelection)
+        $selectedNames=@($selected | ForEach-Object {(Get-UiaElementIdentity -Driver $ctx.Driver -Element $_).Name} | Sort-Object)
+        Check (($selectedNames -join '|') -ceq (($multiLeafNames | Sort-Object) -join '|')) 'Multi-recycle selection mismatch.'
+        $multiRecyclePending=$multiPaths
+        Command delete Delete file.delete
+        $delTerminal=Wait-Terminal
+        Check ($delTerminal -match '3 of 3.*0 failed') ('Multi-item recycle delete unexpected terminal: '+$delTerminal)
+        foreach($mp in $multiPaths) {
+            Check (-not (Test-Path -LiteralPath $mp)) ('Multi-item recycle delete left source: '+$mp)
+        }
+        $allRecycled=Wait-E2ECondition -TimeoutMs 8000 -Description 'all 3 owned multi-recycle entries observable in Recycle Bin' -Condition {
+            foreach($mp in $multiPaths) {
+                if(@(Get-OwnedRecycleMatch $mp).Count -ne 1) { return $false }
+            }
+            return $true
+        }
+        Check $allRecycled.Pass 'All 3 owned multi-item Recycle Bin entries were not observable.'
+        Command undo 'Undo Last File Operation' file.undo
+        $undoTerminal=Wait-Terminal
+        Check ($undoTerminal -match '3 of 3.*0 failed') ('Multi-item recycle undo unexpected terminal: '+$undoTerminal)
+        $multiRecyclePending=@()
+        foreach($mp in $multiPaths) {
+            Check ((Hash $mp) -eq $multiHashes[$mp]) ('Multi-item recycle undo hash mismatch: '+$mp)
+            Check (@(Get-OwnedRecycleMatch $mp).Count -eq 0) ('Multi-item recycle undo left owned entry in bin: '+$mp)
+        }
+        Check ((Hash $sentinel) -eq $sentinelHash) 'Sentinel changed after multi-recycle undo.'
+        [void]$cases.Add(@{id='multi-recycle-delete-undo';pass=$true;deleteTerminal=$delTerminal;undoTerminal=$undoTerminal;count=3;sentinelPreserved=$true})
+        Write-Host 'PASS: multi-recycle-delete-undo'
+
+        Set-Phase multi-recycle-conflict-apply-all
+        Navigate $multiRoot
+        Select-One $multiLeafNames[0]
+        foreach($leaf in $multiLeafNames[1..2]) {
+            $item=& $e2e {param($c,$n) Get-E2EItem -Context $c -Name $n} $ctx $leaf
+            $null=Invoke-UiaPattern -Driver $ctx.Driver -Element $item -PatternName SelectionItem -Method AddToSelection
+        }
+        $multiRecyclePending=$multiPaths
+        Command delete Delete file.delete
+        $delTerminal2=Wait-Terminal
+        Check ($delTerminal2 -match '3 of 3.*0 failed') ('Second multi-recycle delete unexpected terminal: '+$delTerminal2)
+        $allRecycled2=Wait-E2ECondition -TimeoutMs 8000 -Description 'all 3 owned entries recycled again' -Condition {
+            foreach($mp in $multiPaths) {
+                if(@(Get-OwnedRecycleMatch $mp).Count -ne 1) { return $false }
+            }
+            return $true
+        }
+        Check $allRecycled2.Pass 'Second multi-recycle entries not observable in Recycle Bin.'
+        $existingHashes=@{}
+        for($cIdx=0;$cIdx -lt 2;$cIdx++) {
+            [IO.File]::WriteAllText($multiPaths[$cIdx],("Existing collision replacement blocker #$cIdx"))
+            $existingHashes[$multiPaths[$cIdx]]=Hash $multiPaths[$cIdx]
+        }
+        $script:operationTitleVersion=$titleObserver.Version
+        $rUndo=& $e2e { param($c,$q,$n,$id) Invoke-E2ENavigationCommand -Context $c -Query $q -Name $n -CommandId $id } $ctx undo 'Undo Last File Operation' file.undo
+        Check $rUndo.Pass ('Undo command dispatch failed: '+($rUndo | ConvertTo-Json -Compress -Depth 4))
+        $conflictDlg=Find-UiaElement -Driver $ctx.Driver -ClassName FastFilesConflictDialog -ProcessId $ctx.Launched.Id -TimeoutMs 8000
+        Check ([bool]$conflictDlg) 'Multi-collision Recycle Bin Restore did not show FastFilesConflictDialog.'
+        $dlgStatics=@(Get-UiaChildren -Driver $ctx.Driver -Element $conflictDlg | ForEach-Object {
+            $idObj=Get-UiaElementIdentity -Driver $ctx.Driver -Element $_
+            if($idObj.ClassName -eq 'Static') { [string]$idObj.Name }
+        })
+        $joinedStatics=$dlgStatics -join ' | '
+        Check ($joinedStatics -notmatch '\$R[0-9A-Za-z]+' -and $joinedStatics -notmatch 'Size unknown') ('Restore ConflictDialog leaked $R name or Size unknown: '+$joinedStatics)
+        $applyBox=Find-UiaElement -Driver $ctx.Driver -FromElement $conflictDlg -Name 'Do this for all remaining conflicts' -TimeoutMs 2000
+        $keepBtn=Find-UiaElement -Driver $ctx.Driver -FromElement $conflictDlg -Name 'Keep both' -TimeoutMs 2000
+        Check ([bool]$applyBox -and [bool]$keepBtn) 'ConflictDialog controls missing.'
+        $null=Set-UiaForeground -Driver $ctx.Driver -Element $conflictDlg
+        Check (Test-UiaForegroundWindow -Driver $ctx.Driver -Element $conflictDlg) 'Restore ConflictDialog lacks owned foreground.'
+        $boxBounds=Get-UiaElementProperty -Driver $ctx.Driver -Element $applyBox -Name BoundingRectangle
+        $clickBox=Send-UiaMouseInput -Driver $ctx.Driver -X ([int]($boxBounds.x+$boxBounds.width/2)) -Y ([int]($boxBounds.y+$boxBounds.height/2)) -Button Left -Action Click
+        Check $clickBox.ok 'Apply-all checkbox click rejected.'
+        $boxChecked=Wait-E2ECondition -TimeoutMs 2000 -Description 'apply-all checked on Restore' -Condition {
+            [string](Get-UiaElementProperty -Driver $ctx.Driver -Element $applyBox -Name ToggleState) -eq 'On'
+        }
+        Check $boxChecked.Pass 'Apply-all checkbox did not toggle On.'
+        Capture-Dialog $conflictDlg multi-recycle-conflict-keep-both
+        $keepBounds=Get-UiaElementProperty -Driver $ctx.Driver -Element $keepBtn -Name BoundingRectangle
+        $clickKeep=Send-UiaMouseInput -Driver $ctx.Driver -X ([int]($keepBounds.x+$keepBounds.width/2)) -Y ([int]($keepBounds.y+$keepBounds.height/2)) -Button Left -Action Click
+        Check $clickKeep.ok 'Keep both click rejected.'
+        $undoTerminal2=Wait-Terminal
+        Check ($undoTerminal2 -match '3 of 3.*0 failed') ('Multi-collision Recycle Bin Restore unexpected terminal: '+$undoTerminal2)
+        $multiRecyclePending=@()
+        for($cIdx=0;$cIdx -lt 2;$cIdx++) {
+            $orig=$multiPaths[$cIdx]
+            $keepCopy=Join-Path $multiRoot ([IO.Path]::GetFileNameWithoutExtension($orig)+' (2).txt')
+            Check ((Hash $orig) -eq $existingHashes[$orig]) ('Existing collision altered: '+$orig)
+            Check ((Hash $keepCopy) -eq $multiHashes[$orig]) ('Keep-both restored bytes mismatch: '+$keepCopy)
+            Check (@(Get-OwnedRecycleMatch $orig).Count -eq 0) ('Recycled collision entry remained in bin: '+$orig)
+        }
+        Check ((Hash $multiPaths[2]) -eq $multiHashes[$multiPaths[2]]) 'Non-colliding third recycled item mismatch.'
+        Check (@(Get-OwnedRecycleMatch $multiPaths[2]).Count -eq 0) 'Non-colliding third recycled entry remained in bin.'
+        Check ((Hash $sentinel) -eq $sentinelHash) 'Sentinel changed after multi-collision recycle undo.'
+        [void]$cases.Add(@{id='multi-recycle-conflict-keep-both-apply-all';pass=$true;deleteTerminal=$delTerminal2;undoTerminal=$undoTerminal2;dialogStatics=$dlgStatics;sentinelPreserved=$true})
+        Write-Host 'PASS: multi-recycle-conflict-keep-both-apply-all'
+    }
+    if($Filter -in @('all','cancellation')) {
     # A real top-level batch, not a conflict-dialog Cancel or a pre-start cancel.
     # Bounded64MiB payload; no large benchmark fixture or production files.
     $bulkSource=Join-Path $fixture.Root 'BulkSource'
@@ -507,7 +626,8 @@ try {
         $idleCancelInput.afterUtc=[DateTime]::UtcNow.ToString('o')
         [void]$cases.Add(@{id='idle-cancel-unavailable';pass=$true;reason='No file operations are running or queued';allOwnedNamesAndHashesUnchanged=$true})
     }
-    $expectedCaseCount=$(if($Filter -eq 'all') {7} else {1})+$(if($CancellationRoute -eq 'Palette') {1} else {0})
+    }
+    $expectedCaseCount=if($Filter -eq 'multi-recycle-undo') {2} else {$(if($Filter -eq 'all') {7} else {1})+$(if($CancellationRoute -eq 'Palette') {1} else {0})}
     Check ($cases.Count -eq $expectedCaseCount) 'Requested case coverage is incomplete.'
     Set-Phase verified
 } catch {
@@ -528,6 +648,18 @@ try {
                 Check ((Hash $recycled) -eq $recycleHash) 'Positive-control cleanup failed.'
                 Check (@(Get-OwnedRecycleMatch $recycled).Count -eq 0) 'Positive-control cleanup left an owned bin entry.'
             } catch { $failure=([string]$failure+'; owned recycle cleanup: '+$_.Exception.Message) }
+        }
+        if($multiRecyclePending.Count -gt 0) {
+            try {
+                $anyInBin=$false
+                foreach($mp in $multiRecyclePending) {
+                    if(@(Get-OwnedRecycleMatch $mp).Count -gt 0) { $anyInBin=$true }
+                }
+                if($anyInBin) {
+                    Command undo 'Undo Last File Operation' file.undo
+                    $null=Wait-Terminal
+                }
+            } catch { $failure=([string]$failure+'; owned multi-recycle cleanup: '+$_.Exception.Message) }
         }
         # Dismiss only a possible dialog belonging to this owned application.
         try { $null=Set-UiaForeground -Driver $ctx.Driver -Element $ctx.Main; $null=Send-UiaInput -Driver $ctx.Driver -Keys '{ESC}' } catch {}
