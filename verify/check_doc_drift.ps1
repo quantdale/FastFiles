@@ -27,6 +27,71 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
+$docPathspecs = @(
+    ':(icase)docs/*.md',
+    ':(icase)openspec/*.md',
+    ':(icase)verify/*.md',
+    'README.md',
+    'AGENTS.md',
+    'CODE_INDEX.md'
+)
+
+function Start-GitCapture {
+    param(
+        [string] $RepoRootPath,
+        [string[]] $Arguments
+    )
+    try {
+        $psi = [System.Diagnostics.ProcessStartInfo]::new('git')
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $psi.ArgumentList.Add('-C')
+        $psi.ArgumentList.Add($RepoRootPath)
+        foreach ($arg in $Arguments) {
+            $psi.ArgumentList.Add($arg)
+        }
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        if ($null -eq $proc) {
+            return $null
+        }
+        return [pscustomobject]@{
+            Process    = $proc
+            StdOutTask = $proc.StandardOutput.ReadToEndAsync()
+            StdErrTask = $proc.StandardError.ReadToEndAsync()
+        }
+    } catch {
+        return $null
+    }
+}
+
+function Complete-GitCapture {
+    param($Handle)
+    if ($null -eq $Handle) {
+        return $null
+    }
+    try {
+        $Handle.Process.WaitForExit()
+        $stdout = $Handle.StdOutTask.GetAwaiter().GetResult()
+        $null = $Handle.StdErrTask.GetAwaiter().GetResult()
+        return [pscustomobject]@{
+            ExitCode = $Handle.Process.ExitCode
+            StdOut   = $stdout
+        }
+    } finally {
+        $Handle.Process.Dispose()
+    }
+}
+
+# Launch git enumeration + native pre-filter immediately so both child processes
+# overlap with superseded-claims, line-ending checks, and DocTruth module load.
+$gitLsFilesHandle = Start-GitCapture -RepoRootPath $repoRoot -Arguments (@('ls-files', '--') + $docPathspecs)
+$gitGrepHandle = Start-GitCapture -RepoRootPath $repoRoot -Arguments (
+    @('grep', '-a', '-i', '-l', '-F', '-e', 'hyper', '-e', 'vmware', '-e', 'virtualbox', '--') + $docPathspecs
+)
+
 function Test-SupersededClaims {
     $failures = 0
     $supersededClaims = @(
@@ -37,8 +102,8 @@ function Test-SupersededClaims {
     )
     $docFiles = @('README.md', 'AGENTS.md', 'CODE_INDEX.md')
     foreach ($doc in $docFiles) {
-        $path = Join-Path $repoRoot $doc
-        if (-not (Test-Path -LiteralPath $path)) {
+        $path = [System.IO.Path]::Combine($repoRoot, $doc)
+        if (-not [System.IO.File]::Exists($path)) {
             Write-Host "FAIL: guidance doc is missing: $doc"
             $failures++
             continue
@@ -60,7 +125,7 @@ function Test-SupersededClaims {
 function Test-LineEndings {
     $failures = 0
     $fileCount = 0
-    $root = Join-Path $repoRoot 'src'
+    $root = [System.IO.Path]::Combine($repoRoot, 'src')
     if (-not [System.IO.Directory]::Exists($root)) {
         Write-Host "FAIL: expected source root is missing: $root"
         return 1
@@ -87,6 +152,7 @@ function Test-LineEndings {
 }
 
 function Test-ExcludedProviderTerminology {
+    param($LsFilesHandle, $GrepHandle)
     $failures = 0
     # hyperv(?!isor) keeps the generic English word "hypervisor" legal while
     # forbidding the vendor technology name in all hyphenations/casings.
@@ -94,24 +160,34 @@ function Test-ExcludedProviderTerminology {
     $regex = [regex]::new('hyper[\s-]*v(?!isor)|vmware|virtualbox',
         [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor
         [System.Text.RegularExpressions.RegexOptions]::Compiled)
-    $tracked = @()
-    try {
-        $tracked = @(git -C $repoRoot ls-files -- ':(icase)docs/*.md' ':(icase)openspec/*.md' ':(icase)verify/*.md' 'README.md' 'AGENTS.md' 'CODE_INDEX.md' 2>$null)
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host 'FAIL: excluded-provider scan could not enumerate tracked files (git ls-files failed)'
-            return 1
-        }
-    } catch {
+
+    $lsResult = Complete-GitCapture -Handle $LsFilesHandle
+    $grepResult = Complete-GitCapture -Handle $GrepHandle
+
+    if ($null -eq $lsResult -or $lsResult.ExitCode -ne 0) {
         Write-Host 'FAIL: excluded-provider scan could not enumerate tracked files (git ls-files failed)'
         return 1
     }
+    $tracked = @($lsResult.StdOut -split "`r?`n" | Where-Object { $_.Length -gt 0 })
     if ($tracked.Count -eq 0) {
         Write-Host 'FAIL: excluded-provider scan enumerated zero tracked files (fail-closed, not vacuous PASS)'
         return 1
     }
+
+    # Any match of hyper[\s-]*v(?!isor)|vmware|virtualbox must contain the
+    # literal ASCII token "hyper", "vmware", or "virtualbox" on a single line.
+    # When native git grep succeeds (exit 0 = hits, 1 = no hits), inspect only
+    # those candidate files with the full regex; otherwise fall back to scanning
+    # every tracked file.
+    $candidates = if ($null -ne $grepResult -and ($grepResult.ExitCode -eq 0 -or $grepResult.ExitCode -eq 1)) {
+        @($grepResult.StdOut -split "`r?`n" | Where-Object { $_.Length -gt 0 })
+    } else {
+        $tracked
+    }
+
     $sep = [System.IO.Path]::DirectorySeparatorChar
     $basePrefix = $repoRoot.TrimEnd('\', '/') + $sep
-    foreach ($entry in $tracked) {
+    foreach ($entry in $candidates) {
         $f = $entry.ToString().Replace('\', '/')
         $path = $basePrefix + $f.Replace('/', $sep)
         if (-not [System.IO.File]::Exists($path)) { continue }
@@ -161,7 +237,7 @@ function Test-RepoGuardrails {
 $failures = 0
 $failures += Test-SupersededClaims
 $failures += Test-LineEndings
-$failures += Test-ExcludedProviderTerminology
+$failures += Test-ExcludedProviderTerminology -LsFilesHandle $gitLsFilesHandle -GrepHandle $gitGrepHandle
 $failures += Test-TruthContracts
 $failures += Test-RepoGuardrails
 

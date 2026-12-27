@@ -254,10 +254,6 @@ function Show-FastFilesHelp {
 }
 
 function Invoke-FastFilesQuickChecks {
-    $shell = Get-FastFilesPowerShell
-    if ($null -eq $shell) {
-        Stop-FastFilesWithExitCode -ExitCode 3 -Message 'PowerShell was not found.'
-    }
     $checks = @(
         [pscustomobject]@{ Name = 'source-markers';    Path = Join-Path $repoRoot 'verify\check_source_markers.ps1' },
         [pscustomobject]@{ Name = 'diagnostic-policy'; Path = Join-Path $repoRoot 'verify\check_diagnostic_policy.ps1' },
@@ -268,17 +264,25 @@ function Invoke-FastFilesQuickChecks {
     $firstFailureExit = 0
     foreach ($check in $checks) {
         Write-Host "==> check: $($check.Name)" -ForegroundColor Cyan
-        if (-not (Test-Path -LiteralPath $check.Path -PathType Leaf)) {
+        if (-not [System.IO.File]::Exists($check.Path)) {
             Write-Host "FAIL: $($check.Name) (missing script: $($check.Path))" -ForegroundColor Red
             $failed++
             if ($firstFailureExit -eq 0) { $firstFailureExit = 3 }
             continue
         }
+        $exitCode = 0
         $prevEap = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
-            & $shell -NoProfile -File $check.Path
-            $exitCode = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            & {
+                Set-StrictMode -Off
+                & $check.Path
+            }
+            $exitCode = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
+        } catch {
+            Write-Host $_.Exception.Message -ForegroundColor Red
+            $exitCode = if ($null -ne $LASTEXITCODE -and [int]$LASTEXITCODE -ne 0) { [int]$LASTEXITCODE } else { 1 }
         } finally {
             $ErrorActionPreference = $prevEap
         }
