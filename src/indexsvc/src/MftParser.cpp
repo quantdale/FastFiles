@@ -24,6 +24,7 @@ uint64_t ReadU64(const uint8_t* p) {
     return v;
 }
 
+constexpr uint32_t kFileRecordSignature = 0x454C4946u; // "FILE" in little-endian
 constexpr uint16_t kFileRecordInUseFlag = 0x0001;
 constexpr uint16_t kFileRecordDirectoryFlag = 0x0002;
 constexpr uint32_t kFileAttributeDirectory = 0x00000010;
@@ -63,10 +64,10 @@ FixupResult ApplyFixupAndValidate(uint8_t* record, size_t recordSize, uint32_t b
     constexpr size_t kUpdateSequenceStride = 512;
     constexpr size_t kMinimumHeaderSize = kOffsetBytesInUse + sizeof(uint32_t);
     if (record == nullptr || bytesPerSector == 0 || recordSize < kUpdateSequenceStride
-        || recordSize % kUpdateSequenceStride != 0) {
+        || (recordSize & (kUpdateSequenceStride - 1)) != 0) {
         return FixupResult::Malformed;
     }
-    if (std::memcmp(record + kOffsetSignature, "FILE", 4) != 0) {
+    if (ReadU32(record + kOffsetSignature) != kFileRecordSignature) {
         return FixupResult::NotAFileRecord;
     }
 
@@ -78,7 +79,7 @@ FixupResult ApplyFixupAndValidate(uint8_t* record, size_t recordSize, uint32_t b
     const uint16_t usaOffset = ReadU16(record + kOffsetUpdateSeqArrayOffset);
     const uint16_t usaSize = ReadU16(record + kOffsetUpdateSeqArraySize); // includes the USN entry itself
     const size_t usaEnd = static_cast<size_t>(usaOffset) + static_cast<size_t>(usaSize) * sizeof(uint16_t);
-    if (usaOffset < kMinimumHeaderSize || usaOffset % sizeof(uint16_t) != 0
+    if (usaOffset < kMinimumHeaderSize || (usaOffset & 1u) != 0
         || usaSize < 2 || usaEnd > kUpdateSequenceStride - sizeof(uint16_t)) {
         return FixupResult::Malformed;
     }
@@ -91,31 +92,41 @@ FixupResult ApplyFixupAndValidate(uint8_t* record, size_t recordSize, uint32_t b
     const uint8_t* usa = record + usaOffset;
     const uint16_t usn = ReadU16(usa);
 
+    // Fast path for the universal 1024-byte MFT record (2 x 512B strides):
+    // single read per sector tail while preserving exact torn/mixed rejection.
+    if (sectorCount == 2) {
+        uint8_t* tail0 = record + (kUpdateSequenceStride - sizeof(uint16_t));
+        uint8_t* tail1 = record + (2 * kUpdateSequenceStride - sizeof(uint16_t));
+        const uint16_t cur0 = ReadU16(tail0);
+        const uint16_t cur1 = ReadU16(tail1);
+        if (cur0 == usn && cur1 == usn) {
+            std::memcpy(tail0, usa + sizeof(uint16_t), sizeof(uint16_t));
+            std::memcpy(tail1, usa + 2 * sizeof(uint16_t), sizeof(uint16_t));
+            return FixupResult::Ok;
+        }
+        if (cur0 == ReadU16(usa + sizeof(uint16_t)) && cur1 == ReadU16(usa + 2 * sizeof(uint16_t))) {
+            return FixupResult::Ok;
+        }
+        return FixupResult::Malformed;
+    }
+
     bool protectedOnDisk = true;
     bool alreadyRestored = true;
     for (size_t sector = 0; sector < sectorCount; ++sector) {
         const size_t lastTwoBytesOffset = (sector + 1) * kUpdateSequenceStride - sizeof(uint16_t);
-        if (lastTwoBytesOffset + sizeof(uint16_t) > recordSize) {
+        const uint16_t tailValue = ReadU16(record + lastTwoBytesOffset);
+        const uint16_t trueValue = ReadU16(usa + (sector + 1) * sizeof(uint16_t));
+        protectedOnDisk = protectedOnDisk && (tailValue == usn);
+        alreadyRestored = alreadyRestored && (tailValue == trueValue);
+        if (!protectedOnDisk && !alreadyRestored) {
             return FixupResult::Malformed;
         }
-        uint8_t* sectorTail = record + lastTwoBytesOffset;
-        const uint8_t* trueValue = usa + (sector + 1) * sizeof(uint16_t);
-        protectedOnDisk = protectedOnDisk && ReadU16(sectorTail) == usn;
-        alreadyRestored = alreadyRestored && ReadU16(sectorTail) == ReadU16(trueValue);
     }
 
-    if (!protectedOnDisk && !alreadyRestored) {
-        // Neither a consistently protected on-disk record nor a
-        // consistently restored record returned by the NTFS driver: a
-        // mixed/mismatched sector tail is treated as torn or corrupt.
-        return FixupResult::Malformed;
-    }
     if (protectedOnDisk) {
         for (size_t sector = 0; sector < sectorCount; ++sector) {
             const size_t lastTwoBytesOffset = (sector + 1) * kUpdateSequenceStride - sizeof(uint16_t);
-            uint8_t* sectorTail = record + lastTwoBytesOffset;
-            const uint8_t* trueValue = usa + (sector + 1) * sizeof(uint16_t);
-            std::memcpy(sectorTail, trueValue, sizeof(uint16_t));
+            std::memcpy(record + lastTwoBytesOffset, usa + (sector + 1) * sizeof(uint16_t), sizeof(uint16_t));
         }
     }
 
@@ -155,37 +166,40 @@ std::optional<ParsedMftRecord> ParseMftAttributes(const uint8_t* record, size_t 
     uint64_t realSize = 0;
     uint64_t allocatedSize = 0;
     uint8_t bestNamespace = 0xFF;
-    std::u16string bestName;
+    const uint8_t* bestNamePtr = nullptr;
+    uint8_t bestNameChars = 0;
 
     bool haveDataSize = false;
     uint64_t dataLogicalSize = 0;
     uint64_t dataAllocatedSize = 0;
 
-    size_t offset = firstAttributeOffset;
+    const uint8_t* attr = record + firstAttributeOffset;
+    const uint8_t* const recordEnd = record + recordExtent;
     bool haveEndMarker = false;
-    while (recordExtent - offset >= sizeof(uint32_t)) {
-        const uint32_t typeCode = ReadU32(record + offset);
+    while (static_cast<size_t>(recordEnd - attr) >= sizeof(uint32_t)) {
+        const uint32_t typeCode = ReadU32(attr);
         if (typeCode == kAttributeTypeEnd) {
             haveEndMarker = true;
             break;
         }
-        if (recordExtent - offset < 24) {
+        const size_t remaining = static_cast<size_t>(recordEnd - attr);
+        if (remaining < 24) {
             return std::nullopt; // truncated attribute header -- malformed
         }
-        const uint32_t recordLength = ReadU32(record + offset + 4);
-        if (recordLength < 24 || recordLength > recordExtent - offset) {
+        const uint32_t recordLength = ReadU32(attr + 4);
+        if (recordLength < 24 || recordLength > remaining) {
             return std::nullopt;
         }
-        const uint8_t formCode = record[offset + 8];
-        const uint8_t attrNameLength = record[offset + 9];
+        const uint8_t formCode = attr[8];
+        const uint8_t attrNameLength = attr[9];
 
         if (formCode == 0 /* resident */ && (typeCode == kAttributeTypeStandardInformation || typeCode == kAttributeTypeFileName)) {
-            const uint32_t valueLength = ReadU32(record + offset + 16);
-            const uint16_t valueOffset = ReadU16(record + offset + 20);
+            const uint32_t valueLength = ReadU32(attr + 16);
+            const uint16_t valueOffset = ReadU16(attr + 20);
             if (valueOffset < 24 || static_cast<uint64_t>(valueOffset) + valueLength > recordLength) {
                 return std::nullopt;
             }
-            const uint8_t* value = record + offset + valueOffset;
+            const uint8_t* value = attr + valueOffset;
 
             if (typeCode == kAttributeTypeStandardInformation) {
                 // A malformed $STANDARD_INFORMATION isolates the whole
@@ -200,7 +214,7 @@ std::optional<ParsedMftRecord> ParseMftAttributes(const uint8_t* record, size_t 
                 lastAccessTime = ReadU64(value + 24);
                 standardInfoAttributes = ReadU32(value + 32);
                 haveStandardInformation = true;
-            } else if (typeCode == kAttributeTypeFileName && valueLength >= 66) {
+            } else if ((!haveName || bestNamespace == kFileNameNamespaceDos) && valueLength >= 66) {
                 // Unlike $STANDARD_INFORMATION, an individual malformed
                 // $FILE_NAME does not reject the record on its own -- a
                 // record with one bad name attribute alongside a good one
@@ -213,7 +227,9 @@ std::optional<ParsedMftRecord> ParseMftAttributes(const uint8_t* record, size_t 
                     // Prefer a Win32-usable name over a DOS-only 8.3 alias
                     // if this record happens to have both -- first
                     // Win32/Win32AndDos name wins, otherwise fall back to
-                    // whatever name was seen first.
+                    // whatever name was seen first. Defer std::u16string
+                    // allocation until after the attribute loop so DOS-before-
+                    // Win32 never allocates or copies twice.
                     if (!haveName || (bestNamespace == kFileNameNamespaceDos && nsType != kFileNameNamespaceDos)) {
                         parentRef = ReadU64(value + 0);
                         // allocated-size-storage-accuracy D2: the documented
@@ -225,8 +241,8 @@ std::optional<ParsedMftRecord> ParseMftAttributes(const uint8_t* record, size_t 
                         realSize = ReadU64(value + 48);
                         allocatedSize = ReadU64(value + 40);
                         bestNamespace = nsType;
-                        bestName.resize(nameLengthChars);
-                        std::memcpy(bestName.data(), value + 66, nameBytes);
+                        bestNamePtr = value + 66;
+                        bestNameChars = nameLengthChars;
                         haveName = true;
                     }
                 }
@@ -238,8 +254,8 @@ std::optional<ParsedMftRecord> ParseMftAttributes(const uint8_t* record, size_t 
             // are read here; resident payload bytes and non-resident data runs
             // are NEVER dereferenced, copied, or forwarded.
             if (formCode == 0 /* resident */) {
-                const uint32_t valueLength = ReadU32(record + offset + 16);
-                const uint16_t valueOffset = ReadU16(record + offset + 20);
+                const uint32_t valueLength = ReadU32(attr + 16);
+                const uint16_t valueOffset = ReadU16(attr + 20);
                 if (valueOffset < 24 || static_cast<uint64_t>(valueOffset) + valueLength > recordLength) {
                     return std::nullopt;
                 }
@@ -254,18 +270,18 @@ std::optional<ParsedMftRecord> ParseMftAttributes(const uint8_t* record, size_t 
                 if (recordLength < 64) {
                     return std::nullopt;
                 }
-                const uint64_t lowestVcn = ReadU64(record + offset + 16);
+                const uint64_t lowestVcn = ReadU64(attr + 16);
                 if (lowestVcn == 0 && !haveDataSize) {
-                    const uint16_t attrFlags = ReadU16(record + offset + 12);
-                    const uint8_t compressionUnit = record[offset + 34];
-                    uint64_t allocSize = ReadU64(record + offset + 40);
-                    const uint64_t dataSize = ReadU64(record + offset + 48);
+                    const uint16_t attrFlags = ReadU16(attr + 12);
+                    const uint8_t compressionUnit = attr[34];
+                    uint64_t allocSize = ReadU64(attr + 40);
+                    const uint64_t dataSize = ReadU64(attr + 48);
                     if (compressionUnit != 0 &&
                         (attrFlags & (kAttributeFlagCompressed | kAttributeFlagSparse)) != 0) {
                         if (recordLength < 72) {
                             return std::nullopt;
                         }
-                        allocSize = ReadU64(record + offset + 64);
+                        allocSize = ReadU64(attr + 64);
                     }
                     dataLogicalSize = dataSize;
                     dataAllocatedSize = allocSize;
@@ -276,7 +292,7 @@ std::optional<ParsedMftRecord> ParseMftAttributes(const uint8_t* record, size_t 
             }
         }
 
-        offset += recordLength;
+        attr += recordLength;
     }
 
     if (!haveEndMarker || !haveStandardInformation || !haveName) {
@@ -292,21 +308,24 @@ std::optional<ParsedMftRecord> ParseMftAttributes(const uint8_t* record, size_t 
         standardInfoAttributes | ((headerFlags & kFileRecordDirectoryFlag) != 0 ? kFileAttributeDirectory : 0);
     const bool isDirectory = (mergedAttributes & kFileAttributeDirectory) != 0;
 
-    ParsedMftRecord result;
-    result.parentFileReferenceNumber = parentRef;
-    result.creationTime = creationTime;
-    result.lastModifiedTime = lastModifiedTime;
-    result.lastAccessTime = lastAccessTime;
-    if (!isDirectory && haveDataSize) {
-        result.sizeBytes = dataLogicalSize;
-        result.allocatedSizeBytes = dataAllocatedSize;
+    std::u16string bestName;
+    if ((reinterpret_cast<uintptr_t>(bestNamePtr) % alignof(char16_t)) == 0) {
+        bestName.assign(reinterpret_cast<const char16_t*>(bestNamePtr), bestNameChars);
     } else {
-        result.sizeBytes = realSize;
-        result.allocatedSizeBytes = allocatedSize;
+        bestName.resize(bestNameChars);
+        std::memcpy(bestName.data(), bestNamePtr, static_cast<size_t>(bestNameChars) * sizeof(char16_t));
     }
-    result.fileAttributes = mergedAttributes;
-    result.fileName = std::move(bestName);
-    return result;
+    return ParsedMftRecord{
+        0,
+        parentRef,
+        creationTime,
+        lastModifiedTime,
+        lastAccessTime,
+        (!isDirectory && haveDataSize) ? dataLogicalSize : realSize,
+        (!isDirectory && haveDataSize) ? dataAllocatedSize : allocatedSize,
+        mergedAttributes,
+        std::move(bestName),
+    };
 }
 
 std::optional<std::vector<MftExtent>> ParseMftDataRuns(const uint8_t* record,

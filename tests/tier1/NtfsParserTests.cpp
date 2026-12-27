@@ -280,6 +280,89 @@ FF_TEST(MftParser, PrefersWin32NameMergesDirectoryFlagAndNeverForwardsData) {
     const auto parsedDos = ParseMftAttributes(dosOnly.buf.data(), dosOnly.buf.size());
     FF_REQUIRE_TRUE(parsedDos.has_value());
     FF_EXPECT_EQ(parsedDos->fileName, u"SHORT.TXT");
+
+    // Win32-before-DOS keeps the first Win32 name (never overwritten by DOS or later Win32).
+    SyntheticMftBuilder win32First(1024, 0x0001);
+    win32First.AddStandardInfo(10, 20, 30, 0x20);
+    win32First.AddFileName(5, 16384, 9001, 1 /* Win32 */, u"PrimaryWin32Name.cpp");
+    win32First.AddFileName(5, 0, 0, 2 /* DOS */, u"PRIMAR~1.CPP");
+    win32First.AddFileName(5, 4096, 100, 1 /* second Win32 hardlink */, u"AliasName.cpp");
+    win32First.Finalize(0x0203, true);
+    FF_REQUIRE_EQ(ApplyFixupAndValidate(win32First.buf.data(), win32First.buf.size(), 512), FixupResult::Ok);
+    const auto parsedWin32First = ParseMftAttributes(win32First.buf.data(), win32First.buf.size());
+    FF_REQUIRE_TRUE(parsedWin32First.has_value());
+    FF_EXPECT_EQ(parsedWin32First->fileName, u"PrimaryWin32Name.cpp");
+    FF_EXPECT_EQ(parsedWin32First->sizeBytes, 9001u);
+    FF_EXPECT_EQ(parsedWin32First->allocatedSizeBytes, 16384u);
+
+    // DOS-before-Win32 followed by a second Win32 picks the first Win32 name.
+    SyntheticMftBuilder dosThenTwoWin32(1024, 0x0001);
+    dosThenTwoWin32.AddStandardInfo(10, 20, 30, 0x20);
+    dosThenTwoWin32.AddFileName(5, 4096, 50, 2 /* DOS */, u"REPORT~1.PDF");
+    dosThenTwoWin32.AddFileName(5, 8192, 5000, 3 /* Win32AndDos */, u"Report2026.pdf");
+    dosThenTwoWin32.AddFileName(5, 16384, 9999, 1 /* Win32 */, u"Hardlink.pdf");
+    dosThenTwoWin32.Finalize(0x0204, true);
+    FF_REQUIRE_EQ(ApplyFixupAndValidate(dosThenTwoWin32.buf.data(), dosThenTwoWin32.buf.size(), 512), FixupResult::Ok);
+    const auto parsedDosThenWin32 = ParseMftAttributes(dosThenTwoWin32.buf.data(), dosThenTwoWin32.buf.size());
+    FF_REQUIRE_TRUE(parsedDosThenWin32.has_value());
+    FF_EXPECT_EQ(parsedDosThenWin32->fileName, u"Report2026.pdf");
+    FF_EXPECT_EQ(parsedDosThenWin32->sizeBytes, 5000u);
+    FF_EXPECT_EQ(parsedDosThenWin32->allocatedSizeBytes, 8192u);
+
+    // A malformed second $FILE_NAME (out-of-bounds valueLength) STILL rejects
+    // the whole record even after a valid Win32 name was already seen.
+    SyntheticMftBuilder badSecondName(1024, 0x0001);
+    badSecondName.AddStandardInfo(10, 20, 30, 0x20);
+    badSecondName.AddFileName(5, 4096, 100, 1 /* Win32 */, u"GoodName.txt");
+    const size_t secondFnPos = badSecondName.writePos;
+    badSecondName.AddFileName(5, 0, 0, 2 /* DOS */, u"GOODNA~1.TXT");
+    WriteU32(badSecondName.buf.data() + secondFnPos + 16, 4096); // valueLength exceeds recordLength
+    badSecondName.Finalize(0x0205, false);
+    FF_EXPECT_FALSE(ParseMftAttributes(badSecondName.buf.data(), badSecondName.buf.size()).has_value());
+}
+
+FF_TEST(MftParser, FixupRejectsMixedAndTornSectorsAcross1KiBAnd4KiBRecords) {
+    // Mixed 1024B record: sector 0 has USN, sector 1 already has trueValue (partially written/torn).
+    SyntheticMftBuilder mixed01(1024, 0x0001);
+    WriteU16(mixed01.buf.data() + 510, 0x1111);
+    WriteU16(mixed01.buf.data() + 1022, 0x2222);
+    mixed01.Finalize(0x0042, true);
+    WriteU16(mixed01.buf.data() + 1022, 0x2222); // sector 0 = USN (0x0042), sector 1 = trueValue (0x2222)
+    FF_EXPECT_EQ(ApplyFixupAndValidate(mixed01.buf.data(), mixed01.buf.size(), 512), FixupResult::Malformed);
+
+    // Mixed 1024B record: sector 0 has trueValue, sector 1 has USN.
+    SyntheticMftBuilder mixed10(1024, 0x0001);
+    WriteU16(mixed10.buf.data() + 510, 0x3333);
+    WriteU16(mixed10.buf.data() + 1022, 0x4444);
+    mixed10.Finalize(0x0043, true);
+    WriteU16(mixed10.buf.data() + 510, 0x3333); // sector 0 = trueValue, sector 1 = USN
+    FF_EXPECT_EQ(ApplyFixupAndValidate(mixed10.buf.data(), mixed10.buf.size(), 512), FixupResult::Malformed);
+
+    // 4096B MFT record (8 x 512B strides): valid restore + torn sector 5 rejection.
+    SyntheticMftBuilder bigRec(4096, 0x0001);
+    bigRec.writePos = 72; // leave room for 9-entry USA [48..66)
+    WriteU16(bigRec.buf.data() + 20, static_cast<uint16_t>(bigRec.writePos));
+    bigRec.AddStandardInfo(1, 2, 3, 0x20);
+    bigRec.AddFileName(5, 4096, 100, 1, u"big_mft_record.bin");
+    for (size_t s = 0; s < 8; ++s) {
+        WriteU16(bigRec.buf.data() + (s + 1) * 512 - 2, static_cast<uint16_t>(0xA000u + s));
+    }
+    bigRec.Finalize(0x0777, true);
+    std::vector<uint8_t> tornBig = bigRec.buf;
+    WriteU16(tornBig.data() + 6 * 512 - 2, 0xDEAD); // corrupt sector 5 tail
+    FF_EXPECT_EQ(ApplyFixupAndValidate(tornBig.data(), tornBig.size(), 4096), FixupResult::Malformed);
+
+    FF_REQUIRE_EQ(ApplyFixupAndValidate(bigRec.buf.data(), bigRec.buf.size(), 4096), FixupResult::Ok);
+    for (size_t s = 0; s < 8; ++s) {
+        uint16_t tail = 0;
+        std::memcpy(&tail, bigRec.buf.data() + (s + 1) * 512 - 2, sizeof(tail));
+        FF_EXPECT_EQ(tail, static_cast<uint16_t>(0xA000u + s));
+    }
+    // Idempotent second call when already restored, and attributes parse cleanly.
+    FF_EXPECT_EQ(ApplyFixupAndValidate(bigRec.buf.data(), bigRec.buf.size(), 4096), FixupResult::Ok);
+    const auto parsedBig = ParseMftAttributes(bigRec.buf.data(), bigRec.buf.size());
+    FF_REQUIRE_TRUE(parsedBig.has_value());
+    FF_EXPECT_EQ(parsedBig->fileName, u"big_mft_record.bin");
 }
 
 FF_TEST(MftParser, IsolatesMalformedAttributesWithoutInfiniteLoops) {

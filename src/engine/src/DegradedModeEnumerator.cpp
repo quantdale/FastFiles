@@ -15,6 +15,14 @@ struct alignas(FILE_FULL_DIR_INFO) AlignedDirBuffer {
     uint8_t bytes[kEnumBufferSize];
 };
 
+AlignedDirBuffer& GetThreadEnumBuffer() {
+    thread_local std::unique_ptr<AlignedDirBuffer> buffer;
+    if (!buffer) {
+        buffer.reset(new AlignedDirBuffer);
+    }
+    return *buffer;
+}
+
 bool IsFallbackEnumerationError(DWORD error) noexcept {
     return error == ERROR_INVALID_PARAMETER ||
            error == ERROR_NOT_SUPPORTED ||
@@ -22,21 +30,58 @@ bool IsFallbackEnumerationError(DWORD error) noexcept {
 }
 
 std::wstring ExtendedApiPath(const std::wstring& path) {
-    std::wstring normalized = path;
-    std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
-    if (normalized.starts_with(L"\\\\?\\") || normalized.starts_with(L"\\\\.\\")) {
+    const auto normalizeSlashes = [](std::wstring& s, size_t startOffset) {
+        for (size_t i = startOffset; i < s.size(); ++i) {
+            if (s[i] == L'/') {
+                s[i] = L'\\';
+            }
+        }
+    };
+
+    if (path.size() >= 4 &&
+        (path[0] == L'\\' || path[0] == L'/') &&
+        (path[1] == L'\\' || path[1] == L'/') &&
+        (path[2] == L'?' || path[2] == L'.') &&
+        (path[3] == L'\\' || path[3] == L'/')) {
+        std::wstring normalized = path;
+        normalizeSlashes(normalized, 0);
         return normalized;
     }
-    if (normalized.starts_with(L"\\\\")) {
-        return L"\\\\?\\UNC\\" + normalized.substr(2);
+    if (path.size() >= 2 &&
+        (path[0] == L'\\' || path[0] == L'/') &&
+        (path[1] == L'\\' || path[1] == L'/')) {
+        std::wstring normalized;
+        normalized.reserve(8 + path.size() - 2);
+        normalized.append(L"\\\\?\\UNC\\", 8);
+        normalized.append(path, 2, std::wstring::npos);
+        normalizeSlashes(normalized, 8);
+        return normalized;
     }
-    if (normalized.size() >= 2 && normalized[1] == L':') {
-        if (normalized.size() == 2) {
+    if (path.size() >= 2 && path[1] == L':') {
+        std::wstring normalized;
+        normalized.reserve(4 + path.size() + (path.size() == 2 ? 1 : 0));
+        normalized.append(L"\\\\?\\", 4);
+        normalized.append(path);
+        if (path.size() == 2) {
             normalized.push_back(L'\\');
         }
-        return L"\\\\?\\" + normalized;
+        normalizeSlashes(normalized, 4);
+        return normalized;
     }
+    std::wstring normalized = path;
+    normalizeSlashes(normalized, 0);
     return normalized;
+}
+
+std::wstring BuildFallbackSearchPrefix(const std::wstring& dirApiPath) {
+    std::wstring entryPrefix;
+    const bool needsSlash = !dirApiPath.empty() && dirApiPath.back() != L'\\' && dirApiPath.back() != L'/';
+    entryPrefix.reserve(dirApiPath.size() + (needsSlash ? 1 : 0));
+    entryPrefix.append(dirApiPath);
+    if (needsSlash) {
+        entryPrefix.push_back(L'\\');
+    }
+    return entryPrefix;
 }
 
 EnumerationStatus ClassifyOpenError(DWORD error) {
@@ -61,8 +106,10 @@ EnumerationStatus ClassifyOpenError(DWORD error) {
 
 EnumerationResult EnumerateWithFindFirst(const std::wstring& entryPrefix) {
     EnumerationResult result;
-    std::wstring searchPath = entryPrefix;
-    searchPath += L'*';
+    std::wstring searchPath;
+    searchPath.reserve(entryPrefix.size() + 1);
+    searchPath.append(entryPrefix);
+    searchPath.push_back(L'*');
 
     WIN32_FIND_DATAW findData{};
     HANDLE handle = FindFirstFileExW(
@@ -73,14 +120,16 @@ EnumerationResult EnumerateWithFindFirst(const std::wstring& entryPrefix) {
         return result;
     }
 
+    result.entries.reserve(64);
     do {
-        const std::wstring name(findData.cFileName);
-        if (name == L"." || name == L"..") {
+        const WCHAR* fileName = findData.cFileName;
+        if (fileName[0] == L'.' &&
+            (fileName[1] == L'\0' || (fileName[1] == L'.' && fileName[2] == L'\0'))) {
             continue;
         }
 
-        DirectoryEntry entry;
-        entry.name = name;
+        DirectoryEntry& entry = result.entries.emplace_back();
+        entry.name.assign(fileName);
         entry.isDirectory = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         entry.accessible = true;
         entry.sizeBytes = entry.isDirectory
@@ -96,7 +145,6 @@ EnumerationResult EnumerateWithFindFirst(const std::wstring& entryPrefix) {
         entry.creationTime = created.QuadPart;
         entry.lastModifiedTime = modified.QuadPart;
         entry.attributes = findData.dwFileAttributes;
-        result.entries.push_back(std::move(entry));
     } while (FindNextFileW(handle, &findData));
 
     const DWORD finalError = GetLastError();
@@ -111,10 +159,6 @@ EnumerationResult EnumerateDirectoryDegraded(const std::wstring& directoryPath) 
     EnumerationResult result;
 
     const std::wstring dirApiPath = ExtendedApiPath(directoryPath);
-    std::wstring entryPrefix = dirApiPath;
-    if (!entryPrefix.empty() && entryPrefix.back() != L'\\' && entryPrefix.back() != L'/') {
-        entryPrefix += L'\\';
-    }
 
     const HANDLE dirHandle = CreateFileW(
         dirApiPath.c_str(), FILE_LIST_DIRECTORY,
@@ -123,18 +167,19 @@ EnumerationResult EnumerateDirectoryDegraded(const std::wstring& directoryPath) 
     if (dirHandle == INVALID_HANDLE_VALUE) {
         const DWORD openError = GetLastError();
         if (IsFallbackEnumerationError(openError)) {
-            return EnumerateWithFindFirst(entryPrefix);
+            return EnumerateWithFindFirst(BuildFallbackSearchPrefix(dirApiPath));
         }
         result.status = ClassifyOpenError(openError);
         return result;
     }
 
-    auto buffer = std::make_unique<AlignedDirBuffer>();
+    AlignedDirBuffer& buffer = GetThreadEnumBuffer();
     constexpr size_t kMinRecordBytes = offsetof(FILE_FULL_DIR_INFO, FileName);
     constexpr size_t kRecordAlign = alignof(FILE_FULL_DIR_INFO);
+    bool reservedInitial = false;
 
     for (;;) {
-        if (!GetFileInformationByHandleEx(dirHandle, FileFullDirectoryInfo, buffer->bytes,
+        if (!GetFileInformationByHandleEx(dirHandle, FileFullDirectoryInfo, buffer.bytes,
                                           static_cast<DWORD>(kEnumBufferSize))) {
             const DWORD enumError = GetLastError();
             if (enumError == ERROR_NO_MORE_FILES) {
@@ -143,11 +188,16 @@ EnumerationResult EnumerateDirectoryDegraded(const std::wstring& directoryPath) 
             }
             if (IsFallbackEnumerationError(enumError)) {
                 CloseHandle(dirHandle);
-                return EnumerateWithFindFirst(entryPrefix);
+                return EnumerateWithFindFirst(BuildFallbackSearchPrefix(dirApiPath));
             }
             result.entries.clear();
             result.status = ClassifyOpenError(enumError);
             break;
+        }
+
+        if (!reservedInitial) {
+            result.entries.reserve(64);
+            reservedInitial = true;
         }
 
         size_t offset = 0;
@@ -158,7 +208,7 @@ EnumerationResult EnumerateDirectoryDegraded(const std::wstring& directoryPath) 
                 CloseHandle(dirHandle);
                 return result;
             }
-            const auto* info = reinterpret_cast<const FILE_FULL_DIR_INFO*>(buffer->bytes + offset);
+            const auto* info = reinterpret_cast<const FILE_FULL_DIR_INFO*>(buffer.bytes + offset);
             const size_t remainingBytes = kEnumBufferSize - offset;
             size_t recordLimit = remainingBytes;
             if (info->NextEntryOffset != 0) {
@@ -183,10 +233,13 @@ EnumerationResult EnumerateDirectoryDegraded(const std::wstring& directoryPath) 
             }
 
             const size_t nameChars = info->FileNameLength / sizeof(WCHAR);
-            std::wstring name(info->FileName, nameChars);
-            if (name != L"." && name != L"..") {
-                DirectoryEntry entry;
-                entry.name = std::move(name);
+            const WCHAR* namePtr = info->FileName;
+            const bool isDotOrDotDot =
+                (nameChars == 1 && namePtr[0] == L'.') ||
+                (nameChars == 2 && namePtr[0] == L'.' && namePtr[1] == L'.');
+            if (!isDotOrDotDot) {
+                DirectoryEntry& entry = result.entries.emplace_back();
+                entry.name.assign(namePtr, nameChars);
                 entry.isDirectory = (info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                 entry.accessible = true;
                 if (entry.isDirectory) {
@@ -205,7 +258,6 @@ EnumerationResult EnumerateDirectoryDegraded(const std::wstring& directoryPath) 
                 entry.creationTime = static_cast<uint64_t>(info->CreationTime.QuadPart);
                 entry.lastModifiedTime = static_cast<uint64_t>(info->LastWriteTime.QuadPart);
                 entry.attributes = info->FileAttributes;
-                result.entries.push_back(std::move(entry));
             }
 
             if (info->NextEntryOffset == 0) {

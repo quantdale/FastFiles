@@ -147,15 +147,16 @@ bool SerializeSnapshotToImpl(const DirectoryMap& directories, uint8_t* destinati
         remaining -= sizeof(pathChars) + pathBytes + sizeof(dirHeader);
 
         for (const auto& entry : directory.entries) {
-            if (entry.name.size() > std::numeric_limits<uint32_t>::max()
-                || entry.name.size() > std::numeric_limits<size_t>::max() / sizeof(wchar_t)) {
+            if (remaining < sizeof(WireEntryHeader)) {
                 return false;
             }
-            const size_t nameBytes = entry.name.size() * sizeof(wchar_t);
-            if (sizeof(WireEntryHeader) > remaining || nameBytes > remaining - sizeof(WireEntryHeader)) {
+            const size_t maxNameChars = (remaining - sizeof(WireEntryHeader)) / sizeof(wchar_t);
+            const size_t nameChars = entry.name.size();
+            if (nameChars > maxNameChars || nameChars > std::numeric_limits<uint32_t>::max()) {
                 return false;
             }
-            WireEntryHeader wire{};
+            const size_t nameBytes = nameChars * sizeof(wchar_t);
+            WireEntryHeader wire;
             wire.isDirectory = entry.isDirectory ? 1 : 0;
             wire.sizeBytes = entry.sizeBytes;
             wire.allocatedSizeBytes = entry.allocatedSizeBytes;
@@ -168,7 +169,7 @@ bool SerializeSnapshotToImpl(const DirectoryMap& directories, uint8_t* destinati
             wire.fileIdHigh = entry.fileIdHigh;
             wire.parentIdLow = entry.parentIdLow;
             wire.parentIdHigh = entry.parentIdHigh;
-            wire.nameLengthChars = static_cast<uint32_t>(entry.name.size());
+            wire.nameLengthChars = static_cast<uint32_t>(nameChars);
             std::memcpy(cursor, &wire, sizeof(wire));
             cursor += sizeof(wire);
             if (nameBytes != 0) {
@@ -181,17 +182,16 @@ bool SerializeSnapshotToImpl(const DirectoryMap& directories, uint8_t* destinati
     return true;
 }
 
-void AssignWideStringFromBytes(std::wstring& out, const uint8_t* ptr, size_t lengthChars) {
+std::wstring ReadWideStringFromBytes(const uint8_t* ptr, size_t lengthChars) {
     if (lengthChars == 0) {
-        out.clear();
-        return;
+        return {};
     }
     if ((reinterpret_cast<uintptr_t>(ptr) % alignof(wchar_t)) == 0) {
-        out.assign(reinterpret_cast<const wchar_t*>(ptr), lengthChars);
-    } else {
-        out.resize(lengthChars);
-        std::memcpy(out.data(), ptr, lengthChars * sizeof(wchar_t));
+        return std::wstring(reinterpret_cast<const wchar_t*>(ptr), lengthChars);
     }
+    std::wstring out(lengthChars, L'\0');
+    std::memcpy(out.data(), ptr, lengthChars * sizeof(wchar_t));
+    return out;
 }
 
 } // namespace
@@ -269,15 +269,14 @@ std::optional<std::map<std::wstring, SnapshotDirectory>> ParseSnapshot(const uin
             return std::nullopt;
         }
         const size_t pathBytes = static_cast<size_t>(pathLengthChars) * sizeof(wchar_t);
-        std::wstring path;
-        AssignWideStringFromBytes(path, cursor, pathLengthChars);
+        std::wstring path = ReadWideStringFromBytes(cursor, pathLengthChars);
         cursor += pathBytes;
         remaining -= pathBytes;
 
         if (remaining < sizeof(WireDirectoryHeader)) {
             return std::nullopt;
         }
-        WireDirectoryHeader dirHeader{};
+        WireDirectoryHeader dirHeader;
         std::memcpy(&dirHeader, cursor, sizeof(dirHeader));
         cursor += sizeof(dirHeader);
         remaining -= sizeof(dirHeader);
@@ -311,7 +310,7 @@ std::optional<std::map<std::wstring, SnapshotDirectory>> ParseSnapshot(const uin
             if (remaining < sizeof(WireEntryHeader)) {
                 return std::nullopt;
             }
-            WireEntryHeader wire{};
+            WireEntryHeader wire;
             std::memcpy(&wire, cursor, sizeof(wire));
             cursor += sizeof(wire);
             remaining -= sizeof(wire);
@@ -327,20 +326,21 @@ std::optional<std::map<std::wstring, SnapshotDirectory>> ParseSnapshot(const uin
             }
             const size_t nameBytes = static_cast<size_t>(wire.nameLengthChars) * sizeof(wchar_t);
 
-            SnapshotDirectoryEntry& entry = directory.entries.emplace_back();
-            entry.isDirectory = wire.isDirectory != 0;
-            entry.sizeBytes = wire.sizeBytes;
-            entry.allocatedSizeBytes = wire.allocatedSizeBytes;
-            entry.allocatedSizeKnown = wire.allocatedSizeKnown != 0;
-            entry.attributes = wire.attributes;
-            entry.creationTime = wire.creationTime;
-            entry.lastModifiedTime = wire.lastModifiedTime;
-            entry.volumeRowId = static_cast<int64_t>(wire.volumeRowId);
-            entry.fileIdLow = wire.fileIdLow;
-            entry.fileIdHigh = wire.fileIdHigh;
-            entry.parentIdLow = wire.parentIdLow;
-            entry.parentIdHigh = wire.parentIdHigh;
-            AssignWideStringFromBytes(entry.name, cursor, wire.nameLengthChars);
+            directory.entries.push_back(SnapshotDirectoryEntry{
+                ReadWideStringFromBytes(cursor, wire.nameLengthChars),
+                wire.isDirectory != 0,
+                wire.sizeBytes,
+                wire.allocatedSizeBytes,
+                wire.allocatedSizeKnown != 0,
+                wire.attributes,
+                wire.creationTime,
+                wire.lastModifiedTime,
+                static_cast<int64_t>(wire.volumeRowId),
+                wire.fileIdLow,
+                wire.fileIdHigh,
+                wire.parentIdLow,
+                wire.parentIdHigh,
+            });
             cursor += nameBytes;
             remaining -= nameBytes;
         }

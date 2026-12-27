@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -31,8 +32,65 @@ constexpr auto kProgressPublishInterval = std::chrono::milliseconds(1500);
 constexpr auto kPeriodicRefreshInterval = std::chrono::minutes(15);
 constexpr auto kFailureBackoffInterval = std::chrono::seconds(5);
 
-struct alignas(FILE_ID_BOTH_DIR_INFO) AlignedFileIdDirBuffer {
+struct alignas(FILE_ID_EXTD_DIR_INFO) AlignedFileIdDirBuffer {
     uint8_t bytes[kCrawlBufferSize];
+};
+
+// Lock-free yield state mirrored per BackgroundVolumeCrawler instance so hot
+// crawl loops never acquire mutex_ to check config generation or per-volume
+// pause state.
+struct CrawlerYieldAtomics {
+    std::atomic<uint64_t> configGeneration{1};
+    std::atomic<uint32_t> pausedDriveMask{0};
+};
+
+std::mutex& YieldAtomicsRegistryMutex() {
+    static auto* mutex = new std::mutex();
+    return *mutex;
+}
+
+std::unordered_map<const BackgroundVolumeCrawler*, std::shared_ptr<CrawlerYieldAtomics>>& YieldAtomicsRegistry() {
+    static auto* registry =
+        new std::unordered_map<const BackgroundVolumeCrawler*, std::shared_ptr<CrawlerYieldAtomics>>();
+    return *registry;
+}
+
+std::shared_ptr<CrawlerYieldAtomics> GetCrawlerYieldAtomics(const BackgroundVolumeCrawler* crawler) {
+    std::lock_guard<std::mutex> lock(YieldAtomicsRegistryMutex());
+    const auto it = YieldAtomicsRegistry().find(crawler);
+    return it != YieldAtomicsRegistry().end() ? it->second : nullptr;
+}
+
+uint32_t DriveLetterBit(wchar_t driveLetter) noexcept {
+    const wchar_t upper = static_cast<wchar_t>(towupper(driveLetter));
+    if (upper < L'A' || upper > L'Z') {
+        return 0;
+    }
+    return 1u << static_cast<unsigned int>(upper - L'A');
+}
+
+struct AtomicYieldCheck {
+    const std::atomic<bool>* running = nullptr;
+    const std::atomic<bool>* privilegedActive = nullptr;
+    const std::atomic<bool>* globalPaused = nullptr;
+    const CrawlerYieldAtomics* yieldAtomics = nullptr;
+    uint64_t expectedGeneration = 0;
+    uint32_t driveBit = 0;
+
+    bool operator()() const noexcept {
+        if (!running->load(std::memory_order_acquire) ||
+            privilegedActive->load(std::memory_order_acquire) ||
+            globalPaused->load(std::memory_order_acquire)) {
+            return true;
+        }
+        if (yieldAtomics == nullptr) {
+            return false;
+        }
+        if (yieldAtomics->configGeneration.load(std::memory_order_acquire) != expectedGeneration) {
+            return true;
+        }
+        return driveBit != 0 && (yieldAtomics->pausedDriveMask.load(std::memory_order_acquire) & driveBit) != 0;
+    }
 };
 
 struct ScopedHandle {
@@ -283,7 +341,6 @@ struct DriveCrawlState {
 };
 
 using PublishCallbackFn = std::function<void(ffindexstore::VolumeRowId, wchar_t)>;
-using YieldPredicateFn = std::function<bool()>;
 
 bool FlushDriveBatch(IndexPipeline& pipeline, DriveCrawlState& state, bool forcePublish,
                      const PublishCallbackFn& publishFn) {
@@ -441,10 +498,10 @@ bool InitDriveState(IndexPipeline& pipeline, DriveCrawlState& state) {
 }
 
 bool EnumerateOneDir(IndexPipeline& pipeline, DriveCrawlState& state, const CrawlDir& dir,
-                     bool fromPriorityQueue, const YieldPredicateFn& shouldYield,
+                     bool fromPriorityQueue, const AtomicYieldCheck& shouldYield,
                      const PublishCallbackFn& publishFn) {
-    constexpr size_t kMinRecordBytes = offsetof(FILE_ID_BOTH_DIR_INFO, FileName);
-    constexpr size_t kRecordAlign = alignof(FILE_ID_BOTH_DIR_INFO);
+    constexpr size_t kMinRecordBytes = offsetof(FILE_ID_EXTD_DIR_INFO, FileName);
+    constexpr size_t kRecordAlign = alignof(FILE_ID_EXTD_DIR_INFO);
 
     if (shouldYield()) {
         return false;
@@ -468,7 +525,7 @@ bool EnumerateOneDir(IndexPipeline& pipeline, DriveCrawlState& state, const Craw
         if (shouldYield()) {
             return false;
         }
-        if (!GetFileInformationByHandleEx(dirHandle.handle, FileIdBothDirectoryInfo,
+        if (!GetFileInformationByHandleEx(dirHandle.handle, FileIdExtdDirectoryInfo,
                                           state.enumBuffer->bytes,
                                           static_cast<DWORD>(kCrawlBufferSize))) {
             const DWORD error = GetLastError();
@@ -486,7 +543,7 @@ bool EnumerateOneDir(IndexPipeline& pipeline, DriveCrawlState& state, const Craw
             if (offset > kCrawlBufferSize || kCrawlBufferSize - offset < kMinRecordBytes) {
                 break;
             }
-            const auto* info = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(state.enumBuffer->bytes + offset);
+            const auto* info = reinterpret_cast<const FILE_ID_EXTD_DIR_INFO*>(state.enumBuffer->bytes + offset);
             const size_t remainingBytes = kCrawlBufferSize - offset;
             size_t recordLimit = remainingBytes;
             if (info->NextEntryOffset != 0) {
@@ -502,12 +559,18 @@ bool EnumerateOneDir(IndexPipeline& pipeline, DriveCrawlState& state, const Craw
                 (info->FileNameLength % sizeof(WCHAR)) == 0 &&
                 info->FileNameLength <= recordLimit - kMinRecordBytes) {
                 const size_t nameChars = info->FileNameLength / sizeof(WCHAR);
-                const std::wstring_view nameView(info->FileName, nameChars);
-                const uint64_t childFileId = static_cast<uint64_t>(info->FileId.QuadPart);
-                const bool isDotOrDotDot = (nameView == L"." || nameView == L"..");
+                const WCHAR* namePtr = info->FileName;
+                uint64_t childFileId = 0;
+                uint64_t childFileIdHigh = 0;
+                std::memcpy(&childFileId, info->FileId.Identifier, sizeof(childFileId));
+                std::memcpy(&childFileIdHigh, info->FileId.Identifier + sizeof(childFileId), sizeof(childFileIdHigh));
+                const bool isDotOrDotDot =
+                    (nameChars == 1 && namePtr[0] == L'.') ||
+                    (nameChars == 2 && namePtr[0] == L'.' && namePtr[1] == L'.');
 
-                if (!isDotOrDotDot && childFileId != 0 &&
+                if (!isDotOrDotDot && childFileId != 0 && childFileIdHigh == 0 &&
                     nameChars <= ffprotocol::kMaxFileNameLengthChars) {
+                    const std::wstring_view nameView(namePtr, nameChars);
                     const bool isDirectory = (info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                     const bool isReparsePoint = (info->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 
@@ -575,7 +638,7 @@ bool EnumerateOneDir(IndexPipeline& pipeline, DriveCrawlState& state, const Craw
 }
 
 bool RunShallowAndPriorityPass(IndexPipeline& pipeline, DriveCrawlState& state,
-                               const YieldPredicateFn& shouldYield,
+                               const AtomicYieldCheck& shouldYield,
                                const PublishCallbackFn& publishFn) {
     if (!state.initialized || state.completed || state.unsupportedFilesystem) {
         return true;
@@ -649,7 +712,7 @@ bool RunShallowAndPriorityPass(IndexPipeline& pipeline, DriveCrawlState& state,
 }
 
 bool RunDeepPass(IndexPipeline& pipeline, DriveCrawlState& state,
-                 const YieldPredicateFn& shouldYield,
+                 const AtomicYieldCheck& shouldYield,
                  const PublishCallbackFn& publishFn) {
     if (!state.initialized || state.completed || state.unsupportedFilesystem) {
         return true;
@@ -681,10 +744,15 @@ bool RunDeepPass(IndexPipeline& pipeline, DriveCrawlState& state,
 } // namespace
 
 BackgroundVolumeCrawler::BackgroundVolumeCrawler(IndexPipeline& pipeline)
-    : pipeline_(pipeline) {}
+    : pipeline_(pipeline) {
+    std::lock_guard<std::mutex> lock(YieldAtomicsRegistryMutex());
+    YieldAtomicsRegistry()[this] = std::make_shared<CrawlerYieldAtomics>();
+}
 
 BackgroundVolumeCrawler::~BackgroundVolumeCrawler() {
     Stop();
+    std::lock_guard<std::mutex> lock(YieldAtomicsRegistryMutex());
+    YieldAtomicsRegistry().erase(this);
 }
 
 void BackgroundVolumeCrawler::SetProgressPublishCallback(ProgressPublishCallback callback) {
@@ -733,12 +801,16 @@ void BackgroundVolumeCrawler::PauseForPrivilegedService(bool privilegedActive) {
 }
 
 void BackgroundVolumeCrawler::SetIndexingPaused(uint8_t scope, bool paused) {
+    const auto yieldAtomics = GetCrawlerYieldAtomics(this);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (scope == 0) {
             globalPaused_.store(paused, std::memory_order_release);
             if (!paused) {
                 pausedVolumes_.clear();
+                if (yieldAtomics != nullptr) {
+                    yieldAtomics->pausedDriveMask.store(0, std::memory_order_release);
+                }
                 crawlPending_ = true;
             }
         } else {
@@ -746,10 +818,17 @@ void BackgroundVolumeCrawler::SetIndexingPaused(uint8_t scope, bool paused) {
             if (letter < L'A' || letter > L'Z') {
                 return;
             }
+            const uint32_t bit = DriveLetterBit(letter);
             if (paused) {
                 pausedVolumes_.insert(letter);
+                if (yieldAtomics != nullptr) {
+                    yieldAtomics->pausedDriveMask.fetch_or(bit, std::memory_order_release);
+                }
             } else {
                 pausedVolumes_.erase(letter);
+                if (yieldAtomics != nullptr) {
+                    yieldAtomics->pausedDriveMask.fetch_and(~bit, std::memory_order_release);
+                }
                 crawlPending_ = true;
             }
         }
@@ -762,11 +841,15 @@ void BackgroundVolumeCrawler::ReloadSettings() {
 }
 
 void BackgroundVolumeCrawler::ReloadSettings(std::vector<ffprotocol::VolumeSetting> volumes) {
+    const auto yieldAtomics = GetCrawlerYieldAtomics(this);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         configuredVolumes_ = std::move(volumes);
         settingsLoaded_ = true;
         ++configGeneration_;
+        if (yieldAtomics != nullptr) {
+            yieldAtomics->configGeneration.store(configGeneration_, std::memory_order_release);
+        }
         crawlPending_ = true;
     }
     cv_.notify_all();
@@ -784,6 +867,13 @@ bool BackgroundVolumeCrawler::ShouldYield(wchar_t driveLetter, uint64_t expected
         privilegedActive_.load(std::memory_order_acquire) ||
         globalPaused_.load(std::memory_order_acquire)) {
         return true;
+    }
+    if (const auto yieldAtomics = GetCrawlerYieldAtomics(this); yieldAtomics != nullptr) {
+        if (yieldAtomics->configGeneration.load(std::memory_order_acquire) != expectedConfigGeneration) {
+            return true;
+        }
+        const uint32_t bit = DriveLetterBit(driveLetter);
+        return bit != 0 && (yieldAtomics->pausedDriveMask.load(std::memory_order_acquire) & bit) != 0;
     }
     std::lock_guard<std::mutex> lock(mutex_);
     if (configGeneration_ != expectedConfigGeneration) {
@@ -873,14 +963,23 @@ void BackgroundVolumeCrawler::WorkerLoop() {
 
         bool interrupted = false;
         bool hadFailure = false;
-        const auto isGlobalYield = [this, generation]() -> bool {
+        const auto yieldAtomics = GetCrawlerYieldAtomics(this);
+        const auto isGlobalYield = [this, generation, &yieldAtomics]() -> bool {
             if (!running_.load(std::memory_order_acquire) ||
                 privilegedActive_.load(std::memory_order_acquire) ||
                 globalPaused_.load(std::memory_order_acquire)) {
                 return true;
             }
+            if (yieldAtomics != nullptr) {
+                return yieldAtomics->configGeneration.load(std::memory_order_acquire) != generation;
+            }
             std::lock_guard<std::mutex> lock(mutex_);
             return configGeneration_ != generation;
+        };
+        const auto makeDriveYieldCheck = [this, generation, &yieldAtomics](wchar_t letter) noexcept {
+            return AtomicYieldCheck{
+                &running_, &privilegedActive_, &globalPaused_,
+                yieldAtomics.get(), generation, DriveLetterBit(letter)};
         };
         const PublishCallbackFn publishFn = [this](ffindexstore::VolumeRowId volumeId, wchar_t driveLetter) {
             PublishProgress(volumeId, driveLetter);
@@ -911,9 +1010,7 @@ void BackgroundVolumeCrawler::WorkerLoop() {
                 hadFailure = true;
                 break;
             }
-            const YieldPredicateFn shouldYieldDrive = [this, letter = state.driveLetter, generation]() {
-                return ShouldYield(letter, generation);
-            };
+            const AtomicYieldCheck shouldYieldDrive = makeDriveYieldCheck(state.driveLetter);
             if (!RunShallowAndPriorityPass(pipeline_, state, shouldYieldDrive, publishFn)) {
                 if (state.hadBatchFailure) {
                     hadFailure = true;
@@ -969,9 +1066,7 @@ void BackgroundVolumeCrawler::WorkerLoop() {
                             }
                             continue; // individually paused volume
                         }
-                        const YieldPredicateFn shouldYieldDrive = [this, letter = state.driveLetter, generation]() {
-                            return ShouldYield(letter, generation);
-                        };
+                        const AtomicYieldCheck shouldYieldDrive = makeDriveYieldCheck(state.driveLetter);
                         if (!RunDeepPass(pipeline_, state, shouldYieldDrive, publishFn)) {
                             if (state.hadBatchFailure) {
                                 deepFailure.store(true, std::memory_order_release);
@@ -1065,9 +1160,10 @@ BackgroundVolumeCrawler::CrawlOutcome BackgroundVolumeCrawler::CrawlVolume(
     if (state.completed) {
         return CrawlOutcome::Completed;
     }
-    const YieldPredicateFn shouldYieldDrive = [this, driveLetter, expectedConfigGeneration]() {
-        return ShouldYield(driveLetter, expectedConfigGeneration);
-    };
+    const auto yieldAtomics = GetCrawlerYieldAtomics(this);
+    const AtomicYieldCheck shouldYieldDrive{
+        &running_, &privilegedActive_, &globalPaused_,
+        yieldAtomics.get(), expectedConfigGeneration, DriveLetterBit(driveLetter)};
     const PublishCallbackFn publishFn = [this](ffindexstore::VolumeRowId volumeId, wchar_t letter) {
         PublishProgress(volumeId, letter);
     };

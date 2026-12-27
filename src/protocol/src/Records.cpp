@@ -56,13 +56,14 @@ std::optional<std::vector<RecordT>> ParseBatchDirect(
             return std::nullopt;
         }
 
-        RecordT& outRec = records.emplace_back();
-        outRec.fixed = fixed;
         if ((reinterpret_cast<uintptr_t>(cursor) % alignof(char16_t)) == 0) {
-            outRec.fileName.assign(reinterpret_cast<const char16_t*>(cursor), fixed.fileNameLengthChars);
+            records.push_back(RecordT{
+                fixed,
+                std::u16string(reinterpret_cast<const char16_t*>(cursor), fixed.fileNameLengthChars)});
         } else {
-            outRec.fileName.resize(fixed.fileNameLengthChars);
-            std::memcpy(outRec.fileName.data(), cursor, fileNameBytes);
+            std::u16string fileName(fixed.fileNameLengthChars, u'\0');
+            std::memcpy(fileName.data(), cursor, fileNameBytes);
+            records.push_back(RecordT{fixed, std::move(fileName)});
         }
         cursor += fileNameBytes;
         remaining -= fileNameBytes;

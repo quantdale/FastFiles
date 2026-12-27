@@ -144,32 +144,32 @@ uint64_t DecodeCursor(const std::vector<uint8_t>& cursor) {
 // lossless for the peer's purposes (the field simply does not exist in its
 // layout) -- unlike the USN presence-mask case there is no partial-update
 // hazard because full scan records always carry both values.
-ffprotocol::MftRecordV1 DowngradeMftRecordV2(const ffprotocol::MftRecordV2& record) {
-    ffprotocol::MftRecordV1 result{};
-    result.fixed.fileReferenceNumber = record.fixed.fileReferenceNumber;
-    result.fixed.parentFileReferenceNumber = record.fixed.parentFileReferenceNumber;
-    result.fixed.creationTime = record.fixed.creationTime;
-    result.fixed.lastModifiedTime = record.fixed.lastModifiedTime;
-    result.fixed.lastAccessTime = record.fixed.lastAccessTime;
-    result.fixed.sizeBytes = record.fixed.sizeBytes;
-    result.fixed.fileAttributes = record.fixed.fileAttributes;
-    result.fixed.fileNameLengthChars = record.fixed.fileNameLengthChars;
-    result.fileName = record.fileName;
+ffprotocol::MftRecordFixedV1 DowngradeMftFixedV2(const ffprotocol::MftRecordFixedV2& fixed) noexcept {
+    ffprotocol::MftRecordFixedV1 result{};
+    result.fileReferenceNumber = fixed.fileReferenceNumber;
+    result.parentFileReferenceNumber = fixed.parentFileReferenceNumber;
+    result.creationTime = fixed.creationTime;
+    result.lastModifiedTime = fixed.lastModifiedTime;
+    result.lastAccessTime = fixed.lastAccessTime;
+    result.sizeBytes = fixed.sizeBytes;
+    result.fileAttributes = fixed.fileAttributes;
+    result.fileNameLengthChars = fixed.fileNameLengthChars;
     return result;
 }
 
-std::vector<uint8_t> EncodeCursor(uint64_t nextFileReference) {
-    std::vector<uint8_t> cursor(sizeof(uint64_t));
-    std::memcpy(cursor.data(), &nextFileReference, sizeof(nextFileReference));
-    return cursor;
-}
-
-bool SendScanBatch(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId volumeId,
-                    const std::vector<ffprotocol::MftRecordV1>& records, uint64_t nextFileReference,
-                    std::atomic<bool>* transportFailed) {
-    const std::vector<uint8_t> cursor = EncodeCursor(nextFileReference);
+bool SendScanBatchV1Direct(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId volumeId,
+                           const std::vector<ffprotocol::MftRecordV2>& records, uint64_t nextFileReference,
+                           std::vector<uint8_t>& payloadBuffer, std::atomic<bool>* transportFailed) {
+    size_t recordsBytes = 0;
     uint32_t serializedCount = 0;
-    const std::vector<uint8_t> serializedRecords = ffprotocol::SerializeMftBatch(records, &serializedCount);
+    for (const auto& record : records) {
+        if (!ffprotocol::IsFileNameLengthValid(record.fixed.fileNameLengthChars)
+            || record.fixed.fileNameLengthChars != record.fileName.size()) {
+            continue;
+        }
+        recordsBytes += sizeof(ffprotocol::MftRecordFixedV1) + record.fileName.size() * sizeof(char16_t);
+        ++serializedCount;
+    }
     if (serializedCount == 0 && !records.empty()) {
         return true;
     }
@@ -177,24 +177,37 @@ bool SendScanBatch(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId vol
     ffprotocol::ScanRecordBatchHeader header{};
     header.volumeId = volumeId;
     header.recordCount = serializedCount;
-    header.resumeCursorLengthBytes = static_cast<uint16_t>(cursor.size());
+    header.resumeCursorLengthBytes = static_cast<uint16_t>(sizeof(nextFileReference));
 
     const uint64_t totalPayloadSize =
-        static_cast<uint64_t>(sizeof(header)) + cursor.size() + serializedRecords.size();
+        static_cast<uint64_t>(sizeof(header)) + sizeof(nextFileReference) + recordsBytes;
     if (static_cast<uint64_t>(sizeof(ffprotocol::FrameHeader)) + totalPayloadSize > ffprotocol::kMaxFrameSize) {
         return false;
     }
 
-    std::vector<uint8_t> payload;
-    payload.reserve(static_cast<size_t>(totalPayloadSize));
-    const auto* headerBytes = reinterpret_cast<const uint8_t*>(&header);
-    payload.insert(payload.end(), headerBytes, headerBytes + sizeof(header));
-    payload.insert(payload.end(), cursor.begin(), cursor.end());
-    payload.insert(payload.end(), serializedRecords.begin(), serializedRecords.end());
+    payloadBuffer.resize(static_cast<size_t>(totalPayloadSize));
+    uint8_t* dst = payloadBuffer.data();
+    std::memcpy(dst, &header, sizeof(header));
+    dst += sizeof(header);
+    std::memcpy(dst, &nextFileReference, sizeof(nextFileReference));
+    dst += sizeof(nextFileReference);
+
+    for (const auto& record : records) {
+        if (!ffprotocol::IsFileNameLengthValid(record.fixed.fileNameLengthChars)
+            || record.fixed.fileNameLengthChars != record.fileName.size()) {
+            continue;
+        }
+        const ffprotocol::MftRecordFixedV1 legacyFixed = DowngradeMftFixedV2(record.fixed);
+        std::memcpy(dst, &legacyFixed, sizeof(legacyFixed));
+        dst += sizeof(legacyFixed);
+        const size_t nameBytes = record.fileName.size() * sizeof(char16_t);
+        std::memcpy(dst, record.fileName.data(), nameBytes);
+        dst += nameBytes;
+    }
 
     std::lock_guard<std::mutex> lock(writeMutex);
     return WriteFrameWithDeadline(pipe, static_cast<uint16_t>(ffprotocol::MessageType::ScanRecordBatch),
-                                  payload.data(), static_cast<uint32_t>(payload.size()), transportFailed);
+                                  payloadBuffer.data(), static_cast<uint32_t>(payloadBuffer.size()), transportFailed);
 }
 
 // allocated-size-storage-accuracy D3/2.4: ScanRecordBatchV2 with
@@ -202,12 +215,19 @@ bool SendScanBatch(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId vol
 // that negotiated protocol {2,1}+. Distinct message type + explicit
 // recordFormatVersion so a legacy parser can never reinterpret the larger
 // fixed records as the V1 layout.
-bool SendScanBatchV2(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId volumeId,
-                     const std::vector<ffprotocol::MftRecordV2>& records, uint64_t nextFileReference,
-                     std::atomic<bool>* transportFailed) {
-    const std::vector<uint8_t> cursor = EncodeCursor(nextFileReference);
+bool SendScanBatchV2Direct(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId volumeId,
+                           const std::vector<ffprotocol::MftRecordV2>& records, uint64_t nextFileReference,
+                           std::vector<uint8_t>& payloadBuffer, std::atomic<bool>* transportFailed) {
+    size_t recordsBytes = 0;
     uint32_t serializedCount = 0;
-    const std::vector<uint8_t> serializedRecords = ffprotocol::SerializeMftBatchV2(records, &serializedCount);
+    for (const auto& record : records) {
+        if (!ffprotocol::IsFileNameLengthValid(record.fixed.fileNameLengthChars)
+            || record.fixed.fileNameLengthChars != record.fileName.size()) {
+            continue;
+        }
+        recordsBytes += sizeof(ffprotocol::MftRecordFixedV2) + record.fileName.size() * sizeof(char16_t);
+        ++serializedCount;
+    }
     if (serializedCount == 0 && !records.empty()) {
         return true;
     }
@@ -215,25 +235,47 @@ bool SendScanBatchV2(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId v
     ffprotocol::ScanRecordBatchV2Header header{};
     header.volumeId = volumeId;
     header.recordCount = serializedCount;
-    header.resumeCursorLengthBytes = static_cast<uint16_t>(cursor.size());
+    header.resumeCursorLengthBytes = static_cast<uint16_t>(sizeof(nextFileReference));
     header.recordFormatVersion = 2;
 
     const uint64_t totalPayloadSize =
-        static_cast<uint64_t>(sizeof(header)) + cursor.size() + serializedRecords.size();
+        static_cast<uint64_t>(sizeof(header)) + sizeof(nextFileReference) + recordsBytes;
     if (static_cast<uint64_t>(sizeof(ffprotocol::FrameHeader)) + totalPayloadSize > ffprotocol::kMaxFrameSize) {
         return false;
     }
 
-    std::vector<uint8_t> payload;
-    payload.reserve(static_cast<size_t>(totalPayloadSize));
-    const auto* headerBytes = reinterpret_cast<const uint8_t*>(&header);
-    payload.insert(payload.end(), headerBytes, headerBytes + sizeof(header));
-    payload.insert(payload.end(), cursor.begin(), cursor.end());
-    payload.insert(payload.end(), serializedRecords.begin(), serializedRecords.end());
+    payloadBuffer.resize(static_cast<size_t>(totalPayloadSize));
+    uint8_t* dst = payloadBuffer.data();
+    std::memcpy(dst, &header, sizeof(header));
+    dst += sizeof(header);
+    std::memcpy(dst, &nextFileReference, sizeof(nextFileReference));
+    dst += sizeof(nextFileReference);
+
+    if (serializedCount == records.size()) {
+        for (const auto& record : records) {
+            std::memcpy(dst, &record.fixed, sizeof(record.fixed));
+            dst += sizeof(record.fixed);
+            const size_t nameBytes = record.fileName.size() * sizeof(char16_t);
+            std::memcpy(dst, record.fileName.data(), nameBytes);
+            dst += nameBytes;
+        }
+    } else {
+        for (const auto& record : records) {
+            if (!ffprotocol::IsFileNameLengthValid(record.fixed.fileNameLengthChars)
+                || record.fixed.fileNameLengthChars != record.fileName.size()) {
+                continue;
+            }
+            std::memcpy(dst, &record.fixed, sizeof(record.fixed));
+            dst += sizeof(record.fixed);
+            const size_t nameBytes = record.fileName.size() * sizeof(char16_t);
+            std::memcpy(dst, record.fileName.data(), nameBytes);
+            dst += nameBytes;
+        }
+    }
 
     std::lock_guard<std::mutex> lock(writeMutex);
     return WriteFrameWithDeadline(pipe, static_cast<uint16_t>(ffprotocol::MessageType::ScanRecordBatchV2),
-                                  payload.data(), static_cast<uint32_t>(payload.size()), transportFailed);
+                                  payloadBuffer.data(), static_cast<uint32_t>(payloadBuffer.size()), transportFailed);
 }
 
 bool SendScanComplete(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId volumeId,
@@ -287,12 +329,19 @@ public:
         : pipe_(pipe), writeMutex_(writeMutex), volumeId_(volumeId), negotiatedVersion_(negotiatedVersion),
           shouldStop_(shouldStop), transportFailed_(transportFailed) {}
 
-    bool SendBatch(const std::vector<ffprotocol::MftRecordV2>& records, uint64_t nextFileReference) {
+    bool SendBatch(const std::vector<ffprotocol::MftRecordV2>& records, uint64_t nextFileReference,
+                   size_t knownWireBytes = 0) {
         if (records.empty()) {
             return SendSingleFrame(records, nextFileReference);
         }
 
         const size_t maxRecordsBytes = MaxScanBatchRecordsBytes(negotiatedVersion_);
+        if (knownWireBytes > 0 &&
+            records.size() <= ffprotocol::kMaxBatchRecordCount &&
+            knownWireBytes <= maxRecordsBytes) {
+            return SendSingleFrame(records, nextFileReference);
+        }
+
         size_t totalWireBytes = 0;
         bool needsSplit = records.size() > ffprotocol::kMaxBatchRecordCount;
         if (!needsSplit) {
@@ -366,17 +415,11 @@ public:
 
 private:
     bool SendSingleFrame(const std::vector<ffprotocol::MftRecordV2>& records, uint64_t nextFileReference) {
-        bool sent = false;
-        if (ffprotocol::ProtocolSupportsAllocatedSize(negotiatedVersion_)) {
-            sent = SendScanBatchV2(pipe_, writeMutex_, volumeId_, records, nextFileReference, transportFailed_);
-        } else {
-            std::vector<ffprotocol::MftRecordV1> legacyRecords;
-            legacyRecords.reserve(records.size());
-            for (const auto& record : records) {
-                legacyRecords.push_back(DowngradeMftRecordV2(record));
-            }
-            sent = SendScanBatch(pipe_, writeMutex_, volumeId_, legacyRecords, nextFileReference, transportFailed_);
-        }
+        const bool sent = ffprotocol::ProtocolSupportsAllocatedSize(negotiatedVersion_)
+            ? SendScanBatchV2Direct(pipe_, writeMutex_, volumeId_, records, nextFileReference,
+                                    payloadBuffer_, transportFailed_)
+            : SendScanBatchV1Direct(pipe_, writeMutex_, volumeId_, records, nextFileReference,
+                                    payloadBuffer_, transportFailed_);
         if (!sent) {
             writeFailed_ = true;
             writeError_ = GetLastError();
@@ -401,6 +444,7 @@ private:
     ffprotocol::ProtocolVersion negotiatedVersion_;
     const std::atomic<bool>& shouldStop_;
     std::atomic<bool>* transportFailed_;
+    std::vector<uint8_t> payloadBuffer_;
     bool writeFailed_ = false;
     DWORD writeError_ = ERROR_SUCCESS;
 };
@@ -571,7 +615,7 @@ std::optional<ScanRunResult> TryRunSequentialMftScan(
             (batch.size() >= kBatchSize ||
              recordWireBytes > maxBatchRecordsBytes - batchSerializedBytes)) {
             anyBatchSent = true;
-            if (!scanOutput.SendBatch(batch, currentRecIdx)) {
+            if (!scanOutput.SendBatch(batch, currentRecIdx, batchSerializedBytes)) {
                 writeFailed = true;
                 return false;
             }
@@ -582,7 +626,7 @@ std::optional<ScanRunResult> TryRunSequentialMftScan(
         batch.push_back(std::move(record));
         if (batch.size() >= kBatchSize) {
             anyBatchSent = true;
-            if (!scanOutput.SendBatch(batch, nextRecIdx)) {
+            if (!scanOutput.SendBatch(batch, nextRecIdx, batchSerializedBytes)) {
                 writeFailed = true;
                 return false;
             }
@@ -741,7 +785,7 @@ std::optional<ScanRunResult> TryRunSequentialMftScan(
     }
 
     if (!batch.empty() && !writeFailed && !readFailed && !shouldStop.load()) {
-        (void)scanOutput.SendBatch(batch, recordIndex);
+        (void)scanOutput.SendBatch(batch, recordIndex, batchSerializedBytes);
     }
 
     volumeHandle.reset();
@@ -1046,7 +1090,7 @@ ScanRunResult RunVolumeScan(
                 // can replay a bounded prefix, which ingestion safely
                 // upserts; advancing to the buffer's next cursor here
                 // could skip records not processed yet.
-                writeFailed = !scanOutput.SendBatch(batch, bufferStartFileReference);
+                writeFailed = !scanOutput.SendBatch(batch, bufferStartFileReference, batchSerializedBytes);
                 batch.clear();
                 batchSerializedBytes = 0;
                 if (writeFailed) {
@@ -1056,7 +1100,7 @@ ScanRunResult RunVolumeScan(
             batchSerializedBytes += recordWireBytes;
             batch.push_back(std::move(record));
             if (batch.size() >= kBatchSize) {
-                writeFailed = !scanOutput.SendBatch(batch, bufferStartFileReference);
+                writeFailed = !scanOutput.SendBatch(batch, bufferStartFileReference, batchSerializedBytes);
                 batch.clear();
                 batchSerializedBytes = 0;
             }
@@ -1089,7 +1133,7 @@ ScanRunResult RunVolumeScan(
     }
 
     if (!batch.empty() && !writeFailed && !shouldStop.load() && !enumerationFailed) {
-        writeFailed = !scanOutput.SendBatch(batch, nextFileReference);
+        writeFailed = !scanOutput.SendBatch(batch, nextFileReference, batchSerializedBytes);
     }
 
     volumeHandle.reset();
