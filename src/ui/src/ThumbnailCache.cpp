@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cwchar>
 #include <shobjidl.h>
 
 namespace ffui {
@@ -14,13 +15,16 @@ namespace ffui {
 using Microsoft::WRL::ComPtr;
 
 ThumbnailCache::ThumbnailCache(HWND owner) : owner_(owner) {
+    bitmaps_.reserve(64);
+    pendingBitmaps_.reserve(32);
+    queuedSet_.reserve(32);
     worker_ = std::thread(&ThumbnailCache::WorkerMain, this);
 }
 
 ThumbnailCache::~ThumbnailCache() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        stopping_.store(true);
+        stopping_.store(true, std::memory_order_release);
         queue_.clear();
         queuedSet_.clear();
     }
@@ -42,14 +46,26 @@ ThumbnailCache::~ThumbnailCache() {
 }
 
 std::wstring ThumbnailCache::MakeCacheKey(const std::wstring& path, UINT targetPx) {
-    return std::to_wstring(targetPx) + L"|" + path;
+    wchar_t prefix[24]{};
+    const int prefixLen = swprintf_s(prefix, L"%u|", targetPx);
+    std::wstring key;
+    if (prefixLen > 0) {
+        key.reserve(static_cast<size_t>(prefixLen) + path.size());
+        key.append(prefix, static_cast<size_t>(prefixLen));
+    } else {
+        key.reserve(path.size() + 12u);
+        key.append(std::to_wstring(targetPx));
+        key.push_back(L'|');
+    }
+    key.append(path);
+    return key;
 }
 
-void ThumbnailCache::Prefetch(const std::wstring& path, UINT targetPx, uint32_t attributes) {
-    if (path.empty() || targetPx == 0) return;
-    const std::wstring key = MakeCacheKey(path, targetPx);
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (stopping_.load()) return;
+void ThumbnailCache::EnqueueLocked(const std::wstring& key, const std::wstring& path,
+                                   UINT targetPx, uint32_t attributes) {
+    if (stopping_.load(std::memory_order_relaxed)) {
+        return;
+    }
     if (bitmaps_.contains(key) || pendingBitmaps_.contains(key) ||
         queuedSet_.contains(key) || failedSet_.contains(key)) {
         return;
@@ -60,7 +76,21 @@ void ThumbnailCache::Prefetch(const std::wstring& path, UINT targetPx, uint32_t 
     }
     queue_.push_back({key, path, targetPx, attributes});
     queuedSet_.insert(key);
-    workAvailable_.notify_one();
+}
+
+void ThumbnailCache::Prefetch(const std::wstring& path, UINT targetPx, uint32_t attributes) {
+    if (path.empty() || targetPx == 0) return;
+    const std::wstring key = MakeCacheKey(path, targetPx);
+    bool notifyWorker = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const size_t beforeSize = queuedSet_.size();
+        EnqueueLocked(key, path, targetPx, attributes);
+        notifyWorker = (queuedSet_.size() > beforeSize);
+    }
+    if (notifyWorker) {
+        workAvailable_.notify_one();
+    }
 }
 
 void ThumbnailCache::WorkerMain() {
@@ -76,8 +106,8 @@ void ThumbnailCache::WorkerLoop() {
         Request req;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            workAvailable_.wait(lock, [this] { return stopping_.load() || !queue_.empty(); });
-            if (stopping_.load()) return;
+            workAvailable_.wait(lock, [this] { return stopping_.load(std::memory_order_acquire) || !queue_.empty(); });
+            if (stopping_.load(std::memory_order_acquire)) return;
             // LIFO-biased: newest visible items resolve first when scrolling quickly.
             req = std::move(queue_.back());
             queue_.pop_back();
@@ -100,6 +130,7 @@ void ThumbnailCache::WorkerLoop() {
         } guard{this};
 
         HBITMAP bmp = ResolveThumbnail(req.path, req.targetPx, req.attributes);
+        bool shouldNotify = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             inFlightPath_.clear();
@@ -108,24 +139,25 @@ void ThumbnailCache::WorkerLoop() {
             guard.committed = true;
             idleCv_.notify_all();
 
-            if (stopping_.load() || cancelled) {
+            if (stopping_.load(std::memory_order_acquire) || cancelled) {
                 if (bmp != nullptr) DeleteObject(bmp);
-                if (stopping_.load()) return;
+                if (stopping_.load(std::memory_order_acquire)) return;
                 continue;
             }
             if (bmp == nullptr) {
                 if (failedSet_.size() >= 1024) failedSet_.clear();
-                failedSet_.insert(req.key);
+                failedSet_.insert(std::move(req.key));
                 continue;
             }
             if (pendingBitmaps_.contains(req.key)) {
                 DeleteObject(bmp);
                 continue;
             }
-            pendingBitmaps_.emplace(req.key, bmp);
-            if (owner_ != nullptr) {
-                PostMessageW(owner_, WM_APP_THUMBNAIL_READY, 0, 0);
-            }
+            pendingBitmaps_.emplace(std::move(req.key), bmp);
+            shouldNotify = (owner_ != nullptr);
+        }
+        if (shouldNotify && !stopping_.load(std::memory_order_acquire)) {
+            PostMessageW(owner_, WM_APP_THUMBNAIL_READY, 0, 0);
         }
     }
 }
@@ -141,13 +173,16 @@ HBITMAP ThumbnailCache::ResolveThumbnail(const std::wstring& path, UINT targetPx
         }
         effectiveAttrs = diskAttrs;
     }
-    const bool dehydrated =
-        IsCloudPlaceholderAttributes(effectiveAttrs) || IsDehydratedCloudPlaceholderPath(path);
+
+    // Strictly enforce SIIGBF_INCACHEONLY for any cloud placeholder, reparse point,
+    // or unpinned file so OneDrive/cloud placeholders are never hydrated. Skip the
+    // redundant CreateFileW kernel open when effectiveAttrs has none of those bits.
+    constexpr DWORD kCloudOrReparseMask =
+        FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_UNPINNED | kCloudPlaceholderAttributes;
     const bool cacheOnly =
-        dehydrated ||
-        (effectiveAttrs != INVALID_FILE_ATTRIBUTES &&
-         (effectiveAttrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_UNPINNED |
-                            kCloudPlaceholderAttributes)) != 0);
+        (effectiveAttrs == INVALID_FILE_ATTRIBUTES) ||
+        IsCloudPlaceholderAttributes(effectiveAttrs) ||
+        ((effectiveAttrs & kCloudOrReparseMask) != 0);
 
     ComPtr<IShellItem> item;
     if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) || !item) {
@@ -184,19 +219,18 @@ bool ThumbnailCache::Get(ID2D1DeviceContext* context, const std::wstring& path, 
     if (context == nullptr || path.empty() || targetPx == 0) return false;
 
     const std::wstring key = MakeCacheKey(path, targetPx);
+    HBITMAP hbitmap = nullptr;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto found = bitmaps_.find(key);
         if (found != bitmaps_.end()) {
-            lru_.Touch(key);
-            found->second.CopyTo(outBitmap);
+            if (found->second.lruIt != lruOrder_.begin()) {
+                lruOrder_.splice(lruOrder_.begin(), lruOrder_, found->second.lruIt);
+            }
+            found->second.bitmap.CopyTo(outBitmap);
             return true;
         }
-    }
 
-    HBITMAP hbitmap = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
         auto pending = pendingBitmaps_.find(key);
         if (pending == pendingBitmaps_.end()) {
             return false;
@@ -205,23 +239,53 @@ bool ThumbnailCache::Get(ID2D1DeviceContext* context, const std::wstring& path, 
         pendingBitmaps_.erase(pending);
     }
 
-    if (!ConvertPendingBitmap(context, key, hbitmap)) {
-        return false;
+    return ConvertPendingBitmap(context, key, hbitmap, outBitmap);
+}
+
+bool ThumbnailCache::GetOrPrefetch(ID2D1DeviceContext* context, const std::wstring& path, UINT targetPx,
+                                   uint32_t attributes, ID2D1Bitmap1** outBitmap) {
+    if (outBitmap == nullptr) return false;
+    *outBitmap = nullptr;
+    if (context == nullptr || path.empty() || targetPx == 0) return false;
+
+    const std::wstring key = MakeCacheKey(path, targetPx);
+    HBITMAP hbitmap = nullptr;
+    bool notifyWorker = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto found = bitmaps_.find(key);
+        if (found != bitmaps_.end()) {
+            if (found->second.lruIt != lruOrder_.begin()) {
+                lruOrder_.splice(lruOrder_.begin(), lruOrder_, found->second.lruIt);
+            }
+            found->second.bitmap.CopyTo(outBitmap);
+            return true;
+        }
+
+        auto pending = pendingBitmaps_.find(key);
+        if (pending != pendingBitmaps_.end()) {
+            hbitmap = pending->second;
+            pendingBitmaps_.erase(pending);
+        } else {
+            const size_t beforeSize = queuedSet_.size();
+            EnqueueLocked(key, path, targetPx, attributes);
+            notifyWorker = (queuedSet_.size() > beforeSize);
+        }
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto converted = bitmaps_.find(key);
-    if (converted != bitmaps_.end()) {
-        converted->second.CopyTo(outBitmap);
-        return true;
+    if (notifyWorker) {
+        workAvailable_.notify_one();
     }
-    return false;
+    if (hbitmap == nullptr) {
+        return false;
+    }
+    return ConvertPendingBitmap(context, key, hbitmap, outBitmap);
 }
 
 void ThumbnailCache::Flush() {
     std::lock_guard<std::mutex> lock(mutex_);
     bitmaps_.clear();
-    lru_.Clear();
+    lruOrder_.clear();
     failedSet_.clear();
 }
 
@@ -270,6 +334,7 @@ void ThumbnailCache::ReleaseMatchingPaths(const std::vector<std::wstring>& targe
     }
     for (auto it = bitmaps_.begin(); it != bitmaps_.end();) {
         if (matchesAny(pathFromKey(it->first))) {
+            lruOrder_.erase(it->second.lruIt);
             it = bitmaps_.erase(it);
         } else {
             ++it;
@@ -278,7 +343,7 @@ void ThumbnailCache::ReleaseMatchingPaths(const std::vector<std::wstring>& targe
     if (!inFlightPath_.empty() && matchesAny(inFlightPath_)) {
         inFlightCancelled_ = true;
         idleCv_.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&] {
-            return stopping_.load() || inFlightPath_.empty() || !matchesAny(inFlightPath_);
+            return stopping_.load(std::memory_order_acquire) || inFlightPath_.empty() || !matchesAny(inFlightPath_);
         });
     }
 }
@@ -288,7 +353,10 @@ HRESULT ThumbnailCache::EnsureWicFactory() {
     return CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wicFactory_));
 }
 
-bool ThumbnailCache::ConvertPendingBitmap(ID2D1DeviceContext* context, const std::wstring& key, HBITMAP hbitmap) {
+bool ThumbnailCache::ConvertPendingBitmap(ID2D1DeviceContext* context,
+                                          const std::wstring& key,
+                                          HBITMAP hbitmap,
+                                          ID2D1Bitmap1** outBitmap) {
     if (FAILED(EnsureWicFactory()) || wicFactory_ == nullptr) {
         DeleteObject(hbitmap);
         return false;
@@ -321,11 +389,27 @@ bool ThumbnailCache::ConvertPendingBitmap(ID2D1DeviceContext* context, const std
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    bitmaps_[key] = d2dBitmap;
-    lru_.Touch(key);
-    for (const auto& victim : lru_.TrimTo(kMaxCachedThumbnails)) {
-        bitmaps_.erase(victim);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto existing = bitmaps_.find(key);
+        if (existing != bitmaps_.end()) {
+            existing->second.bitmap = d2dBitmap;
+            if (existing->second.lruIt != lruOrder_.begin()) {
+                lruOrder_.splice(lruOrder_.begin(), lruOrder_, existing->second.lruIt);
+            }
+        } else {
+            lruOrder_.push_front(key);
+            bitmaps_.emplace(key, CachedBitmapEntry{d2dBitmap, lruOrder_.begin()});
+            while (bitmaps_.size() > kMaxCachedThumbnails && !lruOrder_.empty()) {
+                const std::wstring victim = std::move(lruOrder_.back());
+                lruOrder_.pop_back();
+                bitmaps_.erase(victim);
+            }
+        }
+    }
+
+    if (outBitmap != nullptr) {
+        d2dBitmap.CopyTo(outBitmap);
     }
     return true;
 }

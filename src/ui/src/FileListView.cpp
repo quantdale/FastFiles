@@ -44,10 +44,6 @@ inline D2D1_COLOR_F MultiplyAlpha(D2D1_COLOR_F color, float factor) noexcept {
     return color;
 }
 
-inline bool RectsIntersect(const D2D1_RECT_F& a, const D2D1_RECT_F& b) noexcept {
-    return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
-}
-
 inline bool IsCloudOnlineOnly(const ExplorerFileItem& item) noexcept {
     if (item.isCloudPlaceholder) {
         return true;
@@ -259,6 +255,12 @@ std::vector<std::pair<uint32_t, uint32_t>> FileListView::FindHighlightSpans(
     if (text.empty() || terms.empty()) {
         return spans;
     }
+
+    auto asciiLower = [](wchar_t ch) noexcept -> wchar_t {
+        return (ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch + (L'a' - L'A')) : ch;
+    };
+
+    const wchar_t* const textData = text.data();
     const size_t textLen = text.size();
     for (const std::wstring& term : terms) {
         const size_t termLen = term.size();
@@ -266,15 +268,55 @@ std::vector<std::pair<uint32_t, uint32_t>> FileListView::FindHighlightSpans(
             termLen > static_cast<size_t>((std::numeric_limits<int>::max)())) {
             continue;
         }
-        const int termLenInt = static_cast<int>(termLen);
-        size_t pos = 0;
-        while (pos + termLen <= textLen) {
-            if (CompareStringOrdinal(text.c_str() + pos, termLenInt,
-                                     term.c_str(), termLenInt, TRUE) == CSTR_EQUAL) {
-                spans.emplace_back(static_cast<uint32_t>(pos), static_cast<uint32_t>(pos + termLen));
-                pos += termLen;
-            } else {
+
+        bool isPureAscii = true;
+        for (wchar_t ch : term) {
+            if (static_cast<uint16_t>(ch) >= 128u) {
+                isPureAscii = false;
+                break;
+            }
+        }
+
+        if (isPureAscii) {
+            wchar_t stackLower[64];
+            std::wstring heapLower;
+            wchar_t* termLower = stackLower;
+            if (termLen > std::size(stackLower)) {
+                heapLower.resize(termLen);
+                termLower = heapLower.data();
+            }
+            for (size_t i = 0; i < termLen; ++i) {
+                termLower[i] = asciiLower(term[i]);
+            }
+
+            const wchar_t firstChar = termLower[0];
+            size_t pos = 0;
+            const size_t maxPos = textLen - termLen;
+            while (pos <= maxPos) {
+                if (asciiLower(textData[pos]) == firstChar) {
+                    size_t k = 1;
+                    while (k < termLen && asciiLower(textData[pos + k]) == termLower[k]) {
+                        ++k;
+                    }
+                    if (k == termLen) {
+                        spans.emplace_back(static_cast<uint32_t>(pos), static_cast<uint32_t>(pos + termLen));
+                        pos += termLen;
+                        continue;
+                    }
+                }
                 ++pos;
+            }
+        } else {
+            const int termLenInt = static_cast<int>(termLen);
+            size_t pos = 0;
+            while (pos + termLen <= textLen) {
+                if (CompareStringOrdinal(textData + pos, termLenInt,
+                                         term.c_str(), termLenInt, TRUE) == CSTR_EQUAL) {
+                    spans.emplace_back(static_cast<uint32_t>(pos), static_cast<uint32_t>(pos + termLen));
+                    pos += termLen;
+                } else {
+                    ++pos;
+                }
             }
         }
     }
@@ -308,6 +350,7 @@ void FileListView::SetItems(std::vector<ExplorerFileItem> items, bool preserveSe
     deferredCollapseIndex_ = -1;
     marqueePending_ = false;
     marqueeActive_ = false;
+    lastMarqueeRange_ = {};
     scrollbarDragging_ = false;
     resizingColumn_ = -1;
     dropTargetIndex_ = -1;
@@ -1647,7 +1690,7 @@ void FileListView::RenderItemVisual(
         !item.isDirectory && !IsCloudOnlineOnly(item) &&
         IsThumbnailEligibleExtension(item.extension)) {
         Microsoft::WRL::ComPtr<ID2D1Bitmap1> thumbBmp;
-        if (thumbnailCache->Get(ctx, item.fullPath, thumbPx, &thumbBmp) && thumbBmp) {
+        if (thumbnailCache->GetOrPrefetch(ctx, item.fullPath, thumbPx, item.attributes, &thumbBmp) && thumbBmp) {
             const D2D1_SIZE_F bmpSize = thumbBmp->GetSize();
             if (bmpSize.width > 0.0f && bmpSize.height > 0.0f) {
                 const float availW = RectWidth(iconRect);
@@ -1661,8 +1704,6 @@ void FileListView::RenderItemVisual(
                 ctx->DrawBitmap(thumbBmp.Get(), destRect, opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                 return;
             }
-        } else {
-            thumbnailCache->Prefetch(item.fullPath, thumbPx, item.attributes);
         }
     }
 
@@ -1712,8 +1753,14 @@ void FileListView::RenderHighlightedText(
     if (format == nullptr || text.empty() || RectWidth(rect) <= 0.0f || RectHeight(rect) <= 0.0f) {
         return;
     }
+    if (highlightTerms_.empty() || !dwriteFactory_) {
+        ctx->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()),
+                       format, rect, renderer.SolidBrush(textColor),
+                       D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        return;
+    }
     const auto spans = FindHighlightSpans(text, highlightTerms_);
-    if (spans.empty() || !dwriteFactory_) {
+    if (spans.empty()) {
         ctx->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()),
                        format, rect, renderer.SolidBrush(textColor),
                        D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -1985,6 +2032,7 @@ bool FileListView::OnMouseMove(float x, float y, const D2D1_RECT_F& bounds, WPAR
                 marqueeActive_ = true;
                 marqueePending_ = false;
                 marqueeBaseSelection_ = (marqueeCtrl_ || marqueeShift_) ? selected_ : std::set<int>{};
+                lastMarqueeRange_ = {};
             }
         }
         if (marqueeActive_) {
@@ -2449,33 +2497,72 @@ void FileListView::UpdateMarqueeSelection(const D2D1_RECT_F& bounds) {
         gm.totalRows - 1,
         static_cast<int>(std::floor((marqueeContentRect.bottom - gm.padY) / strideY)));
 
+    const float pillLeft = bounds.left + kRowHorizontalInset;
+    const float pillRight = (std::max)(pillLeft, bounds.right - kScrollbarTrackWidth - kRowHorizontalInset);
+
+    // Compute exact intersecting row/col bounds in O(1) to skip rebuilding std::set
+    // when pointer motion stays inside the same selection range.
+    MarqueeHitRange range{};
+    range.valid = true;
+    if (firstRow <= lastRow) {
+        int hitFirstRow = -1;
+        int hitLastRow = -1;
+        for (int row = firstRow; row <= lastRow; ++row) {
+            const float rowTop = gm.padY + static_cast<float>(row) * strideY;
+            const float rowBottom = rowTop + gm.cellHeight;
+            const float itemTop = (displayMode_ == FileDisplayMode::Details) ? (rowTop + kRowVerticalInset) : rowTop;
+            const float itemBot = (displayMode_ == FileDisplayMode::Details) ? (rowBottom - kRowVerticalInset) : rowBottom;
+            if (marqueeContentRect.top < itemBot && marqueeContentRect.bottom > itemTop) {
+                if (hitFirstRow < 0) hitFirstRow = row;
+                hitLastRow = row;
+            }
+        }
+        int hitFirstCol = -1;
+        int hitLastCol = -1;
+        if (hitFirstRow >= 0) {
+            if (displayMode_ == FileDisplayMode::Details) {
+                if (marqueeContentRect.left < pillRight && marqueeContentRect.right > pillLeft) {
+                    hitFirstCol = 0;
+                    hitLastCol = 0;
+                }
+            } else {
+                for (int col = 0; col < gm.columns; ++col) {
+                    const float xLeft = bounds.left + gm.padX + static_cast<float>(col) * strideX;
+                    if (marqueeContentRect.left < xLeft + gm.cellWidth && marqueeContentRect.right > xLeft) {
+                        if (hitFirstCol < 0) hitFirstCol = col;
+                        hitLastCol = col;
+                    }
+                }
+            }
+        }
+        if (hitFirstRow >= 0 && hitFirstCol >= 0) {
+            range.firstRow = hitFirstRow;
+            range.lastRow = hitLastRow;
+            range.firstCol = hitFirstCol;
+            range.lastCol = hitLastCol;
+        }
+    }
+
+    if (lastMarqueeRange_.valid && range == lastMarqueeRange_) {
+        return;
+    }
+    lastMarqueeRange_ = range;
+
     std::set<int> nextSelection;
     if (marqueeShift_ || marqueeCtrl_) {
         nextSelection = marqueeBaseSelection_;
     }
 
-    const float pillLeft = bounds.left + kRowHorizontalInset;
-    const float pillRight = (std::max)(pillLeft, bounds.right - kScrollbarTrackWidth - kRowHorizontalInset);
     const int count = static_cast<int>(items_.size());
     int lastHit = -1;
 
-    for (int row = firstRow; row <= lastRow; ++row) {
-        const float rowTop = gm.padY + static_cast<float>(row) * strideY;
-        const float rowBottom = rowTop + gm.cellHeight;
-        for (int col = 0; col < gm.columns; ++col) {
-            const int idx = row * gm.columns + col;
-            if (idx >= count) {
-                break;
-            }
-            D2D1_RECT_F itemContentRect{};
-            if (displayMode_ == FileDisplayMode::Details) {
-                itemContentRect = D2D1::RectF(pillLeft, rowTop + kRowVerticalInset,
-                                              pillRight, rowBottom - kRowVerticalInset);
-            } else {
-                const float xLeft = bounds.left + gm.padX + static_cast<float>(col) * strideX;
-                itemContentRect = D2D1::RectF(xLeft, rowTop, xLeft + gm.cellWidth, rowBottom);
-            }
-            if (RectsIntersect(marqueeContentRect, itemContentRect)) {
+    if (range.firstRow >= 0 && range.firstCol >= 0) {
+        for (int row = range.firstRow; row <= range.lastRow; ++row) {
+            for (int col = range.firstCol; col <= range.lastCol; ++col) {
+                const int idx = row * gm.columns + col;
+                if (idx >= count) {
+                    break;
+                }
                 lastHit = idx;
                 if (marqueeCtrl_) {
                     if (!nextSelection.erase(idx)) {

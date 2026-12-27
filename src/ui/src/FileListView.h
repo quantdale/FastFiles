@@ -316,6 +316,15 @@ private:
     float dragStartX_ = 0.0f;
     float dragStartY_ = 0.0f;
 
+    struct MarqueeHitRange {
+        int firstRow = -1;
+        int lastRow = -1;
+        int firstCol = -1;
+        int lastCol = -1;
+        bool valid = false;
+        bool operator==(const MarqueeHitRange& o) const noexcept = default;
+    };
+
     bool marqueePending_ = false;
     bool marqueeActive_ = false;
     bool marqueeCtrl_ = false;
@@ -327,6 +336,7 @@ private:
     float marqueeCurrentY_ = 0.0f;
     float marqueeCurrentContentY_ = 0.0f;
     std::set<int> marqueeBaseSelection_;
+    MarqueeHitRange lastMarqueeRange_{};
 
     // Type-ahead
     std::wstring typeAheadBuffer_;

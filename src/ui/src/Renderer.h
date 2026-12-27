@@ -2,10 +2,8 @@
 #include <array>
 #include <cstdint>
 #include <d2d1_1.h>
-#include <d3d11.h>
-#include <dcomp.h>
 #include <dwrite.h>
-#include <dxgi1_2.h>
+#include <memory>
 #include <windows.h>
 #include <wrl/client.h>
 
@@ -37,6 +35,11 @@ inline constexpr size_t kTextStyleCount = static_cast<size_t>(TextStyle::Icon40)
 class Renderer {
 public:
     using TextStyle = ffui::TextStyle;
+
+    Renderer();
+    ~Renderer();
+    Renderer(const Renderer&) = delete;
+    Renderer& operator=(const Renderer&) = delete;
 
     bool Initialize(HWND hwnd);
     void Resize(UINT width, UINT height);
@@ -84,26 +87,21 @@ public:
     IDWriteFactory* DWriteFactory() const noexcept { return dwriteFactory_.Get(); }
 
 private:
+    struct GpuChain;
+
     bool CreateDeviceChain();
     bool CreateTargetBitmap();
     bool RecreateSwapChainAndTarget();
     bool RecreateDeviceChain();
     void ConfigureTextRendering();
 
-    Microsoft::WRL::ComPtr<ID3D11Device> d3dDevice_;
-    Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice_;
+    std::unique_ptr<GpuChain> gpu_;
     Microsoft::WRL::ComPtr<ID2D1Factory1> d2dFactory_;
     Microsoft::WRL::ComPtr<ID2D1Device> d2dDevice_;
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> d2dContext_;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwriteFactory_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> sharedBrush_;
     std::array<Microsoft::WRL::ComPtr<IDWriteTextFormat>, kTextStyleCount> textFormats_{};
-
-    Microsoft::WRL::ComPtr<IDXGIFactory2> dxgiFactory_;
-    Microsoft::WRL::ComPtr<IDXGISwapChain1> swapChain_;
-    Microsoft::WRL::ComPtr<IDCompositionDevice> dcompDevice_;
-    Microsoft::WRL::ComPtr<IDCompositionTarget> dcompTarget_;
-    Microsoft::WRL::ComPtr<IDCompositionVisual> dcompVisual_;
 
     HWND hwnd_ = nullptr;
     UINT width_ = 1;

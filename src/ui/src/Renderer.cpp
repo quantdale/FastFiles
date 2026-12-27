@@ -2,6 +2,9 @@
 #include "UITheme.h"
 
 #include <algorithm>
+#include <d3d11.h>
+#include <dcomp.h>
+#include <dxgi1_2.h>
 #include <dxgi1_3.h>
 
 #pragma comment(lib, "d3d11.lib")
@@ -13,6 +16,20 @@
 using Microsoft::WRL::ComPtr;
 
 namespace ffui {
+
+struct Renderer::GpuChain {
+    ComPtr<ID3D11Device> d3dDevice;
+    ComPtr<IDXGIDevice> dxgiDevice;
+    ComPtr<IDXGIFactory2> dxgiFactory;
+    ComPtr<IDXGISwapChain1> swapChain;
+    ComPtr<IDCompositionDevice> dcompDevice;
+    ComPtr<IDCompositionTarget> dcompTarget;
+    ComPtr<IDCompositionVisual> dcompVisual;
+};
+
+Renderer::Renderer() : gpu_(std::make_unique<GpuChain>()) {}
+
+Renderer::~Renderer() = default;
 
 bool Renderer::Initialize(HWND hwnd) {
     hwnd_ = hwnd;
@@ -42,27 +59,27 @@ bool Renderer::CreateDeviceChain() {
     sharedBrush_.Reset();
     d2dContext_.Reset();
     d2dDevice_.Reset();
-    dxgiDevice_.Reset();
-    d3dDevice_.Reset();
-    swapChain_.Reset();
-    dcompVisual_.Reset();
-    dcompTarget_.Reset();
-    dcompDevice_.Reset();
-    dxgiFactory_.Reset();
+    gpu_->dxgiDevice.Reset();
+    gpu_->d3dDevice.Reset();
+    gpu_->swapChain.Reset();
+    gpu_->dcompVisual.Reset();
+    gpu_->dcompTarget.Reset();
+    gpu_->dcompDevice.Reset();
+    gpu_->dxgiFactory.Reset();
 
     UINT deviceFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     HRESULT hrDevice = D3D11CreateDevice(
         nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, deviceFlags, nullptr, 0,
-        D3D11_SDK_VERSION, &d3dDevice_, nullptr, nullptr);
+        D3D11_SDK_VERSION, &gpu_->d3dDevice, nullptr, nullptr);
     if (FAILED(hrDevice)) {
         hrDevice = D3D11CreateDevice(
             nullptr, D3D_DRIVER_TYPE_WARP, nullptr, deviceFlags, nullptr, 0,
-            D3D11_SDK_VERSION, &d3dDevice_, nullptr, nullptr);
+            D3D11_SDK_VERSION, &gpu_->d3dDevice, nullptr, nullptr);
     }
     if (FAILED(hrDevice)) {
         return false;
     }
-    if (FAILED(d3dDevice_.As(&dxgiDevice_))) {
+    if (FAILED(gpu_->d3dDevice.As(&gpu_->dxgiDevice))) {
         return false;
     }
 
@@ -74,7 +91,7 @@ bool Renderer::CreateDeviceChain() {
             return false;
         }
     }
-    if (FAILED(d2dFactory_->CreateDevice(dxgiDevice_.Get(), &d2dDevice_))) {
+    if (FAILED(d2dFactory_->CreateDevice(gpu_->dxgiDevice.Get(), &d2dDevice_))) {
         return false;
     }
     if (FAILED(d2dDevice_->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &d2dContext_))) {
@@ -91,7 +108,7 @@ bool Renderer::CreateDeviceChain() {
     ApplyDpi();
 
     ComPtr<IDXGIAdapter> adapter;
-    if (FAILED(dxgiDevice_->GetAdapter(&adapter)) || FAILED(adapter->GetParent(IID_PPV_ARGS(&dxgiFactory_)))) {
+    if (FAILED(gpu_->dxgiDevice->GetAdapter(&adapter)) || FAILED(adapter->GetParent(IID_PPV_ARGS(&gpu_->dxgiFactory)))) {
         return false;
     }
 
@@ -105,28 +122,28 @@ bool Renderer::CreateDeviceChain() {
     swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     swapChainDesc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
 
-    if (FAILED(dxgiFactory_->CreateSwapChainForComposition(dxgiDevice_.Get(), &swapChainDesc, nullptr, &swapChain_))) {
+    if (FAILED(gpu_->dxgiFactory->CreateSwapChainForComposition(gpu_->dxgiDevice.Get(), &swapChainDesc, nullptr, &gpu_->swapChain))) {
         return false;
     }
 
-    if (FAILED(DCompositionCreateDevice(dxgiDevice_.Get(), IID_PPV_ARGS(&dcompDevice_)))) {
+    if (FAILED(DCompositionCreateDevice(gpu_->dxgiDevice.Get(), IID_PPV_ARGS(&gpu_->dcompDevice)))) {
         return false;
     }
     // Keep the DirectComposition visual below native child HWNDs.  The shell
     // intentionally mixes the Direct2D workspace with Win32 chrome/surfaces.
-    if (FAILED(dcompDevice_->CreateTargetForHwnd(hwnd_, FALSE, &dcompTarget_))) {
+    if (FAILED(gpu_->dcompDevice->CreateTargetForHwnd(hwnd_, FALSE, &gpu_->dcompTarget))) {
         return false;
     }
-    if (FAILED(dcompDevice_->CreateVisual(&dcompVisual_))) {
+    if (FAILED(gpu_->dcompDevice->CreateVisual(&gpu_->dcompVisual))) {
         return false;
     }
-    if (FAILED(dcompVisual_->SetContent(swapChain_.Get()))) {
+    if (FAILED(gpu_->dcompVisual->SetContent(gpu_->swapChain.Get()))) {
         return false;
     }
-    if (FAILED(dcompTarget_->SetRoot(dcompVisual_.Get()))) {
+    if (FAILED(gpu_->dcompTarget->SetRoot(gpu_->dcompVisual.Get()))) {
         return false;
     }
-    dcompDevice_->Commit();
+    gpu_->dcompDevice->Commit();
 
     return CreateTargetBitmap();
 }
@@ -167,7 +184,7 @@ void Renderer::ConfigureTextRendering() {
 
 bool Renderer::CreateTargetBitmap() {
     ComPtr<IDXGISurface> surface;
-    if (FAILED(swapChain_->GetBuffer(0, IID_PPV_ARGS(&surface)))) {
+    if (FAILED(gpu_->swapChain->GetBuffer(0, IID_PPV_ARGS(&surface)))) {
         return false;
     }
 
@@ -184,14 +201,14 @@ bool Renderer::CreateTargetBitmap() {
 }
 
 void Renderer::Resize(UINT width, UINT height) {
-    if (width == 0 || height == 0 || swapChain_ == nullptr) {
+    if (width == 0 || height == 0 || gpu_->swapChain == nullptr) {
         return;
     }
     width_ = width;
     height_ = height;
 
     d2dContext_->SetTarget(nullptr);
-    const HRESULT hrResize = swapChain_->ResizeBuffers(0, width_, height_, DXGI_FORMAT_UNKNOWN, 0);
+    const HRESULT hrResize = gpu_->swapChain->ResizeBuffers(0, width_, height_, DXGI_FORMAT_UNKNOWN, 0);
     if (FAILED(hrResize)) {
         // The swap chain is broken (device removed/reset or render target
         // recreated); rebuild it from scratch in the new size rather than
@@ -224,17 +241,17 @@ bool Renderer::RecreateSwapChainAndTarget() {
     swapChainDesc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
 
     ComPtr<IDXGISwapChain1> newSwapChain;
-    if (FAILED(dxgiFactory_->CreateSwapChainForComposition(dxgiDevice_.Get(), &swapChainDesc, nullptr, &newSwapChain))) {
+    if (FAILED(gpu_->dxgiFactory->CreateSwapChainForComposition(gpu_->dxgiDevice.Get(), &swapChainDesc, nullptr, &newSwapChain))) {
         return false;
     }
-    swapChain_ = newSwapChain;
+    gpu_->swapChain = newSwapChain;
 
     // The composition visual must point at the replacement swap chain; the
     // commit is required for the new content to take effect.
-    if (FAILED(dcompVisual_->SetContent(swapChain_.Get()))) {
+    if (FAILED(gpu_->dcompVisual->SetContent(gpu_->swapChain.Get()))) {
         return false;
     }
-    dcompDevice_->Commit();
+    gpu_->dcompDevice->Commit();
 
     if (!CreateTargetBitmap()) {
         return false;
@@ -371,11 +388,11 @@ IDWriteTextFormat* Renderer::GetTextFormat(TextStyle style) {
 }
 
 void Renderer::TrimMemory() {
-    if (!dxgiDevice_) {
+    if (!gpu_->dxgiDevice) {
         return;
     }
     ComPtr<IDXGIDevice3> dxgiDevice3;
-    if (SUCCEEDED(dxgiDevice_.As(&dxgiDevice3)) && dxgiDevice3) {
+    if (SUCCEEDED(gpu_->dxgiDevice.As(&dxgiDevice3)) && dxgiDevice3) {
         dxgiDevice3->Trim();
     }
 }
@@ -391,7 +408,7 @@ ID2D1DeviceContext* Renderer::BeginFrame() {
 }
 
 void Renderer::EndFrame() {
-    if (!d2dContext_ || !swapChain_) {
+    if (!d2dContext_ || !gpu_->swapChain) {
         return;
     }
     // Device-loss hardening: a failed EndDraw or a failed Present invalidates
@@ -414,7 +431,7 @@ void Renderer::EndFrame() {
         }
         return;
     }
-    if (FAILED(swapChain_->Present(1, 0))) {
+    if (FAILED(gpu_->swapChain->Present(1, 0))) {
         if (!RecreateSwapChainAndTarget()) {
             RecreateDeviceChain();
         }

@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -283,6 +284,7 @@ private:
     bool sortAsc_ = false;
     std::unordered_set<uint32_t> expandedNodes_;
     std::vector<VisibleTreeRow> visibleRows_;
+    std::unordered_map<uint32_t, int> nodeToVisibleRow_;
     bool treeRowsDirty_ = true;
     ScrollbarState treeScrollbar_{};
     int hoveredTreeRow_ = -1;
@@ -335,7 +337,29 @@ private:
     uint64_t lastResizeTickMs_ = 0;
 
     // 120 FPS treemap hover overlay state.
+    struct CachedTooltip {
+        uint64_t treeGeneration = 0;
+        uint32_t zoomRootIdx = UINT32_MAX;
+        uint32_t tileIndex = UINT32_MAX;
+        uint32_t displayIdx = UINT32_MAX;
+        bool isAggregated = false;
+        bool useAllocated = false;
+        bool darkTheme = true;
+        bool colorblindSafe = false;
+        bool colorByExtension = false;
+        std::wstring title;
+        std::wstring badge;
+        std::wstring relPath;
+        std::wstring metricsLine;
+        D2D1_COLOR_F swatchColor{};
+        float titleEstW = 0.0f;
+        float badgeEstW = 0.0f;
+        float metricsEstW = 0.0f;
+        bool valid = false;
+    };
+
     TreemapHitResult hoveredHit_{};
+    CachedTooltip cachedTooltip_{};
     float hoverMouseX_ = 0.0f;
     float hoverMouseY_ = 0.0f;
     bool pointerInTreemap_ = false;

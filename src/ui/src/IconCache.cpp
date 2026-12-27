@@ -8,17 +8,53 @@
 #include <shellapi.h>
 
 namespace ffui {
+namespace {
+
+inline wchar_t FastLowerWchar(wchar_t ch) noexcept {
+    if (ch >= L'A' && ch <= L'Z') {
+        return static_cast<wchar_t>(ch + (L'a' - L'A'));
+    }
+    if (static_cast<uint16_t>(ch) >= 128u) {
+        return static_cast<wchar_t>(std::towlower(static_cast<wint_t>(ch)));
+    }
+    return ch;
+}
+
+template <size_t N>
+std::wstring_view NormalizeToStackOrHeap(std::wstring_view raw, wchar_t (&stackBuf)[N], std::wstring& heapBuf) {
+    if (raw.size() <= N) {
+        for (size_t i = 0; i < raw.size(); ++i) {
+            stackBuf[i] = FastLowerWchar(raw[i]);
+        }
+        return std::wstring_view(stackBuf, raw.size());
+    }
+    heapBuf.resize(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        heapBuf[i] = FastLowerWchar(raw[i]);
+    }
+    return heapBuf;
+}
+
+} // namespace
 
 using Microsoft::WRL::ComPtr;
 
-std::wstring IconCache::NormalizeCacheKey(const std::wstring& key) {
-    std::wstring lowered = key;
-    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
-                   [](wchar_t ch) { return static_cast<wchar_t>(std::towlower(ch)); });
+std::wstring IconCache::NormalizeCacheKey(std::wstring_view key) {
+    std::wstring lowered;
+    lowered.resize(key.size());
+    for (size_t i = 0; i < key.size(); ++i) {
+        lowered[i] = FastLowerWchar(key[i]);
+    }
     return lowered;
 }
 
-IconCache::IconCache(HWND owner) : owner_(owner) {
+IconCache::IconCache(HWND owner)
+    : owner_(owner),
+      dpiScale_(UiDpiScaleForWindow(owner)),
+      iconSizeDip_(GetUiDensity(gUiDensityProfile).iconSize) {
+    bitmaps_.reserve(64);
+    pendingIcons_.reserve(32);
+    queuedSet_.reserve(32);
     worker_ = std::thread(&IconCache::WorkerMain, this);
 }
 
@@ -28,7 +64,7 @@ IconCache::~IconCache() {
         // land before WorkerLoop registers its wait, and the join below would
         // then block until some unrelated prefetch wakes the worker.
         std::lock_guard<std::mutex> lock(mutex_);
-        stopping_.store(true);
+        stopping_.store(true, std::memory_order_release);
         // original-vision-journey-recovery 4.8: abandon work nobody can use.
         queue_.clear();
         queuedSet_.clear();
@@ -51,20 +87,29 @@ IconCache::~IconCache() {
 }
 
 void IconCache::Prefetch(const std::wstring& rawKey) {
-    const std::wstring key = NormalizeCacheKey(rawKey);
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (bitmaps_.find(key) != bitmaps_.end() || pendingIcons_.find(key) != pendingIcons_.end()) {
-        return;
+    wchar_t stackBuf[32];
+    std::wstring heapBuf;
+    const std::wstring_view keyView = NormalizeToStackOrHeap(rawKey, stackBuf, heapBuf);
+
+    bool notifyWorker = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_.load(std::memory_order_relaxed)) {
+            return;
+        }
+        if (bitmaps_.find(keyView) != bitmaps_.end() ||
+            pendingIcons_.find(keyView) != pendingIcons_.end() ||
+            queuedSet_.find(keyView) != queuedSet_.end()) {
+            return;
+        }
+        std::wstring key(keyView);
+        queue_.push_back(key);
+        queuedSet_.insert(std::move(key));
+        notifyWorker = true;
     }
-    if (queuedSet_.find(key) != queuedSet_.end()) {
-        return;
+    if (notifyWorker) {
+        workAvailable_.notify_one();
     }
-    if (stopping_.load()) {
-        return;
-    }
-    queue_.push_back(key);
-    queuedSet_.insert(key);
-    workAvailable_.notify_one();
 }
 
 void IconCache::WorkerMain() {
@@ -86,8 +131,8 @@ void IconCache::WorkerLoop() {
         std::wstring key;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            workAvailable_.wait(lock, [this] { return stopping_.load() || !queue_.empty(); });
-            if (stopping_.load()) {
+            workAvailable_.wait(lock, [this] { return stopping_.load(std::memory_order_acquire) || !queue_.empty(); });
+            if (stopping_.load(std::memory_order_acquire)) {
                 return;
             }
             key = std::move(queue_.front());
@@ -99,17 +144,20 @@ void IconCache::WorkerLoop() {
         if (icon == nullptr) {
             continue;
         }
+        bool shouldNotify = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             // Keep the first unresolved icon for a key; drop later duplicates
             // so GDI handles stay bounded.
-            if (stopping_.load() || pendingIcons_.find(key) != pendingIcons_.end()) {
+            if (stopping_.load(std::memory_order_acquire) || pendingIcons_.find(key) != pendingIcons_.end()) {
                 DestroyIcon(icon);
                 continue;
             }
-            pendingIcons_.emplace(key, icon);
-            // Publish under the stop mutex: never post after stop is observed.
-            if (owner_ != nullptr) PostMessageW(owner_, WM_APP_ICON_READY, 0, 0);
+            pendingIcons_.emplace(std::move(key), icon);
+            shouldNotify = (owner_ != nullptr);
+        }
+        if (shouldNotify && !stopping_.load(std::memory_order_acquire)) {
+            PostMessageW(owner_, WM_APP_ICON_READY, 0, 0);
         }
     }
 }
@@ -165,62 +213,62 @@ bool IconCache::Get(ID2D1DeviceContext* context, const std::wstring& rawKey, ID2
     if (context == nullptr) {
         return false;
     }
-    const std::wstring key = NormalizeCacheKey(rawKey);
 
-    // DPI or density change: cached pixel sizes no longer match the target; drop
-    // the bitmap layer so the icons re-resolve sharply at the current scale.
+    wchar_t stackBuf[32];
+    std::wstring heapBuf;
+    const std::wstring_view keyView = NormalizeToStackOrHeap(rawKey, stackBuf, heapBuf);
+
+    // Read DPI directly from the D2D context (zero GetModuleHandleW/GetProcAddress
+    // or GetDpiForWindow calls inside the lock).
+    float dpiX = 96.0f;
+    float dpiY = 96.0f;
+    context->GetDpi(&dpiX, &dpiY);
+    const float targetDip = GetUiDensity(gUiDensityProfile).iconSize;
+
+    HICON icon = nullptr;
+    float effectiveScale = 1.0f;
+    std::wstring keyForConvert;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const float scale = UiDpiScaleForWindow(owner_);
-        const float targetDip = GetUiDensity(gUiDensityProfile).iconSize;
+        const float scale = (dpiX > 0.0f) ? (dpiX / 96.0f) : dpiScale_;
         if (dpiScale_ != scale || iconSizeDip_ != targetDip) {
             bitmaps_.clear();
-            lru_.Clear();
+            lruOrder_.clear();
             dpiScale_ = scale;
             iconSizeDip_ = targetDip;
         }
-    }
 
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto found = bitmaps_.find(key);
+        auto found = bitmaps_.find(keyView);
         if (found != bitmaps_.end()) {
-            lru_.Touch(key);
-            found->second.CopyTo(outBitmap);
+            if (found->second.lruIt != lruOrder_.begin()) {
+                lruOrder_.splice(lruOrder_.begin(), lruOrder_, found->second.lruIt);
+            }
+            found->second.bitmap.CopyTo(outBitmap);
             return true;
         }
-    }
 
-    // Not cached yet: convert a worker-resolved icon if one is waiting.
-    HICON icon = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto pending = pendingIcons_.find(key);
+        // Not cached yet: pop a worker-resolved icon if one is waiting.
+        auto pending = pendingIcons_.find(keyView);
         if (pending == pendingIcons_.end()) {
             return false;
         }
         icon = pending->second;
+        keyForConvert = pending->first;
         pendingIcons_.erase(pending);
+        effectiveScale = dpiScale_;
     }
 
-    if (!ConvertPendingIcon(context, key, icon)) {
-        return false;
-    }
-
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto converted = bitmaps_.find(key);
-    if (converted != bitmaps_.end()) {
-        converted->second.CopyTo(outBitmap);
-        return true;
-    }
-    return false;
+    return ConvertPendingIcon(context, keyForConvert, icon, effectiveScale, targetDip, outBitmap);
 }
 
 void IconCache::Flush() {
+    const float newScale = UiDpiScaleForWindow(owner_);
+    const float newDip = GetUiDensity(gUiDensityProfile).iconSize;
     std::lock_guard<std::mutex> lock(mutex_);
     bitmaps_.clear();
-    lru_.Clear();
-    dpiScale_ = UiDpiScaleForWindow(owner_);
+    lruOrder_.clear();
+    dpiScale_ = newScale;
+    iconSizeDip_ = newDip;
 }
 
 float IconCache::DpiScale() const {
@@ -235,9 +283,13 @@ HRESULT IconCache::EnsureWicFactory() {
     return CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wicFactory_));
 }
 
-bool IconCache::ConvertPendingIcon(ID2D1DeviceContext* context, const std::wstring& key, HICON icon) {
-    const float iconDip = GetUiDensity(gUiDensityProfile).iconSize;
-    UINT targetPx = static_cast<UINT>(iconDip * UiDpiScaleForWindow(owner_) + 0.5f);
+bool IconCache::ConvertPendingIcon(ID2D1DeviceContext* context,
+                                   const std::wstring& key,
+                                   HICON icon,
+                                   float dpiScale,
+                                   float iconSizeDip,
+                                   ID2D1Bitmap1** outBitmap) {
+    UINT targetPx = static_cast<UINT>(iconSizeDip * dpiScale + 0.5f);
     if (targetPx == 0) {
         targetPx = 1;
     }
@@ -286,7 +338,7 @@ bool IconCache::ConvertPendingIcon(ID2D1DeviceContext* context, const std::wstri
 
     ComPtr<ID2D1Bitmap1> bitmap;
     hr = context->CreateBitmapFromWicBitmap(converter.Get(), &bitmapProperties, bitmap.GetAddressOf());
-    if (FAILED(hr)) {
+    if (FAILED(hr) || !bitmap) {
         DestroyIcon(icon);
         return false;
     }
@@ -295,11 +347,25 @@ bool IconCache::ConvertPendingIcon(ID2D1DeviceContext* context, const std::wstri
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        bitmaps_[key] = bitmap;
-        lru_.Touch(key);
-        for (const auto& victim : lru_.TrimTo(kMaxCachedBitmaps)) {
-            bitmaps_.erase(victim);
+        auto existing = bitmaps_.find(key);
+        if (existing != bitmaps_.end()) {
+            existing->second.bitmap = bitmap;
+            if (existing->second.lruIt != lruOrder_.begin()) {
+                lruOrder_.splice(lruOrder_.begin(), lruOrder_, existing->second.lruIt);
+            }
+        } else {
+            lruOrder_.push_front(key);
+            bitmaps_.emplace(key, CachedBitmapEntry{bitmap, lruOrder_.begin()});
+            while (bitmaps_.size() > kMaxCachedBitmaps && !lruOrder_.empty()) {
+                const std::wstring victim = std::move(lruOrder_.back());
+                lruOrder_.pop_back();
+                bitmaps_.erase(victim);
+            }
         }
+    }
+
+    if (outBitmap != nullptr) {
+        bitmap.CopyTo(outBitmap);
     }
     return true;
 }

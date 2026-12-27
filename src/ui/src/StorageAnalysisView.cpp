@@ -420,6 +420,10 @@ void StorageAnalysisView::SetScopePath(const std::wstring& scopePath) {
 void StorageAnalysisView::SetTree(std::shared_ptr<const StorageTree> tree) {
     tree_ = std::move(tree);
     ++treeGeneration_;
+    cachedCatFilter_ = -2;
+    for (auto& rows : cachedCatTabRows_) {
+        rows.clear();
+    }
     if (tree_ && !tree_->rootPath.empty()) {
         scopePath_ = tree_->rootPath;
     }
@@ -474,7 +478,16 @@ void StorageAnalysisView::SetActiveTab(LeaderboardTab tab) {
     }
     activeTab_ = tab;
     selectedRow_ = -1;
-    dataDirty_ = true;
+    if (activeCategoryFilter_ >= 0 &&
+        cachedCatFilter_ == activeCategoryFilter_ &&
+        cachedCatTreeGen_ == treeGeneration_ &&
+        cachedCatAlloc_ == useAllocated_) {
+        leaderboardRows_ = cachedCatTabRows_[static_cast<size_t>(activeTab_)];
+        tabCounts_ = cachedCatTabCounts_;
+        dataDirty_ = false;
+    } else {
+        dataDirty_ = true;
+    }
     layoutDirty_ = true;
     NotifyRepaint();
 }
@@ -656,24 +669,29 @@ void StorageAnalysisView::RebuildLeaderboardData() {
         return;
     }
 
-    // Active Category Cross-Filter: compute exact recursive per-category leaderboards!
+    // Active Category Cross-Filter: reuse cached rollup when only the tab changed.
+    if (cachedCatFilter_ == activeCategoryFilter_ &&
+        cachedCatTreeGen_ == treeGeneration_ &&
+        cachedCatAlloc_ == alloc) {
+        tabCounts_ = cachedCatTabCounts_;
+        leaderboardRows_ = cachedCatTabRows_[static_cast<size_t>(activeTab_)];
+        return;
+    }
+
     const uint8_t targetCat = static_cast<uint8_t>(activeCategoryFilter_);
 
-    // 1. Recursive BFS + bottom-up rollup strictly for targetCat so Largest Folders
+    // 1. Recursive bottom-up rollup strictly for targetCat so Largest Folders
     //    accurately ranks folders by their recursive total within this category.
-    std::vector<uint32_t> bfsOrder;
-    bfsOrder.reserve(nodeCount);
-    bfsOrder.push_back(0);
-    for (size_t cursor = 0; cursor < bfsOrder.size(); ++cursor) {
-        const uint32_t u = bfsOrder[cursor];
-        const StorageNode& dir = tree_->nodes[u];
-        if (!dir.IsDir() || dir.childCount == 0 || dir.firstChildIdx >= nodeCount) {
-            continue;
-        }
-        const uint32_t end = (std::min)(static_cast<uint32_t>(nodeCount), dir.firstChildIdx + dir.childCount);
-        for (uint32_t c = dir.firstChildIdx; c < end; ++c) {
-            if (bfsOrder.size() < nodeCount) {
-                bfsOrder.push_back(c);
+    //    Detect parent-before-child BFS layout to skip allocating bfsOrder.
+    const StorageNode* const nodesData = tree_->nodes.data();
+    bool isParentBeforeChild = true;
+    for (uint32_t u = 0; u < static_cast<uint32_t>(nodeCount); ++u) {
+        const StorageNode& n = nodesData[u];
+        if (n.IsDir() && n.childCount > 0) {
+            if (n.firstChildIdx <= u || n.firstChildIdx >= nodeCount ||
+                n.childCount > nodeCount - n.firstChildIdx) {
+                isParentBeforeChild = false;
+                break;
             }
         }
     }
@@ -690,9 +708,8 @@ void StorageAnalysisView::RebuildLeaderboardData() {
     size_t matchingFolders = 0;
     size_t matchingRecent = 0;
 
-    for (size_t i = bfsOrder.size(); i > 0; --i) {
-        const uint32_t u = bfsOrder[i - 1];
-        const StorageNode& n = tree_->nodes[u];
+    auto processNode = [&](uint32_t u) {
+        const StorageNode& n = nodesData[u];
         if (!n.IsDir()) {
             if (n.categoryIndex == targetCat) {
                 const uint64_t aBytes = n.IsAllocatedKnown() ? n.allocatedBytes : n.logicalBytes;
@@ -709,7 +726,7 @@ void StorageAnalysisView::RebuildLeaderboardData() {
                     }
                 }
             }
-            continue;
+            return;
         }
 
         uint64_t sumL = 0;
@@ -732,6 +749,32 @@ void StorageAnalysisView::RebuildLeaderboardData() {
             ++matchingFolders;
             PushTopK(folderHeap, kMaxFolderRows, RankedIdx{metric, sumL, u});
         }
+    };
+
+    if (isParentBeforeChild) {
+        for (size_t i = nodeCount; i > 0; --i) {
+            processNode(static_cast<uint32_t>(i - 1));
+        }
+    } else {
+        std::vector<uint32_t> bfsOrder;
+        bfsOrder.reserve(nodeCount);
+        bfsOrder.push_back(0);
+        for (size_t cursor = 0; cursor < bfsOrder.size(); ++cursor) {
+            const uint32_t u = bfsOrder[cursor];
+            const StorageNode& dir = nodesData[u];
+            if (!dir.IsDir() || dir.childCount == 0 || dir.firstChildIdx >= nodeCount) {
+                continue;
+            }
+            const uint32_t end = (std::min)(static_cast<uint32_t>(nodeCount), dir.firstChildIdx + dir.childCount);
+            for (uint32_t c = dir.firstChildIdx; c < end; ++c) {
+                if (bfsOrder.size() < nodeCount) {
+                    bfsOrder.push_back(c);
+                }
+            }
+        }
+        for (size_t i = bfsOrder.size(); i > 0; --i) {
+            processNode(bfsOrder[i - 1]);
+        }
     }
 
     std::vector<ExtensionSummary> filteredExts;
@@ -753,8 +796,9 @@ void StorageAnalysisView::RebuildLeaderboardData() {
     tabCounts_[2] = (std::min)(kMaxRecentRows, matchingRecent);
     tabCounts_[3] = filteredExts.size();
 
-    auto fillFromHeap = [&](std::priority_queue<RankedIdx, std::vector<RankedIdx>, RankedIdxMinCmp>& heap,
-                            bool useCategorySums) {
+    auto buildRowsFromHeap = [&](std::priority_queue<RankedIdx, std::vector<RankedIdx>, RankedIdxMinCmp>& heap,
+                                 bool useCategorySums) -> std::vector<LeaderboardRow> {
+        std::vector<LeaderboardRow> rows;
         const std::vector<uint32_t> top = DrainTopKDesc(heap);
         uint64_t maxBytes = 0;
         for (uint32_t idx : top) {
@@ -762,9 +806,9 @@ void StorageAnalysisView::RebuildLeaderboardData() {
                                                : tree_->MetricBytes(idx, alloc);
             maxBytes = (std::max)(maxBytes, m);
         }
-        leaderboardRows_.reserve(top.size());
+        rows.reserve(top.size());
         for (uint32_t idx : top) {
-            const StorageNode& n = tree_->nodes[idx];
+            const StorageNode& n = nodesData[idx];
             LeaderboardRow row{};
             row.nodeIdx = idx;
             row.extId = n.extId;
@@ -793,46 +837,46 @@ void StorageAnalysisView::RebuildLeaderboardData() {
             row.barRatio = maxBytes > 0
                                ? static_cast<float>(static_cast<double>(metric) / static_cast<double>(maxBytes))
                                : 0.0f;
-            leaderboardRows_.push_back(std::move(row));
+            rows.push_back(std::move(row));
         }
+        return rows;
     };
 
-    switch (activeTab_) {
-        case LeaderboardTab::LargestFiles:
-            fillFromHeap(fileHeap, false);
-            break;
-        case LeaderboardTab::LargestFolders:
-            fillFromHeap(folderHeap, true);
-            break;
-        case LeaderboardTab::RecentLarge:
-            fillFromHeap(recentHeap, false);
-            break;
-        case LeaderboardTab::FileExtensions: {
-            uint64_t maxBytes = 0;
-            for (const ExtensionSummary& es : filteredExts) {
-                maxBytes = (std::max)(maxBytes, alloc ? es.allocatedBytes : es.logicalBytes);
-            }
-            leaderboardRows_.reserve(filteredExts.size());
-            for (const ExtensionSummary& es : filteredExts) {
-                const std::wstring_view extView = tree_->ExtensionOf(es.extId);
-                LeaderboardRow row{};
-                row.extId = es.extId;
-                row.categoryIndex = es.categoryIndex;
-                row.name = extView.empty() ? std::wstring(L"(no extension)") : std::wstring(extView);
-                row.secondaryText = StorageTree::CategoryLabel(es.categoryIndex);
-                row.logicalBytes = es.logicalBytes;
-                row.allocatedBytes = es.allocatedBytes;
-                row.allocatedKnown = true;
-                row.fileCount = es.fileCount;
-                const uint64_t metric = alloc ? es.allocatedBytes : es.logicalBytes;
-                row.barRatio = maxBytes > 0
-                                   ? static_cast<float>(static_cast<double>(metric) / static_cast<double>(maxBytes))
-                                   : 0.0f;
-                leaderboardRows_.push_back(std::move(row));
-            }
-            break;
+    cachedCatTabRows_[0] = buildRowsFromHeap(fileHeap, false);
+    cachedCatTabRows_[1] = buildRowsFromHeap(folderHeap, true);
+    cachedCatTabRows_[2] = buildRowsFromHeap(recentHeap, false);
+    {
+        std::vector<LeaderboardRow> extRows;
+        uint64_t maxBytes = 0;
+        for (const ExtensionSummary& es : filteredExts) {
+            maxBytes = (std::max)(maxBytes, alloc ? es.allocatedBytes : es.logicalBytes);
         }
+        extRows.reserve(filteredExts.size());
+        for (const ExtensionSummary& es : filteredExts) {
+            const std::wstring_view extView = tree_->ExtensionOf(es.extId);
+            LeaderboardRow row{};
+            row.extId = es.extId;
+            row.categoryIndex = es.categoryIndex;
+            row.name = extView.empty() ? std::wstring(L"(no extension)") : std::wstring(extView);
+            row.secondaryText = StorageTree::CategoryLabel(es.categoryIndex);
+            row.logicalBytes = es.logicalBytes;
+            row.allocatedBytes = es.allocatedBytes;
+            row.allocatedKnown = true;
+            row.fileCount = es.fileCount;
+            const uint64_t metric = alloc ? es.allocatedBytes : es.logicalBytes;
+            row.barRatio = maxBytes > 0
+                               ? static_cast<float>(static_cast<double>(metric) / static_cast<double>(maxBytes))
+                               : 0.0f;
+            extRows.push_back(std::move(row));
+        }
+        cachedCatTabRows_[3] = std::move(extRows);
     }
+    cachedCatTabCounts_ = tabCounts_;
+    cachedCatTreeGen_ = treeGeneration_;
+    cachedCatFilter_ = activeCategoryFilter_;
+    cachedCatAlloc_ = alloc;
+
+    leaderboardRows_ = cachedCatTabRows_[static_cast<size_t>(activeTab_)];
 }
 
 // ===========================================================================

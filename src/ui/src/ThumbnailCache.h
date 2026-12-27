@@ -3,19 +3,20 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <d2d1_1.h>
 #include <deque>
-#include <map>
+#include <list>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <wincodec.h>
 #include <windows.h>
 #include <wrl/client.h>
-
-#include "ffui/IconLru.h"
 
 namespace ffui {
 
@@ -43,6 +44,11 @@ public:
     bool Get(ID2D1DeviceContext* context, const std::wstring& path, UINT targetPx,
              ID2D1Bitmap1** outBitmap);
 
+    // Single-lock fast path combining Get() + Prefetch() on miss so callers avoid
+    // rebuilding the cache key and acquiring mutex_ twice.
+    bool GetOrPrefetch(ID2D1DeviceContext* context, const std::wstring& path, UINT targetPx,
+                       uint32_t attributes, ID2D1Bitmap1** outBitmap);
+
     // Drops device-dependent D2D bitmaps (e.g. on device loss or DPI change).
     void Flush();
 
@@ -61,12 +67,21 @@ private:
         uint32_t attributes = 0;
     };
 
+    struct CachedBitmapEntry {
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;
+        std::list<std::wstring>::iterator lruIt;
+    };
+
     static std::wstring MakeCacheKey(const std::wstring& path, UINT targetPx);
     static HBITMAP ResolveThumbnail(const std::wstring& path, UINT targetPx, uint32_t attributes);
     void WorkerMain();
     void WorkerLoop();
     HRESULT EnsureWicFactory();
-    bool ConvertPendingBitmap(ID2D1DeviceContext* context, const std::wstring& key, HBITMAP hbitmap);
+    bool ConvertPendingBitmap(ID2D1DeviceContext* context,
+                              const std::wstring& key,
+                              HBITMAP hbitmap,
+                              ID2D1Bitmap1** outBitmap);
+    void EnqueueLocked(const std::wstring& key, const std::wstring& path, UINT targetPx, uint32_t attributes);
 
     HWND owner_ = nullptr;
     std::thread worker_;
@@ -79,9 +94,9 @@ private:
     std::deque<Request> queue_;
     std::unordered_set<std::wstring> queuedSet_;
     std::unordered_set<std::wstring> failedSet_;
-    std::map<std::wstring, HBITMAP> pendingBitmaps_;
-    std::map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap1>> bitmaps_;
-    IconLru lru_;
+    std::unordered_map<std::wstring, HBITMAP> pendingBitmaps_;
+    std::unordered_map<std::wstring, CachedBitmapEntry> bitmaps_;
+    std::list<std::wstring> lruOrder_;
     Microsoft::WRL::ComPtr<IWICImagingFactory> wicFactory_;
 };
 

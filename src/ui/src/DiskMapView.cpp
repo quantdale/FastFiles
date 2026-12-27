@@ -478,6 +478,7 @@ void DiskMapView::SetTree(std::shared_ptr<const StorageTree> tree) {
     expandedNodes_.clear();
     zoomStack_.clear();
     hoveredHit_ = {};
+    cachedTooltip_.valid = false;
     hoveredTreeRow_ = -1;
     hoveredExtRow_ = -1;
 
@@ -510,6 +511,7 @@ void DiskMapView::SetTree(std::shared_ptr<const StorageTree> tree) {
         selectedNodeIdx_ = UINT32_MAX;
         highlightExtId_ = 0;
         visibleRows_.clear();
+        nodeToVisibleRow_.clear();
         sortedExtensions_.clear();
     }
 
@@ -914,6 +916,7 @@ void DiskMapView::RebuildBreadcrumbLayout() {
 
 void DiskMapView::RebuildVisibleTreeRows() {
     visibleRows_.clear();
+    nodeToVisibleRow_.clear();
     treeRowsDirty_ = false;
 
     if (!tree_ || tree_->Empty() || zoomRootIdx_ >= tree_->nodes.size()) {
@@ -951,6 +954,7 @@ void DiskMapView::AppendTreeSubtree(uint32_t nodeIdx, uint16_t depth, uint64_t p
                              node.firstChildIdx < tree_->nodes.size();
     const bool expanded = hasChildren && expandedNodes_.contains(nodeIdx);
 
+    nodeToVisibleRow_[nodeIdx] = static_cast<int>(visibleRows_.size());
     visibleRows_.push_back({nodeIdx, node.parentIdx, depth, pct, node.IsDir(), hasChildren, expanded});
 
     if (!expanded) {
@@ -964,65 +968,70 @@ void DiskMapView::AppendTreeSubtree(uint32_t nodeIdx, uint16_t depth, uint64_t p
         return;
     }
 
-    std::vector<uint32_t> children(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        children[i] = start + i;
-    }
-
     const StorageTree* t = tree_.get();
     const bool alloc = useAllocated_;
     const TreeSortColumn col = sortCol_;
     const bool asc = sortAsc_;
 
-    // Only sort when order differs from StorageTree's pre-sorted logical-descending order.
+    // Only copy & sort when order differs from StorageTree's pre-sorted logical-descending order.
     const bool alreadySorted = (!asc && !alloc &&
                                 (col == TreeSortColumn::Size || col == TreeSortColumn::PercentOfParent));
-    if (!alreadySorted && children.size() > 1) {
-        std::sort(children.begin(), children.end(), [t, alloc, col, asc](uint32_t aIdx, uint32_t bIdx) noexcept {
-            const StorageNode& a = t->nodes[aIdx];
-            const StorageNode& b = t->nodes[bIdx];
-            int cmp = 0;
-            switch (col) {
-                case TreeSortColumn::Name:
-                    cmp = CompareInsensitive(t->NameOf(aIdx), t->NameOf(bIdx));
-                    break;
-                case TreeSortColumn::PercentOfParent: {
-                    const uint64_t ma = t->MetricBytes(aIdx, alloc);
-                    const uint64_t mb = t->MetricBytes(bIdx, alloc);
-                    cmp = (ma < mb) ? -1 : (ma > mb ? 1 : 0);
-                    break;
-                }
-                case TreeSortColumn::Size:
-                    cmp = (a.logicalBytes < b.logicalBytes) ? -1 : (a.logicalBytes > b.logicalBytes ? 1 : 0);
-                    break;
-                case TreeSortColumn::OnDisk: {
-                    const uint64_t aa = a.IsAllocatedKnown() ? a.allocatedBytes : a.logicalBytes;
-                    const uint64_t ab = b.IsAllocatedKnown() ? b.allocatedBytes : b.logicalBytes;
-                    cmp = (aa < ab) ? -1 : (aa > ab ? 1 : 0);
-                    break;
-                }
-                case TreeSortColumn::Items: {
-                    const uint64_t ia = static_cast<uint64_t>(a.fileCount) + static_cast<uint64_t>(a.folderCount);
-                    const uint64_t ib = static_cast<uint64_t>(b.fileCount) + static_cast<uint64_t>(b.folderCount);
-                    cmp = (ia < ib) ? -1 : (ia > ib ? 1 : 0);
-                    break;
-                }
-                case TreeSortColumn::Files:
-                    cmp = (a.fileCount < b.fileCount) ? -1 : (a.fileCount > b.fileCount ? 1 : 0);
-                    break;
-                case TreeSortColumn::Folders:
-                    cmp = (a.folderCount < b.folderCount) ? -1 : (a.folderCount > b.folderCount ? 1 : 0);
-                    break;
-            }
-            if (cmp == 0) {
-                if (a.IsDir() != b.IsDir()) {
-                    return a.IsDir();
-                }
-                return CompareInsensitive(t->NameOf(aIdx), t->NameOf(bIdx)) < 0;
-            }
-            return asc ? (cmp < 0) : (cmp > 0);
-        });
+    if (alreadySorted || count <= 1) {
+        for (uint32_t i = 0; i < count; ++i) {
+            AppendTreeSubtree(start + i, static_cast<uint16_t>(depth + 1), myBytes);
+        }
+        return;
     }
+
+    std::vector<uint32_t> children(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        children[i] = start + i;
+    }
+
+    std::sort(children.begin(), children.end(), [t, alloc, col, asc](uint32_t aIdx, uint32_t bIdx) noexcept {
+        const StorageNode& a = t->nodes[aIdx];
+        const StorageNode& b = t->nodes[bIdx];
+        int cmp = 0;
+        switch (col) {
+            case TreeSortColumn::Name:
+                cmp = CompareInsensitive(t->NameOf(aIdx), t->NameOf(bIdx));
+                break;
+            case TreeSortColumn::PercentOfParent: {
+                const uint64_t ma = t->MetricBytes(aIdx, alloc);
+                const uint64_t mb = t->MetricBytes(bIdx, alloc);
+                cmp = (ma < mb) ? -1 : (ma > mb ? 1 : 0);
+                break;
+            }
+            case TreeSortColumn::Size:
+                cmp = (a.logicalBytes < b.logicalBytes) ? -1 : (a.logicalBytes > b.logicalBytes ? 1 : 0);
+                break;
+            case TreeSortColumn::OnDisk: {
+                const uint64_t aa = a.IsAllocatedKnown() ? a.allocatedBytes : a.logicalBytes;
+                const uint64_t ab = b.IsAllocatedKnown() ? b.allocatedBytes : b.logicalBytes;
+                cmp = (aa < ab) ? -1 : (aa > ab ? 1 : 0);
+                break;
+            }
+            case TreeSortColumn::Items: {
+                const uint64_t ia = static_cast<uint64_t>(a.fileCount) + static_cast<uint64_t>(a.folderCount);
+                const uint64_t ib = static_cast<uint64_t>(b.fileCount) + static_cast<uint64_t>(b.folderCount);
+                cmp = (ia < ib) ? -1 : (ia > ib ? 1 : 0);
+                break;
+            }
+            case TreeSortColumn::Files:
+                cmp = (a.fileCount < b.fileCount) ? -1 : (a.fileCount > b.fileCount ? 1 : 0);
+                break;
+            case TreeSortColumn::Folders:
+                cmp = (a.folderCount < b.folderCount) ? -1 : (a.folderCount > b.folderCount ? 1 : 0);
+                break;
+        }
+        if (cmp == 0) {
+            if (a.IsDir() != b.IsDir()) {
+                return a.IsDir();
+            }
+            return CompareInsensitive(t->NameOf(aIdx), t->NameOf(bIdx)) < 0;
+        }
+        return asc ? (cmp < 0) : (cmp > 0);
+    });
 
     for (uint32_t childIdx : children) {
         AppendTreeSubtree(childIdx, static_cast<uint16_t>(depth + 1), myBytes);
@@ -1930,70 +1939,100 @@ void DiskMapView::RenderTreemapTooltip(ID2D1DeviceContext* ctx,
     if (displayIdx >= tree_->nodes.size()) {
         return;
     }
-    const StorageNode& node = tree_->nodes[displayIdx];
-    const TreemapLeafTile* leaf = (hoveredHit_.tileIndex < treemap_.LeafTiles().size())
-                                      ? &treemap_.LeafTiles()[hoveredHit_.tileIndex]
-                                      : nullptr;
 
-    std::wstring title;
-    if (hoveredHit_.isAggregated) {
-        title = FormatCount(hoveredHit_.aggregatedCount) + L" small items in " +
-                std::wstring(tree_->NameOf(displayIdx));
-    } else {
-        title = std::wstring(tree_->NameOf(displayIdx));
-    }
+    const bool cacheHit = cachedTooltip_.valid &&
+                          cachedTooltip_.treeGeneration == treeGeneration_ &&
+                          cachedTooltip_.zoomRootIdx == zoomRootIdx_ &&
+                          cachedTooltip_.tileIndex == hoveredHit_.tileIndex &&
+                          cachedTooltip_.displayIdx == displayIdx &&
+                          cachedTooltip_.isAggregated == hoveredHit_.isAggregated &&
+                          cachedTooltip_.useAllocated == useAllocated_ &&
+                          cachedTooltip_.darkTheme == darkTheme &&
+                          cachedTooltip_.colorblindSafe == colorblindSafe_ &&
+                          cachedTooltip_.colorByExtension == colorByExtension_;
 
-    std::wstring badge;
-    D2D1_COLOR_F swatchColor = theme.accent;
-    if (hoveredHit_.isAggregated) {
-        badge = L"Collapsed";
-        swatchColor = theme.textSecondary;
-    } else if (node.IsDir()) {
-        badge = L"Folder";
-        swatchColor = theme.folderGlyph;
-    } else {
-        const std::wstring_view ext = tree_->ExtensionOf(node.extId);
-        badge = StorageTree::CategoryLabel(node.categoryIndex);
-        if (!ext.empty()) {
-            badge += L" · ";
-            badge.append(ext.data(), ext.size());
+    if (!cacheHit) {
+        const StorageNode& node = tree_->nodes[displayIdx];
+        const TreemapLeafTile* leaf = (hoveredHit_.tileIndex < treemap_.LeafTiles().size())
+                                          ? &treemap_.LeafTiles()[hoveredHit_.tileIndex]
+                                          : nullptr;
+
+        if (hoveredHit_.isAggregated) {
+            cachedTooltip_.title = FormatCount(hoveredHit_.aggregatedCount) + L" small items in " +
+                                   std::wstring(tree_->NameOf(displayIdx));
+        } else {
+            cachedTooltip_.title = std::wstring(tree_->NameOf(displayIdx));
         }
-        swatchColor = CushionTreemap::ExtensionColor(ext, node.categoryIndex, darkTheme,
-                                                     colorblindSafe_, colorByExtension_);
-    }
 
-    const std::wstring relPath = BuildRelativePath(*tree_, zoomRootIdx_, displayIdx);
-    const uint64_t logicalBytes = hoveredHit_.isAggregated && leaf ? leaf->bytes : node.logicalBytes;
-    const uint64_t allocBytes = hoveredHit_.isAggregated
-                                    ? logicalBytes
-                                    : (node.IsAllocatedKnown() ? node.allocatedBytes : node.logicalBytes);
+        if (hoveredHit_.isAggregated) {
+            cachedTooltip_.badge = L"Collapsed";
+            cachedTooltip_.swatchColor = theme.textSecondary;
+        } else if (node.IsDir()) {
+            cachedTooltip_.badge = L"Folder";
+            cachedTooltip_.swatchColor = theme.folderGlyph;
+        } else {
+            const std::wstring_view ext = tree_->ExtensionOf(node.extId);
+            cachedTooltip_.badge = StorageTree::CategoryLabel(node.categoryIndex);
+            if (!ext.empty()) {
+                cachedTooltip_.badge += L" · ";
+                cachedTooltip_.badge.append(ext.data(), ext.size());
+            }
+            cachedTooltip_.swatchColor = CushionTreemap::ExtensionColor(ext, node.categoryIndex, darkTheme,
+                                                                        colorblindSafe_, colorByExtension_);
+        }
 
-    uint64_t parentBytes = 0;
-    if (hoveredHit_.parentNodeIdx < tree_->nodes.size()) {
-        parentBytes = tree_->MetricBytes(hoveredHit_.parentNodeIdx, useAllocated_);
-    }
-    const uint64_t metricBytes = hoveredHit_.isAggregated
-                                     ? logicalBytes
-                                     : tree_->MetricBytes(displayIdx, useAllocated_);
-    const float pctOfParent = parentBytes > 0
-                                  ? static_cast<float>((static_cast<double>(metricBytes) / static_cast<double>(parentBytes)) * 100.0)
-                                  : 100.0f;
+        cachedTooltip_.relPath = BuildRelativePath(*tree_, zoomRootIdx_, displayIdx);
+        const uint64_t logicalBytes = hoveredHit_.isAggregated && leaf ? leaf->bytes : node.logicalBytes;
+        const uint64_t allocBytes = hoveredHit_.isAggregated
+                                        ? logicalBytes
+                                        : (node.IsAllocatedKnown() ? node.allocatedBytes : node.logicalBytes);
 
-    std::wstring onDiskStr = FormatSize(allocBytes);
-    if (!hoveredHit_.isAggregated && node.IsCloudPlaceholder()) {
-        onDiskStr += L" (Cloud-only)";
-    } else if (!hoveredHit_.isAggregated && node.IsSparseOrCompressed() && allocBytes < logicalBytes) {
-        onDiskStr += L" (Sparse/Compressed)";
-    }
+        uint64_t parentBytes = 0;
+        if (hoveredHit_.parentNodeIdx < tree_->nodes.size()) {
+            parentBytes = tree_->MetricBytes(hoveredHit_.parentNodeIdx, useAllocated_);
+        }
+        const uint64_t metricBytes = hoveredHit_.isAggregated
+                                         ? logicalBytes
+                                         : tree_->MetricBytes(displayIdx, useAllocated_);
+        const float pctOfParent = parentBytes > 0
+                                      ? static_cast<float>((static_cast<double>(metricBytes) / static_cast<double>(parentBytes)) * 100.0)
+                                      : 100.0f;
 
-    const std::wstring metricsLine = L"Size: " + FormatSize(logicalBytes) +
+        std::wstring onDiskStr = FormatSize(allocBytes);
+        if (!hoveredHit_.isAggregated && node.IsCloudPlaceholder()) {
+            onDiskStr += L" (Cloud-only)";
+        } else if (!hoveredHit_.isAggregated && node.IsSparseOrCompressed() && allocBytes < logicalBytes) {
+            onDiskStr += L" (Sparse/Compressed)";
+        }
+
+        cachedTooltip_.metricsLine = L"Size: " + FormatSize(logicalBytes) +
                                      L"   ·   On disk: " + onDiskStr +
                                      L"   ·   " + FormatPercent(pctOfParent) + L" of parent";
-    const std::wstring hintLine = L"Click to select in tree  ·  Double-click to zoom";
+        cachedTooltip_.titleEstW = EstimateTextWidth(cachedTooltip_.title, 13.0f, true);
+        cachedTooltip_.badgeEstW = EstimateTextWidth(cachedTooltip_.badge, 11.5f, true);
+        cachedTooltip_.metricsEstW = EstimateTextWidth(cachedTooltip_.metricsLine, 11.5f);
+        cachedTooltip_.treeGeneration = treeGeneration_;
+        cachedTooltip_.zoomRootIdx = zoomRootIdx_;
+        cachedTooltip_.tileIndex = hoveredHit_.tileIndex;
+        cachedTooltip_.displayIdx = displayIdx;
+        cachedTooltip_.isAggregated = hoveredHit_.isAggregated;
+        cachedTooltip_.useAllocated = useAllocated_;
+        cachedTooltip_.darkTheme = darkTheme;
+        cachedTooltip_.colorblindSafe = colorblindSafe_;
+        cachedTooltip_.colorByExtension = colorByExtension_;
+        cachedTooltip_.valid = true;
+    }
+
+    const std::wstring& title = cachedTooltip_.title;
+    const std::wstring& badge = cachedTooltip_.badge;
+    const std::wstring& relPath = cachedTooltip_.relPath;
+    const std::wstring& metricsLine = cachedTooltip_.metricsLine;
+    const D2D1_COLOR_F swatchColor = cachedTooltip_.swatchColor;
+    constexpr std::wstring_view hintLine = L"Click to select in tree  ·  Double-click to zoom";
 
     const float cardW = std::clamp(
-        (std::max)(EstimateTextWidth(metricsLine, 11.5f) + 32.0f,
-                   EstimateTextWidth(title, 13.0f, true) + EstimateTextWidth(badge, 11.5f, true) + 56.0f),
+        (std::max)(cachedTooltip_.metricsEstW + 32.0f,
+                   cachedTooltip_.titleEstW + cachedTooltip_.badgeEstW + 56.0f),
         270.0f,
         (std::min)(430.0f, (std::max)(270.0f, RectWidth(treemapRect_) - 16.0f)));
     const float cardH = 92.0f;
@@ -2022,7 +2061,7 @@ void DiskMapView::RenderTreemapTooltip(ID2D1DeviceContext* ctx,
     UiDrawRoundedRect(ctx, cardR, renderer.SolidBrush(theme.border), 8.0f, 1.0f);
 
     // Row 1: Swatch + Filename + Badge.
-    const float badgeW = std::clamp(EstimateTextWidth(badge, 11.5f, true) + 14.0f, 48.0f, 148.0f);
+    const float badgeW = std::clamp(cachedTooltip_.badgeEstW + 14.0f, 48.0f, 148.0f);
     const D2D1_RECT_F swatchR = D2D1::RectF(cardR.left + 12.0f, cardR.top + 13.0f,
                                             cardR.left + 22.0f, cardR.top + 23.0f);
     UiFillRoundedRect(ctx, swatchR, renderer.SolidBrush(swatchColor), 3.0f);
@@ -2651,11 +2690,9 @@ bool DiskMapView::OnKeyDown(WPARAM vk, bool /*ctrl*/, bool /*shift*/) {
                 return false;
             }
             int curRow = -1;
-            for (size_t i = 0; i < visibleRows_.size(); ++i) {
-                if (visibleRows_[i].nodeIdx == selectedNodeIdx_) {
-                    curRow = static_cast<int>(i);
-                    break;
-                }
+            const auto rowIt = nodeToVisibleRow_.find(selectedNodeIdx_);
+            if (rowIt != nodeToVisibleRow_.end()) {
+                curRow = rowIt->second;
             }
             const int maxIdx = static_cast<int>(visibleRows_.size()) - 1;
             const int pageRows = (std::max)(1, static_cast<int>(RectHeight(treeViewportRect_) / kTreeRowHeight) - 1);
@@ -2774,12 +2811,10 @@ void DiskMapView::ExpandAncestorsAndScrollTo(uint32_t nodeIdx) {
     }
     if (inZoomSubtree) {
         RebuildVisibleTreeRows();
-        for (size_t i = 0; i < visibleRows_.size(); ++i) {
-            if (visibleRows_[i].nodeIdx == nodeIdx) {
-                const float rowTop = static_cast<float>(i) * kTreeRowHeight;
-                treeScrollbar_.EnsureVisible(rowTop, rowTop + kTreeRowHeight, kTreeRowHeight);
-                break;
-            }
+        const auto rowIt = nodeToVisibleRow_.find(nodeIdx);
+        if (rowIt != nodeToVisibleRow_.end()) {
+            const float rowTop = static_cast<float>(rowIt->second) * kTreeRowHeight;
+            treeScrollbar_.EnsureVisible(rowTop, rowTop + kTreeRowHeight, kTreeRowHeight);
         }
     }
 }

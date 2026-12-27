@@ -22,18 +22,19 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <d2d1_1.h>
 #include <deque>
-#include <map>
+#include <list>
 #include <mutex>
 #include <string>
-#include <unordered_set>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <wincodec.h>
 #include <windows.h>
 #include <wrl/client.h>
-
-#include "ffui/IconLru.h"
 
 namespace ffui {
 
@@ -94,12 +95,41 @@ public:
 private:
     static constexpr std::size_t kMaxCachedBitmaps = 512;
 
+    struct TransparentHash {
+        using is_transparent = void;
+        size_t operator()(std::wstring_view sv) const noexcept {
+            size_t h = 14695981039346656037ULL;
+            for (wchar_t ch : sv) {
+                h ^= static_cast<size_t>(static_cast<uint16_t>(ch));
+                h *= 1099511628211ULL;
+            }
+            return h;
+        }
+    };
+
+    struct TransparentEqual {
+        using is_transparent = void;
+        bool operator()(std::wstring_view a, std::wstring_view b) const noexcept {
+            return a == b;
+        }
+    };
+
+    struct CachedBitmapEntry {
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;
+        std::list<std::wstring>::iterator lruIt;
+    };
+
     void WorkerMain();
     void WorkerLoop();
     static HICON ResolveIcon(const std::wstring& key);
-    static std::wstring NormalizeCacheKey(const std::wstring& key);
+    static std::wstring NormalizeCacheKey(std::wstring_view key);
     HRESULT EnsureWicFactory();
-    bool ConvertPendingIcon(ID2D1DeviceContext* context, const std::wstring& key, HICON icon);
+    bool ConvertPendingIcon(ID2D1DeviceContext* context,
+                            const std::wstring& key,
+                            HICON icon,
+                            float dpiScale,
+                            float iconSizeDip,
+                            ID2D1Bitmap1** outBitmap);
 
     HWND owner_ = nullptr;
     std::thread worker_;
@@ -107,14 +137,12 @@ private:
     std::condition_variable workAvailable_;
     std::atomic<bool> stopping_{false};
     std::deque<std::wstring> queue_;                      // keys queued for the worker
-    std::unordered_set<std::wstring> queuedSet_;           // O(1) dedup for queue_
-    std::map<std::wstring, HICON> pendingIcons_;          // resolved, awaiting UI-thread conversion (owns HICONs)
-    std::map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap1>> bitmaps_;  // UI-thread bitmap cache
-    // active-path-runtime-resilience 2.5: keep recency state independent from
-    // device resources and avoid mutable list iterators across cache flushes.
-    IconLru lru_;
+    std::unordered_set<std::wstring, TransparentHash, TransparentEqual> queuedSet_;  // O(1) dedup for queue_
+    std::unordered_map<std::wstring, HICON, TransparentHash, TransparentEqual> pendingIcons_;  // resolved, awaiting UI-thread conversion (owns HICONs)
+    std::unordered_map<std::wstring, CachedBitmapEntry, TransparentHash, TransparentEqual> bitmaps_;  // UI-thread bitmap cache
+    std::list<std::wstring> lruOrder_;                    // O(1) LRU order (front = most recent)
     Microsoft::WRL::ComPtr<IWICImagingFactory> wicFactory_;  // UI thread only
-    float dpiScale_ = 1.0f;                               // last-seen DPI scale
+    float dpiScale_ = 1.0f;                               // cached DPI scale (updated on ctor, Flush, or context DPI change)
     float iconSizeDip_ = 16.0f;                           // last-seen density icon size
 };
 

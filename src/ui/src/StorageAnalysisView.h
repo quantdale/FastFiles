@@ -254,6 +254,14 @@ private:
     uint32_t largestFolderNodeIdx_ = UINT32_MAX;
     bool dataDirty_ = true;
 
+    // Cached cross-filtered category rollup across all 4 tabs so switching tabs
+    // never re-runs the full O(N) tree rollup when filter/tree/metric are unchanged.
+    uint64_t cachedCatTreeGen_ = 0;
+    int8_t cachedCatFilter_ = -2;
+    bool cachedCatAlloc_ = false;
+    std::array<std::vector<LeaderboardRow>, 4> cachedCatTabRows_{};
+    std::array<size_t, 4> cachedCatTabCounts_{};
+
     // Layout geometry (bounds in DIPs, inner section rects in content-space DIPs).
     D2D1_RECT_F bounds_{};
     ScrollbarState scrollbar_{};
