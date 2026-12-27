@@ -491,10 +491,10 @@ FF_TEST(smoke_ipc_named_pipe, OverlappedRoundTripBoundsRejectionAndSquatGuard) {
             (void)ffipc::WriteFrameOverlapped(
                 serverPipe, frame.header.messageType, frame.payload.data(),
                 static_cast<uint32_t>(frame.payload.size()), listener.ShutdownEvent(), deadline);
+            FlushFileBuffers(serverPipe);
         } else if (status == ffipc::FrameReadStatus::InvalidFrame) {
             ++invalidFramesRejected;
         }
-        FlushFileBuffers(serverPipe);
         DisconnectNamedPipe(serverPipe);
         CloseHandle(serverPipe);
     });
@@ -714,25 +714,28 @@ FF_TEST(smoke_uiserver_degraded_e2e, BroadIndexedSearchTruncatesCleanlyWithinWir
     setting.enabled = true;
     pipeline.SetVolumeRules(volId, setting);
 
-    // Populate >4,000 entries matching 1-char query "a" with realistic folder +
-    // filename lengths so the ranked 4,096-candidate set exceeds the 1 MiB wire frame.
+    // Populate enough entries matching 1-char query "a" with a compact folder
+    // and 250-char filenames (~572 wire bytes/candidate) so ~1,900 ranked
+    // results overflow the 1 MiB wire frame cleanly without spending seconds in
+    // Debug SQLite inserts or per-comparison folder-penalty scans.
     std::vector<ffprotocol::MftRecordV2> batch;
-    batch.reserve(4206);
+    batch.reserve(1902);
     batch.push_back(MakeMftV2(5, 5, u"Z:", 0, 0, 0x10));
-    batch.push_back(MakeMftV2(10, 5, u"Workspace", 0, 0, 0x10));
-    batch.push_back(MakeMftV2(11, 10, u"FastFilesRegression", 0, 0, 0x10));
-    batch.push_back(MakeMftV2(12, 11, u"WireFrameBudgetDirectory", 0, 0, 0x10));
-    batch.push_back(MakeMftV2(13, 12, u"NestedLevelOne", 0, 0, 0x10));
-    batch.push_back(MakeMftV2(14, 13, u"NestedLevelTwo", 0, 0, 0x10));
+    batch.push_back(MakeMftV2(10, 5, u"W", 0, 0, 0x10));
 
-    for (uint32_t i = 0; i < 4200; ++i) {
-        std::u16string name = u"alpha_wire_budget_candidate_entry_";
+    std::u16string padding(240, u'x');
+    for (uint32_t i = 0; i < 1900; ++i) {
+        std::u16string name;
+        name.reserve(250);
+        name.push_back(u'a');
         name.push_back(static_cast<char16_t>(u'0' + (i / 1000) % 10));
         name.push_back(static_cast<char16_t>(u'0' + (i / 100) % 10));
         name.push_back(static_cast<char16_t>(u'0' + (i / 10) % 10));
         name.push_back(static_cast<char16_t>(u'0' + i % 10));
+        name.push_back(u'_');
+        name.append(padding);
         name.append(u".dat");
-        batch.push_back(MakeMftV2(1000u + i, 14, name, 4096u + i, 8192u));
+        batch.push_back(MakeMftV2(1000u + i, 10, name, 4096u + i, 8192u));
     }
     FF_REQUIRE_TRUE(pipeline.ApplyMftBatch(volId, batch));
     FF_REQUIRE_TRUE(pipeline.MarkScanComplete(volId));
