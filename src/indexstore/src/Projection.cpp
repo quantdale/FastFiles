@@ -16,24 +16,57 @@ namespace {
 constexpr uint32_t kFileAttributeDirectory = 0x00000010;
 constexpr size_t kMaxProjectionPathDepth = 4096;
 
-bool IsAsciiLower(std::u16string_view name) {
+struct AsciiNameInfo {
+    uint64_t charMask = 0;
+    bool isAscii = true;
+    bool isAsciiLower = true;
+};
+
+constexpr char16_t FoldAsciiChar(char16_t ch) noexcept {
+    return (ch >= u'A' && ch <= u'Z') ? static_cast<char16_t>(ch + (u'a' - u'A')) : ch;
+}
+
+AsciiNameInfo InspectNameAscii(std::u16string_view name) noexcept {
+    AsciiNameInfo info;
+    uint64_t mask = 0;
+    for (char16_t ch : name) {
+        if (ch > 0x7f) {
+            info.isAscii = false;
+            info.isAsciiLower = false;
+            mask |= (uint64_t{1} << 63);
+            continue;
+        }
+        if (ch >= u'A' && ch <= u'Z') {
+            info.isAsciiLower = false;
+            ch = static_cast<char16_t>(ch + (u'a' - u'A'));
+        }
+        unsigned bit = 63u;
+        if (ch >= u'a' && ch <= u'z') {
+            bit = static_cast<unsigned>(ch - u'a');
+        } else if (ch >= u'0' && ch <= u'9') {
+            bit = 26u + static_cast<unsigned>(ch - u'0');
+        } else if (ch == u'.') {
+            bit = 36u;
+        } else if (ch == u'-') {
+            bit = 37u;
+        } else if (ch == u'_') {
+            bit = 38u;
+        } else if (ch == u' ') {
+            bit = 39u;
+        } else {
+            bit = 40u + ((static_cast<unsigned>(ch) * 31u) % 23u);
+        }
+        mask |= (uint64_t{1} << bit);
+    }
+    info.charMask = mask;
+    return info;
+}
+
+bool IsAscii(std::u16string_view name) noexcept {
     for (const char16_t ch : name) {
-        if (ch > 0x7f || (ch >= u'A' && ch <= u'Z')) return false;
+        if (ch > 0x7f) return false;
     }
     return true;
-}
-
-bool IsAscii(std::u16string_view name) {
-    return std::all_of(name.begin(), name.end(), [](const char16_t ch) { return ch <= 0x7f; });
-}
-
-std::u16string FoldAscii(std::u16string_view name) {
-    std::u16string folded;
-    folded.reserve(name.size());
-    for (const char16_t ch : name) {
-        folded.push_back(ch >= u'A' && ch <= u'Z' ? static_cast<char16_t>(ch + (u'a' - u'A')) : ch);
-    }
-    return folded;
 }
 
 // large-index-lifecycle-and-search-scalability review-remediation (P2-A):
@@ -121,22 +154,124 @@ bool NameNeedsExceptionalFallback(const std::u16string_view name) {
     return false;
 }
 
-uint64_t PackTrigram(std::u16string_view value, size_t offset) {
-    return static_cast<uint64_t>(value[offset]) |
-           (static_cast<uint64_t>(value[offset + 1]) << 16) |
-           (static_cast<uint64_t>(value[offset + 2]) << 32);
+constexpr size_t kStackTrigramCapacity = 256;
+
+// Extracts sorted unique ASCII-folded trigrams from `name` into a stack buffer
+// (zero heap allocations for names up to 258 code units), spilling to
+// `heapFallback` only for unusually long names.
+std::span<const uint64_t> ExtractUniqueTrigrams(std::u16string_view name,
+                                                uint64_t* stackBuf,
+                                                size_t stackCap,
+                                                std::vector<uint64_t>& heapFallback) {
+    if (name.size() < 3) return {};
+    const size_t count = name.size() - 2;
+    uint64_t* out = stackBuf;
+    if (count > stackCap) {
+        heapFallback.resize(count);
+        out = heapFallback.data();
+    }
+    const char16_t* const data = name.data();
+    char16_t c0 = FoldAsciiChar(data[0]);
+    char16_t c1 = FoldAsciiChar(data[1]);
+    for (size_t i = 0; i < count; ++i) {
+        const char16_t c2 = FoldAsciiChar(data[i + 2]);
+        out[i] = static_cast<uint64_t>(c0) |
+                 (static_cast<uint64_t>(c1) << 16) |
+                 (static_cast<uint64_t>(c2) << 32);
+        c0 = c1;
+        c1 = c2;
+    }
+    if (count <= 32) {
+        // Insertion sort is faster than std::sort for typical 10-30 char filenames.
+        for (size_t i = 1; i < count; ++i) {
+            const uint64_t key = out[i];
+            size_t j = i;
+            while (j > 0 && out[j - 1] > key) {
+                out[j] = out[j - 1];
+                --j;
+            }
+            out[j] = key;
+        }
+    } else {
+        std::sort(out, out + count);
+    }
+    size_t uniqueCount = 1;
+    for (size_t i = 1; i < count; ++i) {
+        if (out[i] != out[uniqueCount - 1]) {
+            out[uniqueCount++] = out[i];
+        }
+    }
+    return std::span<const uint64_t>(out, uniqueCount);
 }
 
-std::vector<uint64_t> UniqueTrigrams(std::u16string_view value) {
-    std::vector<uint64_t> result;
-    if (value.size() < 3) return result;
-    result.reserve(value.size() - 2);
-    for (size_t index = 0; index + 2 < value.size(); ++index) {
-        result.push_back(PackTrigram(value, index));
+// Galloping / two-pointer sorted-span intersection. When `cap != 0`, aborts
+// and returns false as soon as `out.size() > cap` (used ONLY on the final
+// intersection pass after all trigrams have been intersected).
+bool IntersectSortedSpans(std::span<const uint32_t> left,
+                          std::span<const uint32_t> right,
+                          std::vector<uint32_t>& out,
+                          uint64_t charMask,
+                          const std::vector<uint64_t>& nameCharMasks,
+                          size_t cap) {
+    out.clear();
+    if (left.empty() || right.empty()) return true;
+    const auto* a = left.data();
+    const auto* aEnd = a + left.size();
+    const auto* b = right.data();
+    const auto* bEnd = b + right.size();
+    if (left.size() > right.size()) {
+        std::swap(a, b);
+        std::swap(aEnd, bEnd);
     }
-    std::sort(result.begin(), result.end());
-    result.erase(std::unique(result.begin(), result.end()), result.end());
-    return result;
+    const size_t smallLen = static_cast<size_t>(aEnd - a);
+    const size_t largeLen = static_cast<size_t>(bEnd - b);
+
+    const auto emit = [&](uint32_t slot) -> bool {
+        if (charMask != 0 &&
+            (slot >= nameCharMasks.size() || (nameCharMasks[slot] & charMask) != charMask)) {
+            return true;
+        }
+        out.push_back(slot);
+        return cap == 0 || out.size() <= cap;
+    };
+
+    if (smallLen * 8 < largeLen) {
+        // Galloping (exponential search + lower_bound) when |small| << |large|.
+        while (a < aEnd && b < bEnd) {
+            const uint32_t target = *a++;
+            if (*b < target) {
+                size_t step = 1;
+                const auto* hi = b + 1;
+                while (hi < bEnd && *hi < target) {
+                    b = hi;
+                    step <<= 1;
+                    hi = (static_cast<size_t>(bEnd - b) > step) ? (b + step) : bEnd;
+                }
+                b = std::lower_bound(b, hi, target);
+                if (b == bEnd) break;
+            }
+            if (*b == target) {
+                if (!emit(target)) return false;
+                ++b;
+            }
+        }
+        return true;
+    }
+
+    while (a < aEnd && b < bEnd) {
+        const uint32_t av = *a;
+        const uint32_t bv = *b;
+        if (av < bv) {
+            ++a;
+        } else if (bv < av) {
+            ++b;
+        } else {
+            if (!emit(av)) return false;
+            ++a;
+            ++b;
+        }
+    }
+    return true;
 }
 
 void InsertSorted(std::vector<uint32_t>& values, uint32_t value) {
@@ -238,13 +373,15 @@ size_t Projection::EstimatedMemoryBytes() const noexcept {
         + namePool_.MemoryUsageBytes()
         + filenameExceptionalEntries_.capacity() * sizeof(uint32_t)
         + nameCharMasks_.capacity() * sizeof(uint64_t)
-        + lastAccessTimes_.capacity() * sizeof(uint64_t);
-    for (const auto& [trigram, posting] : filenameTrigramPostings_) {
+        + lastAccessTimes_.capacity() * sizeof(uint64_t)
+        + filenameTrigramCsr_.capacity() * sizeof(uint32_t)
+        + filenameTrigramTable_.MemoryUsageBytes();
+    for (const auto& [trigram, posting] : filenameTrigramDynamic_) {
         (void)trigram;
         result += sizeof(uint64_t) + sizeof(std::vector<uint32_t>)
             + posting.capacity() * sizeof(uint32_t);
     }
-    result += filenameTrigramPostings_.bucket_count() * sizeof(void*);
+    result += filenameTrigramDynamic_.bucket_count() * sizeof(void*);
     return result;
 }
 
@@ -307,15 +444,14 @@ Projection::MemoryBreakdown Projection::GetMemoryBreakdown() const noexcept {
     result.nameHashPayloadBytes = namePool_.HashBucketPayloadBytes();
     result.nameBytes = namePool_.MemoryUsageBytes();
 
-    // Secondary filename accelerator: trigram -> sorted posting vectors plus
-    // a sorted fold-exceptional entry list (names that could match an ASCII
-    // needle through a non-ASCII unit under the host ordinal table, plus all
-    // surrogate-bearing names). Posting vector capacity (not only the
-    // payload size) is reported, because the vectors are push_back-built and
-    // never shrunk to fit.
+    // Secondary filename accelerator: compact CSR trigram table + copy-on-write
+    // dynamic overlay for incremental mutations, plus the sorted fold-exceptional
+    // entry list and dense charMask64 vector.
     result.filenameIndexValid = filenameIndexValid_;
-    result.filenameIndexDistinctTrigrams = filenameTrigramPostings_.size();
-    for (const auto& [trigram, posting] : filenameTrigramPostings_) {
+    result.filenameIndexDistinctTrigrams = filenameTrigramCsrLiveKeys_ + filenameTrigramDynamic_.size();
+    result.filenameIndexPostingSlots = filenameTrigramCsr_.capacity();
+    result.filenameIndexPostingPayload = filenameTrigramCsrLivePostings_;
+    for (const auto& [trigram, posting] : filenameTrigramDynamic_) {
         (void)trigram;
         result.filenameIndexPostingSlots += posting.capacity();
         result.filenameIndexPostingPayload += posting.size();
@@ -323,11 +459,13 @@ Projection::MemoryBreakdown Projection::GetMemoryBreakdown() const noexcept {
     result.filenameIndexPostingBytes =
         result.filenameIndexPostingSlots * sizeof(uint32_t);
     result.filenameIndexPostingHeaderBytes =
-        result.filenameIndexDistinctTrigrams * sizeof(std::vector<uint32_t>);
-    result.filenameIndexBucketCount = filenameTrigramPostings_.bucket_count();
-    result.filenameIndexBucketBytes = filenameTrigramPostings_.bucket_count() * sizeof(void*);
+        filenameTrigramDynamic_.size() * sizeof(std::vector<uint32_t>);
+    result.filenameIndexBucketCount =
+        filenameTrigramTable_.bucket_count() + filenameTrigramDynamic_.bucket_count();
+    result.filenameIndexBucketBytes =
+        filenameTrigramTable_.MemoryUsageBytes() + filenameTrigramDynamic_.bucket_count() * sizeof(void*);
     result.filenameIndexApproxNodeBytes =
-        result.filenameIndexDistinctTrigrams * sizeof(uint64_t)
+        filenameTrigramDynamic_.size() * sizeof(uint64_t)
         + result.filenameIndexPostingHeaderBytes;
     result.filenameIndexExceptionalCount = filenameExceptionalEntries_.size();
     result.filenameIndexExceptionalSlots = filenameExceptionalEntries_.capacity();
@@ -596,11 +734,9 @@ void Projection::CompactStorage() {
     for (uint32_t newIndex = 0; newIndex < static_cast<uint32_t>(entries_.size()); ++newIndex) {
         const ProjectionEntry& entry = entries_[newIndex];
         idToIndex_.insert(EntryKey{entry.volumeRowId, entry.frn}, newIndex);
-        if (entry.parentFrn != entry.frn) {
-            parentToChildren_.insert(EntryKey{entry.volumeRowId, entry.parentFrn}, newIndex);
-        }
     }
     denseIterationOrderValid_ = true;
+    RebuildParentChildrenFromLive();
     ++structuralMutationCounter_;
 }
 
@@ -723,6 +859,7 @@ bool Projection::ReloadAllEvictedVolumes(Store& store) {
 void Projection::Reserve(size_t expectedEntryCount) {
     MaybeInjectTestingBadAlloc();
     entries_.reserve(expectedEntryCount);
+    lastAccessTimes_.reserve(expectedEntryCount);
     nameCharMasks_.reserve(expectedEntryCount);
     idToIndex_.reserve(expectedEntryCount);
     // Names recur constantly across a real tree (D2's rationale) -- a
@@ -733,6 +870,12 @@ void Projection::Reserve(size_t expectedEntryCount) {
 
 void Projection::CompactEntriesForIterationOrder() {
     if (!freeList_.empty() || entries_.empty()) return;
+    if (entries_.size() == idToIndex_.size()) {
+        // Already dense without tombstones; avoid duplicating entries_,
+        // lastAccessTimes_, and nameCharMasks_ (+60-120 MiB peak RSS spike).
+        denseIterationOrderValid_ = true;
+        return;
+    }
 
     std::vector<uint32_t> remap(entries_.size());
     std::vector<ProjectionEntry> reordered;
@@ -763,25 +906,87 @@ void Projection::CompactEntriesForIterationOrder() {
     ++structuralMutationCounter_;
 }
 
+void Projection::RebuildParentChildrenFromLive() {
+    const size_t expectedParents = idToIndex_.size() / 16 + 16;
+    if (denseIterationOrderValid_) {
+        parentToChildren_.BuildBulk(expectedParents, [&](auto&& emit) {
+            const uint32_t count = static_cast<uint32_t>(entries_.size());
+            for (uint32_t idx = 0; idx < count; ++idx) {
+                const ProjectionEntry& e = entries_[idx];
+                if (e.parentFrn != e.frn) {
+                    emit(EntryKey{e.volumeRowId, e.parentFrn}, idx);
+                }
+            }
+        });
+    } else {
+        parentToChildren_.BuildBulk(expectedParents, [&](auto&& emit) {
+            idToIndex_.ForEachValue([&](const uint32_t idx) {
+                const ProjectionEntry& e = entries_[idx];
+                if (e.parentFrn != e.frn) {
+                    emit(EntryKey{e.volumeRowId, e.parentFrn}, idx);
+                }
+            });
+        });
+    }
+}
+
 void Projection::InvalidateFilenameIndex() noexcept {
     filenameIndexValid_ = false;
-    filenameTrigramPostings_.clear();
+    filenameTrigramTable_ = FlatHashMap<uint64_t, TrigramSpan, TrigramHash>{};
+    std::vector<uint32_t>().swap(filenameTrigramCsr_);
+    filenameTrigramCsrLivePostings_ = 0;
+    filenameTrigramCsrLiveKeys_ = 0;
+    filenameTrigramDynamic_.clear();
     filenameExceptionalEntries_.clear();
+}
+
+std::span<const uint32_t> Projection::FindTrigramPosting(const uint64_t trigram) const noexcept {
+    const TrigramSpan* span = filenameTrigramTable_.find(trigram);
+    if (span != nullptr && span->count != kTrigramMovedToDynamic) {
+        return std::span<const uint32_t>(filenameTrigramCsr_.data() + span->offset, span->count);
+    }
+    const auto it = filenameTrigramDynamic_.find(trigram);
+    if (it != filenameTrigramDynamic_.end()) {
+        return std::span<const uint32_t>(it->second);
+    }
+    return {};
+}
+
+std::vector<uint32_t>* Projection::EnsureDynamicTrigramPosting(const uint64_t trigram,
+                                                               const bool createIfMissing) {
+    TrigramSpan* span = filenameTrigramTable_.find(trigram);
+    if (span != nullptr && span->count != kTrigramMovedToDynamic) {
+        auto& vec = filenameTrigramDynamic_[trigram];
+        const uint32_t* begin = filenameTrigramCsr_.data() + span->offset;
+        vec.assign(begin, begin + span->count);
+        filenameTrigramCsrLivePostings_ -= span->count;
+        --filenameTrigramCsrLiveKeys_;
+        span->count = kTrigramMovedToDynamic;
+        return &vec;
+    }
+    if (createIfMissing) {
+        return &filenameTrigramDynamic_[trigram];
+    }
+    const auto it = filenameTrigramDynamic_.find(trigram);
+    return it != filenameTrigramDynamic_.end() ? &it->second : nullptr;
 }
 
 void Projection::AddFilenameIndexEntry(const uint32_t index) {
     if (!filenameIndexValid_) return;
     try {
-        const std::u16string_view name = namePool_.Get(entries_[index].nameId);
-        if (NameNeedsExceptionalFallback(name)) {
+        const ProjectionEntry& entry = entries_[index];
+        const std::u16string_view name = namePool_.Get(entry.nameId);
+        if (!entry.nameIsAscii && NameNeedsExceptionalFallback(name)) {
             if (filenameIndexBuilding_) filenameExceptionalEntries_.push_back(index);
             else InsertSorted(filenameExceptionalEntries_, index);
         }
-        const std::u16string folded = FoldAscii(name);
-        for (const uint64_t trigram : UniqueTrigrams(folded)) {
-            auto& posting = filenameTrigramPostings_[trigram];
-            if (filenameIndexBuilding_) posting.push_back(index);
-            else InsertSorted(posting, index);
+        uint64_t stackTrigrams[kStackTrigramCapacity];
+        std::vector<uint64_t> heapTrigrams;
+        const auto trigrams = ExtractUniqueTrigrams(name, stackTrigrams, kStackTrigramCapacity, heapTrigrams);
+        for (const uint64_t trigram : trigrams) {
+            auto* posting = EnsureDynamicTrigramPosting(trigram, true);
+            if (filenameIndexBuilding_) posting->push_back(index);
+            else InsertSorted(*posting, index);
         }
     } catch (...) {
         InvalidateFilenameIndex();
@@ -793,12 +998,17 @@ void Projection::RemoveFilenameIndexEntry(const uint32_t index, const std::u16st
     try {
         // Must use the exact predicate AddFilenameIndexEntry used, or stale
         // exceptional entries would linger (or real ones get dropped).
-        if (NameNeedsExceptionalFallback(name)) EraseSorted(filenameExceptionalEntries_, index);
-        for (const uint64_t trigram : UniqueTrigrams(FoldAscii(name))) {
-            const auto it = filenameTrigramPostings_.find(trigram);
-            if (it == filenameTrigramPostings_.end()) continue;
-            EraseSorted(it->second, index);
-            if (it->second.empty()) filenameTrigramPostings_.erase(it);
+        if (!IsAscii(name) && NameNeedsExceptionalFallback(name)) {
+            EraseSorted(filenameExceptionalEntries_, index);
+        }
+        uint64_t stackTrigrams[kStackTrigramCapacity];
+        std::vector<uint64_t> heapTrigrams;
+        const auto trigrams = ExtractUniqueTrigrams(name, stackTrigrams, kStackTrigramCapacity, heapTrigrams);
+        for (const uint64_t trigram : trigrams) {
+            auto* posting = EnsureDynamicTrigramPosting(trigram, false);
+            if (posting == nullptr) continue;
+            EraseSorted(*posting, index);
+            if (posting->empty()) filenameTrigramDynamic_.erase(trigram);
         }
     } catch (...) {
         InvalidateFilenameIndex();
@@ -806,21 +1016,78 @@ void Projection::RemoveFilenameIndexEntry(const uint32_t index, const std::u16st
 }
 
 void Projection::RebuildFilenameIndex() {
-    filenameTrigramPostings_.clear();
+    filenameTrigramTable_ = FlatHashMap<uint64_t, TrigramSpan, TrigramHash>{};
+    std::vector<uint32_t>().swap(filenameTrigramCsr_);
+    filenameTrigramCsrLivePostings_ = 0;
+    filenameTrigramCsrLiveKeys_ = 0;
+    filenameTrigramDynamic_.clear();
     filenameExceptionalEntries_.clear();
     filenameIndexValid_ = true;
     filenameIndexBuilding_ = true;
     try {
-        idToIndex_.ForEachValue([&](const uint32_t index) { AddFilenameIndexEntry(index); });
-        for (auto& [trigram, posting] : filenameTrigramPostings_) {
-            (void)trigram;
-            std::sort(posting.begin(), posting.end());
-            posting.erase(std::unique(posting.begin(), posting.end()), posting.end());
+        // Collect ordered slots only when non-dense; when dense, slots 0..N-1
+        // are already strictly increasing so CSR postings are naturally sorted
+        // with zero std::sort calls.
+        std::vector<uint32_t> sortedSlots;
+        const bool isDense = denseIterationOrderValid_;
+        if (!isDense) {
+            sortedSlots.reserve(idToIndex_.size());
+            idToIndex_.ForEachValue([&](const uint32_t idx) { sortedSlots.push_back(idx); });
+            std::sort(sortedSlots.begin(), sortedSlots.end());
         }
-        std::sort(filenameExceptionalEntries_.begin(), filenameExceptionalEntries_.end());
-        filenameExceptionalEntries_.erase(
-            std::unique(filenameExceptionalEntries_.begin(), filenameExceptionalEntries_.end()),
-            filenameExceptionalEntries_.end());
+
+        const size_t liveCount = isDense ? entries_.size() : sortedSlots.size();
+        if (liveCount == 0) {
+            filenameIndexBuilding_ = false;
+            return;
+        }
+
+        uint64_t stackTrigrams[kStackTrigramCapacity];
+        std::vector<uint64_t> heapTrigrams;
+        // Rough estimate of distinct trigrams to avoid early rehashes.
+        filenameTrigramTable_.reserve((std::min)(liveCount, size_t{16384}));
+
+        // Pass 1: count occurrences per trigram and record fold-exceptional slots.
+        for (size_t i = 0; i < liveCount; ++i) {
+            const uint32_t slotIdx = isDense ? static_cast<uint32_t>(i) : sortedSlots[i];
+            const ProjectionEntry& entry = entries_[slotIdx];
+            const std::u16string_view name = namePool_.Get(entry.nameId);
+            if (!entry.nameIsAscii && NameNeedsExceptionalFallback(name)) {
+                filenameExceptionalEntries_.push_back(slotIdx);
+            }
+            const auto trigrams = ExtractUniqueTrigrams(name, stackTrigrams, kStackTrigramCapacity, heapTrigrams);
+            for (const uint64_t trigram : trigrams) {
+                ++filenameTrigramTable_[trigram].count;
+            }
+        }
+
+        // Prefix sum into one exact-size flat CSR posting buffer (zero slack).
+        size_t totalPostings = 0;
+        size_t distinctKeys = 0;
+        filenameTrigramTable_.ForEachMutable([&](const uint64_t&, TrigramSpan& span) {
+            if (totalPostings > (std::numeric_limits<uint32_t>::max)() - span.count) {
+                throw std::length_error("Filename CSR posting count exceeded uint32_t");
+            }
+            span.offset = static_cast<uint32_t>(totalPostings);
+            totalPostings += span.count;
+            span.count = 0; // reset to serve as Pass 2 write cursor
+            ++distinctKeys;
+        });
+        filenameTrigramCsr_.resize(totalPostings);
+
+        // Pass 2: scatter slot indices in strictly ascending order -> sorted postings!
+        for (size_t i = 0; i < liveCount; ++i) {
+            const uint32_t slotIdx = isDense ? static_cast<uint32_t>(i) : sortedSlots[i];
+            const std::u16string_view name = namePool_.Get(entries_[slotIdx].nameId);
+            const auto trigrams = ExtractUniqueTrigrams(name, stackTrigrams, kStackTrigramCapacity, heapTrigrams);
+            for (const uint64_t trigram : trigrams) {
+                TrigramSpan* span = filenameTrigramTable_.find(trigram);
+                filenameTrigramCsr_[span->offset + span->count++] = slotIdx;
+            }
+        }
+
+        filenameTrigramCsrLivePostings_ = totalPostings;
+        filenameTrigramCsrLiveKeys_ = distinctKeys;
     } catch (...) {
         InvalidateFilenameIndex();
     }
@@ -856,6 +1123,7 @@ void Projection::Upsert(VolumeRowId volumeRowId, const EntryRecord& record) {
             RemoveFromChildrenList(EntryKey{volumeRowId, entry.parentFrn}, index);
         }
 
+        const AsciiNameInfo nameInfo = InspectNameAscii(record.name);
         if (filenameIndexValid_) RemoveFilenameIndexEntry(index, oldName);
         entry.parentFrn = record.parentId;
         entry.nameId = nameId;
@@ -866,19 +1134,19 @@ void Projection::Upsert(VolumeRowId volumeRowId, const EntryRecord& record) {
         entry.lastModifiedTime = record.lastModifiedTime;
         entry.lastAccessTime = record.lastAccessTime;
         entry.attributes = record.attributes;
-        entry.nameAsciiLower = IsAsciiLower(record.name);
-        entry.nameIsAscii = IsAscii(record.name);
+        entry.nameAsciiLower = nameInfo.isAsciiLower;
+        entry.nameIsAscii = nameInfo.isAscii;
         if (index >= nameCharMasks_.size()) {
             nameCharMasks_.resize(static_cast<size_t>(index) + 1, 0);
         }
-        nameCharMasks_[index] = ComputeAsciiFoldCharMask(record.name);
+        nameCharMasks_[index] = nameInfo.charMask;
         TouchIndex(index);
         AddFilenameIndexEntry(index);
         return;
     }
 
     const NameId nameId = namePool_.Intern(record.name);
-    const uint64_t nameCharMask = ComputeAsciiFoldCharMask(record.name);
+    const AsciiNameInfo nameInfo = InspectNameAscii(record.name);
     ProjectionEntry entry;
     entry.volumeRowId = volumeRowId;
     entry.frn = record.id;
@@ -891,8 +1159,8 @@ void Projection::Upsert(VolumeRowId volumeRowId, const EntryRecord& record) {
     entry.lastModifiedTime = record.lastModifiedTime;
     entry.lastAccessTime = record.lastAccessTime;
     entry.attributes = record.attributes;
-    entry.nameAsciiLower = IsAsciiLower(record.name);
-    entry.nameIsAscii = IsAscii(record.name);
+    entry.nameAsciiLower = nameInfo.isAsciiLower;
+    entry.nameIsAscii = nameInfo.isAscii;
 
     const bool reusedFreeSlot = !freeList_.empty();
     uint32_t index = 0;
@@ -922,7 +1190,7 @@ void Projection::Upsert(VolumeRowId volumeRowId, const EntryRecord& record) {
         if (index >= nameCharMasks_.size()) {
             nameCharMasks_.resize(static_cast<size_t>(index) + 1, 0);
         }
-        nameCharMasks_[index] = nameCharMask;
+        nameCharMasks_[index] = nameInfo.charMask;
         idToIndex_.insert(key, index);
         insertedId = true;
         if (record.parentId != record.id) {
@@ -1111,6 +1379,11 @@ const ProjectionEntry* Projection::Find(VolumeRowId volumeRowId, FileId frn) con
     return pIndex ? &entries_[*pIndex] : nullptr;
 }
 
+const ProjectionEntry* Projection::FindNoTouch(VolumeRowId volumeRowId, FileId frn) const noexcept {
+    const uint32_t* pIndex = idToIndex_.find(EntryKey{volumeRowId, frn});
+    return pIndex ? &entries_[*pIndex] : nullptr;
+}
+
 ProjectionEntryCursor::ProjectionEntryCursor(const Projection& projection)
     : projection_(&projection), dense_(projection.denseIterationOrderValid_),
       iterator_(dense_ ? EntryMap::Iterator{} : projection.idToIndex_.begin()),
@@ -1180,10 +1453,13 @@ std::optional<std::vector<uint32_t>> Projection::FilenameCandidateIndices(
         std::vector<uint64_t> trigrams;
         uint64_t shortCharMask = 0;
         bool hasShortNeedle = false;
+        uint64_t stackTrigrams[kStackTrigramCapacity];
+        std::vector<uint64_t> heapTrigrams;
         for (const auto& needle : foldedNeedles) {
             if (needle.empty() || !IsAscii(needle)) continue;
             if (needle.size() >= 3) {
-                const std::vector<uint64_t> termTrigrams = UniqueTrigrams(needle);
+                const auto termTrigrams = ExtractUniqueTrigrams(
+                    needle, stackTrigrams, kStackTrigramCapacity, heapTrigrams);
                 trigrams.insert(trigrams.end(), termTrigrams.begin(), termTrigrams.end());
             } else {
                 shortCharMask |= ComputeAsciiFoldCharMask(needle);
@@ -1199,38 +1475,35 @@ std::optional<std::vector<uint32_t>> Projection::FilenameCandidateIndices(
             std::sort(trigrams.begin(), trigrams.end());
             trigrams.erase(std::unique(trigrams.begin(), trigrams.end()), trigrams.end());
 
-            std::vector<const std::vector<uint32_t>*> postings;
+            std::vector<std::span<const uint32_t>> postings;
             postings.reserve(trigrams.size());
             bool anyTrigramMissing = false;
             for (const uint64_t trigram : trigrams) {
-                const auto it = filenameTrigramPostings_.find(trigram);
-                if (it == filenameTrigramPostings_.end()) {
-                    // large-index-lifecycle-and-search-scalability review-lane C
-                    // Finding 7: one missing needle trigram proves no row can
-                    // match through its ASCII fold -- the candidate set is then
-                    // exactly the exceptional merge of an empty intersection,
-                    // not a re-intersection over the postings that happened to
-                    // exist.
+                const auto posting = FindTrigramPosting(trigram);
+                if (posting.empty()) {
+                    // One missing needle trigram proves no row can match through
+                    // its ASCII fold -- candidate set is the exceptional merge
+                    // of an empty intersection.
                     anyTrigramMissing = true;
                     break;
                 }
-                postings.push_back(&it->second);
+                postings.push_back(posting);
             }
             if (!anyTrigramMissing && !postings.empty()) {
-                std::sort(postings.begin(), postings.end(), [](const auto* left, const auto* right) {
-                    return left->size() < right->size();
+                std::sort(postings.begin(), postings.end(), [](const auto left, const auto right) {
+                    return left.size() < right.size();
                 });
                 // Phase 1 Track 1A: intersect postings across ALL trigrams
                 // (smallest posting first, aborting immediately if empty) BEFORE
-                // checking maximumCandidates so a single broad trigram never
-                // prematurely forces a full-index fallback.
+                // enforcing maximumCandidates. Only the FINAL pass applies
+                // shortCharMask and early-aborts when result.size() > maximumCandidates.
                 if (postings.size() == 1) {
-                    const auto& onlyPosting = *postings.front();
+                    const auto onlyPosting = postings.front();
                     if (!hasShortNeedle) {
                         if (maximumCandidates != 0 && onlyPosting.size() > maximumCandidates) {
                             return std::nullopt;
                         }
-                        result = onlyPosting;
+                        result.assign(onlyPosting.begin(), onlyPosting.end());
                     } else {
                         for (const uint32_t slot : onlyPosting) {
                             if (slot < nameCharMasks_.size() &&
@@ -1243,24 +1516,24 @@ std::optional<std::vector<uint32_t>> Projection::FilenameCandidateIndices(
                         }
                     }
                 } else {
-                    std::set_intersection(postings[0]->begin(), postings[0]->end(),
-                                          postings[1]->begin(), postings[1]->end(),
-                                          std::back_inserter(result));
+                    const bool isFinalFirst = (postings.size() == 2);
+                    if (!IntersectSortedSpans(postings[0], postings[1], result,
+                                              isFinalFirst && hasShortNeedle ? shortCharMask : 0,
+                                              nameCharMasks_,
+                                              isFinalFirst ? maximumCandidates : 0)) {
+                        return std::nullopt;
+                    }
                     std::vector<uint32_t> scratch;
                     for (size_t index = 2; index < postings.size() && !result.empty(); ++index) {
-                        scratch.clear();
-                        std::set_intersection(result.begin(), result.end(),
-                                              postings[index]->begin(), postings[index]->end(),
-                                              std::back_inserter(scratch));
+                        const bool isFinal = (index + 1 == postings.size());
+                        if (!IntersectSortedSpans(std::span<const uint32_t>(result), postings[index],
+                                                  scratch,
+                                                  isFinal && hasShortNeedle ? shortCharMask : 0,
+                                                  nameCharMasks_,
+                                                  isFinal ? maximumCandidates : 0)) {
+                            return std::nullopt;
+                        }
                         result.swap(scratch);
-                    }
-                    if (hasShortNeedle && !result.empty()) {
-                        result.erase(
-                            std::remove_if(result.begin(), result.end(), [&](const uint32_t slot) {
-                                return slot >= nameCharMasks_.size() ||
-                                       (nameCharMasks_[slot] & shortCharMask) != shortCharMask;
-                            }),
-                            result.end());
                     }
                 }
             }
@@ -1399,25 +1672,59 @@ Projection::PathResult Projection::ReconstructPath(VolumeRowId volumeRowId, File
 Projection::PathResult Projection::ReconstructPathUntil(
     VolumeRowId volumeRowId, FileId frn, const std::function<bool()>& cancelled) const {
     PathResult result;
-    std::vector<NameId> partsReversed;
-    std::unordered_set<EntryKey, EntryKeyHash> visited;
+    constexpr size_t kStackDepth = 64;
+    NameId stackParts[kStackDepth];
+    FileId stackVisited[kStackDepth];
+    size_t stackCount = 0;
+    std::vector<NameId> heapParts;
+    std::unordered_set<EntryKey, EntryKeyHash> heapVisited;
+    bool spilled = false;
+    size_t totalChars = 0;
 
     FileId current = frn;
     for (size_t depth = 0; depth < kMaxProjectionPathDepth; ++depth) {
         if (cancelled && cancelled()) break;
-        const EntryKey currentKey{volumeRowId, current};
-        // task 2.4: a walk that revisits an FRN already seen in *this*
-        // walk stops rather than looping -- defensive only, a well-formed
-        // volume should never produce this (design.md D7).
-        if (!visited.insert(currentKey).second) {
-            break;
+        if (!spilled) {
+            bool seen = false;
+            for (size_t i = 0; i < stackCount; ++i) {
+                if (stackVisited[i] == current) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) break;
+        } else {
+            if (!heapVisited.insert(EntryKey{volumeRowId, current}).second) {
+                break;
+            }
         }
 
         const ProjectionEntry* entry = Find(volumeRowId, current);
         if (entry == nullptr) {
             break; // dangling/unknown parent -- stop, incomplete
         }
-        partsReversed.push_back(entry->nameId);
+        const auto nameView = namePool_.Get(entry->nameId);
+        if (totalChars > 0) ++totalChars; // separator
+        totalChars += nameView.size();
+
+        if (!spilled) {
+            if (stackCount < kStackDepth) {
+                stackVisited[stackCount] = current;
+                stackParts[stackCount] = entry->nameId;
+                ++stackCount;
+            } else {
+                spilled = true;
+                heapParts.assign(stackParts, stackParts + stackCount);
+                heapVisited.reserve(kStackDepth * 2);
+                for (size_t i = 0; i < stackCount; ++i) {
+                    heapVisited.insert(EntryKey{volumeRowId, stackVisited[i]});
+                }
+                heapVisited.insert(EntryKey{volumeRowId, current});
+                heapParts.push_back(entry->nameId);
+            }
+        } else {
+            heapParts.push_back(entry->nameId);
+        }
 
         if (entry->parentFrn == current) {
             // Self-referential parent: the volume root (NTFS record 5's
@@ -1428,7 +1735,10 @@ Projection::PathResult Projection::ReconstructPathUntil(
         current = entry->parentFrn;
     }
 
-    for (auto it = partsReversed.rbegin(); it != partsReversed.rend(); ++it) {
+    result.path.reserve(totalChars);
+    const NameId* partsData = spilled ? heapParts.data() : stackParts;
+    const size_t partsCount = spilled ? heapParts.size() : stackCount;
+    for (size_t idx = partsCount; idx > 0; --idx) {
         if (cancelled && cancelled()) {
             result.reachedRoot = false;
             break;
@@ -1436,10 +1746,68 @@ Projection::PathResult Projection::ReconstructPathUntil(
         if (!result.path.empty()) {
             result.path.push_back(u'\\');
         }
-        auto name = namePool_.Get(*it);
-        result.path.append(name.begin(), name.end());
+        const auto name = namePool_.Get(partsData[idx - 1]);
+        result.path.append(name.data(), name.size());
     }
     return result;
+}
+
+void Projection::AppendDuringBulkRebuild(VolumeRowId volumeRowId, const EntryRecord& record) {
+    MaybeInjectTestingBadAlloc();
+    const NameId nameId = namePool_.Intern(record.name);
+    const AsciiNameInfo nameInfo = InspectNameAscii(record.name);
+    ProjectionEntry entry;
+    entry.volumeRowId = volumeRowId;
+    entry.frn = record.id;
+    entry.parentFrn = record.parentId;
+    entry.sizeBytes = record.sizeBytes;
+    entry.allocatedSizeBytes = record.allocatedSizeBytes;
+    entry.creationTime = record.creationTime;
+    entry.lastModifiedTime = record.lastModifiedTime;
+    entry.lastAccessTime = record.lastAccessTime;
+    entry.nameId = nameId;
+    entry.attributes = record.attributes;
+    entry.allocatedSizeKnown = record.allocatedSizeKnown;
+    entry.nameAsciiLower = nameInfo.isAsciiLower;
+    entry.nameIsAscii = nameInfo.isAscii;
+
+    const EntryKey key{volumeRowId, record.id};
+    const bool reusedFreeSlot = !freeList_.empty();
+    const uint32_t index = reusedFreeSlot ? freeList_.back() : static_cast<uint32_t>(entries_.size());
+    bool pushedEntry = false;
+    bool poppedFreeSlot = false;
+    try {
+        if (reusedFreeSlot) {
+            freeList_.pop_back();
+            poppedFreeSlot = true;
+            entries_[index] = entry;
+            ++structuralMutationCounter_;
+        } else {
+            entries_.push_back(entry);
+            pushedEntry = true;
+        }
+        if (index >= lastAccessTimes_.size()) {
+            lastAccessTimes_.resize(static_cast<size_t>(index) + 1, 0);
+        }
+        lastAccessTimes_[index] = 0;
+        if (index >= nameCharMasks_.size()) {
+            nameCharMasks_.resize(static_cast<size_t>(index) + 1, 0);
+        }
+        nameCharMasks_[index] = nameInfo.charMask;
+        idToIndex_.insert(key, index);
+    } catch (...) {
+        if (pushedEntry && !entries_.empty()) {
+            entries_.pop_back();
+            if (lastAccessTimes_.size() > entries_.size()) lastAccessTimes_.resize(entries_.size());
+            if (nameCharMasks_.size() > entries_.size()) nameCharMasks_.resize(entries_.size());
+        } else if (poppedFreeSlot) {
+            if (index < lastAccessTimes_.size()) lastAccessTimes_[index] = 0;
+            if (index < nameCharMasks_.size()) nameCharMasks_[index] = 0;
+            freeList_.push_back(index);
+        }
+        throw;
+    }
+    TouchIndex(index);
 }
 
 bool Projection::RebuildVolumeFromStore(Store& store, VolumeRowId volumeRowId, uint64_t expectedEntryCount) {
@@ -1489,17 +1857,25 @@ bool Projection::RebuildVolumeFromStore(Store& store, VolumeRowId volumeRowId, u
         bool fitViolation = false;
         constexpr size_t kFitCheckIntervalRows = 4096;
         size_t streamedRows = 0;
+        // Defer parent->children construction to one O(N) CSR pass after
+        // streaming (avoids O(D^2) interleaved slice relocations and dead slots).
+        parentToChildren_.clear();
         streamed = store.ForEachEntryUntil(volumeRowId, [&](const EntryRecord& record) {
-            Upsert(volumeRowId, record);
+            AppendDuringBulkRebuild(volumeRowId, record);
             ++streamedRows;
-            if (streamedRows % kFitCheckIntervalRows == 0 && EstimatedMemoryBytes() > lowWatermark) {
+            if (streamedRows % kFitCheckIntervalRows == 0 &&
+                EstimatedMemoryBytes() + streamedRows * sizeof(uint32_t) > lowWatermark) {
                 fitViolation = true;
                 return false; // bounded early stop: abort at the watermark
             }
             return true;
         });
-        if (streamed && !fitViolation && EstimatedMemoryBytes() > lowWatermark) {
-            fitViolation = true; // volumes below the interval check land here
+        if (streamed && !fitViolation) {
+            CompactEntriesForIterationOrder();
+            RebuildParentChildrenFromLive();
+            if (EstimatedMemoryBytes() > lowWatermark) {
+                fitViolation = true;
+            }
         }
         if (!streamed || fitViolation) {
             cleanupToCold();
@@ -1510,7 +1886,6 @@ bool Projection::RebuildVolumeFromStore(Store& store, VolumeRowId volumeRowId, u
             }
             return false;
         }
-        CompactEntriesForIterationOrder();
         if (!bulkScanActive_) {
             RebuildFilenameIndex();
         }
@@ -1566,7 +1941,8 @@ void Projection::ShrinkBulkRebuildCapacity() {
     slackBytes += filenameExceptionalEntries_.capacity() * sizeof(uint32_t)
         - filenameExceptionalEntries_.size() * sizeof(uint32_t);
     slackBytes += (nameCharMasks_.capacity() - nameCharMasks_.size()) * sizeof(uint64_t);
-    for (const auto& [trigram, posting] : filenameTrigramPostings_) {
+    slackBytes += (filenameTrigramCsr_.capacity() - filenameTrigramCsr_.size()) * sizeof(uint32_t);
+    for (const auto& [trigram, posting] : filenameTrigramDynamic_) {
         (void)trigram;
         slackBytes += (posting.capacity() - posting.size()) * sizeof(uint32_t);
     }
@@ -1576,7 +1952,8 @@ void Projection::ShrinkBulkRebuildCapacity() {
     parentToChildren_.ShrinkToFit();
     filenameExceptionalEntries_.shrink_to_fit();
     nameCharMasks_.shrink_to_fit();
-    for (auto& [trigram, posting] : filenameTrigramPostings_) {
+    filenameTrigramCsr_.shrink_to_fit();
+    for (auto& [trigram, posting] : filenameTrigramDynamic_) {
         (void)trigram;
         posting.shrink_to_fit();
     }

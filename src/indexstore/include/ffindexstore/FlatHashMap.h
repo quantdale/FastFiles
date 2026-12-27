@@ -132,6 +132,13 @@ public:
     }
 
     template <typename Fn>
+    void ForEachMutable(Fn&& fn) {
+        for (size_t index = 0; index < states_.size(); ++index) {
+            if (states_[index] == 1) fn(keys_[index], values_[index]);
+        }
+    }
+
+    template <typename Fn>
     void RemapValues(Fn&& fn) {
         for (size_t index = 0; index < states_.size(); ++index) {
             if (states_[index] == 1) values_[index] = fn(values_[index]);
@@ -330,8 +337,8 @@ public:
     size_t KeyCapacityBytes() const noexcept { return keys_.capacity() * sizeof(EntryKey); }
     size_t ChildCapacityBytes() const noexcept { return values_.capacity() * sizeof(uint32_t); }
     size_t StateCapacityBytes() const noexcept { return states_.capacity(); }
-    size_t OffsetCapacityBytes() const noexcept { return offsets_.capacity() * sizeof(size_t); }
-    size_t CountCapacityBytes() const noexcept { return counts_.capacity() * sizeof(size_t); }
+    size_t OffsetCapacityBytes() const noexcept { return offsets_.capacity() * sizeof(uint32_t); }
+    size_t CountCapacityBytes() const noexcept { return counts_.capacity() * sizeof(uint32_t); }
     size_t MemoryUsageBytes() const noexcept {
         return KeyCapacityBytes() + ChildCapacityBytes() + StateCapacityBytes()
             + OffsetCapacityBytes() + CountCapacityBytes();
@@ -398,15 +405,21 @@ public:
                 // (C++ [sequence.reqmts] UB on reallocation). Resize first and
                 // copy by index, updating offsets_/counts_ only after allocation.
                 const size_t newOff = values_.size();
+                if (newOff + cnt + 1 > (std::numeric_limits<uint32_t>::max)()) {
+                    throw std::length_error("FlatChildrenMap child-link array exceeded uint32_t offset range");
+                }
                 values_.resize(newOff + cnt + 1);
                 if (cnt > 0) {
                     std::memcpy(&values_[newOff], &values_[off], cnt * sizeof(uint32_t));
                 }
                 values_[newOff + cnt] = childIndex;
-                offsets_[idx] = newOff;
+                offsets_[idx] = static_cast<uint32_t>(newOff);
                 ++counts_[idx];
                 ++liveChildLinks_;
             } else {
+                if (values_.size() >= (std::numeric_limits<uint32_t>::max)()) {
+                    throw std::length_error("FlatChildrenMap child-link array exceeded uint32_t offset range");
+                }
                 values_.push_back(childIndex);
                 ++counts_[idx];
                 ++liveChildLinks_;
@@ -422,14 +435,84 @@ public:
             }
             return;
         }
+        if (values_.size() >= (std::numeric_limits<uint32_t>::max)()) {
+            throw std::length_error("FlatChildrenMap child-link array exceeded uint32_t offset range");
+        }
         values_.push_back(childIndex);
         if (states_[idx] == 2 && tombstoneCount_ > 0) --tombstoneCount_;
         keys_[idx] = key;
         states_[idx] = 1;
-        offsets_[idx] = values_.size() - 1;
+        offsets_[idx] = static_cast<uint32_t>(values_.size() - 1);
         counts_[idx] = 1;
         ++count_;
         ++liveChildLinks_;
+    }
+
+    // O(N) two-pass CSR bulk build: avoids O(D^2) interleaved slice relocations
+    // and leaves zero dead slots or capacity slack in values_.
+    template <typename EmitFn>
+    void BuildBulk(size_t expectedParents, EmitFn&& forEachParentChild) {
+        clear();
+        if (expectedParents > 0) {
+            grow(pow2_ceil((expectedParents * 10) / 7 + 8));
+        }
+
+        // Pass 1: register distinct parents and count children per parent.
+        forEachParentChild([&](const EntryKey& key, uint32_t) {
+            size_t idx = 0;
+            size_t rehashes = 0;
+            for (;;) {
+                if (keys_.empty()) {
+                    grow(8);
+                } else if (count_ + tombstoneCount_ + 1 > keys_.size() * 7 / 10) {
+                    grow(keys_.size() * 2);
+                }
+                const ProbeResult probe = find_slot_for_insert(key);
+                if (!probe.exhausted) {
+                    idx = probe.index;
+                    break;
+                }
+                if (rehashes++ >= 8) {
+                    throw std::runtime_error("FlatChildrenMap probe distance exceeded 64 steps");
+                }
+                if (keys_.size() > (std::numeric_limits<size_t>::max)() / 2) {
+                    throw std::length_error("FlatChildrenMap probe table is too large");
+                }
+                grow(keys_.size() * 2);
+            }
+            if (states_[idx] == 1) {
+                ++counts_[idx];
+            } else {
+                keys_[idx] = key;
+                states_[idx] = 1;
+                offsets_[idx] = 0;
+                counts_[idx] = 1;
+                ++count_;
+            }
+        });
+
+        // Prefix sum offsets and allocate values_ once to exact size.
+        size_t totalLinks = 0;
+        for (size_t i = 0; i < states_.size(); ++i) {
+            if (states_[i] != 1) continue;
+            if (totalLinks > (std::numeric_limits<uint32_t>::max)() - counts_[i]) {
+                throw std::length_error("FlatChildrenMap bulk child-link count exceeded uint32_t");
+            }
+            offsets_[i] = static_cast<uint32_t>(totalLinks);
+            totalLinks += counts_[i];
+            counts_[i] = 0; // reused as write cursor in pass 2
+        }
+        values_.resize(totalLinks);
+        liveChildLinks_ = totalLinks;
+
+        // Pass 2: scatter child indices directly into each parent's CSR slice.
+        forEachParentChild([&](const EntryKey& key, uint32_t childIndex) {
+            const ProbeResult probe = find_slot(key);
+            if (!probe.exhausted && probe.index < keys_.size() && states_[probe.index] == 1) {
+                const size_t slot = probe.index;
+                values_[offsets_[slot] + counts_[slot]++] = childIndex;
+            }
+        });
     }
 
     // Remove `childIndex` from the slice stored at `key`.
@@ -477,8 +560,8 @@ private:
     std::vector<EntryKey> keys_;
     std::vector<uint32_t> values_; // contiguous storage for all child-index slices
     std::vector<uint8_t> states_;
-    std::vector<size_t> offsets_; // per-key offset into values_
-    std::vector<size_t> counts_;  // per-key count of values
+    std::vector<uint32_t> offsets_; // per-key offset into values_
+    std::vector<uint32_t> counts_;  // per-key count of values
     size_t count_ = 0;
     size_t tombstoneCount_ = 0;
     size_t liveChildLinks_ = 0;
@@ -498,12 +581,12 @@ private:
     void CompactValues() {
         std::vector<uint32_t> next_values;
         next_values.reserve(liveChildLinks_);
-        std::vector<size_t> next_offsets = offsets_;
+        std::vector<uint32_t> next_offsets = offsets_;
         for (size_t i = 0; i < states_.size(); ++i) {
             if (states_[i] != 1) continue;
             const size_t cnt = counts_[i];
             const size_t off = offsets_[i];
-            next_offsets[i] = next_values.size();
+            next_offsets[i] = static_cast<uint32_t>(next_values.size());
             if (cnt > 0) {
                 next_values.insert(next_values.end(), values_.begin() + off, values_.begin() + off + cnt);
             }
@@ -520,8 +603,8 @@ private:
             std::vector<uint32_t> next_values;
             next_values.reserve(liveChildLinks_);
             std::vector<uint8_t> next_states(new_buckets, 0);
-            std::vector<size_t> next_offsets(new_buckets, 0);
-            std::vector<size_t> next_counts(new_buckets, 0);
+            std::vector<uint32_t> next_offsets(new_buckets, 0);
+            std::vector<uint32_t> next_counts(new_buckets, 0);
             size_t next_count = 0;
             const size_t mask = new_buckets - 1;
             bool placed = true;
@@ -529,17 +612,17 @@ private:
                 if (states_[i] != 1) {
                     continue;
                 }
-                const size_t cnt = counts_[i];
-                const size_t off = offsets_[i];
+                const uint32_t cnt = counts_[i];
+                const uint32_t off = offsets_[i];
                 size_t idx = EntryKeyHash{}(keys_[i]) & mask;
                 bool found = false;
                 for (size_t distance = 0; distance < kMaxProbeDistance; ++distance) {
                     if (next_states[idx] == 0) {
                         next_keys[idx] = keys_[i];
                         next_states[idx] = 1;
-                        next_offsets[idx] = next_values.size();
+                        next_offsets[idx] = static_cast<uint32_t>(next_values.size());
                         next_counts[idx] = cnt;
-                        if (cnt > 0) {
+                        if (cnt > 0 && !values_.empty()) {
                             next_values.insert(next_values.end(), values_.begin() + off, values_.begin() + off + cnt);
                         }
                         ++next_count;

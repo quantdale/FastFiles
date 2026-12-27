@@ -647,6 +647,95 @@ FF_TEST(IndexStoreSqlite, RepeatedBatchUpsertUpdateRemoveAndColdFtsConsistency) 
     store.Close(true);
 }
 
+FF_TEST(IndexStoreProjection, CsrTrigramCowMutationsGallopingIntersectionAndDeepCycles) {
+    // Verify ProjectionEntry packing eliminated unnecessary padding.
+    FF_EXPECT_TRUE(sizeof(ProjectionEntry) <= 96u);
+
+    Store store;
+    FF_REQUIRE_TRUE(store.Open(":memory:"));
+    VolumeKey vk{};
+    vk.serialNumber = 0xCAFEBABE;
+    const auto volOpt = store.GetOrCreateVolume(vk);
+    FF_REQUIRE_TRUE(volOpt.has_value());
+    const VolumeRowId vol = *volOpt;
+
+    std::vector<EntryChange> batch;
+    batch.push_back({EntryChangeKind::Upsert, MakeEntry(5, 5, u"C:", 0, 0, true, 0x10), kEntryFieldMaskAll});
+    // Build a deep chain of 80 directories (exceeds stack depth 64 -> tests heap spill).
+    uint64_t parent = 5;
+    for (uint64_t d = 1; d <= 80; ++d) {
+        const uint64_t frn = 100 + d;
+        batch.push_back({EntryChangeKind::Upsert, MakeEntry(frn, parent, u"d", 0, 0, true, 0x10), kEntryFieldMaskAll});
+        parent = frn;
+    }
+    const uint64_t deepFileFrn = 999;
+    batch.push_back({EntryChangeKind::Upsert, MakeEntry(deepFileFrn, parent, u"deep_leaf.txt", 42, 4096, true), kEntryFieldMaskAll});
+
+    // Populate skewed posting sizes for galloping intersection: 600 entries with "common",
+    // only 3 with both "common" and "zzq".
+    for (uint64_t i = 0; i < 600; ++i) {
+        const std::u16string name = (i == 17 || i == 250 || i == 589)
+            ? (u"common_zzq_" + std::u16string(1, static_cast<char16_t>(u'a' + (i % 26))) + u".dat")
+            : (u"common_item_" + std::u16string(1, static_cast<char16_t>(u'a' + (i % 26))) + u".dat");
+        batch.push_back({EntryChangeKind::Upsert, MakeEntry(2000 + i, 5, name, 100, 4096, true), kEntryFieldMaskAll});
+    }
+    FF_REQUIRE_TRUE(store.ApplyBatch(vol, batch));
+
+    Projection proj;
+    FF_REQUIRE_TRUE(proj.RebuildVolumeFromStore(store, vol, batch.size()));
+
+    const auto checkMemInvariant = [&]() {
+        const auto bd = proj.GetMemoryBreakdown();
+        FF_EXPECT_EQ(bd.modeledCategoryBytes, proj.EstimatedMemoryBytes());
+        FF_EXPECT_EQ(bd.filenameIndexCharMaskBytes, bd.filenameIndexCharMaskSlots * sizeof(uint64_t));
+    };
+    checkMemInvariant();
+
+    // Deep path reconstruction (> 64 segments) + FindNoTouch check.
+    FF_REQUIRE_NE(proj.FindNoTouch(vol, {deepFileFrn, 0}), nullptr);
+    FF_EXPECT_EQ(proj.FindNoTouch(vol, {999999, 0}), nullptr);
+    const auto deepPath = proj.ReconstructPath(vol, {deepFileFrn, 0});
+    FF_EXPECT_TRUE(deepPath.reachedRoot);
+    FF_EXPECT_TRUE(deepPath.path.starts_with(u"C:\\d\\d\\"));
+    FF_EXPECT_TRUE(deepPath.path.ends_with(u"\\deep_leaf.txt"));
+
+    // Deep cycle (> 64 nodes) must terminate cleanly with reachedRoot == false.
+    for (uint64_t c = 0; c < 72; ++c) {
+        const uint64_t frn = 5000 + c;
+        const uint64_t nextParent = 5000 + ((c + 1) % 72);
+        proj.Upsert(vol, MakeEntry(frn, nextParent, u"cyc", 0, 0, true, 0x10));
+    }
+    const auto deepCycle = proj.ReconstructPath(vol, {5000, 0});
+    FF_EXPECT_FALSE(deepCycle.reachedRoot);
+
+    // Galloping intersection on CSR postings: {"common", "zzq"} -> exact 3 hits even with cap=5.
+    const std::vector<std::u16string> skewed = {u"common", u"zzq"};
+    const auto hits = proj.FilenameCandidateIndices(std::span<const std::u16string>(skewed), /*maximumCandidates=*/5);
+    FF_REQUIRE_TRUE(hits.has_value());
+    FF_REQUIRE_EQ(hits->size(), size_t{3});
+    std::set<uint64_t> hitFrns;
+    for (uint32_t slot : *hits) hitFrns.insert(proj.EntryAt(slot).frn.low);
+    FF_EXPECT_TRUE(hitFrns.contains(2017));
+    FF_EXPECT_TRUE(hitFrns.contains(2250));
+    FF_EXPECT_TRUE(hitFrns.contains(2589));
+
+    // Copy-on-write CSR mutation: remove all 3 "zzq" entries, verify 0 hits, then re-insert one.
+    proj.Remove(vol, {2017, 0});
+    proj.Remove(vol, {2250, 0});
+    proj.Remove(vol, {2589, 0});
+    checkMemInvariant();
+    const auto emptyHits = proj.FilenameCandidateIndices(std::span<const std::u16string>(skewed), 5);
+    FF_REQUIRE_TRUE(emptyHits.has_value());
+    FF_EXPECT_EQ(emptyHits->size(), size_t{0});
+
+    proj.Upsert(vol, MakeEntry(9001, 5, u"common_zzq_new.dat", 100, 4096, true));
+    checkMemInvariant();
+    const auto rebornHits = proj.FilenameCandidateIndices(std::span<const std::u16string>(skewed), 5);
+    FF_REQUIRE_TRUE(rebornHits.has_value());
+    FF_REQUIRE_EQ(rebornHits->size(), size_t{1});
+    FF_EXPECT_EQ(proj.EntryAt((*rebornHits)[0]).frn.low, 9001u);
+}
+
 } // namespace
 
 FF_TEST_MAIN("tier1:indexstore")

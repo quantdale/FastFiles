@@ -27,18 +27,18 @@ struct ProjectionEntry {
     VolumeRowId volumeRowId = 0;
     FileId frn;
     FileId parentFrn;
-    NameId nameId = 0;
     uint64_t sizeBytes = 0;
     // allocated-size-storage-accuracy D5: on-disk size with an explicit
     // known flag -- zero is a valid size, never an absence sentinel.
     // Full scans set both; partial updates preserve both unless the
     // allocated-size bit is present in the update's field mask.
     uint64_t allocatedSizeBytes = 0;
-    bool allocatedSizeKnown = false;
     uint64_t creationTime = 0;
     uint64_t lastModifiedTime = 0;
     uint64_t lastAccessTime = 0;
+    NameId nameId = 0;
     uint32_t attributes = 0;
+    bool allocatedSizeKnown = false;
     bool nameAsciiLower = false;
     // Any-case ASCII classification for the prepared fold matcher; see
     // CandidateView::nameIsAscii in ffsearch for the equivalence argument.
@@ -338,6 +338,9 @@ public:
     static void SetTestingFoldExceptionalUnit(char16_t unit, bool exceptional);
 
     const ProjectionEntry* Find(VolumeRowId volumeRowId, FileId frn) const;
+    // Fast read-only lookup that skips LRU timestamp updates (for search
+    // parent-chain walks where mutating access clocks is unnecessary).
+    const ProjectionEntry* FindNoTouch(VolumeRowId volumeRowId, FileId frn) const noexcept;
 
     ProjectionEntryCursor BeginEntryCursor() const;
 
@@ -511,6 +514,26 @@ private:
     void AddFilenameIndexEntry(uint32_t index);
     void RemoveFilenameIndexEntry(uint32_t index, std::u16string_view name);
     void InvalidateFilenameIndex() noexcept;
+    void AppendDuringBulkRebuild(VolumeRowId volumeRowId, const EntryRecord& record);
+    void RebuildParentChildrenFromLive();
+    std::span<const uint32_t> FindTrigramPosting(uint64_t trigram) const noexcept;
+    std::vector<uint32_t>* EnsureDynamicTrigramPosting(uint64_t trigram, bool createIfMissing);
+
+    struct TrigramHash {
+        size_t operator()(uint64_t value) const noexcept {
+            value ^= value >> 30;
+            value *= 0xbf58476d1ce4e5b9ULL;
+            value ^= value >> 27;
+            value *= 0x94d049bb133111ebULL;
+            value ^= value >> 31;
+            return static_cast<size_t>(value);
+        }
+    };
+    struct TrigramSpan {
+        uint32_t offset = 0;
+        uint32_t count = 0;
+    };
+    static constexpr uint32_t kTrigramMovedToDynamic = 0xFFFFFFFFu;
 
     NamePool namePool_;
     std::vector<ProjectionEntry> entries_; // dense array; freed slots reused via freeList_
@@ -518,7 +541,13 @@ private:
     FlatHashMap<EntryKey, uint32_t, EntryKeyHash> idToIndex_;
     FlatChildrenMap parentToChildren_;
     bool denseIterationOrderValid_ = false;
-    std::unordered_map<uint64_t, std::vector<uint32_t>> filenameTrigramPostings_;
+    // Compact CSR trigram postings built in bulk by RebuildFilenameIndex(),
+    // plus a copy-on-write dynamic overlay for incremental Upsert/Remove edits.
+    FlatHashMap<uint64_t, TrigramSpan, TrigramHash> filenameTrigramTable_;
+    std::vector<uint32_t> filenameTrigramCsr_;
+    size_t filenameTrigramCsrLivePostings_ = 0;
+    size_t filenameTrigramCsrLiveKeys_ = 0;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> filenameTrigramDynamic_;
     // review-remediation (P2-A): rows whose names can match an ASCII needle
     // through a non-ASCII unit under the host ordinal table, plus every
     // surrogate-bearing name (conservative). Sorted slot indices; merged into
