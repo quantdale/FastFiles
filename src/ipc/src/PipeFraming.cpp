@@ -1,9 +1,11 @@
 #include "ffipc/PipeFraming.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <utility>
 
 namespace ffipc {
@@ -12,6 +14,7 @@ namespace {
 
 constexpr std::chrono::milliseconds kCancellationCollectionGrace{250};
 constexpr size_t kMaximumQuarantinedOperations = 32;
+constexpr size_t kInitialSlotBufferCapacity = 4096;
 
 #if defined(FF_IPC_TESTING)
 thread_local std::optional<uint32_t> gWriteFailureAfterBytesForTesting;
@@ -20,7 +23,33 @@ thread_local std::optional<uint32_t> gWriteFailureAfterBytesForTesting;
 struct OverlappedOperation {
     OVERLAPPED overlapped{};
     HANDLE event = nullptr;
-    std::vector<uint8_t> buffer;
+    std::unique_ptr<uint8_t[]> buffer;
+    size_t bufferCapacity = 0;
+
+    bool EnsureCapacity(size_t required) noexcept {
+        if (required <= bufferCapacity) {
+            return true;
+        }
+        size_t nextCapacity = bufferCapacity == 0 ? kInitialSlotBufferCapacity : bufferCapacity;
+        while (nextCapacity < required) {
+            if (nextCapacity >= ffprotocol::kMaxFrameSize) {
+                nextCapacity = required;
+                break;
+            }
+            nextCapacity = (std::min)(nextCapacity * 2, static_cast<size_t>(ffprotocol::kMaxFrameSize));
+            if (nextCapacity < required && nextCapacity == ffprotocol::kMaxFrameSize) {
+                nextCapacity = required;
+                break;
+            }
+        }
+        std::unique_ptr<uint8_t[]> next(new (std::nothrow) uint8_t[nextCapacity]);
+        if (!next) {
+            return false;
+        }
+        buffer = std::move(next);
+        bufferCapacity = nextCapacity;
+        return true;
+    }
 
     ~OverlappedOperation() {
         if (event != nullptr) {
@@ -52,6 +81,11 @@ std::vector<std::unique_ptr<OverlappedOperation>>& Quarantine() {
     return *operations;
 }
 
+std::atomic<size_t>& QuarantinedCount() noexcept {
+    static std::atomic<size_t> count{0};
+    return count;
+}
+
 void ReapQuarantinedOperationsLocked(std::vector<std::unique_ptr<OverlappedOperation>>& operations) noexcept {
     for (auto it = operations.begin(); it != operations.end();) {
         if (WaitForSingleObject((*it)->event, 0) == WAIT_OBJECT_0) {
@@ -61,9 +95,13 @@ void ReapQuarantinedOperationsLocked(std::vector<std::unique_ptr<OverlappedOpera
             ++it;
         }
     }
+    QuarantinedCount().store(operations.size(), std::memory_order_release);
 }
 
 void ReapQuarantinedOperations() noexcept {
+    if (QuarantinedCount().load(std::memory_order_acquire) == 0) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(QuarantineMutex());
     ReapQuarantinedOperationsLocked(Quarantine());
 }
@@ -80,10 +118,44 @@ bool QuarantineOperation(std::unique_ptr<OverlappedOperation>& operation) noexce
     }
     try {
         operations.push_back(std::move(operation));
+        QuarantinedCount().store(operations.size(), std::memory_order_release);
         return true;
     } catch (...) {
         return false;
     }
+}
+
+// Reusable per-thread overlapped I/O slot (persistent manual-reset event +
+// reusable scratch buffer). Detached and moved into global quarantine ONLY if
+// an in-flight overlapped IRP fails to complete/cancel within the bounded
+// grace period.
+struct ThreadLocalOverlappedSlot {
+    std::unique_ptr<OverlappedOperation> op;
+
+    OverlappedOperation* Acquire(size_t requiredBytes) noexcept {
+        if (!op) {
+            std::unique_ptr<OverlappedOperation> created(new (std::nothrow) OverlappedOperation());
+            if (!created) {
+                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                return nullptr;
+            }
+            created->event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (created->event == nullptr) {
+                return nullptr;
+            }
+            op = std::move(created);
+        }
+        if (!op->EnsureCapacity(requiredBytes)) {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        return op.get();
+    }
+};
+
+ThreadLocalOverlappedSlot& GetThreadOverlappedSlot() noexcept {
+    thread_local ThreadLocalOverlappedSlot slot;
+    return slot;
 }
 
 DWORD WaitMilliseconds(const std::chrono::steady_clock::time_point deadline) noexcept {
@@ -112,14 +184,15 @@ enum class CancelOutcome {
     Quarantined,
 };
 
-CancelOutcome CollectCancelledOperation(HANDLE pipeHandle, std::unique_ptr<OverlappedOperation> operation) noexcept {
+CancelOutcome CollectCancelledOperation(HANDLE pipeHandle,
+                                        std::unique_ptr<OverlappedOperation>& operation) noexcept {
     CancelIoEx(pipeHandle, &operation->overlapped);
     const DWORD waitResult = WaitForSingleObject(
         operation->event, static_cast<DWORD>(kCancellationCollectionGrace.count()));
     if (waitResult == WAIT_OBJECT_0) {
         DWORD bytesTransferred = 0;
         const BOOL completedOk = GetOverlappedResult(pipeHandle, &operation->overlapped, &bytesTransferred, FALSE);
-        CloseOperationEvent(*operation);
+        ResetEvent(operation->event);
         if (completedOk && bytesTransferred > 0) {
             return CancelOutcome::ConsumedBytes;
         }
@@ -152,39 +225,26 @@ bool ReadExact(HANDLE pipeHandle, void* buffer, uint32_t size) noexcept {
     return true;
 }
 
-bool ReadExactOverlappedInternal(
-    HANDLE pipeHandle, void* buffer, uint32_t size, HANDLE shutdownEvent,
-    const std::chrono::steady_clock::time_point deadline, FrameReadStatus* outStatus) noexcept {
+bool ReadExactOverlappedToSlot(
+    HANDLE pipeHandle, uint32_t size, HANDLE shutdownEvent,
+    const std::chrono::steady_clock::time_point deadline, FrameReadStatus* outStatus,
+    ThreadLocalOverlappedSlot& slot) noexcept {
     ReapQuarantinedOperations();
-    uint8_t* cursor = static_cast<uint8_t*>(buffer);
-    uint32_t remaining = size;
-    const uint32_t initialSize = size;
-    while (remaining > 0) {
-        std::unique_ptr<OverlappedOperation> operation;
-        try {
-            operation = std::make_unique<OverlappedOperation>();
-        } catch (...) {
-            if (outStatus) *outStatus = FrameReadStatus::ResourceFailure;
-            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-            return false;
-        }
-        operation->event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (operation->event == nullptr) {
-            if (outStatus) *outStatus = FrameReadStatus::ResourceFailure;
-            return false;
-        }
-        operation->overlapped.hEvent = operation->event;
-        try {
-            operation->buffer.resize(remaining);
-        } catch (...) {
-            if (outStatus) *outStatus = FrameReadStatus::ResourceFailure;
-            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-            return false;
-        }
+    OverlappedOperation* op = slot.Acquire(size);
+    if (op == nullptr) {
+        if (outStatus) *outStatus = FrameReadStatus::ResourceFailure;
+        return false;
+    }
 
+    uint32_t totalRead = 0;
+    while (totalRead < size) {
+        op->overlapped = {};
+        op->overlapped.hEvent = op->event;
+
+        const uint32_t remaining = size - totalRead;
         DWORD bytesRead = 0;
-        const BOOL completed = ReadFile(pipeHandle, operation->buffer.data(), remaining, &bytesRead,
-                                        &operation->overlapped);
+        const BOOL completed = ReadFile(pipeHandle, op->buffer.get() + totalRead, remaining, &bytesRead,
+                                        &op->overlapped);
         if (!completed) {
             const DWORD error = GetLastError();
             if (error != ERROR_IO_PENDING) {
@@ -196,9 +256,9 @@ bool ReadExactOverlappedInternal(
                 return false;
             }
 
-            const DWORD waitResult = WaitForOperation(operation->event, shutdownEvent, WaitMilliseconds(deadline));
+            const DWORD waitResult = WaitForOperation(op->event, shutdownEvent, WaitMilliseconds(deadline));
             if (waitResult == WAIT_OBJECT_0) {
-                if (!GetOverlappedResult(pipeHandle, &operation->overlapped, &bytesRead, FALSE)) {
+                if (!GetOverlappedResult(pipeHandle, &op->overlapped, &bytesRead, FALSE)) {
                     const DWORD resultError = GetLastError();
                     if (outStatus) {
                         if (resultError == ERROR_OPERATION_ABORTED) *outStatus = FrameReadStatus::Cancelled;
@@ -208,25 +268,25 @@ bool ReadExactOverlappedInternal(
                     return false;
                 }
             } else if (waitResult == WAIT_OBJECT_0 + 1) {
-                CollectCancelledOperation(pipeHandle, std::move(operation));
+                CollectCancelledOperation(pipeHandle, slot.op);
                 if (outStatus) *outStatus = FrameReadStatus::Cancelled;
                 SetLastError(ERROR_OPERATION_ABORTED);
                 return false;
             } else if (waitResult == WAIT_TIMEOUT) {
-                const CancelOutcome cancelOutcome = CollectCancelledOperation(pipeHandle, std::move(operation));
+                const CancelOutcome cancelOutcome = CollectCancelledOperation(pipeHandle, slot.op);
                 // Partial consumption before timeout, bytes transferred in the
                 // timeout-vs-CancelIoEx race, or a quarantined IRP all mean
                 // the byte-stream boundary is no longer trustworthy. Treat as
                 // Disconnected rather than a retriable clean Timeout.
                 const bool streamCompromised =
-                    (remaining != initialSize) || (cancelOutcome != CancelOutcome::CleanCancel);
+                    (totalRead != 0) || (cancelOutcome != CancelOutcome::CleanCancel);
                 if (outStatus) {
                     *outStatus = streamCompromised ? FrameReadStatus::Disconnected : FrameReadStatus::Timeout;
                 }
                 SetLastError(streamCompromised ? ERROR_OPERATION_ABORTED : ERROR_TIMEOUT);
                 return false;
             } else {
-                CollectCancelledOperation(pipeHandle, std::move(operation));
+                CollectCancelledOperation(pipeHandle, slot.op);
                 if (outStatus) *outStatus = FrameReadStatus::IoError;
                 SetLastError(ERROR_IO_DEVICE);
                 return false;
@@ -237,19 +297,10 @@ bool ReadExactOverlappedInternal(
             SetLastError(ERROR_BROKEN_PIPE);
             return false;
         }
-        std::memcpy(cursor, operation->buffer.data(), bytesRead);
-        cursor += bytesRead;
-        remaining -= bytesRead;
-        CloseOperationEvent(*operation);
+        totalRead += bytesRead;
     }
     if (outStatus) *outStatus = FrameReadStatus::Success;
     return true;
-}
-
-bool ReadExactOverlapped(
-    HANDLE pipeHandle, void* buffer, uint32_t size,
-    const std::chrono::steady_clock::time_point deadline) noexcept {
-    return ReadExactOverlappedInternal(pipeHandle, buffer, size, nullptr, deadline, nullptr);
 }
 
 bool WriteExact(HANDLE pipeHandle, const void* buffer, uint32_t size) noexcept {
@@ -266,57 +317,45 @@ bool WriteExact(HANDLE pipeHandle, const void* buffer, uint32_t size) noexcept {
     return true;
 }
 
-bool WriteExactOverlapped(HANDLE pipeHandle, const void* buffer, uint32_t size, HANDLE shutdownEvent,
-                          const std::chrono::steady_clock::time_point deadline) noexcept {
-    ReapQuarantinedOperations();
-    const uint8_t* cursor = static_cast<const uint8_t*>(buffer);
-    uint32_t remaining = size;
+bool WriteExactOverlappedFromSlot(HANDLE pipeHandle, uint32_t size, HANDLE shutdownEvent,
+                                  const std::chrono::steady_clock::time_point deadline,
+                                  ThreadLocalOverlappedSlot& slot) noexcept {
+    OverlappedOperation* op = slot.op.get();
+    uint32_t offset = 0;
 #if defined(FF_IPC_TESTING)
     const auto failureAfterBytes = gWriteFailureAfterBytesForTesting;
     gWriteFailureAfterBytesForTesting.reset();
-    uint32_t bytesSubmitted = 0;
 #endif
-    while (remaining > 0) {
+    while (offset < size) {
+        const uint32_t remaining = size - offset;
 #if defined(FF_IPC_TESTING)
         uint32_t operationSize = remaining;
         if (failureAfterBytes) {
-            if (bytesSubmitted >= *failureAfterBytes) {
+            if (offset >= *failureAfterBytes) {
                 SetLastError(ERROR_WRITE_FAULT);
                 return false;
             }
-            operationSize = (std::min)(operationSize, *failureAfterBytes - bytesSubmitted);
+            operationSize = (std::min)(operationSize, *failureAfterBytes - offset);
         }
 #else
         const uint32_t operationSize = remaining;
 #endif
-        std::unique_ptr<OverlappedOperation> operation;
-        try {
-            operation = std::make_unique<OverlappedOperation>();
-        } catch (...) {
-            return false;
-        }
-        operation->event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (operation->event == nullptr) return false;
-        operation->overlapped.hEvent = operation->event;
-        try {
-            operation->buffer.assign(cursor, cursor + operationSize);
-        } catch (...) {
-            return false;
-        }
+        op->overlapped = {};
+        op->overlapped.hEvent = op->event;
 
         DWORD bytesWritten = 0;
-        const BOOL completed = WriteFile(pipeHandle, operation->buffer.data(), operationSize, &bytesWritten,
-                                         &operation->overlapped);
+        const BOOL completed = WriteFile(pipeHandle, op->buffer.get() + offset, operationSize, &bytesWritten,
+                                         &op->overlapped);
         if (!completed) {
             const DWORD error = GetLastError();
             if (error != ERROR_IO_PENDING) {
                 return false;
             }
-            const DWORD waitResult = WaitForOperation(operation->event, shutdownEvent, WaitMilliseconds(deadline));
+            const DWORD waitResult = WaitForOperation(op->event, shutdownEvent, WaitMilliseconds(deadline));
             if (waitResult != WAIT_OBJECT_0) {
                 const bool cancelledByShutdown = (waitResult == WAIT_OBJECT_0 + 1);
                 const bool timedOut = (waitResult == WAIT_TIMEOUT);
-                CollectCancelledOperation(pipeHandle, std::move(operation));
+                CollectCancelledOperation(pipeHandle, slot.op);
                 if (cancelledByShutdown) {
                     SetLastError(ERROR_OPERATION_ABORTED);
                 } else if (timedOut) {
@@ -326,19 +365,14 @@ bool WriteExactOverlapped(HANDLE pipeHandle, const void* buffer, uint32_t size, 
                 }
                 return false;
             }
-            if (!GetOverlappedResult(pipeHandle, &operation->overlapped, &bytesWritten, FALSE)) {
+            if (!GetOverlappedResult(pipeHandle, &op->overlapped, &bytesWritten, FALSE)) {
                 return false;
             }
         }
         if (bytesWritten == 0) {
             return false;
         }
-        cursor += bytesWritten;
-        remaining -= bytesWritten;
-#if defined(FF_IPC_TESTING)
-        bytesSubmitted += bytesWritten;
-#endif
-        CloseOperationEvent(*operation);
+        offset += bytesWritten;
     }
     return true;
 }
@@ -390,9 +424,10 @@ FrameReadStatus ReadFrameOverlappedDetailed(
         SetLastError(ERROR_INVALID_PARAMETER);
         return FrameReadStatus::ResourceFailure;
     }
+    ThreadLocalOverlappedSlot& slot = GetThreadOverlappedSlot();
     FrameReadStatus headerStatus = FrameReadStatus::Success;
-    ffprotocol::FrameHeader header{};
-    if (!ReadExactOverlappedInternal(pipeHandle, &header, sizeof(header), shutdownEvent, deadline, &headerStatus)) {
+    if (!ReadExactOverlappedToSlot(pipeHandle, static_cast<uint32_t>(sizeof(ffprotocol::FrameHeader)),
+                                   shutdownEvent, deadline, &headerStatus, slot)) {
         if (headerStatus == FrameReadStatus::Timeout) SetLastError(ERROR_TIMEOUT);
         else if (headerStatus == FrameReadStatus::Cancelled) SetLastError(ERROR_OPERATION_ABORTED);
         else if (headerStatus == FrameReadStatus::Disconnected) {
@@ -402,22 +437,17 @@ FrameReadStatus ReadFrameOverlappedDetailed(
         }
         return headerStatus;
     }
+    ffprotocol::FrameHeader header{};
+    std::memcpy(&header, slot.op->buffer.get(), sizeof(header));
     if (!ffprotocol::IsFrameLengthValid(header.totalLength) || header.structVersion != ffprotocol::kCurrentStructVersion) {
         SetLastError(ERROR_INVALID_DATA);
         return FrameReadStatus::InvalidFrame;
     }
-    ReceivedFrame frame;
-    frame.header = header;
+
     const uint32_t payloadSize = header.totalLength - static_cast<uint32_t>(sizeof(header));
-    try {
-        frame.payload.resize(payloadSize);
-    } catch (...) {
-        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-        return FrameReadStatus::ResourceFailure;
-    }
     if (payloadSize > 0) {
         FrameReadStatus payloadStatus = FrameReadStatus::Success;
-        if (!ReadExactOverlappedInternal(pipeHandle, frame.payload.data(), payloadSize, shutdownEvent, deadline, &payloadStatus)) {
+        if (!ReadExactOverlappedToSlot(pipeHandle, payloadSize, shutdownEvent, deadline, &payloadStatus, slot)) {
             if (payloadStatus == FrameReadStatus::Timeout) {
                 // Payload timeout after header already consumed => framing
                 // is lost. Treat as disconnect so caller cannot retry as if
@@ -428,8 +458,16 @@ FrameReadStatus ReadFrameOverlappedDetailed(
             if (payloadStatus == FrameReadStatus::Cancelled) SetLastError(ERROR_OPERATION_ABORTED);
             return payloadStatus;
         }
+        try {
+            outFrame->payload.assign(slot.op->buffer.get(), slot.op->buffer.get() + payloadSize);
+        } catch (...) {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return FrameReadStatus::ResourceFailure;
+        }
+    } else {
+        outFrame->payload.clear();
     }
-    *outFrame = std::move(frame);
+    outFrame->header = header;
     SetLastError(ERROR_SUCCESS);
     return FrameReadStatus::Success;
 }
@@ -483,19 +521,20 @@ bool WriteFrameOverlapped(HANDLE pipeHandle, uint16_t messageType, const void* p
         return false;
     }
 
-    const ffprotocol::FrameHeader header = MakeHeader(messageType, payloadSize);
-    std::vector<uint8_t> frame;
-    try {
-        frame.resize(sizeof(header) + payloadSize);
-    } catch (...) {
+    ReapQuarantinedOperations();
+    ThreadLocalOverlappedSlot& slot = GetThreadOverlappedSlot();
+    const uint32_t totalLength = static_cast<uint32_t>(totalLength64);
+    OverlappedOperation* op = slot.Acquire(totalLength);
+    if (op == nullptr) {
         return false;
     }
-    std::memcpy(frame.data(), &header, sizeof(header));
+
+    const ffprotocol::FrameHeader header = MakeHeader(messageType, payloadSize);
+    std::memcpy(op->buffer.get(), &header, sizeof(header));
     if (payloadSize > 0) {
-        std::memcpy(frame.data() + sizeof(header), payload, payloadSize);
+        std::memcpy(op->buffer.get() + sizeof(header), payload, payloadSize);
     }
-    return WriteExactOverlapped(pipeHandle, frame.data(), static_cast<uint32_t>(frame.size()), shutdownEvent,
-                                deadline);
+    return WriteExactOverlappedFromSlot(pipeHandle, totalLength, shutdownEvent, deadline, slot);
 }
 
 bool WriteFrameOverlapped(HANDLE pipeHandle, uint16_t messageType, const void* payload, uint32_t payloadSize,
