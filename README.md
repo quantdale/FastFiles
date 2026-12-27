@@ -1,3 +1,7 @@
+> [!WARNING]
+> **Deprecated & Archived:** This original C++20 `FastFiles` repository is no longer maintained.
+> Active development has moved to **[FastFiles+](https://github.com/quantdale/FastFilesPlus)**, which combines the best algorithms, optimizations, and UX features from both `FastFiles` and `FastFiles-rs`.
+
 # FastFiles
 
 FastFiles is a native **C++20 file manager for Windows 10 (1809+)/Windows 11**, inspired by WizFile, WizTree, and macOS Finder. It is built around a **persistent NTFS filesystem index**: a privileged service reads the raw MFT and USN journal, an unprivileged per-logon-session engine owns a SQLite-backed index and serves UI clients, and a Direct2D/DirectComposition desktop UI presents a Finder-style Column View with instant search, file operations, and file preview.
