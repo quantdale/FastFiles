@@ -486,11 +486,16 @@ std::wstring StorageTree::ExtractLowerExtension(std::wstring_view fileName) {
     std::wstring ext;
     ext.reserve(extLen);
     for (size_t i = dot; i < fileName.size(); ++i) {
-        const wchar_t ch = fileName[i];
+        wchar_t ch = fileName[i];
         if (ch == L'\\' || ch == L'/' || ch == L' ') {
             return {};
         }
-        ext.push_back(static_cast<wchar_t>(std::towlower(ch)));
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch + (L'a' - L'A'));
+        } else if (static_cast<uint16_t>(ch) >= 128u) {
+            ch = static_cast<wchar_t>(std::towlower(static_cast<wint_t>(ch)));
+        }
+        ext.push_back(ch);
     }
     return ext;
 }
@@ -565,35 +570,33 @@ void StorageTree::FinalizeRollups(bool useAllocatedForOrder) {
     }
 
     const size_t nodeCount = nodes.size();
+    StorageNode* const nodesData = nodes.data();
 
-    // Pass 1: Build BFS traversal order from root (0) and compute O(N) bottom-up sums.
-    std::vector<uint32_t> bfsOrder;
-    bfsOrder.reserve(nodeCount);
-    bfsOrder.push_back(0);
-
-    for (size_t cursor = 0; cursor < bfsOrder.size(); ++cursor) {
-        const uint32_t u = bfsOrder[cursor];
-        const StorageNode& dir = nodes[u];
-        if (!dir.IsDir() || dir.childCount == 0) {
+    // Detect standard parent-before-child topological ordering (always produced by
+    // ParallelStorageScanner BFS construction) and collect directory indices (~1% of nodes)
+    // so Pass 1 and Pass 2 never re-scan file nodes.
+    bool isParentBeforeChild = true;
+    std::vector<uint32_t> dirIndices;
+    dirIndices.reserve((std::min)(nodeCount / 16u + 64u, nodeCount));
+    for (uint32_t u = 0; u < static_cast<uint32_t>(nodeCount); ++u) {
+        const StorageNode& n = nodesData[u];
+        if (!n.IsDir()) {
             continue;
         }
-        const uint32_t start = dir.firstChildIdx;
-        const uint32_t count = dir.childCount;
-        if (start >= nodeCount || count > nodeCount - start) {
-            continue;
-        }
-        for (uint32_t c = start; c < start + count; ++c) {
-            if (bfsOrder.size() < nodeCount) {
-                bfsOrder.push_back(c);
+        dirIndices.push_back(u);
+        if (n.childCount > 0) {
+            if (n.firstChildIdx <= u || n.firstChildIdx >= nodeCount ||
+                n.childCount > nodeCount - n.firstChildIdx) {
+                isParentBeforeChild = false;
+                break;
             }
         }
     }
 
-    for (size_t i = bfsOrder.size(); i > 0; --i) {
-        const uint32_t u = bfsOrder[i - 1];
-        StorageNode& dir = nodes[u];
+    auto rollupDir = [nodesData, nodeCount](uint32_t u) noexcept {
+        StorageNode& dir = nodesData[u];
         if (!dir.IsDir()) {
-            continue;
+            return;
         }
         uint64_t sumLogical = 0;
         uint64_t sumAllocated = 0;
@@ -605,7 +608,7 @@ void StorageTree::FinalizeRollups(bool useAllocatedForOrder) {
         const uint32_t count = dir.childCount;
         if (count > 0 && start < nodeCount && count <= nodeCount - start) {
             for (uint32_t c = start; c < start + count; ++c) {
-                const StorageNode& child = nodes[c];
+                const StorageNode& child = nodesData[c];
                 sumLogical += child.logicalBytes;
                 if (child.IsAllocatedKnown()) {
                     sumAllocated += child.allocatedBytes;
@@ -631,74 +634,145 @@ void StorageTree::FinalizeRollups(bool useAllocatedForOrder) {
         } else {
             dir.flags &= static_cast<uint8_t>(~kStorageFlagAllocatedKnown);
         }
-    }
+    };
 
-    // Pass 2: Top-down BFS sorting of every directory's contiguous child slice
-    // descending by size, immediately updating immediate grandchildren's parentIdx
-    // so every link in the flat arena stays 100% consistent.
-    std::vector<uint32_t> sortQueue;
-    sortQueue.reserve(nodeCount / 8 + 16);
-    if (nodes[0].IsDir()) {
-        sortQueue.push_back(0);
-    }
-
-    for (size_t cursor = 0; cursor < sortQueue.size(); ++cursor) {
-        const uint32_t u = sortQueue[cursor];
-        const StorageNode& dir = nodes[u];
-        if (!dir.IsDir() || dir.childCount == 0) {
-            continue;
+    // Pass 1: O(N) bottom-up recursive sums.
+    if (isParentBeforeChild) {
+        for (size_t i = dirIndices.size(); i > 0; --i) {
+            rollupDir(dirIndices[i - 1]);
         }
-        const uint32_t start = dir.firstChildIdx;
-        const uint32_t count = dir.childCount;
-        if (start >= nodeCount || count > nodeCount - start) {
-            continue;
-        }
-
-        if (count > 1) {
-            std::sort(
-                nodes.begin() + static_cast<std::ptrdiff_t>(start),
-                nodes.begin() + static_cast<std::ptrdiff_t>(start + count),
-                [useAllocatedForOrder](const StorageNode& a, const StorageNode& b) noexcept {
-                    const uint64_t ma = NodeMetricBytes(a, useAllocatedForOrder);
-                    const uint64_t mb = NodeMetricBytes(b, useAllocatedForOrder);
-                    if (ma != mb) return ma > mb;
-                    if (a.logicalBytes != b.logicalBytes) return a.logicalBytes > b.logicalBytes;
-                    if (a.IsDir() != b.IsDir()) return a.IsDir();
-                    return a.nameOffset < b.nameOffset;
-                });
-
-            // Repair parentIdx for immediate children of any moved subdirectory.
+    } else {
+        std::vector<uint32_t> bfsOrder;
+        bfsOrder.reserve(nodeCount);
+        bfsOrder.push_back(0);
+        for (size_t cursor = 0; cursor < bfsOrder.size(); ++cursor) {
+            const uint32_t u = bfsOrder[cursor];
+            const StorageNode& dir = nodesData[u];
+            if (!dir.IsDir() || dir.childCount == 0) {
+                continue;
+            }
+            const uint32_t start = dir.firstChildIdx;
+            const uint32_t count = dir.childCount;
+            if (start >= nodeCount || count > nodeCount - start) {
+                continue;
+            }
             for (uint32_t c = start; c < start + count; ++c) {
-                const StorageNode& child = nodes[c];
-                if (!child.IsDir() || child.childCount == 0) {
-                    continue;
+                if (bfsOrder.size() < nodeCount) {
+                    bfsOrder.push_back(c);
                 }
+            }
+        }
+        for (size_t i = bfsOrder.size(); i > 0; --i) {
+            rollupDir(bfsOrder[i - 1]);
+        }
+    }
+
+    // Pass 2: Top-down sorting of every directory's contiguous child slice
+    // descending by size, repairing immediate grandchildren's parentIdx only
+    // when a slice actually reorders and contains non-empty subdirectories.
+    auto cmpLogical = [](const StorageNode& a, const StorageNode& b) noexcept {
+        if (a.logicalBytes != b.logicalBytes) return a.logicalBytes > b.logicalBytes;
+        if (a.IsDir() != b.IsDir()) return a.IsDir();
+        return a.nameOffset < b.nameOffset;
+    };
+    auto cmpAlloc = [](const StorageNode& a, const StorageNode& b) noexcept {
+        const uint64_t ma = a.IsAllocatedKnown() ? a.allocatedBytes : a.logicalBytes;
+        const uint64_t mb = b.IsAllocatedKnown() ? b.allocatedBytes : b.logicalBytes;
+        if (ma != mb) return ma > mb;
+        if (a.logicalBytes != b.logicalBytes) return a.logicalBytes > b.logicalBytes;
+        if (a.IsDir() != b.IsDir()) return a.IsDir();
+        return a.nameOffset < b.nameOffset;
+    };
+
+    auto sortDirChildren = [&](uint32_t start, uint32_t count, std::vector<uint32_t>& nextDirs) {
+        if (count == 0) {
+            return;
+        }
+        if (count == 1) {
+            if (nodesData[start].IsDir() && nodesData[start].childCount > 0) {
+                nextDirs.push_back(start);
+            }
+            return;
+        }
+        StorageNode* const sliceBegin = nodesData + start;
+        StorageNode* const sliceEnd = sliceBegin + count;
+
+        bool alreadySorted = true;
+        bool hasNonEmptySubdir = (sliceBegin[0].IsDir() && sliceBegin[0].childCount > 0);
+        if (useAllocatedForOrder) {
+            for (uint32_t k = 1; k < count; ++k) {
+                if (sliceBegin[k].IsDir() && sliceBegin[k].childCount > 0) {
+                    hasNonEmptySubdir = true;
+                }
+                if (alreadySorted && cmpAlloc(sliceBegin[k], sliceBegin[k - 1])) {
+                    alreadySorted = false;
+                }
+            }
+            if (!alreadySorted) {
+                std::sort(sliceBegin, sliceEnd, cmpAlloc);
+            }
+        } else {
+            for (uint32_t k = 1; k < count; ++k) {
+                if (sliceBegin[k].IsDir() && sliceBegin[k].childCount > 0) {
+                    hasNonEmptySubdir = true;
+                }
+                if (alreadySorted && cmpLogical(sliceBegin[k], sliceBegin[k - 1])) {
+                    alreadySorted = false;
+                }
+            }
+            if (!alreadySorted) {
+                std::sort(sliceBegin, sliceEnd, cmpLogical);
+            }
+        }
+
+        if (!hasNonEmptySubdir) {
+            return;
+        }
+
+        // Enqueue child directories in final sorted positions and repair parentIdx
+        // for immediate children of any moved subdirectory.
+        for (uint32_t c = start; c < start + count; ++c) {
+            const StorageNode& child = nodesData[c];
+            if (!child.IsDir() || child.childCount == 0) {
+                continue;
+            }
+            nextDirs.push_back(c);
+            if (!alreadySorted) {
                 const uint32_t gStart = child.firstChildIdx;
                 const uint32_t gCount = child.childCount;
-                if (gStart < nodeCount && gCount <= nodeCount - gStart) {
+                if (gStart < nodeCount && gCount <= nodeCount - gStart && nodesData[gStart].parentIdx != c) {
                     for (uint32_t g = gStart; g < gStart + gCount; ++g) {
-                        nodes[g].parentIdx = c;
+                        nodesData[g].parentIdx = c;
                     }
                 }
             }
         }
+    };
 
-        for (uint32_t c = start; c < start + count; ++c) {
-            if (nodes[c].IsDir() && nodes[c].childCount > 0) {
-                sortQueue.push_back(c);
+    {
+        std::vector<uint32_t> sortQueue;
+        sortQueue.reserve(dirIndices.size() + 16u);
+        if (nodesData[0].IsDir() && nodesData[0].childCount > 0) {
+            sortQueue.push_back(0);
+        }
+        for (size_t cursor = 0; cursor < sortQueue.size(); ++cursor) {
+            const uint32_t u = sortQueue[cursor];
+            const StorageNode& dir = nodesData[u];
+            if (!dir.IsDir() || dir.childCount == 0) {
+                continue;
             }
+            const uint32_t start = dir.firstChildIdx;
+            const uint32_t count = dir.childCount;
+            if (start >= nodeCount || count > nodeCount - start) {
+                continue;
+            }
+            sortDirChildren(start, count, sortQueue);
         }
     }
 
     // Pass 3: Build extension breakdown, category breakdown, and top-N leaderboards
     // using the final sorted node indices.
-    size_t extTableSize = extensions.size();
-    for (const StorageNode& n : nodes) {
-        if (!n.IsDir() && static_cast<size_t>(n.extId) >= extTableSize) {
-            extTableSize = static_cast<size_t>(n.extId) + 1;
-        }
-    }
-    std::vector<ExtensionSummary> extTotals(extTableSize);
+    std::vector<ExtensionSummary> extTotals((std::max)(extensions.size(), static_cast<size_t>(1)));
     for (size_t i = 0; i < extTotals.size(); ++i) {
         extTotals[i].extId = static_cast<uint16_t>(i);
     }
@@ -719,18 +793,37 @@ void StorageTree::FinalizeRollups(bool useAllocatedForOrder) {
     const uint64_t nowFt = CurrentUtcFileTime();
     const uint64_t recentCutoffFt = nowFt > kThirtyDaysFileTime ? (nowFt - kThirtyDaysFileTime) : 0ULL;
 
-    std::priority_queue<RankedNode, std::vector<RankedNode>, MinHeapCompare> largestFileHeap;
-    std::priority_queue<RankedNode, std::vector<RankedNode>, MinHeapCompare> largestFolderHeap;
-    std::priority_queue<RankedNode, std::vector<RankedNode>, MinHeapCompare> recentLargeHeap;
+    std::vector<RankedNode> fileHeapBuf;
+    fileHeapBuf.reserve(kMaxLargestFiles + 1);
+    std::priority_queue<RankedNode, std::vector<RankedNode>, MinHeapCompare> largestFileHeap(
+        MinHeapCompare{}, std::move(fileHeapBuf));
+
+    std::vector<RankedNode> folderHeapBuf;
+    folderHeapBuf.reserve(kMaxLargestFolders + 1);
+    std::priority_queue<RankedNode, std::vector<RankedNode>, MinHeapCompare> largestFolderHeap(
+        MinHeapCompare{}, std::move(folderHeapBuf));
+
+    std::vector<RankedNode> recentHeapBuf;
+    recentHeapBuf.reserve(kMaxRecentLargeFiles + 1);
+    std::priority_queue<RankedNode, std::vector<RankedNode>, MinHeapCompare> recentLargeHeap(
+        MinHeapCompare{}, std::move(recentHeapBuf));
+
+    uint64_t fileMinPrimary = 0;
+    uint64_t folderMinPrimary = 0;
+    uint64_t recentMinPrimary = 0;
 
     for (uint32_t idx = 0; idx < static_cast<uint32_t>(nodeCount); ++idx) {
-        const StorageNode& n = nodes[idx];
-        const uint64_t metric = NodeMetricBytes(n, useAllocatedForOrder);
+        const StorageNode& n = nodesData[idx];
         const uint64_t alloc = n.IsAllocatedKnown() ? n.allocatedBytes : n.logicalBytes;
+        const uint64_t metric = useAllocatedForOrder ? alloc : n.logicalBytes;
 
         if (n.IsDir()) {
-            if (idx != 0 && (metric > 0 || n.logicalBytes > 0)) {
+            if (idx != 0 && (metric > 0 || n.logicalBytes > 0) &&
+                (largestFolderHeap.size() < kMaxLargestFolders || metric >= folderMinPrimary)) {
                 PushTopK(largestFolderHeap, kMaxLargestFolders, RankedNode{metric, n.logicalBytes, idx});
+                if (largestFolderHeap.size() == kMaxLargestFolders) {
+                    folderMinPrimary = largestFolderHeap.top().primaryBytes;
+                }
             }
             continue;
         }
@@ -741,20 +834,34 @@ void StorageTree::FinalizeRollups(bool useAllocatedForOrder) {
         cs.allocatedBytes += alloc;
         cs.fileCount += 1u;
 
-        if (n.extId < extTotals.size()) {
-            ExtensionSummary& es = extTotals[n.extId];
-            if (es.fileCount == 0) {
-                es.categoryIndex = cat;
+        if (n.extId >= extTotals.size()) {
+            const size_t oldSize = extTotals.size();
+            extTotals.resize(static_cast<size_t>(n.extId) + 1u);
+            for (size_t i = oldSize; i < extTotals.size(); ++i) {
+                extTotals[i].extId = static_cast<uint16_t>(i);
             }
-            es.logicalBytes += n.logicalBytes;
-            es.allocatedBytes += alloc;
-            es.fileCount += 1u;
         }
+        ExtensionSummary& es = extTotals[n.extId];
+        if (es.fileCount == 0) {
+            es.categoryIndex = cat;
+        }
+        es.logicalBytes += n.logicalBytes;
+        es.allocatedBytes += alloc;
+        es.fileCount += 1u;
 
         if (metric > 0 || n.logicalBytes > 0) {
-            PushTopK(largestFileHeap, kMaxLargestFiles, RankedNode{metric, n.logicalBytes, idx});
-            if (metric >= kRecentLargeMinBytes && n.modifiedTime >= recentCutoffFt) {
+            if (largestFileHeap.size() < kMaxLargestFiles || metric >= fileMinPrimary) {
+                PushTopK(largestFileHeap, kMaxLargestFiles, RankedNode{metric, n.logicalBytes, idx});
+                if (largestFileHeap.size() == kMaxLargestFiles) {
+                    fileMinPrimary = largestFileHeap.top().primaryBytes;
+                }
+            }
+            if (metric >= kRecentLargeMinBytes && n.modifiedTime >= recentCutoffFt &&
+                (recentLargeHeap.size() < kMaxRecentLargeFiles || metric >= recentMinPrimary)) {
                 PushTopK(recentLargeHeap, kMaxRecentLargeFiles, RankedNode{metric, n.logicalBytes, idx});
+                if (recentLargeHeap.size() == kMaxRecentLargeFiles) {
+                    recentMinPrimary = recentLargeHeap.top().primaryBytes;
+                }
             }
         }
     }

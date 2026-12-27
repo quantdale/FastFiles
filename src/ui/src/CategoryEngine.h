@@ -1,8 +1,10 @@
 #pragma once
 
-#include <map>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ffui {
@@ -39,10 +41,32 @@ public:
     void SetCategories(const std::vector<CategoryDefinition>& categories);
 
 private:
+    struct FlatExtSlot {
+        uint64_t hash = 0;
+        uint32_t poolOffset = 0;
+        uint16_t extLen = 0;
+        uint16_t categoryIndex = kEmptySlot;
+    };
+
+    struct FlatCategoryId {
+        uint64_t hash = 0;
+        size_t categoryIndex = 0;
+    };
+
+    static constexpr uint16_t kEmptySlot = 0xFFFFu;
+    static constexpr size_t kNoCategory = static_cast<size_t>(-1);
+
     void RebuildExtensionIndex();
+    [[nodiscard]] size_t LookupCategoryIndex(std::wstring_view fileName) const noexcept;
+    [[nodiscard]] bool IsConfiguredCategoryId(std::wstring_view categoryId) const noexcept;
 
     std::vector<CategoryDefinition> categories_;
-    std::map<std::wstring, std::wstring> extensionToCategory_; // lowercase ext -> category id
+    std::vector<wchar_t> extPool_;
+    std::vector<FlatExtSlot> extTable_;
+    uint32_t extTableMask_ = 0;
+    std::vector<FlatCategoryId> categoryIds_;
+    std::wstring uncategorizedFilterId_;
+    size_t maxExtLen_ = 0;
 };
 
 } // namespace ffui

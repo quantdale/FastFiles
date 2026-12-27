@@ -29,7 +29,7 @@ constexpr DWORD kAttrCloudPlaceholderMask =
 constexpr DWORD kAttrSparseOrCompressedMask =
     FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED;
 
-constexpr size_t kEnumBufferSize = 256u * 1024u;
+constexpr size_t kEnumBufferSize = 64u * 1024u;
 static_assert(alignof(uint64_t) >= alignof(FILE_FULL_DIR_INFO),
               "Directory enumeration buffer must satisfy FILE_FULL_DIR_INFO alignment");
 static_assert(kEnumBufferSize % sizeof(uint64_t) == 0,
@@ -124,6 +124,59 @@ uint8_t ComputeEntryFlags(DWORD attrs, bool isDir, bool allocatedKnown) noexcept
         flags |= kStorageFlagSparseOrCompressed;
     }
     return flags;
+}
+
+struct TransparentWStringHash {
+    using is_transparent = void;
+    size_t operator()(std::wstring_view sv) const noexcept {
+        size_t h = 14695981039346656037ULL;
+        for (wchar_t ch : sv) {
+            h ^= static_cast<size_t>(static_cast<uint16_t>(ch));
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+};
+
+struct TransparentWStringEqual {
+    using is_transparent = void;
+    bool operator()(std::wstring_view a, std::wstring_view b) const noexcept {
+        return a == b;
+    }
+};
+
+struct InternedExt {
+    uint16_t extId = 0;
+    uint8_t categoryIndex = kStorageCategoryOther;
+};
+
+inline bool ExtractLowerExtToStack(std::wstring_view fileName, wchar_t (&buf)[32], size_t& outLen) noexcept {
+    if (fileName.empty()) {
+        return false;
+    }
+    const size_t dot = fileName.rfind(L'.');
+    if (dot == std::wstring_view::npos || dot == 0 || dot + 1u >= fileName.size()) {
+        return false;
+    }
+    const size_t extLen = fileName.size() - dot;
+    if (extLen > 24u) {
+        return false;
+    }
+    const wchar_t* src = fileName.data() + dot;
+    for (size_t i = 0; i < extLen; ++i) {
+        wchar_t ch = src[i];
+        if (ch == L'\\' || ch == L'/' || ch == L' ') {
+            return false;
+        }
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch + (L'a' - L'A'));
+        } else if (static_cast<uint16_t>(ch) >= 128u) {
+            ch = static_cast<wchar_t>(std::towlower(static_cast<wint_t>(ch)));
+        }
+        buf[i] = ch;
+    }
+    outLen = extLen;
+    return true;
 }
 
 struct ScannedEntry {
@@ -339,7 +392,8 @@ struct ParallelStorageScanner::Session {
 
     void ScanSingleDirectory(uint32_t workerIdx,
                              const WorkItem& item,
-                             std::vector<uint64_t>& alignedBuffer) {
+                             uint64_t* alignedBuffer,
+                             size_t alignedBufferQwords) {
         std::vector<wchar_t> localNames;
         std::vector<ScannedEntry> localEntries;
         bool dirPartial = false;
@@ -360,13 +414,14 @@ struct ParallelStorageScanner::Session {
         } else {
             bool firstBatch = true;
             bool needFallback = false;
+            const size_t bufBytes = alignedBufferQwords * sizeof(uint64_t);
 
             while (!cancelled.load(std::memory_order_relaxed)) {
                 const BOOL ok = GetFileInformationByHandleEx(
                     hDir,
                     FileFullDirectoryInfo,
-                    alignedBuffer.data(),
-                    static_cast<DWORD>(alignedBuffer.size() * sizeof(uint64_t)));
+                    alignedBuffer,
+                    static_cast<DWORD>(bufBytes));
 
                 if (ok == FALSE) {
                     const DWORD err = GetLastError();
@@ -383,8 +438,7 @@ struct ParallelStorageScanner::Session {
                 }
 
                 firstBatch = false;
-                const uint8_t* base = reinterpret_cast<const uint8_t*>(alignedBuffer.data());
-                const size_t bufBytes = alignedBuffer.size() * sizeof(uint64_t);
+                const uint8_t* base = reinterpret_cast<const uint8_t*>(alignedBuffer);
                 size_t offset = 0;
 
                 while (offset + offsetof(FILE_FULL_DIR_INFO, FileName) <= bufBytes) {
@@ -404,6 +458,10 @@ struct ParallelStorageScanner::Session {
 
                         // Never recurse into reparse-point subdirectories (junctions/symlinks).
                         if (!(isDir && isReparse)) {
+                            if (localEntries.empty()) {
+                                localEntries.reserve(16);
+                                localNames.reserve(256);
+                            }
                             ScannedEntry entry{};
                             const size_t clampedLen = (std::min)(
                                 name.size(),
@@ -525,14 +583,15 @@ struct ParallelStorageScanner::Session {
         const BOOL modeChanged =
             SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &prevErrorMode);
 
-        // One reusable 256 KiB FILE_FULL_DIR_INFO-aligned buffer per worker thread.
-        std::vector<uint64_t> alignedBuffer(kEnumBufferSize / sizeof(uint64_t), 0ULL);
+        // One reusable 64 KiB FILE_FULL_DIR_INFO-aligned buffer per worker thread.
+        constexpr size_t kBufferQwords = kEnumBufferSize / sizeof(uint64_t);
+        auto alignedBuffer = std::make_unique_for_overwrite<uint64_t[]>(kBufferQwords);
 
         while (!cancelled.load(std::memory_order_acquire)) {
             const uint64_t genBeforeScan = workGeneration.load(std::memory_order_seq_cst);
             WorkItem item;
             if (TryPopWork(workerIdx, item)) {
-                ScanSingleDirectory(workerIdx, item, alignedBuffer);
+                ScanSingleDirectory(workerIdx, item, alignedBuffer.get(), kBufferQwords);
                 if (outstandingTasks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     std::lock_guard<std::mutex> lock(coordMutex);
                     done = true;
@@ -583,26 +642,31 @@ struct ParallelStorageScanner::Session {
         tree->nodes.reserve(estNodes);
         tree->namePool.reserve(estNodes * 20u);
 
-        std::unordered_map<std::wstring, uint16_t> extIntern;
+        std::unordered_map<std::wstring, InternedExt, TransparentWStringHash, TransparentWStringEqual> extIntern;
         extIntern.reserve(256);
 
         auto internExt = [&tree, &extIntern](std::wstring_view fileName, uint8_t& outCat) -> uint16_t {
-            std::wstring lowerExt = StorageTree::ExtractLowerExtension(fileName);
-            if (lowerExt.empty()) {
+            wchar_t extBuf[32];
+            size_t extLen = 0;
+            if (!ExtractLowerExtToStack(fileName, extBuf, extLen)) {
                 outCat = kStorageCategoryOther;
                 return 0;
             }
-            outCat = StorageTree::ClassifyExtension(lowerExt);
-            const auto it = extIntern.find(lowerExt);
+            const std::wstring_view extView(extBuf, extLen);
+            const auto it = extIntern.find(extView);
             if (it != extIntern.end()) {
-                return it->second;
+                outCat = it->second.categoryIndex;
+                return it->second.extId;
             }
+            const uint8_t cat = StorageTree::ClassifyExtension(extView);
+            outCat = cat;
             if (tree->extensions.size() >= static_cast<size_t>(std::numeric_limits<uint16_t>::max())) {
                 return 0;
             }
             const uint16_t id = static_cast<uint16_t>(tree->extensions.size());
-            tree->extensions.push_back(lowerExt);
-            extIntern.emplace(std::move(lowerExt), id);
+            std::wstring extStr(extView);
+            tree->extensions.push_back(extStr);
+            extIntern.emplace(std::move(extStr), InternedExt{id, cat});
             return id;
         };
 
