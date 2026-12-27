@@ -1004,6 +1004,20 @@ bool Store::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed,
     }
     sqlite3_busy_timeout(db_, 250);
 
+    // Configure read-only in-memory pager hints BEFORE PRAGMA quick_check so
+    // startup integrity verification reads through the page cache / mmap
+    // window instead of issuing thousands of uncached 4 KiB ReadFile syscalls.
+    // None of these PRAGMAs write to the database file on disk.
+    const auto prePragmaStart = std::chrono::steady_clock::now();
+    (void)ExecSql(db_, "PRAGMA cache_size=-65536;");
+    (void)ExecSql(db_, "PRAGMA temp_store=MEMORY;");
+    if (!IsInMemoryDatabasePath(dbPathUtf8)) {
+        (void)ExecSql(db_, kMmapSizePragmaSql);
+    }
+    if (outTimings != nullptr) {
+        outTimings->pragmaConfigMs += ElapsedMs(prePragmaStart);
+    }
+
     // task 1.7: verify before trusting anything already on disk. A brand
     // new, empty file passes trivially, so this is safe to run
     // unconditionally rather than special-casing first-run.
@@ -1036,15 +1050,14 @@ bool Store::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed,
     const auto pragmaStart = std::chrono::steady_clock::now();
     const bool pragmaOk = ExecSql(db_, "PRAGMA journal_mode=WAL;")
         && ExecSql(db_, "PRAGMA synchronous=NORMAL;")
-        && ExecSql(db_, "PRAGMA foreign_keys=ON;")
-        && ExecSql(db_, "PRAGMA cache_size=-65536;")
-        && ExecSql(db_, "PRAGMA temp_store=MEMORY;");
-    if (pragmaOk && !IsInMemoryDatabasePath(dbPathUtf8)) {
-        // Best-effort 256 MiB bounded read-ahead mmap; non-fatal if clamped or unsupported.
-        (void)ExecSql(db_, kMmapSizePragmaSql);
+        && ExecSql(db_, "PRAGMA foreign_keys=ON;");
+    if (pragmaOk) {
+        // Align autocheckpoint (16 MiB) with IndexPipeline's forced-checkpoint
+        // threshold to avoid stalling bulk writes every 4 MiB.
+        (void)ExecSql(db_, "PRAGMA wal_autocheckpoint=4000;");
     }
     if (outTimings != nullptr) {
-        outTimings->pragmaConfigMs = ElapsedMs(pragmaStart);
+        outTimings->pragmaConfigMs += ElapsedMs(pragmaStart);
     }
     if (!pragmaOk) {
         Close();
@@ -1104,6 +1117,13 @@ bool Store::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed,
     }
     bool schemaOk = ExecSql(db_, kSchemaSql) && ExecSql(db_, kSchemaV3Sql);
     if (!candidateStructuresExisted) {
+        if (schemaOk) {
+            // Larger FTS5 pages (4 KiB vs 1 KiB default) and relaxed automerge
+            // reduce B-tree depth and merge amplification during bulk ingestion
+            // while remaining 100% standard SQLite FTS5 format compatible.
+            (void)ExecSql(db_, "INSERT INTO entry_name_terms(entry_name_terms, rank) VALUES('pgsz', 4096);");
+            (void)ExecSql(db_, "INSERT INTO entry_name_terms(entry_name_terms, rank) VALUES('automerge', 8);");
+        }
         schemaOk = schemaOk && ExecSql(db_, "UPDATE entry_name_index_meta SET state=0;") &&
                    ExecSql(db_, "COMMIT;");
         if (!schemaOk) ExecSql(db_, "ROLLBACK;");

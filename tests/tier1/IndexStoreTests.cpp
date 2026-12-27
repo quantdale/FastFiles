@@ -542,6 +542,25 @@ FF_TEST(IndexStoreSqlite, IntegrityClassificationIsFailSafeAgainstDataLoss) {
     for (int code : {5, 6, 7, 10, 13, 14, 1}) {
         FF_EXPECT_EQ(Store::ClassifyIntegrityStep(code), Store::IntegrityVerdict::Inconclusive);
     }
+
+    // Corrupt non-database file on disk must fail Open with outIntegrityFailed == true.
+    const std::filesystem::path corruptDb =
+        std::filesystem::temp_directory_path() /
+        ("ff_tier1_corrupt_" + std::to_string(GetCurrentProcessId()) + ".db");
+    {
+        FILE* f = nullptr;
+        FF_REQUIRE_EQ(fopen_s(&f, corruptDb.string().c_str(), "wb"), 0);
+        FF_REQUIRE_NE(f, nullptr);
+        const char garbage[4096] = "NOT A VALID SQLITE DATABASE FILE";
+        fwrite(garbage, 1, sizeof(garbage), f);
+        fclose(f);
+    }
+    Store store;
+    bool integrityFailed = false;
+    FF_EXPECT_FALSE(store.Open(corruptDb.string(), &integrityFailed));
+    FF_EXPECT_TRUE(integrityFailed);
+    std::error_code ec;
+    std::filesystem::remove(corruptDb, ec);
 }
 
 FF_TEST(IndexStoreSqlite, RepeatedBatchUpsertUpdateRemoveAndColdFtsConsistency) {

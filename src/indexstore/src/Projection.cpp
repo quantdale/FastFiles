@@ -225,6 +225,10 @@ bool IntersectSortedSpans(std::span<const uint32_t> left,
     }
     const size_t smallLen = static_cast<size_t>(aEnd - a);
     const size_t largeLen = static_cast<size_t>(bEnd - b);
+    const size_t reserveHint = cap != 0 ? (std::min)(smallLen, cap + 1) : smallLen;
+    if (out.capacity() < reserveHint) {
+        out.reserve(reserveHint);
+    }
 
     const auto emit = [&](uint32_t slot) -> bool {
         if (charMask != 0 &&
@@ -1044,8 +1048,8 @@ void Projection::RebuildFilenameIndex() {
 
         uint64_t stackTrigrams[kStackTrigramCapacity];
         std::vector<uint64_t> heapTrigrams;
-        // Rough estimate of distinct trigrams to avoid early rehashes.
-        filenameTrigramTable_.reserve((std::min)(liveCount, size_t{16384}));
+        // Rough estimate of distinct trigrams to avoid early rehashes without oversizing.
+        filenameTrigramTable_.reserve((std::min)(liveCount, size_t{8192}));
 
         // Pass 1: count occurrences per trigram and record fold-exceptional slots.
         for (size_t i = 0; i < liveCount; ++i) {
