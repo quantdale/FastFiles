@@ -428,7 +428,7 @@ private:
         uint64_t configurationEpoch = 0;
     };
 
-    static constexpr size_t kHotCandidateChunkRows = 256;
+    static constexpr size_t kHotCandidateChunkRows = 2048;
     // indexed-search-zero-copy-hot-path: batch size for the lightweight
     // view-first capture chunk (mirrors kHotCandidateChunkRows).
     static constexpr size_t kViewCandidateChunkRows = kHotCandidateChunkRows;
@@ -459,6 +459,8 @@ private:
     std::optional<SubtreeRootMatch> FindSubtreeRootLocked(
         ffindexstore::VolumeRowId volumeId, const std::wstring& volumePrefix,
         const std::wstring& scopePath) const;
+    const std::vector<ffindexstore::VolumeMetadata>& GetCachedVolumesLocked() const;
+    void InvalidateCachedVolumesLocked() noexcept;
 
     mutable std::mutex mutex_;
     mutable ffindexstore::Store store_;
@@ -466,6 +468,8 @@ private:
     SearchTestHooks searchTestHooks_;
     ffindexstore::ReadSessionFaultInjector readSessionFaultInjector_;
     VolumeReconciliationCallback onVolumeReconciliationNeeded_;
+    mutable std::vector<ffindexstore::VolumeMetadata> cachedVolumes_;
+    mutable bool cachedVolumesValid_ = false;
     mutable std::unordered_map<ffindexstore::VolumeRowId, std::wstring> cachedVolumePrefixes_;
     mutable std::unordered_map<ffindexstore::VolumeRowId, ffindexstore::FileId> cachedVolumeRootFrns_;
 #ifdef FF_INDEX_PIPELINE_TESTING

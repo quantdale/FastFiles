@@ -55,58 +55,91 @@ std::wstring NormalizeVolumePrefix(std::wstring value) {
     return value;
 }
 
-// Projection::ReconstructPath includes the volume-root entry's stored name.
-// The UI path model replaces that synthetic component with the mounted volume
-// prefix, so remove only the exact root component and preserve every real
-// descendant.  The walk is bounded by the projection's parent chain and is
-// defensive against a malformed/cyclic chain.
-std::wstring StripVolumeRootName(const ffindexstore::Projection& projection,
-                                 ffindexstore::VolumeRowId volumeId,
-                                 ffindexstore::FileId current,
-                                 std::wstring reconstructed,
-                                 const std::function<bool()>& cancelled = {}) {
-    for (size_t depth = 0; depth <= projection.EntryCount(); ++depth) {
-        if (cancelled && cancelled()) return {};
-        const auto* currentEntry = projection.Find(volumeId, current);
-        if (currentEntry == nullptr) break;
-        if (currentEntry->parentFrn == currentEntry->frn) {
-            const std::wstring rootName = ToWString(projection.Names().Get(currentEntry->nameId));
-            if (rootName.empty()) return reconstructed;
-            if (reconstructed == rootName) return {};
-            if (reconstructed.size() > rootName.size() &&
-                reconstructed[rootName.size()] == L'\\' &&
-                _wcsnicmp(reconstructed.c_str(), rootName.c_str(), rootName.size()) == 0) {
-                reconstructed.erase(0, rootName.size() + 1);
-            }
-            return reconstructed;
-        }
-        current = currentEntry->parentFrn;
-    }
-    return reconstructed;
-}
+// Single-walk parent folder reconstruction: walks parentFrn -> root once
+// using FindNoTouch and stack buffers (spilling to heap only above depth 64),
+// omitting the synthetic volume root name and formatting directly with prefix.
+bool ReconstructParentFolderNoRoot(const ffindexstore::Projection& projection,
+                                   ffindexstore::VolumeRowId volumeId,
+                                   ffindexstore::FileId parentFrn,
+                                   std::wstring_view prefix,
+                                   std::wstring& outFolder,
+                                   const std::function<bool()>& cancelled = {}) {
+    constexpr size_t kStackDepth = 64;
+    constexpr size_t kMaxWalkDepth = 4096;
+    ffindexstore::NameId stackParts[kStackDepth];
+    ffindexstore::FileId stackVisited[kStackDepth];
+    size_t stackCount = 0;
+    std::vector<ffindexstore::NameId> heapParts;
+    std::unordered_set<ffindexstore::EntryKey, ffindexstore::EntryKeyHash> heapVisited;
+    bool spilled = false;
+    bool reachedRoot = false;
+    size_t totalChars = prefix.size();
 
-bool MaterializeCandidateFolder(const ffindexstore::Projection& projection,
-                                const std::unordered_map<ffindexstore::VolumeRowId, std::wstring>& prefixes,
-                                ffsearch::Candidate& candidate,
-                                const std::function<bool()>& cancelled = {}) {
-    if (cancelled && cancelled()) return false;
-    const auto prefixIt = prefixes.find(static_cast<ffindexstore::VolumeRowId>(candidate.volumeId));
-    if (prefixIt == prefixes.end()) return false;
-    const auto* entry = projection.Find(static_cast<ffindexstore::VolumeRowId>(candidate.volumeId),
-                                        ffindexstore::FileId{candidate.id, 0});
-    if (entry == nullptr) return false;
-    if (entry->parentFrn == entry->frn) {
-        // The root candidate intentionally keeps the same empty folder that
-        // the eager path used; its user-facing root is stored in name.
+    ffindexstore::FileId current = parentFrn;
+    for (size_t depth = 0; depth < kMaxWalkDepth; ++depth) {
+        if (cancelled && cancelled()) return false;
+        if (!spilled) {
+            bool seen = false;
+            for (size_t i = 0; i < stackCount; ++i) {
+                if (stackVisited[i] == current) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) return false;
+        } else {
+            if (!heapVisited.insert(ffindexstore::EntryKey{volumeId, current}).second) {
+                return false;
+            }
+        }
+
+        const auto* cur = projection.FindNoTouch(volumeId, current);
+        if (cur == nullptr) return false;
+        if (cur->parentFrn == cur->frn) {
+            reachedRoot = true;
+            break;
+        }
+        const auto seg = projection.Names().Get(cur->nameId);
+        totalChars += 1 + seg.size();
+        if (!spilled) {
+            if (stackCount < kStackDepth) {
+                stackVisited[stackCount] = current;
+                stackParts[stackCount] = cur->nameId;
+                ++stackCount;
+            } else {
+                spilled = true;
+                heapParts.assign(stackParts, stackParts + stackCount);
+                heapVisited.reserve(kStackDepth * 2);
+                for (size_t i = 0; i < stackCount; ++i) {
+                    heapVisited.insert(ffindexstore::EntryKey{volumeId, stackVisited[i]});
+                }
+                heapVisited.insert(ffindexstore::EntryKey{volumeId, current});
+                heapParts.push_back(cur->nameId);
+            }
+        } else {
+            heapParts.push_back(cur->nameId);
+        }
+        current = cur->parentFrn;
+    }
+
+    if (!reachedRoot) return false;
+    const ffindexstore::NameId* partsData = spilled ? heapParts.data() : stackParts;
+    const size_t partsCount = spilled ? heapParts.size() : stackCount;
+
+    outFolder.clear();
+    if (partsCount == 0) {
+        outFolder.reserve(prefix.size() + 1);
+        outFolder.append(prefix);
+        outFolder.push_back(L'\\');
         return true;
     }
-    const auto parentPath = projection.ReconstructPathUntil(
-        static_cast<ffindexstore::VolumeRowId>(candidate.volumeId), entry->parentFrn, cancelled);
-    if (!parentPath.reachedRoot) return false;
-    const std::wstring reconstructedParent = StripVolumeRootName(
-        projection, static_cast<ffindexstore::VolumeRowId>(candidate.volumeId), entry->parentFrn,
-        ToWString(parentPath.path), cancelled);
-    candidate.folder = prefixIt->second + L"\\" + reconstructedParent;
+    outFolder.reserve(totalChars);
+    outFolder.append(prefix);
+    for (size_t idx = partsCount; idx > 0; --idx) {
+        const auto seg = projection.Names().Get(partsData[idx - 1]);
+        outFolder.push_back(L'\\');
+        outFolder.append(reinterpret_cast<const wchar_t*>(seg.data()), seg.size());
+    }
     return true;
 }
 
@@ -456,6 +489,19 @@ void IndexPipeline::AdvanceResidencyEpochsForStructuralChangeLocked() {
     AdvanceQueryVisibleEpochLocked(0, QueryMutationReason::ProjectionResidency, true);
 }
 
+const std::vector<ffindexstore::VolumeMetadata>& IndexPipeline::GetCachedVolumesLocked() const {
+    if (!cachedVolumesValid_) {
+        cachedVolumes_ = store_.GetAllVolumesWithoutEntryCounts();
+        cachedVolumesValid_ = true;
+    }
+    return cachedVolumes_;
+}
+
+void IndexPipeline::InvalidateCachedVolumesLocked() noexcept {
+    cachedVolumesValid_ = false;
+    cachedVolumes_.clear();
+}
+
 bool IndexPipeline::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed) {
     shutdownRequested_.store(false, std::memory_order_release);
     lifecycleEpoch_.fetch_add(1, std::memory_order_acq_rel);
@@ -467,6 +513,7 @@ bool IndexPipeline::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed
     }
     volumeDataEpochs_.clear();
     volumeConfigurationEpochs_.clear();
+    InvalidateCachedVolumesLocked();
     cachedVolumePrefixes_.clear();
     cachedVolumeRootFrns_.clear();
     AdvanceQueryVisibleEpochLocked(0, QueryMutationReason::Lifecycle, true);
@@ -506,6 +553,7 @@ void IndexPipeline::Close() {
     projection_ = ffindexstore::Projection{};
     reconciliationSeen_.clear();
     volumeRules_.clear();
+    InvalidateCachedVolumesLocked();
     cachedVolumePrefixes_.clear();
     cachedVolumeRootFrns_.clear();
     volumeDataEpochs_.clear();
@@ -795,6 +843,7 @@ ffindexstore::VolumeRowId IndexPipeline::ResolveVolume(const ffindexstore::Volum
     bool created = false;
     auto id = store_.GetOrCreateVolume(key, &created);
     if (id.has_value() && created) {
+        InvalidateCachedVolumesLocked();
         AdvanceQueryVisibleEpochLocked(*id, QueryMutationReason::VolumeConfiguration, true);
     }
     return id.value_or(0);
@@ -1225,6 +1274,7 @@ bool IndexPipeline::SetVolumeAvailable(ffindexstore::VolumeRowId id, bool availa
     bool visibilityChanged = false;
     const bool result = store_.SetVolumeAvailable(id, available, nowTimestamp, &visibilityChanged);
     if (result) {
+        InvalidateCachedVolumesLocked();
         if (visibilityChanged) {
             cachedVolumePrefixes_.erase(id);
             AdvanceQueryVisibleEpochLocked(id, QueryMutationReason::VolumeVisibility, true);
@@ -1269,6 +1319,7 @@ bool IndexPipeline::ForgetVolume(ffindexstore::VolumeRowId id) {
         return false;
     }
     reconciliationSeen_.erase(id);
+    InvalidateCachedVolumesLocked();
     cachedVolumeRootFrns_.erase(id);
     // Same commit-before-apply ordering as ingestion (design.md D4): the
     // projection's copy of this volume's entries is only dropped once the
@@ -2343,31 +2394,36 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
     // searchable volumes relevant to this request, together with their
     // epochs, rules, residency, and one independent WAL snapshot.
     const auto captureContext = [&](SearchContext& context, const bool prepareProjection) {
-        // Pre-pass: resolve any uncached volume drive letters OUTSIDE mutex_
-        // before capturing the atomic snapshot of epochs, rules, and reader.
-        {
+        bool ready = false;
+        const auto waitStart = timings != nullptr ? Clock::now() : Clock::time_point{};
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (timings != nullptr) {
+            lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
+        }
+        auto holdStart = timings != nullptr ? Clock::now() : Clock::time_point{};
+        if (!store_.IsOpen()) {
+            unavailable = true;
+        } else {
+            // Check whether any enabled volume still needs out-of-lock drive
+            // letter resolution; in steady state this is empty so we take
+            // mutex_ only once and issue zero SQLite queries.
+            const auto& preMetadata = GetCachedVolumesLocked();
             std::vector<std::pair<ffindexstore::VolumeRowId, ffindexstore::VolumeKey>> unresolvedVolumes;
-            {
-                const auto preWaitStart = Clock::now();
-                std::lock_guard<std::mutex> preLock(mutex_);
-                lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - preWaitStart).count();
-                const auto preHoldStart = Clock::now();
-                if (store_.IsOpen()) {
-                    const auto preMetadata = store_.GetAllVolumesWithoutEntryCounts();
-                    for (const auto& entry : preMetadata) {
-                        const auto ruleIt = volumeRules_.find(entry.rowId);
-                        if (ruleIt != volumeRules_.end()) {
-                            if (!ruleIt->second.enabled) continue;
-                            if (!NormalizeVolumePrefix(ruleIt->second.key).empty()) continue;
-                        }
-                        if (cachedVolumePrefixes_.contains(entry.rowId)) continue;
-                        unresolvedVolumes.emplace_back(entry.rowId, entry.key);
-                    }
+            for (const auto& entry : preMetadata) {
+                const auto ruleIt = volumeRules_.find(entry.rowId);
+                if (ruleIt != volumeRules_.end()) {
+                    if (!ruleIt->second.enabled) continue;
+                    if (!NormalizeVolumePrefix(ruleIt->second.key).empty()) continue;
                 }
-                const double preHoldMs = std::chrono::duration<double, std::milli>(Clock::now() - preHoldStart).count();
-                maxLockHoldMs = (std::max)(maxLockHoldMs, preHoldMs);
+                if (cachedVolumePrefixes_.contains(entry.rowId)) continue;
+                unresolvedVolumes.emplace_back(entry.rowId, entry.key);
             }
             if (!unresolvedVolumes.empty()) {
+                if (timings != nullptr) {
+                    const double preHoldMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
+                    maxLockHoldMs = (std::max)(maxLockHoldMs, preHoldMs);
+                }
+                lock.unlock();
                 std::vector<std::pair<ffindexstore::VolumeRowId, std::wstring>> resolved;
                 resolved.reserve(unresolvedVolumes.size());
                 for (const auto& [rowId, key] : unresolvedVolumes) {
@@ -2379,30 +2435,22 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                         resolved.emplace_back(rowId, std::move(resolvedPrefix));
                     }
                 }
-                if (!resolved.empty()) {
-                    const auto cacheWaitStart = Clock::now();
-                    std::lock_guard<std::mutex> cacheLock(mutex_);
-                    lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - cacheWaitStart).count();
-                    const auto cacheHoldStart = Clock::now();
-                    if (store_.IsOpen()) {
-                        for (auto& [rowId, resolvedPrefix] : resolved) {
-                            cachedVolumePrefixes_.try_emplace(rowId, std::move(resolvedPrefix));
-                        }
+                const auto relockStart = timings != nullptr ? Clock::now() : Clock::time_point{};
+                lock.lock();
+                if (timings != nullptr) {
+                    lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - relockStart).count();
+                    holdStart = Clock::now();
+                }
+                if (!store_.IsOpen()) {
+                    unavailable = true;
+                } else {
+                    for (auto& [rowId, resolvedPrefix] : resolved) {
+                        cachedVolumePrefixes_.try_emplace(rowId, std::move(resolvedPrefix));
                     }
-                    const double cacheHoldMs = std::chrono::duration<double, std::milli>(Clock::now() - cacheHoldStart).count();
-                    maxLockHoldMs = (std::max)(maxLockHoldMs, cacheHoldMs);
                 }
             }
         }
-
-        const auto waitStart = Clock::now();
-        std::unique_lock<std::mutex> lock(mutex_);
-        lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
-        const auto holdStart = Clock::now();
-        bool ready = false;
-        if (!store_.IsOpen()) {
-            unavailable = true;
-        } else {
+        if (!unavailable) {
             context.queryVisibleEpoch = queryVisibleEpoch_.load(std::memory_order_acquire);
             context.dependencySetEpoch = dependencySetEpoch_.load(std::memory_order_acquire);
             context.allVolumes = searchRequest.scope == ffsearch::SearchScope::AllIndexedLocations;
@@ -2424,7 +2472,7 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
             }
 
             const auto metadataStart = timings != nullptr ? Clock::now() : Clock::time_point{};
-            const auto metadata = store_.GetAllVolumesWithoutEntryCounts();
+            const auto& metadata = GetCachedVolumesLocked();
             if (timings != nullptr) {
                 timings->sqliteMetadataMs +=
                     std::chrono::duration<double, std::milli>(Clock::now() - metadataStart).count();
@@ -2434,10 +2482,6 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
             context.rules.reserve(metadata.size());
             context.searchableVolumes.reserve(metadata.size());
             for (const auto& metadataEntry : metadata) {
-                // Availability is operational lifecycle state: indexed rows
-                // remain queryable while a volume is offline so search can
-                // provide retained results. Explicit VolumeSetting.enabled
-                // remains the query-visibility switch.
                 if (disabledVolumes.contains(metadataEntry.rowId)) continue;
                 std::wstring prefix;
                 const auto configuredPrefix = configuredPrefixes.find(metadataEntry.rowId);
@@ -2480,19 +2524,35 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                 context.orderedCold.assign(context.coldVolumes.begin(), context.coldVolumes.end());
                 std::sort(context.orderedCold.begin(), context.orderedCold.end());
                 searchedColdVolumes = searchedColdVolumes || !context.orderedCold.empty();
-                context.reader = store_.OpenReadSession(
-                    {readSessionFaultInjector_, searchTestHooks_.candidatePlannerProbe});
-                if (!context.reader) {
-                    readerFailures_.fetch_add(1, std::memory_order_relaxed);
-                    unavailable = true;
-                } else {
+                // NEVER open a SQLite read session on pure hot-projection searches;
+                // only open eagerly for cold volumes or durable fallback.
+                const bool needReaderNow = !prepareProjection || !context.coldVolumes.empty();
+                if (needReaderNow) {
+                    context.reader = store_.OpenReadSession(
+                        {readSessionFaultInjector_, searchTestHooks_.candidatePlannerProbe});
+                    if (!context.reader) {
+                        readerFailures_.fetch_add(1, std::memory_order_relaxed);
+                        unavailable = true;
+                    }
+                }
+                if (!unavailable) {
                     if (prepareProjection) {
                         context.cursor = projection_.BeginEntryCursor();
                         const bool hasResidentVolumes =
                             context.coldVolumes.size() < context.searchableVolumes.size();
                         if (hasResidentVolumes && !searchRequest.query.foldedAsciiLiteralTerms.empty()) {
+                            bool hasTrigramTerm = false;
+                            for (const auto& t : searchRequest.query.foldedAsciiLiteralTerms) {
+                                if (t.size() >= 3) {
+                                    hasTrigramTerm = true;
+                                    break;
+                                }
+                            }
+                            const size_t candidateCap = hasTrigramTerm
+                                ? (std::max)(kMaximumFilenameIndexCandidates, projection_.EntryCount() / 4)
+                                : kMaximumFilenameIndexCandidates;
                             context.filenameCandidates = projection_.FilenameCandidateIndices(
-                                searchRequest.query.foldedAsciiLiteralTerms, kMaximumFilenameIndexCandidates);
+                                searchRequest.query.foldedAsciiLiteralTerms, candidateCap);
                         }
                         if (timings != nullptr) {
                             timings->filenameIndexUsed = context.filenameCandidates.has_value();
@@ -2504,16 +2564,23 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                 }
             }
         }
-        const double holdMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
-        maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
+        if (timings != nullptr) {
+            const double holdMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
+            maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
+        }
         lock.unlock();
         return ready;
     };
 
     const auto isContextCurrentLocked = [&](const SearchContext& context, const bool includeDataEpochs) {
         if (!store_.IsOpen()) return false;
-        if (context.allVolumes && dependencySetEpoch_.load(std::memory_order_acquire) !=
-                                     context.dependencySetEpoch) return false;
+        const uint64_t curDepEpoch = dependencySetEpoch_.load(std::memory_order_acquire);
+        if (includeDataEpochs &&
+            queryVisibleEpoch_.load(std::memory_order_acquire) == context.queryVisibleEpoch &&
+            curDepEpoch == context.dependencySetEpoch) {
+            return true;
+        }
+        if (context.allVolumes && curDepEpoch != context.dependencySetEpoch) return false;
         for (const auto& dependency : context.dependencies) {
             const auto dataIt = volumeDataEpochs_.find(dependency.volumeId);
             const auto configurationIt = volumeConfigurationEpochs_.find(dependency.volumeId);
@@ -2547,8 +2614,10 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
         searchRequest.candidateFilter = {};
         searchRequest.candidateFilterRequiresFolder = false;
 
-        CounterLease durableReaderLease(activeDurableReaders_, peakDurableReaders_);
-        (void)durableReaderLease;
+        std::optional<CounterLease> durableReaderLease;
+        if (context.reader != nullptr) {
+            durableReaderLease.emplace(activeDurableReaders_, peakDurableReaders_);
+        }
 
         if (context.phaseHook) context.phaseHook(SearchPhase::WorkStarted);
 
@@ -2557,29 +2626,50 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
         bool matchingHookCalled = false;
         bool coldHookCalled = false;
         const auto markStaleIfChanged = [&] {
-            const auto waitStart = Clock::now();
+            const auto waitStart = timings != nullptr ? Clock::now() : Clock::time_point{};
             std::unique_lock<std::mutex> lock(mutex_);
-            lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
-            const auto holdStart = Clock::now();
+            if (timings != nullptr) {
+                lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
+            }
+            const auto holdStart = timings != nullptr ? Clock::now() : Clock::time_point{};
             const bool changed = !isContextCurrentLocked(context, true);
-            const double holdMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
-            maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
+            if (timings != nullptr) {
+                const double holdMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
+                maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
+            }
             lock.unlock();
             if (changed) {
                 stale = true;
                 ++relevantInvalidations;
             }
         };
+
+        // Per-attempt parent-folder cache (invalidated automatically on generation
+        // restart because GenerationValidation rejects the entire attempt if any
+        // searchable volume mutated).
+        constexpr size_t kMaxParentFolderCacheEntries = 8192;
+        std::unordered_map<ffindexstore::EntryKey, std::wstring, ffindexstore::EntryKeyHash> parentFolderCache;
+        parentFolderCache.reserve(512);
+
+        const auto ensureLazyReader = [&]() -> bool {
+            if (context.reader != nullptr) return true;
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (!store_.IsOpen()) return false;
+            context.reader = store_.OpenReadSession(
+                {readSessionFaultInjector_, searchTestHooks_.candidatePlannerProbe});
+            lock.unlock();
+            if (!context.reader) return false;
+            durableReaderLease.emplace(activeDurableReaders_, peakDurableReaders_);
+            return true;
+        };
+
         const auto materialize = [&](ffsearch::Candidate& candidate) {
             if (isCancelled() || stale) return false;
             const auto volumeId = static_cast<ffindexstore::VolumeRowId>(candidate.volumeId);
-            if (context.coldVolumes.contains(volumeId)) {
+            if (!context.coldVolumes.empty() && context.coldVolumes.contains(volumeId)) {
                 const bool materialized = context.reader != nullptr && MaterializeCandidateFolderDurable(
                     *context.reader, context.prefixes, candidate, isCancelled);
                 if (!materialized) {
-                    // Distinguish real SQLite/I/O reader failures from an
-                    // individual unresolvable/orphan FRN. Only abort the
-                    // search on a real reader failure; skip orphan rows.
                     if (context.reader == nullptr || context.reader->Failed()) {
                         streamFailed = true;
                     }
@@ -2591,32 +2681,61 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                 return true;
             }
 
+            if (candidate.parentId == candidate.id) {
+                if (context.ruleFilterActive && !CandidateIncludedByRules(context.rules, candidate)) {
+                    return false;
+                }
+                return true;
+            }
+
+            const ffindexstore::EntryKey parentKey{volumeId, ffindexstore::FileId{candidate.parentId, 0}};
+            if (const auto cachedIt = parentFolderCache.find(parentKey); cachedIt != parentFolderCache.end()) {
+                candidate.folder = cachedIt->second;
+                if (context.ruleFilterActive && !CandidateIncludedByRules(context.rules, candidate)) {
+                    return false;
+                }
+                return true;
+            }
+
             bool materialized = false;
             {
-                const auto waitStart = Clock::now();
+                const auto waitStart = timings != nullptr ? Clock::now() : Clock::time_point{};
                 std::unique_lock<std::mutex> lock(mutex_);
-                lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
-                const auto holdStart = Clock::now();
+                if (timings != nullptr) {
+                    lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
+                }
+                const auto holdStart = timings != nullptr ? Clock::now() : Clock::time_point{};
                 if (isContextCurrentLocked(context, true)) {
-                    materialized = MaterializeCandidateFolder(projection_, context.prefixes, candidate, isCancelled);
+                    const auto prefixIt = context.prefixes.find(volumeId);
+                    if (prefixIt != context.prefixes.end()) {
+                        materialized = ReconstructParentFolderNoRoot(
+                            projection_, volumeId, parentKey.frn, prefixIt->second, candidate.folder, isCancelled);
+                    }
                 } else {
                     stale = true;
                 }
-                const double holdMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
-                maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
+                if (timings != nullptr) {
+                    const double holdMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
+                    maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
+                }
                 lock.unlock();
             }
             if (stale || isCancelled()) return false;
-            if (!materialized) {
-                // A hot candidate can have an unavailable parent chain during a
-                // partial rebuild. Resolve that bounded fallback from the same
-                // query snapshot, outside the pipeline mutex.
-                materialized = context.reader != nullptr && MaterializeCandidateFolderDurable(
+            if (materialized) {
+                if (parentFolderCache.size() < kMaxParentFolderCacheEntries) {
+                    parentFolderCache.emplace(parentKey, candidate.folder);
+                }
+            } else {
+                // Rare hot-orphan fallback during partial rebuild: lazily open
+                // a read session only when needed.
+                if (!ensureLazyReader()) {
+                    streamFailed = true;
+                    return false;
+                }
+                materialized = MaterializeCandidateFolderDurable(
                     *context.reader, context.prefixes, candidate, isCancelled);
                 if (!materialized) {
-                    // Only treat an actual reader/I/O error as fatal; an
-                    // unresolvable orphan FRN simply skips this candidate.
-                    if (context.reader == nullptr || context.reader->Failed()) {
+                    if (context.reader->Failed()) {
                         streamFailed = true;
                     }
                     return false;
@@ -2628,7 +2747,7 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
             return true;
         };
 
-        const auto searchStart = Clock::now();
+        const auto searchStart = timings != nullptr ? Clock::now() : Clock::time_point{};
         ffsearch::SearchAccumulator accumulator(searchRequest, isCancelled,
                                                  (detailedDiagnostics || projectionOnly)
                                                      ? &searchDiagnostics : nullptr);
@@ -2678,17 +2797,21 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
             const std::wstring& targetPrefix = context.prefixes.at(targetVolumeId);
             std::optional<SubtreeRootMatch> subtreeRoot;
             {
-                const auto waitStart = Clock::now();
+                const auto waitStart = timings != nullptr ? Clock::now() : Clock::time_point{};
                 std::unique_lock<std::mutex> lock(mutex_);
-                lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
-                const auto holdStart = Clock::now();
+                if (timings != nullptr) {
+                    lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
+                }
+                const auto holdStart = timings != nullptr ? Clock::now() : Clock::time_point{};
                 if (!isContextCurrentLocked(context, true)) {
                     stale = true;
                 } else {
                     subtreeRoot = FindSubtreeRootLocked(targetVolumeId, targetPrefix, searchRequest.scopePath);
                 }
-                const double holdMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
-                maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
+                if (timings != nullptr) {
+                    const double holdMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
+                    maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
+                }
                 lock.unlock();
             }
 
@@ -2714,21 +2837,28 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                 visitedDirs.insert(subtreeRoot->frn);
                 size_t currentChildOffset = 0;
 
+                std::vector<SubtreeHotRow> rows;
+                rows.reserve(kHotCandidateChunkRows);
+                std::u16string nameBuffer;
+                nameBuffer.reserve(kHotCandidateChunkRows * 32);
+                std::vector<std::wstring> chunkFolders;
+                chunkFolders.reserve(64);
+
                 while (!pendingDirs.empty() && !stale && !isCancelled()) {
-                    std::vector<SubtreeHotRow> rows;
-                    rows.reserve(kHotCandidateChunkRows);
-                    std::u16string nameBuffer;
-                    std::vector<std::wstring> chunkFolders;
-                    chunkFolders.reserve(16);
+                    rows.clear();
+                    nameBuffer.clear();
+                    chunkFolders.clear();
                     {
-                        const auto waitStart = Clock::now();
+                        const auto waitStart = timings != nullptr ? Clock::now() : Clock::time_point{};
                         std::unique_lock<std::mutex> lock(mutex_);
-                        lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
-                        const auto holdStart = Clock::now();
+                        if (timings != nullptr) {
+                            lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
+                        }
+                        const auto holdStart = timings != nullptr ? Clock::now() : Clock::time_point{};
                         if (!isContextCurrentLocked(context, true)) {
                             stale = true;
                         } else {
-                            const auto captureStart = Clock::now();
+                            const auto captureStart = timings != nullptr ? Clock::now() : Clock::time_point{};
                             while (!pendingDirs.empty() && rows.size() < kHotCandidateChunkRows) {
                                 const auto& currentDir = pendingDirs.front();
                                 const auto children = projection_.ChildIndices(targetVolumeId, currentDir.frn);
@@ -2802,13 +2932,17 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                                     currentChildOffset = 0;
                                 }
                             }
-                            lightweightCaptureMs += std::chrono::duration<double, std::milli>(
-                                Clock::now() - captureStart).count();
+                            if (timings != nullptr) {
+                                lightweightCaptureMs += std::chrono::duration<double, std::milli>(
+                                    Clock::now() - captureStart).count();
+                            }
                             hotLightweightRowsCaptured += rows.size();
                             if (useViewHotPath) viewPathUsed = true;
                         }
-                        const double holdMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
-                        maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
+                        if (timings != nullptr) {
+                            const double holdMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
+                            maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
+                        }
                         lock.unlock();
                     }
 
@@ -2841,15 +2975,17 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                             view.allocatedSizeKnown = row.base.allocatedSizeKnown;
                             view.nameIsAscii = row.base.nameIsAscii;
 
-                            const auto viewPredStart = Clock::now();
+                            const auto viewPredStart = timings != nullptr ? Clock::now() : Clock::time_point{};
                             const bool viewAccepted = searchRequest.query.MatchesView(view, nullptr);
-                            chunkPureViewMs += std::chrono::duration<double, std::milli>(
-                                Clock::now() - viewPredStart).count();
+                            if (timings != nullptr) {
+                                chunkPureViewMs += std::chrono::duration<double, std::milli>(
+                                    Clock::now() - viewPredStart).count();
+                            }
                             if (!viewAccepted) {
                                 ++hotRowsRejectedBeforeMaterialization;
                                 continue;
                             }
-                            const auto survivorStart = Clock::now();
+                            const auto survivorStart = timings != nullptr ? Clock::now() : Clock::time_point{};
                             ffsearch::Candidate candidate =
                                 MakeProjectionCandidateFromLightweight(row.base, name, targetPrefix);
                             candidate.folder = folderPath;
@@ -2859,8 +2995,10 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                             }
                             if (!accumulator.AddViewMatched(std::move(candidate), {})) break;
                             ++candidateObjectsMaterialized;
-                            survivorMaterializationMs += std::chrono::duration<double, std::milli>(
-                                Clock::now() - survivorStart).count();
+                            if (timings != nullptr) {
+                                survivorMaterializationMs += std::chrono::duration<double, std::milli>(
+                                    Clock::now() - survivorStart).count();
+                            }
                         } else {
                             ++viewPathFallbackRows;
                             ffsearch::Candidate candidate =
@@ -2883,21 +3021,40 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
             }
         }
 
+        const bool singleHotVolume = context.coldVolumes.empty() && context.prefixes.size() == 1;
+        const ffindexstore::VolumeRowId singleHotVolumeId =
+            singleHotVolume ? context.prefixes.begin()->first : 0;
+        const std::wstring* singleHotPrefixPtr =
+            singleHotVolume ? &context.prefixes.begin()->second : nullptr;
+
+        // Reusable hot-chunk scratch buffers (allocated once outside the scan loop).
+        std::vector<LightweightHotRow> hotRows;
+        std::u16string hotNameBuffer;
+        std::vector<ffsearch::Candidate> hotOwnedChunk;
+        if (useViewHotPath) {
+            hotRows.reserve(kHotCandidateChunkRows);
+            hotNameBuffer.reserve(kHotCandidateChunkRows * 32);
+        } else {
+            hotOwnedChunk.reserve(kHotCandidateChunkRows);
+        }
+
         while (!hotExhausted && !stale && !isCancelled()) {
             if (useViewHotPath) {
-                std::vector<LightweightHotRow> rows;
-                rows.reserve(kHotCandidateChunkRows);
-                std::u16string nameBuffer;
+                hotRows.clear();
+                hotNameBuffer.clear();
                 {
-                    const auto waitStart = Clock::now();
+                    const auto waitStart = timings != nullptr ? Clock::now() : Clock::time_point{};
                     std::unique_lock<std::mutex> lock(mutex_);
-                    lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
-                    const auto holdStart = Clock::now();
+                    if (timings != nullptr) {
+                        lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
+                    }
+                    const auto holdStart = timings != nullptr ? Clock::now() : Clock::time_point{};
                     if (!isContextCurrentLocked(context, true)) {
                         stale = true;
                     } else {
-                        const auto captureStart = Clock::now();
-                        while (rows.size() < kHotCandidateChunkRows) {
+                        const auto captureStart = timings != nullptr ? Clock::now() : Clock::time_point{};
+                        const auto& names = projection_.Names();
+                        while (hotRows.size() < kHotCandidateChunkRows) {
                             const ffindexstore::ProjectionEntry* entry = nullptr;
                             uint32_t slotIdx = 0;
                             if (context.filenameCandidates.has_value()) {
@@ -2908,11 +3065,6 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                                 slotIdx = (*context.filenameCandidates)[filenameIndex++];
                                 entry = &projection_.EntryAt(slotIdx);
                             } else if (!context.cursor.NextWithIndex(entry, slotIdx)) {
-                                // large-index-lifecycle-and-search-scalability
-                                // review-lane C Finding 2: a disturbed layout
-                                // ends iteration early; treat it as a stale
-                                // generation (restart + re-capture), never as
-                                // exhausted (which would silently truncate).
                                 if (context.cursor.Stale()) {
                                     stale = true;
                                     break;
@@ -2926,8 +3078,10 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                                 if ((slotMask & (uint64_t{1} << 63)) == 0 &&
                                     (slotMask & denseCharMask) != denseCharMask) {
                                     if (detailedDiagnostics &&
-                                        !context.coldVolumes.contains(entry->volumeRowId) &&
-                                        context.prefixes.contains(entry->volumeRowId)) {
+                                        (singleHotVolume
+                                             ? entry->volumeRowId == singleHotVolumeId
+                                             : (!context.coldVolumes.contains(entry->volumeRowId) &&
+                                                context.prefixes.contains(entry->volumeRowId)))) {
                                         ++projectionEntriesVisited;
                                         ++projectionRowsExamined;
                                     }
@@ -2935,9 +3089,13 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                                     continue;
                                 }
                             }
-                            if (context.coldVolumes.contains(entry->volumeRowId)) continue;
-                            const auto prefixIt = context.prefixes.find(entry->volumeRowId);
-                            if (prefixIt == context.prefixes.end()) continue;
+                            if (singleHotVolume) {
+                                if (entry->volumeRowId != singleHotVolumeId) continue;
+                            } else {
+                                if (!context.coldVolumes.empty() &&
+                                    context.coldVolumes.contains(entry->volumeRowId)) continue;
+                                if (!context.prefixes.contains(entry->volumeRowId)) continue;
+                            }
                             if (detailedDiagnostics) ++projectionEntriesVisited;
                             ++projectionRowsExamined;
                             LightweightHotRow row;
@@ -2954,32 +3112,32 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                             row.nameIsAscii = entry->nameIsAscii;
                             if (entry->parentFrn != entry->frn) {
                                 ++namePoolLookups;
-                                const std::u16string_view name = projection_.Names().Get(entry->nameId);
+                                const std::u16string_view name = names.Get(entry->nameId);
                                 if (name.empty()) {
-                                    // Checked before the append: an empty
-                                    // interned name may carry a null data()
-                                    // pointer, and appending it is formally
-                                    // undefined even for a zero count.
                                     if (detailedDiagnostics) ++emptyNamesRejected;
                                     continue;
                                 }
-                                row.nameOffset = nameBuffer.size();
+                                row.nameOffset = hotNameBuffer.size();
                                 row.nameLength = name.size();
-                                nameBuffer.append(name.data(), name.size());
+                                hotNameBuffer.append(name.data(), name.size());
                             } else {
-                                row.nameOffset = nameBuffer.size();
+                                row.nameOffset = hotNameBuffer.size();
                                 row.nameLength = 0;
                             }
                             ++nameViewsConstructed;
-                            rows.push_back(std::move(row));
+                            hotRows.push_back(row);
                         }
-                        lightweightCaptureMs += std::chrono::duration<double, std::milli>(
-                            Clock::now() - captureStart).count();
-                        hotLightweightRowsCaptured += rows.size();
+                        if (timings != nullptr) {
+                            lightweightCaptureMs += std::chrono::duration<double, std::milli>(
+                                Clock::now() - captureStart).count();
+                        }
+                        hotLightweightRowsCaptured += hotRows.size();
                         viewPathUsed = true;
                     }
-                    const double holdMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
-                    maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
+                    if (timings != nullptr) {
+                        const double holdMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
+                        maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
+                    }
                     lock.unlock();
                 }
                 if (!matchingHookCalled) {
@@ -2988,14 +3146,16 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                 }
                 if (!projectionOnly) {
                     double chunkPureViewMs = 0.0;
-                    for (const auto& row : rows) {
+                    const char16_t* const bufData = hotNameBuffer.data();
+                    const bool fullViewEvaluation = !folderNeededForView;
+                    for (const auto& row : hotRows) {
                         if (stale || isCancelled() || accumulator.Cancelled()) break;
                         const bool isVolumeRoot = (row.parentFrn == row.frn);
                         std::u16string rootNameStorage;
                         std::u16string_view name;
                         bool viewNameIsAscii = row.nameIsAscii;
                         if (isVolumeRoot) {
-                            const auto& prefix = context.prefixes.at(row.volumeRowId);
+                            const auto& prefix = singleHotVolume ? *singleHotPrefixPtr : context.prefixes.at(row.volumeRowId);
                             rootNameStorage.reserve(prefix.size() + 1);
                             viewNameIsAscii = true;
                             for (const wchar_t ch : prefix) {
@@ -3006,7 +3166,7 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                             rootNameStorage.push_back(u'\\');
                             name = rootNameStorage;
                         } else {
-                            name = std::u16string_view(nameBuffer).substr(row.nameOffset, row.nameLength);
+                            name = std::u16string_view(bufData + row.nameOffset, row.nameLength);
                         }
                         ffsearch::CandidateView view;
                         view.name = name;
@@ -3022,23 +3182,24 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                         view.allocatedSizeBytes = row.allocatedSizeBytes;
                         view.allocatedSizeKnown = row.allocatedSizeKnown;
                         view.nameIsAscii = viewNameIsAscii;
-                        const auto viewPredStart = Clock::now();
+                        const auto viewPredStart = timings != nullptr ? Clock::now() : Clock::time_point{};
                         const bool viewAccepted = folderNeededForView
                             ? searchRequest.query.MatchesViewWithoutFolder(view, nullptr)
                             : searchRequest.query.MatchesView(view, nullptr);
-                        chunkPureViewMs += std::chrono::duration<double, std::milli>(
-                            Clock::now() - viewPredStart).count();
+                        if (timings != nullptr) {
+                            chunkPureViewMs += std::chrono::duration<double, std::milli>(
+                                Clock::now() - viewPredStart).count();
+                        }
                         if (!viewAccepted) {
                             ++hotRowsRejectedBeforeMaterialization;
                             continue;
                         }
-                        const bool fullViewEvaluation = !folderNeededForView;
                         if (fullViewEvaluation && !isVolumeRoot && !accumulator.AdmitView(view)) {
                             ++hotRowsRejectedBeforeMaterialization;
                             continue;
                         }
-                        const auto survivorStart = Clock::now();
-                        const auto& prefix = context.prefixes.at(row.volumeRowId);
+                        const auto survivorStart = timings != nullptr ? Clock::now() : Clock::time_point{};
+                        const auto& prefix = singleHotVolume ? *singleHotPrefixPtr : context.prefixes.at(row.volumeRowId);
                         ffsearch::Candidate candidate =
                             MakeProjectionCandidateFromLightweight(row, name, prefix);
                         ++candidateNameCopies;
@@ -3047,25 +3208,28 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                             : accumulator.Add(std::move(candidate), materialize);
                         if (!continueSearch) break;
                         ++candidateObjectsMaterialized;
-                        survivorMaterializationMs += std::chrono::duration<double, std::milli>(
-                            Clock::now() - survivorStart).count();
+                        if (timings != nullptr) {
+                            survivorMaterializationMs += std::chrono::duration<double, std::milli>(
+                                Clock::now() - survivorStart).count();
+                        }
                         if (stale || isCancelled() || accumulator.Cancelled()) break;
                     }
                     viewMatchingMs += chunkPureViewMs;
                 }
                 if (stale || isCancelled() || accumulator.Cancelled() || streamFailed) break;
             } else {
-                std::vector<ffsearch::Candidate> chunk;
-                chunk.reserve(kHotCandidateChunkRows);
+                hotOwnedChunk.clear();
                 {
-                    const auto waitStart = Clock::now();
+                    const auto waitStart = timings != nullptr ? Clock::now() : Clock::time_point{};
                     std::unique_lock<std::mutex> lock(mutex_);
-                    lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
-                    const auto holdStart = Clock::now();
+                    if (timings != nullptr) {
+                        lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
+                    }
+                    const auto holdStart = timings != nullptr ? Clock::now() : Clock::time_point{};
                     if (!isContextCurrentLocked(context, true)) {
                         stale = true;
                     } else {
-                        while (chunk.size() < kHotCandidateChunkRows) {
+                        while (hotOwnedChunk.size() < kHotCandidateChunkRows) {
                             const ffindexstore::ProjectionEntry* entry = nullptr;
                             uint32_t slotIdx = 0;
                             if (context.filenameCandidates.has_value()) {
@@ -3076,11 +3240,6 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                                 slotIdx = (*context.filenameCandidates)[filenameIndex++];
                                 entry = &projection_.EntryAt(slotIdx);
                             } else if (!context.cursor.NextWithIndex(entry, slotIdx)) {
-                                // large-index-lifecycle-and-search-scalability
-                                // review-lane C Finding 2: a disturbed layout
-                                // ends iteration early; treat it as a stale
-                                // generation (restart + re-capture), never as
-                                // exhausted (which would silently truncate).
                                 if (context.cursor.Stale()) {
                                     stale = true;
                                     break;
@@ -3096,28 +3255,38 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                                     continue;
                                 }
                             }
-                            if (context.coldVolumes.contains(entry->volumeRowId)) continue;
-                            const auto prefixIt = context.prefixes.find(entry->volumeRowId);
-                            if (prefixIt == context.prefixes.end()) continue;
+                            const std::wstring* prefixPtr = nullptr;
+                            if (singleHotVolume) {
+                                if (entry->volumeRowId != singleHotVolumeId) continue;
+                                prefixPtr = singleHotPrefixPtr;
+                            } else {
+                                if (!context.coldVolumes.empty() &&
+                                    context.coldVolumes.contains(entry->volumeRowId)) continue;
+                                const auto prefixIt = context.prefixes.find(entry->volumeRowId);
+                                if (prefixIt == context.prefixes.end()) continue;
+                                prefixPtr = &prefixIt->second;
+                            }
                             if (detailedDiagnostics) ++projectionEntriesVisited;
                             ++projectionRowsExamined;
                             if (entry->parentFrn != entry->frn) ++namePoolLookups;
                             ffsearch::Candidate candidate = MakeProjectionCandidate(
-                                projection_, *entry, prefixIt->second);
+                                projection_, *entry, *prefixPtr);
                             if (candidate.name.empty()) {
                                 if (detailedDiagnostics) ++emptyNamesRejected;
                                 continue;
                             }
                             ++nameViewsConstructed;
                             ++candidateNameCopies;
-                            chunk.push_back(std::move(candidate));
+                            hotOwnedChunk.push_back(std::move(candidate));
                         }
                         if (!projectionOnly && !searchRequest.query.viewCompatible) {
-                            viewPathFallbackRows += chunk.size();
+                            viewPathFallbackRows += hotOwnedChunk.size();
                         }
                     }
-                    const double holdMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
-                    maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
+                    if (timings != nullptr) {
+                        const double holdMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
+                        maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
+                    }
                     lock.unlock();
                 }
                 if (!matchingHookCalled) {
@@ -3125,9 +3294,9 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                     matchingHookCalled = true;
                 }
                 if (projectionOnly) {
-                    search.candidatesVisited += chunk.size();
+                    search.candidatesVisited += hotOwnedChunk.size();
                 } else {
-                    for (auto& candidate : chunk) {
+                    for (auto& candidate : hotOwnedChunk) {
                         if (!accumulator.Add(std::move(candidate), materialize)) break;
                         ++candidateObjectsMaterialized;
                         if (stale || isCancelled() || accumulator.Cancelled()) break;
