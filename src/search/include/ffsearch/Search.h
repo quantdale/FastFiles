@@ -104,12 +104,20 @@ public:
     bool Cancelled() const noexcept { return response_.cancelled; }
 
 private:
+    struct RankedResult {
+        SearchResult result;
+        int8_t folderNoisePenalty = 0;
+        int8_t scopeRank = 0;
+    };
     bool AddImpl(Candidate candidate, const CandidateMaterializer& materialize,
                  bool queryPredicatesAlreadyEvaluated);
     SearchRequest request_;
     std::function<bool()> cancelled_;
     SearchDiagnostics* diagnostics_ = nullptr;
     bool folderNeededForEvaluation_ = false;
+    bool primaryTermAscii_ = false;
+    std::u16string primaryTermFolded_;
+    std::vector<RankedResult> rankedResults_;
     SearchResponse response_;
 };
 

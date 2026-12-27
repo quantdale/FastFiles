@@ -3,10 +3,13 @@
 #include "ffsearch/Search.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cwchar>
 #include <cwctype>
+#include <emmintrin.h>
+#include <intrin.h>
 #include <limits>
 #include <memory>
 #include <regex>
@@ -123,44 +126,96 @@ constexpr char16_t FoldAscii16Char(char16_t value) {
     return value >= u'A' && value <= u'Z' ? static_cast<char16_t>(value + (u'a' - u'A')) : value;
 }
 
-bool FoldedWindowEquals16(std::u16string_view haystack, size_t start, std::u16string_view folded) {
+template <typename CharT>
+bool FoldedWindowEquals(const CharT* haystack, size_t start, std::u16string_view folded) noexcept {
+    static_assert(sizeof(CharT) == 2);
     for (size_t index = 0; index < folded.size(); ++index) {
-        if (FoldAscii16Char(haystack[start + index]) != folded[index]) return false;
+        if (FoldAscii16Char(static_cast<char16_t>(haystack[start + index])) != folded[index]) return false;
     }
     return true;
 }
 
-// Anchor scan over any-case ASCII haystacks. The window bound below also
-// closes an out-of-bounds read the previous exact-match variant had when an
-// anchor occurrence sat within the final anchorIndex+1 code units.
-bool AnchorContainsFold(std::u16string_view haystack, std::u16string_view folded,
-                        char16_t anchor, size_t anchorIndex) {
-    if (folded.empty()) return true;
-    if (haystack.size() < folded.size()) return false;
-    for (size_t position = anchorIndex; position < haystack.size(); ++position) {
-        if (FoldAscii16Char(haystack[position]) != anchor) continue;
-        const size_t start = position - anchorIndex;
-        if (start + folded.size() > haystack.size()) return false;
-        if (FoldedWindowEquals16(haystack, start, folded)) return true;
+// SSE2-accelerated ASCII case-insensitive substring search over 16-bit code
+// units (both char16_t and Windows wchar_t). For any lowercase ASCII letter
+// `a` in [0x61..0x7A], `(ch | 0x20) == a` holds iff `ch == a` or `ch == a-32`
+// across all 65,536 uint16_t values, so non-ASCII haystack code units never
+// false-match. For non-letters `<= 0x7F`, direct equality is exact.
+template <typename CharT>
+bool Sse2ContainsFold(std::basic_string_view<CharT> haystack, std::u16string_view folded) noexcept {
+    static_assert(sizeof(CharT) == 2);
+    const size_t n = haystack.size();
+    const size_t m = folded.size();
+    if (m == 0) return true;
+    if (n < m) return false;
+    const CharT* const data = haystack.data();
+
+    const char16_t first = folded[0];
+    const bool firstIsLetter = (first >= u'a' && first <= u'z');
+    const __m128i vCaseBit = _mm_set1_epi16(0x0020);
+    const __m128i vFirst = _mm_set1_epi16(static_cast<short>(first));
+
+    if (m == 1) {
+        size_t pos = 0;
+        for (; pos + 8 <= n; pos += 8) {
+            __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + pos));
+            if (firstIsLetter) chunk = _mm_or_si128(chunk, vCaseBit);
+            if (_mm_movemask_epi8(_mm_cmpeq_epi16(chunk, vFirst)) != 0) return true;
+        }
+        for (; pos < n; ++pos) {
+            if (FoldAscii16Char(static_cast<char16_t>(data[pos])) == first) return true;
+        }
+        return false;
+    }
+
+    const char16_t last = folded[m - 1];
+    const bool lastIsLetter = (last >= u'a' && last <= u'z');
+    const __m128i vLast = _mm_set1_epi16(static_cast<short>(last));
+    const size_t numStarts = n - m + 1;
+    size_t pos = 0;
+    for (; pos + 8 <= numStarts; pos += 8) {
+        __m128i cFirst = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + pos));
+        __m128i cLast = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + pos + m - 1));
+        if (firstIsLetter) cFirst = _mm_or_si128(cFirst, vCaseBit);
+        if (lastIsLetter) cLast = _mm_or_si128(cLast, vCaseBit);
+        int mask = _mm_movemask_epi8(_mm_and_si128(_mm_cmpeq_epi16(cFirst, vFirst),
+                                                   _mm_cmpeq_epi16(cLast, vLast)));
+        while (mask != 0) {
+            unsigned long bit = 0;
+            _BitScanForward(&bit, static_cast<unsigned long>(mask));
+            const size_t start = pos + (bit >> 1);
+            if (m == 2) return true;
+            bool innerEq = true;
+            for (size_t k = 1; k + 1 < m; ++k) {
+                if (FoldAscii16Char(static_cast<char16_t>(data[start + k])) != folded[k]) {
+                    innerEq = false;
+                    break;
+                }
+            }
+            if (innerEq) return true;
+            mask &= ~(3 << bit);
+        }
+    }
+    for (; pos < numStarts; ++pos) {
+        if (FoldAscii16Char(static_cast<char16_t>(data[pos])) == first &&
+            FoldAscii16Char(static_cast<char16_t>(data[pos + m - 1])) == last) {
+            if (m == 2 || FoldedWindowEquals(data, pos, folded)) return true;
+        }
     }
     return false;
 }
 
-bool BoyerMooreHorspoolContains(std::u16string_view haystack, std::u16string_view needle,
-                                const std::array<size_t, 128>& shifts) {
-    if (needle.empty()) return true;
-    if (haystack.size() < needle.size()) return false;
-    const size_t lastIndex = needle.size() - 1;
-    size_t position = lastIndex;
-    while (position < haystack.size()) {
-        const char16_t rawTail = haystack[position];
-        if (FoldAscii16Char(rawTail) == needle.back() &&
-            FoldedWindowEquals16(haystack, position - lastIndex, needle)) {
-            return true;
-        }
-        position += rawTail < shifts.size() ? shifts[rawTail] : needle.size();
-    }
-    return false;
+template <typename CharT>
+bool AsciiFoldStartsWith16(std::basic_string_view<CharT> value, std::u16string_view foldedPrefix) noexcept {
+    static_assert(sizeof(CharT) == 2);
+    if (value.size() < foldedPrefix.size()) return false;
+    return FoldedWindowEquals(value.data(), 0, foldedPrefix);
+}
+
+template <typename CharT>
+bool AsciiFoldEndsWith16(std::basic_string_view<CharT> value, std::u16string_view foldedSuffix) noexcept {
+    static_assert(sizeof(CharT) == 2);
+    if (value.size() < foldedSuffix.size()) return false;
+    return FoldedWindowEquals(value.data(), value.size() - foldedSuffix.size(), foldedSuffix);
 }
 
 // Public prepared-needle surface (declared in Query.h); defined at namespace
@@ -170,63 +225,17 @@ constexpr wchar_t FoldAsciiWideChar(wchar_t value) {
     return value >= L'A' && value <= L'Z' ? static_cast<wchar_t>(value + (L'a' - L'A')) : value;
 }
 
-bool FoldedWindowEqualsWide(std::wstring_view haystack, size_t start, std::u16string_view folded) {
-    for (size_t index = 0; index < folded.size(); ++index) {
-        if (static_cast<char16_t>(FoldAsciiWideChar(haystack[start + index])) != folded[index]) return false;
-    }
-    return true;
-}
-
-bool AnchorContainsFoldWide(std::wstring_view haystack, const AsciiFoldNeedle& needle) {
-    const std::u16string_view folded(needle.folded);
-    for (size_t position = needle.anchorIndex; position < haystack.size(); ++position) {
-        if (static_cast<char16_t>(FoldAsciiWideChar(haystack[position])) != needle.anchor) continue;
-        const size_t start = position - needle.anchorIndex;
-        if (start + folded.size() > haystack.size()) return false;
-        if (FoldedWindowEqualsWide(haystack, start, folded)) return true;
-    }
-    return false;
-}
-
-bool BoyerMooreHorspoolContainsWide(std::wstring_view haystack, const AsciiFoldNeedle& needle) {
-    const std::u16string_view folded(needle.folded);
-    const size_t lastIndex = folded.size() - 1;
-    size_t position = lastIndex;
-    while (position < haystack.size()) {
-        const wchar_t rawTail = haystack[position];
-        if (static_cast<char16_t>(FoldAsciiWideChar(rawTail)) == folded.back() &&
-            FoldedWindowEqualsWide(haystack, position - lastIndex, folded)) {
-            return true;
-        }
-        const size_t raw = static_cast<size_t>(rawTail);
-        position += raw < needle.shifts.size() ? needle.shifts[raw] : folded.size();
-    }
-    return false;
-}
-
 // Single dispatch point for prepared literal matching over projection views.
-// `shifts` must be built once by the caller via BuildAsciiShifts(foldedNeedle).
 bool OrdinalContains16Prepared(std::u16string_view haystack, std::wstring_view needle,
                                std::u16string_view foldedNeedle,
-                               const std::array<size_t, 128>& shifts,
+                               const std::array<size_t, 128>& /*shifts*/,
                                bool nameIsAscii,
-                               char16_t anchor, size_t anchorIndex) {
+                               char16_t /*anchor*/, size_t /*anchorIndex*/) {
     if (needle.empty()) return true;
     if (haystack.size() < needle.size()) return false;
     if (!foldedNeedle.empty() && nameIsAscii) {
-        return foldedNeedle.size() >= 4
-            ? BoyerMooreHorspoolContains(haystack, foldedNeedle, shifts)
-            : AnchorContainsFold(haystack, foldedNeedle, anchor, anchorIndex);
+        return Sse2ContainsFold(haystack, foldedNeedle);
     }
-    for (size_t index = 0; index + needle.size() <= haystack.size(); ++index) {
-        if (CompareOrdinal16(haystack.substr(index, needle.size()), needle) == 0) return true;
-    }
-    return false;
-}
-
-bool OrdinalContains16(std::u16string_view haystack, std::wstring_view needle) {
-    if (needle.empty()) return true;
-    if (haystack.size() < needle.size()) return false;
     for (size_t index = 0; index + needle.size() <= haystack.size(); ++index) {
         if (CompareOrdinal16(haystack.substr(index, needle.size()), needle) == 0) return true;
     }
@@ -273,18 +282,377 @@ bool GlobMatches16(std::u16string_view text, std::wstring_view pattern) {
     return patternIndex == pattern.size();
 }
 
-bool HasOrdinalExtension16(std::u16string_view name, std::wstring_view extension) {
-    const size_t dot = name.find_last_of(u'.');
-    return dot != std::u16string_view::npos && CompareOrdinal16(name.substr(dot + 1), extension) == 0;
+// Pre-compiled O(1) extension matcher for `ext:` and `kind:` predicates.
+// Finds the final '.' once via reverse scan, rejects impossible lengths via
+// a 64-bit length bitmask, packs short (<= 8 char) pure-ASCII extensions into
+// a uint64_t for inline/open-addressed lookup with zero Win32 calls, and falls
+// back to exact CompareStringOrdinal whenever any non-ASCII code unit appears.
+struct CompiledExtensionSet {
+    static constexpr size_t kMaxInlineKeys = 4;
+
+    size_t minLen = (std::numeric_limits<size_t>::max)();
+    size_t maxLen = 0;
+    uint64_t lenMask = 0;
+    std::array<uint64_t, kMaxInlineKeys> inlineKeys{};
+    size_t inlineCount = 0;
+    std::vector<uint64_t> hashTable;
+    unsigned hashShift = 58;
+    std::vector<std::string> longAsciiLower;
+    std::vector<std::wstring> rawExts;
+    std::vector<std::wstring> nonAsciiExts;
+
+    static CompiledExtensionSet Build(const std::vector<std::wstring>& exts) {
+        CompiledExtensionSet set;
+        set.rawExts = exts;
+        std::vector<uint64_t> shortKeys;
+        shortKeys.reserve(exts.size());
+        for (const auto& ext : exts) {
+            if (ext.empty()) continue;
+            if (ext.size() < set.minLen) set.minLen = ext.size();
+            if (ext.size() > set.maxLen) set.maxLen = ext.size();
+            if (ext.size() < 64) set.lenMask |= (uint64_t{1} << ext.size());
+            bool pureAsciiNonNull = true;
+            for (wchar_t ch : ext) {
+                if (ch == 0 || ch > 0x7F) {
+                    pureAsciiNonNull = false;
+                    break;
+                }
+            }
+            if (!pureAsciiNonNull) {
+                set.nonAsciiExts.push_back(ext);
+            } else if (ext.size() <= 8) {
+                uint64_t key = 0;
+                for (size_t i = 0; i < ext.size(); ++i) {
+                    unsigned ch = static_cast<unsigned>(ext[i]);
+                    if (ch >= 'A' && ch <= 'Z') ch += 32u;
+                    key |= static_cast<uint64_t>(ch) << (i * 8u);
+                }
+                if (std::find(shortKeys.begin(), shortKeys.end(), key) == shortKeys.end()) {
+                    shortKeys.push_back(key);
+                }
+            } else {
+                std::string lowered;
+                lowered.resize(ext.size());
+                for (size_t i = 0; i < ext.size(); ++i) {
+                    unsigned ch = static_cast<unsigned>(ext[i]);
+                    if (ch >= 'A' && ch <= 'Z') ch += 32u;
+                    lowered[i] = static_cast<char>(ch);
+                }
+                set.longAsciiLower.push_back(std::move(lowered));
+            }
+        }
+        if (shortKeys.size() <= kMaxInlineKeys) {
+            set.inlineCount = shortKeys.size();
+            for (size_t i = 0; i < shortKeys.size(); ++i) set.inlineKeys[i] = shortKeys[i];
+        } else {
+            size_t tableSize = 16;
+            unsigned bits = 4;
+            while (tableSize < shortKeys.size() * 2) {
+                tableSize <<= 1;
+                ++bits;
+            }
+            set.hashShift = 64u - bits;
+            set.hashTable.assign(tableSize, 0);
+            const size_t mask = tableSize - 1;
+            for (uint64_t key : shortKeys) {
+                size_t pos = static_cast<size_t>((key * 0x9E3779B97F4A7C15ULL) >> set.hashShift) & mask;
+                while (set.hashTable[pos] != 0) pos = (pos + 1) & mask;
+                set.hashTable[pos] = key;
+            }
+        }
+        return set;
+    }
+
+    static CompiledExtensionSet BuildFromLiterals(std::initializer_list<const wchar_t*> list) {
+        std::vector<std::wstring> exts;
+        exts.reserve(list.size());
+        for (const wchar_t* s : list) exts.emplace_back(s);
+        return Build(exts);
+    }
+
+    template <typename CharT>
+    bool MatchesName(std::basic_string_view<CharT> name) const noexcept {
+        static_assert(sizeof(CharT) == 2);
+        size_t dot = name.size();
+        const CharT* const data = name.data();
+        while (dot > 0 && data[dot - 1] != static_cast<CharT>('.')) --dot;
+        if (dot == 0) return false;
+        const size_t extLen = name.size() - dot;
+        if (extLen < minLen || extLen > maxLen) return false;
+        if (extLen < 64 && (lenMask & (uint64_t{1} << extLen)) == 0) return false;
+
+        if (extLen <= 8) {
+            uint64_t key = 0;
+            bool pureAscii = true;
+            for (size_t i = 0; i < extLen; ++i) {
+                const unsigned ch = static_cast<unsigned>(data[dot + i]);
+                if (ch == 0 || ch > 0x7Fu) {
+                    pureAscii = false;
+                    break;
+                }
+                const unsigned folded = (ch >= 'A' && ch <= 'Z') ? (ch + 32u) : ch;
+                key |= static_cast<uint64_t>(folded) << (i * 8u);
+            }
+            if (pureAscii) {
+                if (inlineCount > 0) {
+                    for (size_t i = 0; i < inlineCount; ++i) {
+                        if (inlineKeys[i] == key) return true;
+                    }
+                } else if (!hashTable.empty()) {
+                    const size_t mask = hashTable.size() - 1;
+                    size_t pos = static_cast<size_t>((key * 0x9E3779B97F4A7C15ULL) >> hashShift) & mask;
+                    while (true) {
+                        const uint64_t slot = hashTable[pos];
+                        if (slot == key) return true;
+                        if (slot == 0) break;
+                        pos = (pos + 1) & mask;
+                    }
+                }
+                if (nonAsciiExts.empty()) return false;
+                const wchar_t* extPtr = reinterpret_cast<const wchar_t*>(data + dot);
+                for (const auto& candidateExt : nonAsciiExts) {
+                    if (candidateExt.size() == extLen &&
+                        CompareStringOrdinal(extPtr, static_cast<int>(extLen),
+                                             candidateExt.data(), static_cast<int>(extLen), TRUE) == CSTR_EQUAL) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        } else if (!longAsciiLower.empty()) {
+            bool pureAscii = true;
+            for (size_t i = 0; i < extLen; ++i) {
+                const unsigned ch = static_cast<unsigned>(data[dot + i]);
+                if (ch == 0 || ch > 0x7Fu) {
+                    pureAscii = false;
+                    break;
+                }
+            }
+            if (pureAscii) {
+                for (const auto& target : longAsciiLower) {
+                    if (target.size() != extLen) continue;
+                    bool eq = true;
+                    for (size_t i = 0; i < extLen; ++i) {
+                        unsigned ch = static_cast<unsigned>(data[dot + i]);
+                        if (ch >= 'A' && ch <= 'Z') ch += 32u;
+                        if (static_cast<char>(ch) != target[i]) {
+                            eq = false;
+                            break;
+                        }
+                    }
+                    if (eq) return true;
+                }
+                if (nonAsciiExts.empty()) return false;
+            }
+        }
+
+        // Non-ASCII fallback: exact Win32 CompareStringOrdinal parity.
+        const wchar_t* extPtr = reinterpret_cast<const wchar_t*>(data + dot);
+        for (const auto& candidateExt : rawExts) {
+            if (candidateExt.size() == extLen &&
+                CompareStringOrdinal(extPtr, static_cast<int>(extLen),
+                                     candidateExt.data(), static_cast<int>(extLen), TRUE) == CSTR_EQUAL) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+// Conservative mandatory-literal extractor for ECMAScript case-insensitive
+// regexes. Returns empty prefilter if any top-level alternation exists or no
+// mandatory pure-ASCII literal runs can be proven. Zero false negatives.
+struct RegexPrefilter {
+    std::u16string prefixFolded;
+    std::u16string suffixFolded;
+    std::vector<std::u16string> requiredFoldedLiterals;
+
+    bool Empty() const noexcept {
+        return prefixFolded.empty() && suffixFolded.empty() && requiredFoldedLiterals.empty();
+    }
+
+    template <typename CharT>
+    bool MightMatch(std::basic_string_view<CharT> name) const noexcept {
+        static_assert(sizeof(CharT) == 2);
+        if (!prefixFolded.empty() && !AsciiFoldStartsWith16(name, prefixFolded)) return false;
+        if (!suffixFolded.empty() && !AsciiFoldEndsWith16(name, suffixFolded)) return false;
+        for (const auto& lit : requiredFoldedLiterals) {
+            if (!Sse2ContainsFold(name, lit)) return false;
+        }
+        return true;
+    }
+};
+
+bool IsEscapableLiteralPunct(wchar_t ch) noexcept {
+    switch (ch) {
+        case L'.': case L'-': case L'_': case L'\\': case L'/':
+        case L'+': case L'*': case L'?': case L'(': case L')':
+        case L'[': case L']': case L'{': case L'}': case L'^':
+        case L'$': case L'|':
+            return true;
+        default:
+            return false;
+    }
 }
 
-bool HasOrdinalExtensionWide(std::wstring_view name, std::wstring_view extension) {
-    const size_t dot = name.find_last_of(L'.');
-    if (dot == std::wstring_view::npos) return false;
-    const std::wstring_view ext = name.substr(dot + 1);
-    return ext.size() == extension.size() &&
-        CompareStringOrdinal(ext.data(), static_cast<int>(ext.size()),
-                             extension.data(), static_cast<int>(extension.size()), TRUE) == CSTR_EQUAL;
+bool IsRegexMetaChar(wchar_t ch) noexcept {
+    switch (ch) {
+        case L'^': case L'$': case L'\\': case L'.': case L'*':
+        case L'+': case L'?': case L'(': case L')': case L'[':
+        case L']': case L'{': case L'}': case L'|':
+            return true;
+        default:
+            return false;
+    }
+}
+
+RegexPrefilter ExtractRegexPrefilter(std::wstring_view pattern) {
+    RegexPrefilter prefilter;
+    if (pattern.empty()) return prefilter;
+
+    struct Run {
+        std::u16string folded;
+        bool startsAtAnchor = false;
+        bool endsAtAnchor = false;
+    };
+    std::vector<Run> runs;
+    std::u16string current;
+    bool currentStartsAtAnchor = false;
+    bool anchoredStart = false;
+
+    const auto flushRun = [&](bool endsAtAnchor) {
+        if (!current.empty()) {
+            runs.push_back({std::move(current), currentStartsAtAnchor, endsAtAnchor});
+            current.clear();
+        }
+        currentStartsAtAnchor = false;
+    };
+
+    size_t i = 0;
+    const size_t n = pattern.size();
+    while (i < n) {
+        const wchar_t ch = pattern[i];
+        if (ch == L'|') {
+            // Top-level alternation: no single literal is mandatory across all branches.
+            return RegexPrefilter{};
+        }
+        if (ch == L'^') {
+            flushRun(false);
+            if (i == 0) anchoredStart = true;
+            ++i;
+            continue;
+        }
+        if (ch == L'$') {
+            flushRun(i + 1 == n);
+            ++i;
+            continue;
+        }
+        if (ch == L'[') {
+            flushRun(false);
+            ++i;
+            bool inClass = true;
+            while (i < n && inClass) {
+                if (pattern[i] == L'\\' && i + 1 < n) {
+                    i += 2;
+                } else if (pattern[i] == L']') {
+                    ++i;
+                    inClass = false;
+                } else {
+                    ++i;
+                }
+            }
+            if (i < n && (pattern[i] == L'*' || pattern[i] == L'+' || pattern[i] == L'?')) ++i;
+            continue;
+        }
+        if (ch == L'(') {
+            flushRun(false);
+            int depth = 1;
+            ++i;
+            while (i < n && depth > 0) {
+                if (pattern[i] == L'\\' && i + 1 < n) {
+                    i += 2;
+                } else if (pattern[i] == L'[') {
+                    ++i;
+                    while (i < n && pattern[i] != L']') {
+                        if (pattern[i] == L'\\' && i + 1 < n) i += 2;
+                        else ++i;
+                    }
+                    if (i < n) ++i;
+                } else if (pattern[i] == L'(') {
+                    ++depth;
+                    ++i;
+                } else if (pattern[i] == L')') {
+                    --depth;
+                    ++i;
+                } else {
+                    ++i;
+                }
+            }
+            continue;
+        }
+        if (ch == L'.' || ch == L'*' || ch == L'+' || ch == L'?' || ch == L'{' || ch == L'}' || ch == L')') {
+            flushRun(false);
+            ++i;
+            continue;
+        }
+
+        wchar_t lit = 0;
+        bool isLit = false;
+        size_t nextIdx = i + 1;
+        if (ch == L'\\') {
+            if (i + 1 < n && IsEscapableLiteralPunct(pattern[i + 1])) {
+                lit = pattern[i + 1];
+                isLit = true;
+                nextIdx = i + 2;
+            } else {
+                flushRun(false);
+                i = (i + 1 < n) ? (i + 2) : n;
+                continue;
+            }
+        } else if (!IsRegexMetaChar(ch)) {
+            lit = ch;
+            isLit = true;
+            nextIdx = i + 1;
+        }
+
+        if (!isLit || lit > 0x7F) {
+            flushRun(false);
+            i = nextIdx;
+            continue;
+        }
+
+        // Check quantifier immediately following this literal atom.
+        const wchar_t quant = nextIdx < n ? pattern[nextIdx] : L'\0';
+        if (quant == L'*' || quant == L'?' || quant == L'{') {
+            // Possibly zero occurrences -> NOT mandatory.
+            flushRun(false);
+            i = nextIdx + 1;
+            continue;
+        }
+        if (current.empty() && anchoredStart && i == 1) {
+            currentStartsAtAnchor = true;
+        }
+        current.push_back(FoldAscii16Char(static_cast<char16_t>(lit)));
+        if (quant == L'+') {
+            // At least one occurrence is mandatory, then break the contiguous run.
+            flushRun(false);
+            i = nextIdx + 1;
+            continue;
+        }
+        i = nextIdx;
+    }
+    flushRun(false);
+
+    for (auto& run : runs) {
+        if (run.startsAtAnchor && prefilter.prefixFolded.empty()) {
+            prefilter.prefixFolded = run.folded;
+        } else if (run.endsAtAnchor && prefilter.suffixFolded.empty()) {
+            prefilter.suffixFolded = run.folded;
+        } else {
+            prefilter.requiredFoldedLiterals.push_back(std::move(run.folded));
+        }
+    }
+    return prefilter;
 }
 
 struct RawToken {
@@ -829,42 +1197,78 @@ std::wstring NormalizeKindAlias(std::wstring_view raw) {
     return x;
 }
 
-bool MatchesKindWide(const std::wstring& k, const Candidate& c) {
-    if (k == L"folder") return c.isDirectory;
-    if (k == L"file") return !c.isDirectory;
-    if (c.isDirectory) return false;
-    auto anyExt = [&](std::initializer_list<const wchar_t*> list) {
-        for (const wchar_t* ext : list) {
-            if (HasOrdinalExtensionWide(c.name, ext)) return true;
-        }
-        return false;
-    };
-    if (k == L"image") return anyExt({L"png", L"jpg", L"jpeg", L"gif", L"bmp", L"webp", L"svg", L"ico", L"tif", L"tiff", L"heic", L"heif", L"avif", L"jfif", L"psd", L"raw", L"dng"});
-    if (k == L"document") return anyExt({L"pdf", L"doc", L"docx", L"txt", L"md", L"rtf", L"odt", L"xls", L"xlsx", L"csv", L"ppt", L"pptx"});
-    if (k == L"video") return anyExt({L"mp4", L"mkv", L"avi", L"mov", L"wmv", L"webm", L"m4v", L"flv", L"ts"});
-    if (k == L"audio") return anyExt({L"mp3", L"wav", L"flac", L"aac", L"ogg", L"m4a", L"wma", L"opus"});
-    if (k == L"archive") return anyExt({L"zip", L"7z", L"rar", L"tar", L"gz", L"bz2", L"xz", L"zst", L"cab", L"iso"});
-    if (k == L"code") return anyExt({L"cpp", L"c", L"h", L"hpp", L"cs", L"py", L"js", L"ts", L"tsx", L"jsx", L"rs", L"go", L"java", L"kt", L"rb", L"php", L"html", L"css", L"scss", L"json", L"xml", L"yaml", L"yml", L"toml", L"sql", L"ps1", L"sh", L"cmake"});
-    return anyExt({L"exe", L"msi", L"dll", L"bat", L"cmd", L"com", L"ps1"});
+enum class KindCategory : uint8_t {
+    Folder,
+    File,
+    Image,
+    Document,
+    Video,
+    Audio,
+    Archive,
+    Code,
+    Executable,
+};
+
+KindCategory ParseKindCategory(const std::wstring& k) noexcept {
+    if (k == L"folder") return KindCategory::Folder;
+    if (k == L"file") return KindCategory::File;
+    if (k == L"image") return KindCategory::Image;
+    if (k == L"document") return KindCategory::Document;
+    if (k == L"video") return KindCategory::Video;
+    if (k == L"audio") return KindCategory::Audio;
+    if (k == L"archive") return KindCategory::Archive;
+    if (k == L"code") return KindCategory::Code;
+    return KindCategory::Executable;
 }
 
-bool MatchesKind16(const std::wstring& k, const CandidateView& c) {
-    if (k == L"folder") return c.isDirectory;
-    if (k == L"file") return !c.isDirectory;
-    if (c.isDirectory) return false;
-    auto anyExt = [&](std::initializer_list<const wchar_t*> list) {
-        for (const wchar_t* ext : list) {
-            if (HasOrdinalExtension16(c.name, ext)) return true;
-        }
-        return false;
+const CompiledExtensionSet* CompiledKindExtensions(KindCategory cat) {
+    static const CompiledExtensionSet kImage = CompiledExtensionSet::BuildFromLiterals(
+        {L"png", L"jpg", L"jpeg", L"gif", L"bmp", L"webp", L"svg", L"ico", L"tif", L"tiff", L"heic", L"heif", L"avif", L"jfif", L"psd", L"raw", L"dng"});
+    static const CompiledExtensionSet kDocument = CompiledExtensionSet::BuildFromLiterals(
+        {L"pdf", L"doc", L"docx", L"txt", L"md", L"rtf", L"odt", L"xls", L"xlsx", L"csv", L"ppt", L"pptx"});
+    static const CompiledExtensionSet kVideo = CompiledExtensionSet::BuildFromLiterals(
+        {L"mp4", L"mkv", L"avi", L"mov", L"wmv", L"webm", L"m4v", L"flv", L"ts"});
+    static const CompiledExtensionSet kAudio = CompiledExtensionSet::BuildFromLiterals(
+        {L"mp3", L"wav", L"flac", L"aac", L"ogg", L"m4a", L"wma", L"opus"});
+    static const CompiledExtensionSet kArchive = CompiledExtensionSet::BuildFromLiterals(
+        {L"zip", L"7z", L"rar", L"tar", L"gz", L"bz2", L"xz", L"zst", L"cab", L"iso"});
+    static const CompiledExtensionSet kCode = CompiledExtensionSet::BuildFromLiterals(
+        {L"cpp", L"c", L"h", L"hpp", L"cs", L"py", L"js", L"ts", L"tsx", L"jsx", L"rs", L"go", L"java", L"kt", L"rb", L"php", L"html", L"css", L"scss", L"json", L"xml", L"yaml", L"yml", L"toml", L"sql", L"ps1", L"sh", L"cmake"});
+    static const CompiledExtensionSet kExecutable = CompiledExtensionSet::BuildFromLiterals(
+        {L"exe", L"msi", L"dll", L"bat", L"cmd", L"com", L"ps1"});
+    switch (cat) {
+        case KindCategory::Image: return &kImage;
+        case KindCategory::Document: return &kDocument;
+        case KindCategory::Video: return &kVideo;
+        case KindCategory::Audio: return &kAudio;
+        case KindCategory::Archive: return &kArchive;
+        case KindCategory::Code: return &kCode;
+        case KindCategory::Executable: return &kExecutable;
+        case KindCategory::Folder:
+        case KindCategory::File:
+            return nullptr;
+    }
+    return nullptr;
+}
+
+Predicate MakeKindPredicate(const std::wstring& k) {
+    const KindCategory cat = ParseKindCategory(k);
+    if (cat == KindCategory::Folder) return [](const Candidate& c) { return c.isDirectory; };
+    if (cat == KindCategory::File) return [](const Candidate& c) { return !c.isDirectory; };
+    const CompiledExtensionSet* set = CompiledKindExtensions(cat);
+    return [set](const Candidate& c) {
+        return !c.isDirectory && set->MatchesName(std::wstring_view(c.name));
     };
-    if (k == L"image") return anyExt({L"png", L"jpg", L"jpeg", L"gif", L"bmp", L"webp", L"svg", L"ico", L"tif", L"tiff", L"heic", L"heif", L"avif", L"jfif", L"psd", L"raw", L"dng"});
-    if (k == L"document") return anyExt({L"pdf", L"doc", L"docx", L"txt", L"md", L"rtf", L"odt", L"xls", L"xlsx", L"csv", L"ppt", L"pptx"});
-    if (k == L"video") return anyExt({L"mp4", L"mkv", L"avi", L"mov", L"wmv", L"webm", L"m4v", L"flv", L"ts"});
-    if (k == L"audio") return anyExt({L"mp3", L"wav", L"flac", L"aac", L"ogg", L"m4a", L"wma", L"opus"});
-    if (k == L"archive") return anyExt({L"zip", L"7z", L"rar", L"tar", L"gz", L"bz2", L"xz", L"zst", L"cab", L"iso"});
-    if (k == L"code") return anyExt({L"cpp", L"c", L"h", L"hpp", L"cs", L"py", L"js", L"ts", L"tsx", L"jsx", L"rs", L"go", L"java", L"kt", L"rb", L"php", L"html", L"css", L"scss", L"json", L"xml", L"yaml", L"yml", L"toml", L"sql", L"ps1", L"sh", L"cmake"});
-    return anyExt({L"exe", L"msi", L"dll", L"bat", L"cmd", L"com", L"ps1"});
+}
+
+ViewPredicate MakeKindViewPredicate(const std::wstring& k) {
+    const KindCategory cat = ParseKindCategory(k);
+    if (cat == KindCategory::Folder) return [](const CandidateView& c) { return c.isDirectory; };
+    if (cat == KindCategory::File) return [](const CandidateView& c) { return !c.isDirectory; };
+    const CompiledExtensionSet* set = CompiledKindExtensions(cat);
+    return [set](const CandidateView& c) {
+        return !c.isDirectory && set->MatchesName(c.name);
+    };
 }
 
 bool MatchesFullPathWide(std::wstring_view folder, std::wstring_view name, const AsciiFoldNeedle& needle) {
@@ -913,18 +1317,16 @@ const FilterRegistry& FilterRegistry::WithDefaults() {
         if (exts.empty()) return std::nullopt;
         return FilterValue(std::wstring(v));
     }, [](const FilterValue& v) {
-        const auto exts = SplitExtensions(std::get<std::wstring>(v));
-        return [exts](const Candidate& c) {
-            return std::any_of(exts.begin(), exts.end(), [&](const std::wstring& ext) {
-                return HasOrdinalExtensionWide(c.name, ext);
-            });
+        auto compiled = std::make_shared<CompiledExtensionSet>(
+            CompiledExtensionSet::Build(SplitExtensions(std::get<std::wstring>(v))));
+        return [compiled](const Candidate& c) {
+            return compiled->MatchesName(std::wstring_view(c.name));
         };
     }, [](const FilterValue& v) {
-        const auto exts = SplitExtensions(std::get<std::wstring>(v));
-        return [exts](const CandidateView& c) {
-            return std::any_of(exts.begin(), exts.end(), [&](const std::wstring& ext) {
-                return HasOrdinalExtension16(c.name, ext);
-            });
+        auto compiled = std::make_shared<CompiledExtensionSet>(
+            CompiledExtensionSet::Build(SplitExtensions(std::get<std::wstring>(v))));
+        return [compiled](const CandidateView& c) {
+            return compiled->MatchesName(c.name);
         };
     }});
     defaults.Register(L"name", {[](std::wstring_view value) -> std::optional<FilterValue> {
@@ -1105,17 +1507,20 @@ const FilterRegistry& FilterRegistry::WithDefaults() {
     }, [](const FilterValue& v) {
         const auto pattern = std::get<std::wstring>(v);
         auto compiled = std::make_shared<std::wregex>(pattern, std::regex_constants::ECMAScript | std::regex_constants::icase);
-        return [compiled](const Candidate& c) {
+        auto prefilter = std::make_shared<RegexPrefilter>(ExtractRegexPrefilter(pattern));
+        return [compiled, prefilter](const Candidate& c) {
+            if (!prefilter->MightMatch(std::wstring_view(c.name))) return false;
             try { return std::regex_search(c.name, *compiled); } catch (const std::regex_error&) { return false; }
         };
     }, [](const FilterValue& v) {
         const auto pattern = std::get<std::wstring>(v);
         auto compiled = std::make_shared<std::wregex>(pattern, std::regex_constants::ECMAScript | std::regex_constants::icase);
-        return [compiled](const CandidateView& c) {
-            std::wstring name;
-            name.reserve(c.name.size());
-            for (char16_t ch : c.name) name.push_back(static_cast<wchar_t>(ch));
-            try { return std::regex_search(name, *compiled); } catch (const std::regex_error&) { return false; }
+        auto prefilter = std::make_shared<RegexPrefilter>(ExtractRegexPrefilter(pattern));
+        return [compiled, prefilter](const CandidateView& c) {
+            if (!prefilter->MightMatch(c.name)) return false;
+            const auto* first = reinterpret_cast<const wchar_t*>(c.name.data());
+            const auto* last = first + c.name.size();
+            try { return std::regex_search(first, last, *compiled); } catch (const std::regex_error&) { return false; }
         };
     }});
     defaults.Register(L"kind", {[](std::wstring_view v) -> std::optional<FilterValue> {
@@ -1124,32 +1529,28 @@ const FilterRegistry& FilterRegistry::WithDefaults() {
                 x == L"code" || x == L"executable" || x == L"folder" || x == L"file")
             ? std::optional<FilterValue>(x) : std::nullopt;
     }, [](const FilterValue& v) {
-        const auto k = std::get<std::wstring>(v);
-        return [k](const Candidate& c) { return MatchesKindWide(k, c); };
+        return MakeKindPredicate(std::get<std::wstring>(v));
     }, [](const FilterValue& v) {
-        const auto k = std::get<std::wstring>(v);
-        return [k](const CandidateView& c) { return MatchesKind16(k, c); };
+        return MakeKindViewPredicate(std::get<std::wstring>(v));
     }});
     const auto registerCategoryMacro = [&](std::wstring alias, std::wstring canonicalKind) {
         defaults.Register(std::move(alias), {[](std::wstring_view v) -> std::optional<FilterValue> {
             return FilterValue(std::wstring(v));
         }, [canonicalKind](const FilterValue& v) -> Predicate {
             const auto& term = std::get<std::wstring>(v);
-            if (term.empty()) {
-                return [canonicalKind](const Candidate& c) { return MatchesKindWide(canonicalKind, c); };
-            }
+            auto kindPred = MakeKindPredicate(canonicalKind);
+            if (term.empty()) return kindPred;
             auto namePred = MakeOptionalNamePredicate(term);
-            return [canonicalKind, namePred = std::move(namePred)](const Candidate& c) {
-                return MatchesKindWide(canonicalKind, c) && namePred(c);
+            return [kindPred = std::move(kindPred), namePred = std::move(namePred)](const Candidate& c) {
+                return kindPred(c) && namePred(c);
             };
         }, [canonicalKind](const FilterValue& v) -> ViewPredicate {
             const auto& term = std::get<std::wstring>(v);
-            if (term.empty()) {
-                return [canonicalKind](const CandidateView& c) { return MatchesKind16(canonicalKind, c); };
-            }
+            auto kindPred = MakeKindViewPredicate(canonicalKind);
+            if (term.empty()) return kindPred;
             auto namePred = MakeOptionalNameViewPredicate(term);
-            return [canonicalKind, namePred = std::move(namePred)](const CandidateView& c) {
-                return MatchesKind16(canonicalKind, c) && namePred(c);
+            return [kindPred = std::move(kindPred), namePred = std::move(namePred)](const CandidateView& c) {
+                return kindPred(c) && namePred(c);
             };
         }});
     };
@@ -1191,6 +1592,12 @@ bool EvaluateViewPredicates(const std::vector<ViewPredicate>& predicates,
                             const std::vector<PredicateKind>& kinds,
                             const CandidateView& candidate,
                             MatchDiagnostics* diagnostics) {
+    if (diagnostics == nullptr) {
+        for (const auto& predicate : predicates) {
+            if (!predicate(candidate)) return false;
+        }
+        return true;
+    }
     DiagnosticsScope scope(diagnostics);
     for (size_t index = 0; index < predicates.size(); ++index) {
         const PredicateKind kind = index < kinds.size() ? kinds[index] : PredicateKind::Unknown;
@@ -1346,8 +1753,7 @@ bool AsciiFoldContains(std::wstring_view haystack, const AsciiFoldNeedle& needle
     // Non-ASCII and empty needles keep exact ordinal semantics via fallback.
     if (!needle.ascii || needle.folded.empty()) return OrdinalContains(haystack, needle.value);
     if (haystack.size() < needle.folded.size()) return false;
-    return needle.folded.size() >= 4 ? BoyerMooreHorspoolContainsWide(haystack, needle)
-                                     : AnchorContainsFoldWide(haystack, needle);
+    return Sse2ContainsFold(haystack, needle.folded);
 }
 
 bool AsciiFoldEquals(std::wstring_view left, std::wstring_view right) {
@@ -1523,6 +1929,18 @@ Query ParseQuery(std::wstring_view text, const FilterRegistry& registry) {
                                     query.foldedAsciiLiteralTerms.push_back(FoldAscii16(dotExt));
                                 }
                             }
+                        } else if (normalizedKey == L"regex" && !negated && !hasOr && stringVal != nullptr) {
+                            const RegexPrefilter prefilter = ExtractRegexPrefilter(*stringVal);
+                            auto pushTerm = [&](const std::u16string& lit) {
+                                if (!lit.empty()) {
+                                    query.foldedAsciiLiteralTerms.push_back(lit);
+                                }
+                            };
+                            if (prefilter.prefixFolded.size() >= 3) pushTerm(prefilter.prefixFolded);
+                            if (prefilter.suffixFolded.size() >= 3) pushTerm(prefilter.suffixFolded);
+                            for (const auto& lit : prefilter.requiredFoldedLiterals) {
+                                if (lit.size() >= 3) pushTerm(lit);
+                            }
                         } else if (IsCategoryMacroKey(normalizedKey) && !negated && stringVal != nullptr && !stringVal->empty()) {
                             if (stringVal->find_first_of(L"*?") != std::wstring::npos) {
                                 RecordGlobNameTerm(query, *stringVal, false, hasOr);
@@ -1633,8 +2051,23 @@ Query ParseQuery(std::wstring_view text, const FilterRegistry& registry) {
 
 int CompareOrdinal16(std::u16string_view left, std::wstring_view right) {
     if (gActiveDiagnostics != nullptr) ++gActiveDiagnostics->caseInsensitiveComparisons;
-    return CompareStringOrdinal(reinterpret_cast<const wchar_t*>(left.data()), static_cast<int>(left.size()),
-                                right.data(), static_cast<int>(right.size()), TRUE) - CSTR_EQUAL;
+    const size_t minLen = (std::min)(left.size(), right.size());
+    for (size_t i = 0; i < minLen; ++i) {
+        unsigned a = static_cast<unsigned>(left[i]);
+        unsigned b = static_cast<unsigned>(right[i]);
+        if (a > 0x7Fu || b > 0x7Fu) {
+            return CompareStringOrdinal(reinterpret_cast<const wchar_t*>(left.data() + i),
+                                        static_cast<int>(left.size() - i),
+                                        right.data() + i, static_cast<int>(right.size() - i),
+                                        TRUE) - CSTR_EQUAL;
+        }
+        // Windows CompareStringOrdinal(..., TRUE) folds ASCII to UPPERCASE
+        // (so 'a'..'z' fold to 'A'..'Z' and sort before '_' == 0x5F).
+        if (a >= 'a' && a <= 'z') a -= 32u;
+        if (b >= 'a' && b <= 'z') b -= 32u;
+        if (a != b) return a < b ? -1 : 1;
+    }
+    return left.size() < right.size() ? -1 : left.size() > right.size() ? 1 : 0;
 }
 
 namespace {

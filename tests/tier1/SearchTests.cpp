@@ -612,6 +612,126 @@ FF_TEST(SearchExecution, RelevanceDemotesNoisyPathsWithAdmitViewParity) {
     }
 }
 
+FF_TEST(SearchQuery, CompiledExtensionsUnicodeLongAndKindParity) {
+    const auto& reg = FilterRegistry::WithDefaults();
+    const std::vector<Candidate> corpus = {
+        MakeCandidate(L"main.CPP", L"C:\\Src", 100, 4096, true, false, 1),
+        MakeCandidate(L"header.h", L"C:\\Src", 100, 4096, true, false, 2),
+        MakeCandidate(L"CMakeLists.cmake", L"C:\\Src", 100, 4096, true, false, 3),
+        MakeCandidate(L"dir.cpp", L"C:\\Src", 0, 0, true, true, 4), // directory excluded by kind:code
+        MakeCandidate(L"noext", L"C:\\Src", 100, 4096, true, false, 5),
+        MakeCandidate(L"trailingdot.", L"C:\\Src", 100, 4096, true, false, 6),
+        MakeCandidate(L"menu.caf\u00E9", L"C:\\Docs", 100, 4096, true, false, 7),
+        MakeCandidate(L"MENU.CAF\u00C9", L"C:\\Docs", 100, 4096, true, false, 8),
+        MakeCandidate(L"archive.verylongextension", L"C:\\Docs", 100, 4096, true, false, 9),
+        MakeCandidate(L"script.PS1", L"C:\\Tools", 100, 4096, true, false, 10),
+    };
+
+    const auto checkParity = [&](std::wstring_view queryText, const std::vector<uint64_t>& expectedIds) {
+        const Query q = ParseQuery(queryText, reg);
+        std::vector<uint64_t> ownedIds;
+        std::vector<uint64_t> viewIds;
+        for (const auto& c : corpus) {
+            std::u16string name16;
+            const CandidateView v = ToView(c, name16);
+            if (q.Matches(c)) ownedIds.push_back(c.id);
+            if (q.MatchesView(v)) viewIds.push_back(c.id);
+        }
+        FF_EXPECT_TRUE(ownedIds == expectedIds);
+        FF_EXPECT_TRUE(viewIds == expectedIds);
+    };
+
+    checkParity(L"kind:code", {1, 2, 3, 10});
+    checkParity(L"ext:cpp;h", {1, 2, 4});
+    checkParity(L"ext:caf\u00E9", {7, 8});
+    checkParity(L"ext:cpp;caf\u00E9;verylongextension", {1, 4, 7, 8, 9});
+    checkParity(L"ext:verylongextension", {9});
+}
+
+FF_TEST(SearchQuery, RegexPrefilterAndSse2FoldBoundaries) {
+    const auto& reg = FilterRegistry::WithDefaults();
+    const std::vector<Candidate> corpus = {
+        MakeCandidate(L"WindowShell_0042.cpp", L"C:\\Src", 100, 4096, true, false, 1),
+        MakeCandidate(L"window.CPP", L"C:\\Src", 100, 4096, true, false, 2),
+        MakeCandidate(L"MyWindowShell.cpp", L"C:\\Src", 100, 4096, true, false, 3),
+        MakeCandidate(L"WindowShell.hpp", L"C:\\Src", 100, 4096, true, false, 4),
+        MakeCandidate(L"ac.txt", L"C:\\Src", 100, 4096, true, false, 5),
+        MakeCandidate(L"abc.txt", L"C:\\Src", 100, 4096, true, false, 6),
+        MakeCandidate(L"caf\u00E9_report.md", L"C:\\Src", 100, 4096, true, false, 7),
+    };
+
+    const auto checkParity = [&](std::wstring_view queryText, const std::vector<uint64_t>& expectedIds) {
+        const Query q = ParseQuery(queryText, reg);
+        std::vector<uint64_t> ownedIds;
+        std::vector<uint64_t> viewIds;
+        for (const auto& c : corpus) {
+            std::u16string name16;
+            const CandidateView v = ToView(c, name16);
+            if (q.Matches(c)) ownedIds.push_back(c.id);
+            if (q.MatchesView(v)) viewIds.push_back(c.id);
+        }
+        FF_EXPECT_TRUE(ownedIds == expectedIds);
+        FF_EXPECT_TRUE(viewIds == expectedIds);
+    };
+
+    checkParity(L"regex:^window.*\\.cpp$", {1, 2});
+    checkParity(L"regex:^window|\\.hpp$", {1, 2, 4});
+    checkParity(L"regex:ab?c\\.txt$", {5, 6});
+    checkParity(L"regex:caf\u00E9", {7});
+
+    // SSE2 boundary alignments: test 1-char, 2-char, and 5-char needles at every offset 0..24.
+    for (const std::wstring& needleStr : {std::wstring(L"Z"), std::wstring(L"qZ"), std::wstring(L"AbCdE")}) {
+        const auto needle = PrepareAsciiFoldNeedle(needleStr);
+        FF_REQUIRE_TRUE(needle.ascii);
+        for (size_t prefixLen = 0; prefixLen <= 24; ++prefixLen) {
+            std::wstring hay(prefixLen, L'x');
+            hay += L"aBcDe";
+            if (needleStr.size() == 1) hay = std::wstring(prefixLen, L'x') + L"z";
+            else if (needleStr.size() == 2) hay = std::wstring(prefixLen, L'x') + L"Qz";
+            hay += L"yyyyyyy";
+            FF_EXPECT_TRUE(AsciiFoldContains(hay, needle));
+            FF_EXPECT_FALSE(AsciiFoldContains(std::wstring(prefixLen + 10, L'x'), needle));
+        }
+    }
+
+    // CompareOrdinal16 ordering parity with Win32 CompareStringOrdinal over all ASCII pairs
+    // (crucially verifying '_' (0x5F) sorts AFTER 'a'..'z' because CompareStringOrdinal folds to UPPER).
+    for (int a = 32; a < 127; ++a) {
+        for (int b = 32; b < 127; ++b) {
+            const char16_t lhs[1] = {static_cast<char16_t>(a)};
+            const wchar_t rhs[1] = {static_cast<wchar_t>(b)};
+            const int actual = CompareOrdinal16(std::u16string_view(lhs, 1), std::wstring_view(rhs, 1));
+            const int expected = CompareStringOrdinal(reinterpret_cast<const wchar_t*>(lhs), 1, rhs, 1, TRUE) - CSTR_EQUAL;
+            FF_EXPECT_EQ((actual > 0) - (actual < 0), (expected > 0) - (expected < 0));
+        }
+    }
+}
+
+FF_TEST(SearchExecution, NoisePenaltyEdgeCasesAndTopNOrderInvariance) {
+    const auto& reg = FilterRegistry::WithDefaults();
+    const std::vector<Candidate> items = {
+        MakeCandidate(L"log1.txt", L"C:\\Users\\Alice\\AppData/Local/Temp\\sub", 10, 4096, true, false, 1),
+        MakeCandidate(L"log2.txt", L"C:\\$Recycle.Bin\\S-1-5-21", 10, 4096, true, false, 2),
+        MakeCandidate(L"log_clean_a.txt", L"C:\\Proj\\node_modules_backup", 10, 4096, true, false, 3),
+        MakeCandidate(L"log_clean_b.txt", L"C:\\Proj\\.github\\workflows", 10, 4096, true, false, 4),
+    };
+    SearchRequest req{};
+    req.query = ParseQuery(L"log", reg);
+    req.sortField = SortField::Relevance;
+    req.maxResults = 2;
+
+    const auto fwd = ExecuteSearch(items, req);
+    std::vector<Candidate> rev(items.rbegin(), items.rend());
+    const auto bwd = ExecuteSearch(rev, req);
+    FF_REQUIRE_EQ(fwd.results.size(), size_t{2});
+    FF_REQUIRE_EQ(bwd.results.size(), size_t{2});
+    // Non-noisy siblings (".github/workflows" len 25 < "node_modules_backup" len 27) MUST outrank noisy Temp & $Recycle.Bin.
+    FF_EXPECT_EQ(fwd.results[0].candidate.id, 4u);
+    FF_EXPECT_EQ(fwd.results[1].candidate.id, 3u);
+    FF_EXPECT_EQ(bwd.results[0].candidate.id, 4u);
+    FF_EXPECT_EQ(bwd.results[1].candidate.id, 3u);
+}
+
 } // namespace
 
 FF_TEST_MAIN("tier1:search")
