@@ -902,10 +902,12 @@ void UiServer::BroadcastEngineStatus(const ClientConnectionPtr& toSingleClient) 
 }
 
 void UiServer::MergeIndexDirectories(ffprotocol::PooledSnapshotMap indexDirectories) {
-    std::unordered_set<int64_t> incomingVolumes;
+    std::vector<int64_t> incomingVolumes;
     for (const auto& [path, directory] : indexDirectories) {
-        if (directory.volumeRowId != 0) {
-            incomingVolumes.insert(directory.volumeRowId);
+        (void)path;
+        if (directory.volumeRowId != 0 &&
+            std::find(incomingVolumes.begin(), incomingVolumes.end(), directory.volumeRowId) == incomingVolumes.end()) {
+            incomingVolumes.push_back(directory.volumeRowId);
         }
     }
     {
@@ -918,7 +920,8 @@ void UiServer::MergeIndexDirectories(ffprotocol::PooledSnapshotMap indexDirector
         // the same path.
         if (!incomingVolumes.empty()) {
             for (auto it = directories_.begin(); it != directories_.end();) {
-                if (incomingVolumes.contains(it->second.volumeRowId)) {
+                if (std::find(incomingVolumes.begin(), incomingVolumes.end(), it->second.volumeRowId) !=
+                    incomingVolumes.end()) {
                     it = directories_.erase(it);
                 } else {
                     ++it;
@@ -954,13 +957,18 @@ void UiServer::MergeIndexDirectories(ffprotocol::PooledSnapshotMap indexDirector
                                               0, 0));
                 continue;
             }
-            directories_[normalizedPath] = std::move(directory);
+            directories_.insert_or_assign(normalizedPath, std::move(directory));
             // Record the indexed merge as an observation so future
             // watcher/request observations can be compared (task 2.3).
-            pathObservations_[normalizedPath] = PathObservation{
+            const PathObservation observation{
                 ObservationSource::IndexedMerge,
                 ffprotocol::DirectoryEnumerationStatus::Success,
                 nextObservationEpoch_++};
+            if (obsIt != pathObservations_.end()) {
+                obsIt->second = observation;
+            } else {
+                pathObservations_.emplace(std::move(normalizedPath), observation);
+            }
         }
         lastIndexedMergeEpoch_ = nextObservationEpoch_++;
         // memory-bounded-indexed-scale 5.2: retained indexed directories are
@@ -996,27 +1004,59 @@ void UiServer::MergeIndexDirectories(std::map<std::wstring, ffprotocol::Snapshot
 }
 
 void UiServer::EnforceIndexedWorkingSetCapLocked() {
+    // O(1) short-circuit when total retained directories cannot exceed either
+    // cap (avoiding per-browse allocations and map scans under normal load).
+    const bool indexedCouldExceed = indexedWorkingSetCap_ > 0 && directories_.size() > indexedWorkingSetCap_;
+    const bool degradedCouldExceed = directories_.size() > kDefaultMaxRetainedDegradedDirectories;
+    if (!indexedCouldExceed && !degradedCouldExceed) {
+        return;
+    }
+
+    size_t indexedCount = 0;
+    size_t degradedCount = 0;
+    for (const auto& [path, directory] : directories_) {
+        (void)path;
+        if (directory.volumeRowId == 0) {
+            ++degradedCount;
+        } else {
+            ++indexedCount;
+        }
+    }
+
+    const bool evictIndexed = indexedWorkingSetCap_ > 0 && indexedCount > indexedWorkingSetCap_;
+    const bool evictDegraded = degradedCount > kDefaultMaxRetainedDegradedDirectories;
+    if (!evictIndexed && !evictDegraded) {
+        return;
+    }
+
     // Separate LRU caps for indexed entries (configurable, default 16,384)
     // and degraded entries (volumeRowId == 0, fixed 1,024): degraded entries stay
     // immune to indexed working-set eviction while still bounded away from
     // exhausting the 256 MiB snapshot cap.
     std::vector<std::pair<uint64_t, const std::wstring*>> indexedEntries;
     std::vector<std::pair<uint64_t, const std::wstring*>> degradedEntries;
-    indexedEntries.reserve(directories_.size());
+    if (evictIndexed) indexedEntries.reserve(indexedCount);
+    if (evictDegraded) degradedEntries.reserve(degradedCount);
     for (const auto& [path, directory] : directories_) {
+        const bool isDegraded = (directory.volumeRowId == 0);
+        if ((isDegraded && !evictDegraded) || (!isDegraded && !evictIndexed)) {
+            continue;
+        }
         const auto obsIt = pathObservations_.find(path);
         const uint64_t epoch = obsIt != pathObservations_.end() ? obsIt->second.epoch : 0;
-        if (directory.volumeRowId == 0) {
+        if (isDegraded) {
             degradedEntries.emplace_back(epoch, &path);
         } else {
             indexedEntries.emplace_back(epoch, &path);
         }
     }
 
-    if (indexedWorkingSetCap_ > 0 && indexedEntries.size() > indexedWorkingSetCap_) {
-        std::sort(indexedEntries.begin(), indexedEntries.end(),
-                  [](const auto& left, const auto& right) { return left.first < right.first; });
+    if (evictIndexed) {
         const size_t toEvict = indexedEntries.size() - indexedWorkingSetCap_;
+        std::nth_element(indexedEntries.begin(),
+                         indexedEntries.begin() + static_cast<std::ptrdiff_t>(toEvict),
+                         indexedEntries.end(),
+                         [](const auto& left, const auto& right) { return left.first < right.first; });
         for (size_t index = 0; index < toEvict; ++index) {
             // review-B finding F1: copy key string before erasing from directories_.
             const std::wstring victimPath = *indexedEntries[index].second;
@@ -1026,10 +1066,12 @@ void UiServer::EnforceIndexedWorkingSetCapLocked() {
         }
     }
 
-    if (degradedEntries.size() > kDefaultMaxRetainedDegradedDirectories) {
-        std::sort(degradedEntries.begin(), degradedEntries.end(),
-                  [](const auto& left, const auto& right) { return left.first < right.first; });
+    if (evictDegraded) {
         const size_t toEvict = degradedEntries.size() - kDefaultMaxRetainedDegradedDirectories;
+        std::nth_element(degradedEntries.begin(),
+                         degradedEntries.begin() + static_cast<std::ptrdiff_t>(toEvict),
+                         degradedEntries.end(),
+                         [](const auto& left, const auto& right) { return left.first < right.first; });
         for (size_t index = 0; index < toEvict; ++index) {
             const std::wstring victimPath = *degradedEntries[index].second;
             directories_.erase(victimPath);
@@ -1397,10 +1439,10 @@ void UiServer::HandleRequestDirectory(const ClientConnectionPtr& client, const s
     }
 
     auto result = EnumerateDirectoryDegraded(path);
-    const auto snapshotDir = ToPooledSnapshotDirectory(result);
+    auto snapshotDir = ToPooledSnapshotDirectory(result);
     {
         std::lock_guard<std::mutex> lock(directoriesMutex_);
-        directories_[path] = snapshotDir;
+        directories_[path] = std::move(snapshotDir);
         // deterministic-missing-path-state D2: record the explicit
         // filesystem observation so a later stale indexed merge cannot
         // resurrect a deleted path (task 2.1).

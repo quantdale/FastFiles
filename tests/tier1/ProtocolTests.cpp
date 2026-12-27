@@ -660,6 +660,161 @@ FF_TEST(ProtocolSnapshot, OwningAndPooledByteIdenticalAndCopySafe) {
     FF_EXPECT_TRUE(parsedEmpty->empty());
 }
 
+FF_TEST(ProtocolSnapshot, RejectsDuplicateKeysInvalidBooleansStatusAndHandlesUnalignedInput) {
+    // Build a multi-directory snapshot with CaseInsensitiveSnapshotMap and
+    // verify round-trip + unaligned-offset parse parity.
+    std::map<std::wstring, SnapshotDirectory> multi;
+    for (const wchar_t* dirPath : {L"C:\\Alpha", L"C:\\Beta", L"D:\\Gamma"}) {
+        SnapshotDirectory dir{};
+        dir.status = DirectoryEnumerationStatus::Success;
+        dir.volumeRowId = 7;
+        dir.directoryIdLow = 100;
+        dir.directoryIdHigh = 2;
+        dir.parentIdLow = 5;
+        dir.parentIdHigh = 1;
+        SnapshotDirectoryEntry e{};
+        e.name = L"item.bin";
+        e.isDirectory = false;
+        e.sizeBytes = 777;
+        e.allocatedSizeBytes = 4096;
+        e.allocatedSizeKnown = true;
+        e.attributes = 0x20;
+        e.creationTime = 11;
+        e.lastModifiedTime = 22;
+        e.volumeRowId = 7;
+        e.fileIdLow = 101;
+        e.fileIdHigh = 2;
+        e.parentIdLow = 100;
+        e.parentIdHigh = 2;
+        dir.entries.push_back(std::move(e));
+        multi.emplace(dirPath, std::move(dir));
+    }
+    const auto wire = SerializeSnapshot(multi);
+    FF_REQUIRE_FALSE(wire.empty());
+
+    // Unaligned input buffer (shifted by +1 byte) must parse identically.
+    std::vector<uint8_t> unaligned(wire.size() + 1, 0xCC);
+    std::memcpy(unaligned.data() + 1, wire.data(), wire.size());
+    const auto parsedUnaligned = ParseSnapshot(unaligned.data() + 1, wire.size());
+    FF_REQUIRE_TRUE(parsedUnaligned.has_value());
+    FF_REQUIRE_EQ(parsedUnaligned->size(), size_t{3});
+    FF_EXPECT_EQ(parsedUnaligned->at(L"D:\\Gamma").entries[0].name, L"item.bin");
+    FF_EXPECT_EQ(parsedUnaligned->at(L"D:\\Gamma").entries[0].allocatedSizeBytes, 4096u);
+
+    // Duplicate directory keys (both adjacent and non-adjacent) must be rejected.
+    const auto appendDirRaw = [](std::vector<uint8_t>& dst, const std::wstring& path,
+                                 uint32_t status, uint32_t entryCount) {
+        const uint32_t pathLen = static_cast<uint32_t>(path.size());
+        const size_t base = dst.size();
+        dst.resize(base + sizeof(uint32_t) + path.size() * sizeof(wchar_t) + 48, 0);
+        uint8_t* p = dst.data() + base;
+        std::memcpy(p, &pathLen, sizeof(pathLen));
+        p += sizeof(pathLen);
+        if (!path.empty()) {
+            std::memcpy(p, path.data(), path.size() * sizeof(wchar_t));
+            p += path.size() * sizeof(wchar_t);
+        }
+        std::memcpy(p, &status, sizeof(status));
+        std::memcpy(p + 44, &entryCount, sizeof(entryCount));
+    };
+    {
+        std::vector<uint8_t> dupNonAdj(sizeof(uint32_t), 0);
+        const uint32_t count = 3;
+        std::memcpy(dupNonAdj.data(), &count, sizeof(count));
+        appendDirRaw(dupNonAdj, L"C:\\A", 0, 0);
+        appendDirRaw(dupNonAdj, L"C:\\B", 0, 0);
+        appendDirRaw(dupNonAdj, L"C:\\A", 0, 0); // non-adjacent duplicate
+        FF_EXPECT_FALSE(ParseSnapshot(dupNonAdj.data(), dupNonAdj.size()).has_value());
+    }
+
+    // Invalid status (> IoError) rejected.
+    {
+        std::vector<uint8_t> badStatus(sizeof(uint32_t), 0);
+        const uint32_t count = 1;
+        std::memcpy(badStatus.data(), &count, sizeof(count));
+        appendDirRaw(badStatus, L"C:\\Bad", 99, 0);
+        FF_EXPECT_FALSE(ParseSnapshot(badStatus.data(), badStatus.size()).has_value());
+    }
+
+    // Implausible directoryCount (UINT32_MAX) rejected upfront.
+    {
+        std::vector<uint8_t> hugeDirs(sizeof(uint32_t), 0xFF);
+        FF_EXPECT_FALSE(ParseSnapshot(hugeDirs.data(), hugeDirs.size()).has_value());
+    }
+
+    // Invalid entry boolean bytes and allocatedSizeKnown==0 with non-zero allocatedSizeBytes rejected.
+    std::map<std::wstring, SnapshotDirectory> single;
+    SnapshotDirectory oneDir{};
+    oneDir.status = DirectoryEnumerationStatus::Success;
+    SnapshotDirectoryEntry oneEntry{};
+    oneEntry.name = L"f";
+    oneEntry.isDirectory = false;
+    oneEntry.allocatedSizeKnown = true;
+    oneEntry.allocatedSizeBytes = 512;
+    oneDir.entries.push_back(oneEntry);
+    single.emplace(L"C:\\X", std::move(oneDir));
+    const auto oneWire = SerializeSnapshot(single);
+    // Offset of entry 0's isDirectory byte: 4 (dirCount) + 4 (pathLen) + 8 (L"C:\\X") + 48 (dirHeader) = 64.
+    constexpr size_t kEntryOffset = 4 + 4 + 4 * sizeof(wchar_t) + 48;
+    FF_REQUIRE_TRUE(oneWire.size() > kEntryOffset + 18);
+
+    {
+        auto badIsDir = oneWire;
+        badIsDir[kEntryOffset] = 2; // invalid boolean
+        FF_EXPECT_FALSE(ParseSnapshot(badIsDir.data(), badIsDir.size()).has_value());
+    }
+    {
+        auto badKnownFlag = oneWire;
+        badKnownFlag[kEntryOffset + 17] = 2; // invalid allocatedSizeKnown
+        FF_EXPECT_FALSE(ParseSnapshot(badKnownFlag.data(), badKnownFlag.size()).has_value());
+    }
+    {
+        auto unknownWithNonZeroAlloc = oneWire;
+        unknownWithNonZeroAlloc[kEntryOffset + 17] = 0; // known=false, allocatedSizeBytes still 512
+        FF_EXPECT_FALSE(ParseSnapshot(unknownWithNonZeroAlloc.data(), unknownWithNonZeroAlloc.size()).has_value());
+    }
+}
+
+FF_TEST(ProtocolRecords, MultiRecordParityAndUnalignedBatchParsing) {
+    // Empty batch parses cleanly.
+    const auto emptyMft = ParseMftBatchV2(nullptr, 0, 0);
+    FF_REQUIRE_TRUE(emptyMft.has_value());
+    FF_EXPECT_TRUE(emptyMft->empty());
+
+    // Multi-record MftV2 & UsnDeltaV3 round-trip including unaligned input offset.
+    std::vector<UsnDeltaV3> deltas;
+    for (uint32_t i = 0; i < 8; ++i) {
+        UsnDeltaV3 d{};
+        d.fixed.usn = 1000 + i;
+        d.fixed.fileReferenceNumber = 50 + i;
+        d.fixed.parentFileReferenceNumber = 5;
+        d.fixed.reason = 0x100;
+        d.fixed.timestamp = 9000 + i;
+        d.fixed.sizeBytes = i * 1024;
+        d.fixed.allocatedSizeBytes = (i + 1) * 4096;
+        d.fixed.fileAttributes = 0x20;
+        d.fixed.fieldMask = kUsnFieldMaskV3;
+        d.fileName = u"delta_" + std::u16string(1, static_cast<char16_t>(u'0' + i)) + u".dat";
+        d.fixed.fileNameLengthChars = static_cast<uint16_t>(d.fileName.size());
+        deltas.push_back(std::move(d));
+    }
+
+    uint32_t serializedCount = 0;
+    const auto bytes = SerializeUsnDeltaV3Batch(deltas, &serializedCount);
+    FF_REQUIRE_EQ(serializedCount, 8u);
+
+    std::vector<uint8_t> shifted(bytes.size() + 1, 0x55);
+    std::memcpy(shifted.data() + 1, bytes.data(), bytes.size());
+    const auto parsed = ParseUsnDeltaV3Batch(shifted.data() + 1, bytes.size(), serializedCount);
+    FF_REQUIRE_TRUE(parsed.has_value());
+    FF_REQUIRE_EQ(parsed->size(), size_t{8});
+    for (size_t i = 0; i < 8; ++i) {
+        FF_EXPECT_EQ((*parsed)[i].fixed.usn, deltas[i].fixed.usn);
+        FF_EXPECT_EQ((*parsed)[i].fixed.allocatedSizeBytes, deltas[i].fixed.allocatedSizeBytes);
+        FF_EXPECT_EQ((*parsed)[i].fileName, deltas[i].fileName);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Windows path normalization, volume include/exclude rules, and index health
 // ---------------------------------------------------------------------------

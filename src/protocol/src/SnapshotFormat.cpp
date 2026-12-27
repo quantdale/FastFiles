@@ -1,5 +1,6 @@
 #include "ffprotocol/SnapshotFormat.h"
 
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -7,6 +8,44 @@
 namespace ffprotocol {
 
 namespace {
+
+#pragma pack(push, 1)
+struct WireDirectoryHeader {
+    uint32_t status;
+    uint64_t volumeRowId;
+    uint64_t directoryIdLow;
+    uint64_t directoryIdHigh;
+    uint64_t parentIdLow;
+    uint64_t parentIdHigh;
+    uint32_t entryCount;
+};
+
+// allocated-size-storage-accuracy D6: per-entry fixed wire layout:
+// 1 (isDirectory) + 8 (sizeBytes) + 8 (allocatedSizeBytes) +
+// 1 (allocatedSizeKnown) + 4 (attributes) + 8*7 (timestamps, ids) +
+// 4 (nameLengthChars) -- followed immediately by nameLengthChars UTF-16LE
+// wchar_t code units.
+struct WireEntryHeader {
+    uint8_t isDirectory;
+    uint64_t sizeBytes;
+    uint64_t allocatedSizeBytes;
+    uint8_t allocatedSizeKnown;
+    uint32_t attributes;
+    uint64_t creationTime;
+    uint64_t lastModifiedTime;
+    uint64_t volumeRowId;
+    uint64_t fileIdLow;
+    uint64_t fileIdHigh;
+    uint64_t parentIdLow;
+    uint64_t parentIdHigh;
+    uint32_t nameLengthChars;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(WireDirectoryHeader) == sizeof(uint32_t) + 5 * sizeof(uint64_t) + sizeof(uint32_t),
+              "WireDirectoryHeader must stay packed to exact snapshot v3 layout");
+static_assert(sizeof(WireEntryHeader) == 1 + 2 * sizeof(uint64_t) + 1 + sizeof(uint32_t) + 7 * sizeof(uint64_t) + sizeof(uint32_t),
+              "WireEntryHeader must stay packed to exact snapshot v3 layout");
 
 bool AddBytes(size_t current, size_t additional, size_t& result) noexcept {
     if (additional > std::numeric_limits<size_t>::max() - current) {
@@ -17,14 +56,11 @@ bool AddBytes(size_t current, size_t additional, size_t& result) noexcept {
 }
 
 bool AddWideStringBytes(size_t current, std::wstring_view text, size_t& result) noexcept {
-    if (text.size() > std::numeric_limits<uint32_t>::max()) {
+    if (text.size() > std::numeric_limits<uint32_t>::max()
+        || text.size() > std::numeric_limits<size_t>::max() / sizeof(wchar_t)) {
         return false;
     }
-    size_t byteCount = 0;
-    if (text.size() > std::numeric_limits<size_t>::max() / sizeof(wchar_t)) {
-        return false;
-    }
-    byteCount = text.size() * sizeof(wchar_t);
+    const size_t byteCount = text.size() * sizeof(wchar_t);
     if (!AddBytes(current, sizeof(uint32_t), result)) {
         return false;
     }
@@ -39,72 +75,25 @@ size_t SerializedSnapshotSizeImpl(const DirectoryMap& directories) noexcept {
 
     size_t total = sizeof(uint32_t);
     for (const auto& [path, directory] : directories) {
-        if (!AddWideStringBytes(total, path, total)
-            || !AddBytes(total, sizeof(uint32_t), total)
-            || !AddBytes(total, 5 * sizeof(uint64_t), total)) {
-            return 0;
-        }
         if (directory.entries.size() > std::numeric_limits<uint32_t>::max()
-            || !AddBytes(total, sizeof(uint32_t), total)) {
+            || !AddWideStringBytes(total, path, total)
+            || !AddBytes(total, sizeof(WireDirectoryHeader), total)) {
             return 0;
         }
         for (const auto& entry : directory.entries) {
-            // allocated-size-storage-accuracy D6: per-entry fixed size is
-            // 1 (isDirectory) + 8 (sizeBytes) + 8 (allocatedSizeBytes) +
-            // 1 (allocatedSizeKnown) + 4 (attributes) + 8*7 (timestamps,
-            // ids) -- the length-prefixed name follows.
-            if (!AddBytes(total, 1 + sizeof(uint32_t) + 2 * sizeof(uint64_t) + 1 + 7 * sizeof(uint64_t), total)
-                || !AddWideStringBytes(total, entry.name, total)) {
+            if (entry.name.size() > std::numeric_limits<uint32_t>::max()
+                || entry.name.size() > std::numeric_limits<size_t>::max() / sizeof(wchar_t)) {
+                return 0;
+            }
+            const size_t nameBytes = entry.name.size() * sizeof(wchar_t);
+            if (!AddBytes(total, sizeof(WireEntryHeader), total)
+                || !AddBytes(total, nameBytes, total)) {
                 return 0;
             }
         }
     }
     return total;
 }
-
-class Writer {
-public:
-    Writer(uint8_t* destination, size_t capacity) : destination_(destination), capacity_(capacity) {}
-
-    bool WriteRaw(const void* source, size_t size) noexcept {
-        if (!valid_ || size > capacity_ - offset_) {
-            valid_ = false;
-            return false;
-        }
-        if (size != 0) {
-            if (destination_ == nullptr || source == nullptr) {
-                valid_ = false;
-                return false;
-            }
-            std::memcpy(destination_ + offset_, source, size);
-        }
-        offset_ += size;
-        return true;
-    }
-
-    bool WriteU32(uint32_t value) noexcept { return WriteRaw(&value, sizeof(value)); }
-    bool WriteU64(uint64_t value) noexcept { return WriteRaw(&value, sizeof(value)); }
-    bool WriteByte(uint8_t value) noexcept { return WriteRaw(&value, sizeof(value)); }
-
-    bool WriteWideString(std::wstring_view text) noexcept {
-        if (text.size() > std::numeric_limits<uint32_t>::max()
-            || text.size() > std::numeric_limits<size_t>::max() / sizeof(wchar_t)) {
-            valid_ = false;
-            return false;
-        }
-        const uint32_t length = static_cast<uint32_t>(text.size());
-        return WriteU32(length) && WriteRaw(text.data(), text.size() * sizeof(wchar_t));
-    }
-
-    bool Valid() const noexcept { return valid_; }
-    size_t Offset() const noexcept { return offset_; }
-
-private:
-    uint8_t* destination_ = nullptr;
-    size_t capacity_ = 0;
-    size_t offset_ = 0;
-    bool valid_ = true;
-};
 
 template <typename DirectoryMap>
 bool SerializeSnapshotToImpl(const DirectoryMap& directories, uint8_t* destination,
@@ -116,107 +105,94 @@ bool SerializeSnapshotToImpl(const DirectoryMap& directories, uint8_t* destinati
         return false;
     }
 
-    Writer writer(destination, capacity);
-    if (!writer.WriteU32(static_cast<uint32_t>(directories.size()))) {
+    uint8_t* cursor = destination;
+    size_t remaining = capacity;
+    if (remaining < sizeof(uint32_t)) {
         return false;
     }
+    const uint32_t dirCount = static_cast<uint32_t>(directories.size());
+    std::memcpy(cursor, &dirCount, sizeof(dirCount));
+    cursor += sizeof(dirCount);
+    remaining -= sizeof(dirCount);
+
     for (const auto& [path, directory] : directories) {
-        if (!writer.WriteWideString(path)
-            || !writer.WriteU32(static_cast<uint32_t>(directory.status))
-            || !writer.WriteU64(static_cast<uint64_t>(directory.volumeRowId))
-            || !writer.WriteU64(directory.directoryIdLow)
-            || !writer.WriteU64(directory.directoryIdHigh)
-            || !writer.WriteU64(directory.parentIdLow)
-            || !writer.WriteU64(directory.parentIdHigh)
-            || !writer.WriteU32(static_cast<uint32_t>(directory.entries.size()))) {
+        if (path.size() > std::numeric_limits<uint32_t>::max()
+            || path.size() > std::numeric_limits<size_t>::max() / sizeof(wchar_t)
+            || directory.entries.size() > std::numeric_limits<uint32_t>::max()) {
             return false;
         }
+        const uint32_t pathChars = static_cast<uint32_t>(path.size());
+        const size_t pathBytes = path.size() * sizeof(wchar_t);
+        if (sizeof(uint32_t) + sizeof(WireDirectoryHeader) > remaining
+            || pathBytes > remaining - (sizeof(uint32_t) + sizeof(WireDirectoryHeader))) {
+            return false;
+        }
+        std::memcpy(cursor, &pathChars, sizeof(pathChars));
+        cursor += sizeof(pathChars);
+        if (pathBytes != 0) {
+            std::memcpy(cursor, path.data(), pathBytes);
+            cursor += pathBytes;
+        }
+
+        WireDirectoryHeader dirHeader{};
+        dirHeader.status = static_cast<uint32_t>(directory.status);
+        dirHeader.volumeRowId = static_cast<uint64_t>(directory.volumeRowId);
+        dirHeader.directoryIdLow = directory.directoryIdLow;
+        dirHeader.directoryIdHigh = directory.directoryIdHigh;
+        dirHeader.parentIdLow = directory.parentIdLow;
+        dirHeader.parentIdHigh = directory.parentIdHigh;
+        dirHeader.entryCount = static_cast<uint32_t>(directory.entries.size());
+        std::memcpy(cursor, &dirHeader, sizeof(dirHeader));
+        cursor += sizeof(dirHeader);
+        remaining -= sizeof(pathChars) + pathBytes + sizeof(dirHeader);
+
         for (const auto& entry : directory.entries) {
-            if (!writer.WriteByte(entry.isDirectory ? 1 : 0)
-                || !writer.WriteU64(entry.sizeBytes)
-                || !writer.WriteU64(entry.allocatedSizeBytes)
-                || !writer.WriteByte(entry.allocatedSizeKnown ? 1 : 0)
-                || !writer.WriteU32(entry.attributes)
-                || !writer.WriteU64(entry.creationTime)
-                || !writer.WriteU64(entry.lastModifiedTime)
-                || !writer.WriteU64(static_cast<uint64_t>(entry.volumeRowId))
-                || !writer.WriteU64(entry.fileIdLow)
-                || !writer.WriteU64(entry.fileIdHigh)
-                || !writer.WriteU64(entry.parentIdLow)
-                || !writer.WriteU64(entry.parentIdHigh)
-                || !writer.WriteWideString(entry.name)) {
+            if (entry.name.size() > std::numeric_limits<uint32_t>::max()
+                || entry.name.size() > std::numeric_limits<size_t>::max() / sizeof(wchar_t)) {
                 return false;
             }
+            const size_t nameBytes = entry.name.size() * sizeof(wchar_t);
+            if (sizeof(WireEntryHeader) > remaining || nameBytes > remaining - sizeof(WireEntryHeader)) {
+                return false;
+            }
+            WireEntryHeader wire{};
+            wire.isDirectory = entry.isDirectory ? 1 : 0;
+            wire.sizeBytes = entry.sizeBytes;
+            wire.allocatedSizeBytes = entry.allocatedSizeBytes;
+            wire.allocatedSizeKnown = entry.allocatedSizeKnown ? 1 : 0;
+            wire.attributes = entry.attributes;
+            wire.creationTime = entry.creationTime;
+            wire.lastModifiedTime = entry.lastModifiedTime;
+            wire.volumeRowId = static_cast<uint64_t>(entry.volumeRowId);
+            wire.fileIdLow = entry.fileIdLow;
+            wire.fileIdHigh = entry.fileIdHigh;
+            wire.parentIdLow = entry.parentIdLow;
+            wire.parentIdHigh = entry.parentIdHigh;
+            wire.nameLengthChars = static_cast<uint32_t>(entry.name.size());
+            std::memcpy(cursor, &wire, sizeof(wire));
+            cursor += sizeof(wire);
+            if (nameBytes != 0) {
+                std::memcpy(cursor, entry.name.data(), nameBytes);
+                cursor += nameBytes;
+            }
+            remaining -= sizeof(wire) + nameBytes;
         }
     }
-    return writer.Valid();
+    return true;
 }
 
-// A tiny cursor-based reader: every read validates there's enough of the
-// buffer left before touching it, and the whole parse is abandoned (never
-// a partial result) on any shortfall -- same discipline as
-// Records.h/ParseMftBatch.
-class Reader {
-public:
-    Reader(const uint8_t* data, size_t size) : data_(data), size_(size) {}
-
-    bool ReadU32(uint32_t& out) {
-        if (remaining() < sizeof(uint32_t)) {
-            return false;
-        }
-        std::memcpy(&out, data_ + offset_, sizeof(uint32_t));
-        offset_ += sizeof(uint32_t);
-        return true;
+void AssignWideStringFromBytes(std::wstring& out, const uint8_t* ptr, size_t lengthChars) {
+    if (lengthChars == 0) {
+        out.clear();
+        return;
     }
-
-    bool ReadU64(uint64_t& out) {
-        if (remaining() < sizeof(uint64_t)) return false;
-        std::memcpy(&out, data_ + offset_, sizeof(uint64_t));
-        offset_ += sizeof(uint64_t);
-        return true;
-    }
-
-    bool ReadByte(uint8_t& out) {
-        if (remaining() < 1) {
-            return false;
-        }
-        out = data_[offset_];
-        offset_ += 1;
-        return true;
-    }
-
-    bool ReadWString(std::wstring& out) {
-        uint32_t lengthChars = 0;
-        if (!ReadU32(lengthChars)) {
-            return false;
-        }
-        // Bound the declared length against what actually remains BEFORE any
-        // byte arithmetic: this rejects oversized declared lengths without a
-        // width-dependent overflow guard (a uint32 length can never overflow
-        // the size_t byte count here, and the remaining() bound below is the
-        // authoritative check).
-        if (static_cast<size_t>(lengthChars) > remaining() / sizeof(wchar_t)) {
-            return false;
-        }
-        const size_t byteLength = static_cast<size_t>(lengthChars) * sizeof(wchar_t);
+    if ((reinterpret_cast<uintptr_t>(ptr) % alignof(wchar_t)) == 0) {
+        out.assign(reinterpret_cast<const wchar_t*>(ptr), lengthChars);
+    } else {
         out.resize(lengthChars);
-        if (byteLength > 0) {
-            std::memcpy(out.data(), data_ + offset_, byteLength);
-        }
-        offset_ += byteLength;
-        return true;
+        std::memcpy(out.data(), ptr, lengthChars * sizeof(wchar_t));
     }
-
-    bool ExactlyConsumed() const noexcept { return offset_ == size_; }
-    size_t Remaining() const noexcept { return size_ - offset_; }
-
-private:
-    size_t remaining() const noexcept { return size_ - offset_; }
-
-    const uint8_t* data_;
-    size_t size_;
-    size_t offset_ = 0;
-};
+}
 
 } // namespace
 
@@ -263,104 +239,123 @@ std::optional<std::map<std::wstring, SnapshotDirectory>> ParseSnapshot(const uin
     if (data == nullptr && size != 0) {
         return std::nullopt;
     }
-    Reader reader(data, size);
+    const uint8_t* cursor = data;
+    size_t remaining = size;
 
+    if (remaining < sizeof(uint32_t)) {
+        return std::nullopt;
+    }
     uint32_t directoryCount = 0;
-    if (!reader.ReadU32(directoryCount)) {
+    std::memcpy(&directoryCount, cursor, sizeof(directoryCount));
+    cursor += sizeof(directoryCount);
+    remaining -= sizeof(directoryCount);
+
+    constexpr size_t kMinBytesPerDirectory = sizeof(uint32_t) + sizeof(WireDirectoryHeader);
+    if (static_cast<uint64_t>(directoryCount) * kMinBytesPerDirectory > remaining) {
         return std::nullopt;
     }
 
     std::map<std::wstring, SnapshotDirectory> result;
     for (uint32_t i = 0; i < directoryCount; ++i) {
+        if (remaining < sizeof(uint32_t)) {
+            return std::nullopt;
+        }
+        uint32_t pathLengthChars = 0;
+        std::memcpy(&pathLengthChars, cursor, sizeof(pathLengthChars));
+        cursor += sizeof(pathLengthChars);
+        remaining -= sizeof(pathLengthChars);
+
+        if (static_cast<size_t>(pathLengthChars) > remaining / sizeof(wchar_t)) {
+            return std::nullopt;
+        }
+        const size_t pathBytes = static_cast<size_t>(pathLengthChars) * sizeof(wchar_t);
         std::wstring path;
-        if (!reader.ReadWString(path)) {
+        AssignWideStringFromBytes(path, cursor, pathLengthChars);
+        cursor += pathBytes;
+        remaining -= pathBytes;
+
+        if (remaining < sizeof(WireDirectoryHeader)) {
+            return std::nullopt;
+        }
+        WireDirectoryHeader dirHeader{};
+        std::memcpy(&dirHeader, cursor, sizeof(dirHeader));
+        cursor += sizeof(dirHeader);
+        remaining -= sizeof(dirHeader);
+
+        if (dirHeader.status > static_cast<uint32_t>(DirectoryEnumerationStatus::IoError)) {
             return std::nullopt;
         }
 
-        uint32_t statusRaw = 0;
-        uint32_t entryCount = 0;
-        uint64_t volumeRowId = 0, directoryIdLow = 0, directoryIdHigh = 0, parentIdLow = 0, parentIdHigh = 0;
-        if (!reader.ReadU32(statusRaw) || !reader.ReadU64(volumeRowId)
-            || !reader.ReadU64(directoryIdLow) || !reader.ReadU64(directoryIdHigh)
-            || !reader.ReadU64(parentIdLow) || !reader.ReadU64(parentIdHigh)
-            || !reader.ReadU32(entryCount)) {
-            return std::nullopt;
-        }
-        if (statusRaw > static_cast<uint32_t>(DirectoryEnumerationStatus::IoError)) {
-            return std::nullopt;
-        }
-
-        // Every entry contributes at least 1 (isDirectory) + 4 (name
-        // length prefix) bytes -- reject an implausible declared count
-        // before reserve() ever sees an attacker-controlled value up to
-        // UINT32_MAX (same discipline as Records.h/IsBatchCountPlausible).
-        // allocated-size-storage-accuracy D6: +8 (allocatedSizeBytes) + 1
-        // (allocatedSizeKnown) per entry.
-        constexpr size_t kMinBytesPerEntry = 1 + 2 * sizeof(uint64_t) + 1 + sizeof(uint32_t) + 7 * sizeof(uint64_t);
-        if (static_cast<uint64_t>(entryCount) * kMinBytesPerEntry > reader.Remaining()) {
+        // Every entry contributes at least sizeof(WireEntryHeader) bytes
+        // (fixed fields + 4-byte name length prefix) -- reject an implausible
+        // declared count before reserve() ever sees an attacker-controlled
+        // value up to UINT32_MAX (same discipline as Records.h).
+        if (static_cast<uint64_t>(dirHeader.entryCount) * sizeof(WireEntryHeader) > remaining) {
             return std::nullopt;
         }
 
         SnapshotDirectory directory;
-        directory.status = static_cast<DirectoryEnumerationStatus>(statusRaw);
-        directory.volumeRowId = static_cast<int64_t>(volumeRowId);
-        directory.directoryIdLow = directoryIdLow;
-        directory.directoryIdHigh = directoryIdHigh;
-        directory.parentIdLow = parentIdLow;
-        directory.parentIdHigh = parentIdHigh;
+        directory.status = static_cast<DirectoryEnumerationStatus>(dirHeader.status);
+        directory.volumeRowId = static_cast<int64_t>(dirHeader.volumeRowId);
+        directory.directoryIdLow = dirHeader.directoryIdLow;
+        directory.directoryIdHigh = dirHeader.directoryIdHigh;
+        directory.parentIdLow = dirHeader.parentIdLow;
+        directory.parentIdHigh = dirHeader.parentIdHigh;
         try {
-            directory.entries.reserve(entryCount);
+            directory.entries.reserve(dirHeader.entryCount);
         } catch (...) {
             return std::nullopt;
         }
 
-        for (uint32_t e = 0; e < entryCount; ++e) {
-            uint8_t isDirectoryByte = 0;
-            uint64_t sizeBytes = 0;
-            uint64_t allocatedSizeBytes = 0;
-            uint8_t allocatedSizeKnownByte = 0;
-            uint32_t attributes = 0;
-            uint64_t creationTime = 0, lastModifiedTime = 0, entryVolumeRowId = 0;
-            uint64_t fileIdLow = 0, fileIdHigh = 0, entryParentIdLow = 0, entryParentIdHigh = 0;
-            std::wstring name;
-            if (!reader.ReadByte(isDirectoryByte) || !reader.ReadU64(sizeBytes)
-                || !reader.ReadU64(allocatedSizeBytes) || !reader.ReadByte(allocatedSizeKnownByte)
-                || !reader.ReadU32(attributes) || !reader.ReadU64(creationTime)
-                || !reader.ReadU64(lastModifiedTime) || !reader.ReadU64(entryVolumeRowId)
-                || !reader.ReadU64(fileIdLow) || !reader.ReadU64(fileIdHigh)
-                || !reader.ReadU64(entryParentIdLow) || !reader.ReadU64(entryParentIdHigh)
-                || !reader.ReadWString(name)) {
+        for (uint32_t e = 0; e < dirHeader.entryCount; ++e) {
+            if (remaining < sizeof(WireEntryHeader)) {
                 return std::nullopt;
             }
-            if (isDirectoryByte > 1 || allocatedSizeKnownByte > 1) {
+            WireEntryHeader wire{};
+            std::memcpy(&wire, cursor, sizeof(wire));
+            cursor += sizeof(wire);
+            remaining -= sizeof(wire);
+
+            if (wire.isDirectory > 1 || wire.allocatedSizeKnown > 1) {
                 return std::nullopt;
             }
-            if (allocatedSizeKnownByte == 0 && allocatedSizeBytes != 0) {
+            if (wire.allocatedSizeKnown == 0 && wire.allocatedSizeBytes != 0) {
                 return std::nullopt;
             }
-            SnapshotDirectoryEntry entry;
-            entry.isDirectory = isDirectoryByte != 0;
-            entry.sizeBytes = sizeBytes;
-            entry.allocatedSizeBytes = allocatedSizeBytes;
-            entry.allocatedSizeKnown = allocatedSizeKnownByte != 0;
-            entry.attributes = attributes;
-            entry.creationTime = creationTime;
-            entry.lastModifiedTime = lastModifiedTime;
-            entry.volumeRowId = static_cast<int64_t>(entryVolumeRowId);
-            entry.fileIdLow = fileIdLow;
-            entry.fileIdHigh = fileIdHigh;
-            entry.parentIdLow = entryParentIdLow;
-            entry.parentIdHigh = entryParentIdHigh;
-            entry.name = std::move(name);
-            directory.entries.push_back(std::move(entry));
+            if (static_cast<size_t>(wire.nameLengthChars) > remaining / sizeof(wchar_t)) {
+                return std::nullopt;
+            }
+            const size_t nameBytes = static_cast<size_t>(wire.nameLengthChars) * sizeof(wchar_t);
+
+            SnapshotDirectoryEntry& entry = directory.entries.emplace_back();
+            entry.isDirectory = wire.isDirectory != 0;
+            entry.sizeBytes = wire.sizeBytes;
+            entry.allocatedSizeBytes = wire.allocatedSizeBytes;
+            entry.allocatedSizeKnown = wire.allocatedSizeKnown != 0;
+            entry.attributes = wire.attributes;
+            entry.creationTime = wire.creationTime;
+            entry.lastModifiedTime = wire.lastModifiedTime;
+            entry.volumeRowId = static_cast<int64_t>(wire.volumeRowId);
+            entry.fileIdLow = wire.fileIdLow;
+            entry.fileIdHigh = wire.fileIdHigh;
+            entry.parentIdLow = wire.parentIdLow;
+            entry.parentIdHigh = wire.parentIdHigh;
+            AssignWideStringFromBytes(entry.name, cursor, wire.nameLengthChars);
+            cursor += nameBytes;
+            remaining -= nameBytes;
         }
 
-        if (!result.emplace(std::move(path), std::move(directory)).second) {
+        // Serialized snapshots come from sorted maps, so emplace_hint(end())
+        // inserts in O(1) amortized while still strictly rejecting duplicate
+        // directory keys in any order via the size check.
+        const size_t sizeBefore = result.size();
+        result.emplace_hint(result.end(), std::move(path), std::move(directory));
+        if (result.size() == sizeBefore) {
             return std::nullopt; // reject duplicate directory keys
         }
     }
 
-    if (!reader.ExactlyConsumed()) {
+    if (remaining != 0) {
         return std::nullopt; // trailing garbage after the declared content
     }
     return result;

@@ -1,4 +1,5 @@
 #include "ffprotocol/Records.h"
+#include <cstdint>
 #include <cstring>
 
 namespace ffprotocol {
@@ -18,9 +19,10 @@ bool IsBatchCountPlausible(uint32_t declaredCount, size_t payloadSize, size_t fi
 
 namespace {
 
-template <typename FixedT>
-std::optional<std::vector<std::pair<FixedT, std::u16string>>> ParseBatch(
-    const uint8_t* payload, size_t payloadSize, uint32_t declaredCount) {
+template <typename RecordT, typename FixedValidator>
+std::optional<std::vector<RecordT>> ParseBatchDirect(
+    const uint8_t* payload, size_t payloadSize, uint32_t declaredCount, FixedValidator&& validateFixed) {
+    using FixedT = decltype(RecordT::fixed);
     if (payload == nullptr && payloadSize != 0) {
         return std::nullopt;
     }
@@ -28,39 +30,47 @@ std::optional<std::vector<std::pair<FixedT, std::u16string>>> ParseBatch(
         return std::nullopt;
     }
 
-    std::vector<std::pair<FixedT, std::u16string>> records;
+    std::vector<RecordT> records;
     try {
         records.reserve(declaredCount);
     } catch (...) {
         return std::nullopt;
     }
 
-    size_t offset = 0;
+    const uint8_t* cursor = payload;
+    size_t remaining = payloadSize;
     for (uint32_t i = 0; i < declaredCount; ++i) {
-        if (offset > payloadSize || sizeof(FixedT) > payloadSize - offset) {
+        if (sizeof(FixedT) > remaining) {
             return std::nullopt;
         }
         FixedT fixed;
-        std::memcpy(&fixed, payload + offset, sizeof(FixedT));
-        offset += sizeof(FixedT);
+        std::memcpy(&fixed, cursor, sizeof(FixedT));
+        cursor += sizeof(FixedT);
+        remaining -= sizeof(FixedT);
 
-        if (!IsFileNameLengthValid(fixed.fileNameLengthChars)) {
+        if (!IsFileNameLengthValid(fixed.fileNameLengthChars) || !validateFixed(fixed)) {
             return std::nullopt;
         }
         const size_t fileNameBytes = static_cast<size_t>(fixed.fileNameLengthChars) * sizeof(char16_t);
-        if (fileNameBytes > payloadSize - offset) {
+        if (fileNameBytes > remaining) {
             return std::nullopt;
         }
-        std::u16string fileName(fixed.fileNameLengthChars, u'\0');
-        std::memcpy(fileName.data(), payload + offset, fileNameBytes);
-        offset += fileNameBytes;
 
-        records.emplace_back(fixed, std::move(fileName));
+        RecordT& outRec = records.emplace_back();
+        outRec.fixed = fixed;
+        if ((reinterpret_cast<uintptr_t>(cursor) % alignof(char16_t)) == 0) {
+            outRec.fileName.assign(reinterpret_cast<const char16_t*>(cursor), fixed.fileNameLengthChars);
+        } else {
+            outRec.fileName.resize(fixed.fileNameLengthChars);
+            std::memcpy(outRec.fileName.data(), cursor, fileNameBytes);
+        }
+        cursor += fileNameBytes;
+        remaining -= fileNameBytes;
     }
 
     // Every declared record must exactly consume the payload -- trailing
     // bytes indicate a mismatch between declared count and actual data.
-    if (offset != payloadSize) {
+    if (remaining != 0) {
         return std::nullopt;
     }
 
@@ -71,70 +81,37 @@ std::optional<std::vector<std::pair<FixedT, std::u16string>>> ParseBatch(
 
 std::optional<std::vector<MftRecordV1>> ParseMftBatch(
     const uint8_t* payload, size_t payloadSize, uint32_t declaredCount) {
-    auto parsed = ParseBatch<MftRecordFixedV1>(payload, payloadSize, declaredCount);
-    if (!parsed) {
-        return std::nullopt;
-    }
-    std::vector<MftRecordV1> result;
-    result.reserve(parsed->size());
-    for (auto& [fixed, fileName] : *parsed) {
-        result.push_back(MftRecordV1{fixed, std::move(fileName)});
-    }
-    return result;
+    return ParseBatchDirect<MftRecordV1>(payload, payloadSize, declaredCount, [](const MftRecordFixedV1&) noexcept {
+        return true;
+    });
 }
 
 std::optional<std::vector<MftRecordV2>> ParseMftBatchV2(
     const uint8_t* payload, size_t payloadSize, uint32_t declaredCount) {
-    auto parsed = ParseBatch<MftRecordFixedV2>(payload, payloadSize, declaredCount);
-    if (!parsed) {
-        return std::nullopt;
-    }
-    std::vector<MftRecordV2> result;
-    result.reserve(parsed->size());
-    for (auto& [fixed, fileName] : *parsed) {
-        result.push_back(MftRecordV2{fixed, std::move(fileName)});
-    }
-    return result;
+    return ParseBatchDirect<MftRecordV2>(payload, payloadSize, declaredCount, [](const MftRecordFixedV2&) noexcept {
+        return true;
+    });
 }
 
 std::optional<std::vector<UsnDeltaV1>> ParseUsnDeltaBatch(
     const uint8_t* payload, size_t payloadSize, uint32_t declaredCount) {
-    auto parsed = ParseBatch<UsnDeltaFixedV1>(payload, payloadSize, declaredCount);
-    if (!parsed) {
-        return std::nullopt;
-    }
-    std::vector<UsnDeltaV1> result;
-    result.reserve(parsed->size());
-    for (auto& [fixed, fileName] : *parsed) {
-        result.push_back(UsnDeltaV1{fixed, std::move(fileName)});
-    }
-    return result;
+    return ParseBatchDirect<UsnDeltaV1>(payload, payloadSize, declaredCount, [](const UsnDeltaFixedV1&) noexcept {
+        return true;
+    });
 }
 
 std::optional<std::vector<UsnDeltaV2>> ParseUsnDeltaV2Batch(
     const uint8_t* payload, size_t payloadSize, uint32_t declaredCount) {
-    auto parsed = ParseBatch<UsnDeltaFixedV2>(payload, payloadSize, declaredCount);
-    if (!parsed) return std::nullopt;
-    std::vector<UsnDeltaV2> result;
-    result.reserve(parsed->size());
-    for (auto& [fixed, fileName] : *parsed) {
-        if ((fixed.fieldMask & ~kUsnFieldMaskV2) != 0) return std::nullopt;
-        result.push_back(UsnDeltaV2{fixed, std::move(fileName)});
-    }
-    return result;
+    return ParseBatchDirect<UsnDeltaV2>(payload, payloadSize, declaredCount, [](const UsnDeltaFixedV2& fixed) noexcept {
+        return (fixed.fieldMask & ~kUsnFieldMaskV2) == 0;
+    });
 }
 
 std::optional<std::vector<UsnDeltaV3>> ParseUsnDeltaV3Batch(
     const uint8_t* payload, size_t payloadSize, uint32_t declaredCount) {
-    auto parsed = ParseBatch<UsnDeltaFixedV3>(payload, payloadSize, declaredCount);
-    if (!parsed) return std::nullopt;
-    std::vector<UsnDeltaV3> result;
-    result.reserve(parsed->size());
-    for (auto& [fixed, fileName] : *parsed) {
-        if ((fixed.fieldMask & ~kUsnFieldMaskAll) != 0) return std::nullopt;
-        result.push_back(UsnDeltaV3{fixed, std::move(fileName)});
-    }
-    return result;
+    return ParseBatchDirect<UsnDeltaV3>(payload, payloadSize, declaredCount, [](const UsnDeltaFixedV3& fixed) noexcept {
+        return (fixed.fieldMask & ~kUsnFieldMaskAll) == 0;
+    });
 }
 
 UsnDeltaV2 UpgradeUsnDeltaV1(const UsnDeltaV1& record) {
@@ -232,7 +209,6 @@ namespace {
 
 template <typename RecordT>
 std::vector<uint8_t> SerializeBatch(const std::vector<RecordT>& records, uint32_t* outSerializedCount) {
-    std::vector<uint8_t> out;
     size_t total = 0;
     uint32_t serializedCount = 0;
     for (const auto& record : records) {
@@ -243,20 +219,36 @@ std::vector<uint8_t> SerializeBatch(const std::vector<RecordT>& records, uint32_
         total += sizeof(record.fixed) + record.fileName.size() * sizeof(char16_t);
         ++serializedCount;
     }
-    out.reserve(total);
 
-    for (const auto& record : records) {
-        if (!IsFileNameLengthValid(record.fixed.fileNameLengthChars)
-            || record.fixed.fileNameLengthChars != record.fileName.size()) {
-            continue;
-        }
-        const auto* fixedBytes = reinterpret_cast<const uint8_t*>(&record.fixed);
-        out.insert(out.end(), fixedBytes, fixedBytes + sizeof(record.fixed));
-        const auto* nameBytes = reinterpret_cast<const uint8_t*>(record.fileName.data());
-        out.insert(out.end(), nameBytes, nameBytes + record.fileName.size() * sizeof(char16_t));
-    }
     if (outSerializedCount != nullptr) {
         *outSerializedCount = serializedCount;
+    }
+    if (total == 0) {
+        return {};
+    }
+
+    std::vector<uint8_t> out(total);
+    uint8_t* dst = out.data();
+    if (serializedCount == records.size()) {
+        for (const auto& record : records) {
+            std::memcpy(dst, &record.fixed, sizeof(record.fixed));
+            dst += sizeof(record.fixed);
+            const size_t nameBytes = record.fileName.size() * sizeof(char16_t);
+            std::memcpy(dst, record.fileName.data(), nameBytes);
+            dst += nameBytes;
+        }
+    } else {
+        for (const auto& record : records) {
+            if (!IsFileNameLengthValid(record.fixed.fileNameLengthChars)
+                || record.fixed.fileNameLengthChars != record.fileName.size()) {
+                continue;
+            }
+            std::memcpy(dst, &record.fixed, sizeof(record.fixed));
+            dst += sizeof(record.fixed);
+            const size_t nameBytes = record.fileName.size() * sizeof(char16_t);
+            std::memcpy(dst, record.fileName.data(), nameBytes);
+            dst += nameBytes;
+        }
     }
     return out;
 }

@@ -5,6 +5,7 @@
 #include <iterator>
 #include <limits>
 #include <objbase.h>
+#include <vector>
 
 #include "ffsetup/Identifiers.h"
 
@@ -263,47 +264,53 @@ uint64_t SnapshotPublisher::Publish(const ffprotocol::PooledSnapshotMap& directo
 uint64_t SnapshotPublisher::PublishPayload(size_t payloadSize, const SnapshotWriter& writer,
                                            PublishTimings* timings) {
     using Clock = std::chrono::steady_clock;
-    std::lock_guard<std::mutex> lock(publishMutex_);
-    if (timings != nullptr) {
-        timings->serializationMs = 0.0;
-        timings->copyAndCommitMs = 0.0;
-        timings->serializedBytes = payloadSize;
-    }
-    if (view_ == nullptr || payloadSize == 0
-        || payloadSize > ffprotocol::kSnapshotMaximumPayloadBytes) {
-        return 0;
+    std::vector<MappingSlot> expiredMappings;
+    uint64_t newGeneration = 0;
+    {
+        std::lock_guard<std::mutex> lock(publishMutex_);
+        if (timings != nullptr) {
+            timings->serializationMs = 0.0;
+            timings->copyAndCommitMs = 0.0;
+            timings->serializedBytes = payloadSize;
+        }
+        if (view_ == nullptr || payloadSize == 0
+            || payloadSize > ffprotocol::kSnapshotMaximumPayloadBytes) {
+            return 0;
+        }
+
+        const auto operationStart = timings != nullptr ? Clock::now() : Clock::time_point{};
+        newGeneration = generation_.load() + 1;
+        HANDLE nextMapping = nullptr;
+        uint8_t* nextView = nullptr;
+        double serializationMs = 0.0;
+        if (!CreateGenerationMapping(newGeneration, payloadSize, writer, nextMapping, nextView,
+                                     timings != nullptr ? &serializationMs : nullptr)) {
+            return 0;
+        }
+
+        if (mapping_ != nullptr || view_ != nullptr) {
+            previousMappings_.push_back(MappingSlot{mapping_, view_});
+        }
+        mapping_ = nextMapping;
+        view_ = nextView;
+        generation_.store(newGeneration);
+
+        while (previousMappings_.size() > kMaxRetainedPreviousMappings) {
+            expiredMappings.push_back(previousMappings_.front());
+            previousMappings_.pop_front();
+        }
+
+        if (timings != nullptr) {
+            timings->serializationMs = serializationMs;
+            const double totalMs = std::chrono::duration<double, std::milli>(
+                Clock::now() - operationStart).count();
+            timings->copyAndCommitMs = totalMs > serializationMs ? totalMs - serializationMs : 0.0;
+        }
     }
 
-    const auto operationStart = timings != nullptr ? Clock::now() : Clock::time_point{};
-    const uint64_t newGeneration = generation_.load() + 1;
-    HANDLE nextMapping = nullptr;
-    uint8_t* nextView = nullptr;
-    double serializationMs = 0.0;
-    if (!CreateGenerationMapping(newGeneration, payloadSize, writer, nextMapping, nextView,
-                                 timings != nullptr ? &serializationMs : nullptr)) {
-        return 0;
-    }
-
-    if (mapping_ != nullptr || view_ != nullptr) {
-        previousMappings_.push_back(MappingSlot{mapping_, view_});
-    }
-    mapping_ = nextMapping;
-    view_ = nextView;
-    generation_.store(newGeneration);
-
-    while (previousMappings_.size() > kMaxRetainedPreviousMappings) {
-        uint8_t* expiredView = previousMappings_.front().view;
-        HANDLE expiredMapping = previousMappings_.front().mapping;
-        previousMappings_.pop_front();
-        if (expiredView != nullptr) UnmapViewOfFile(expiredView);
-        if (expiredMapping != nullptr) CloseHandle(expiredMapping);
-    }
-
-    if (timings != nullptr) {
-        timings->serializationMs = serializationMs;
-        const double totalMs = std::chrono::duration<double, std::milli>(
-            Clock::now() - operationStart).count();
-        timings->copyAndCommitMs = totalMs > serializationMs ? totalMs - serializationMs : 0.0;
+    for (const auto& expired : expiredMappings) {
+        if (expired.view != nullptr) UnmapViewOfFile(expired.view);
+        if (expired.mapping != nullptr) CloseHandle(expired.mapping);
     }
     return newGeneration;
 }
