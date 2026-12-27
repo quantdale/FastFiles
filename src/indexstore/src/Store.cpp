@@ -137,26 +137,30 @@ uint64_t NowEpochSeconds() {
 // testable off-Windows, consistent with ffprotocol's own portable parsing
 // layer (Records.h/SnapshotFormat.h use std::u16string/std::wstring
 // directly rather than calling into Win32).
-std::string Utf16ToUtf8(const std::u16string& in) {
-    // Fast path: pure ASCII (common for file names) avoids per-codepoint
-    // branching and surrogate checks; ~80% of typical NTFS names are ASCII.
-    bool isAscii = true;
-    for (char16_t ch : in) {
-        if (ch > 0x7F) { isAscii = false; break; }
-    }
-    if (isAscii) {
-        std::string out;
-        out.resize(in.size());
-        for (size_t idx = 0; idx < in.size(); ++idx) out[idx] = static_cast<char>(in[idx]);
-        return out;
-    }
-    std::string out;
-    out.reserve(in.size() * 3 / 2 + 4);
+// Converts UTF-16 into a reusable UTF-8 buffer in a single optimistic ASCII
+// pass; returns true if every input code unit was ASCII (<= 0x7F).
+bool Utf16ToUtf8Into(const std::u16string& in, std::string& out) {
+    const size_t n = in.size();
+    out.resize(n);
+    const char16_t* const src = in.data();
+    char* const dst = out.data();
     size_t i = 0;
-    while (i < in.size()) {
-        char32_t codepoint = in[i];
-        if (codepoint >= 0xD800 && codepoint <= 0xDBFF && i + 1 < in.size()) {
-            const char16_t low = in[i + 1];
+    for (; i < n; ++i) {
+        const char16_t ch = src[i];
+        if (ch > 0x7F) {
+            break;
+        }
+        dst[i] = static_cast<char>(ch);
+    }
+    if (i == n) {
+        return true;
+    }
+    out.resize(i);
+    out.reserve(n * 3 / 2 + 4);
+    while (i < n) {
+        char32_t codepoint = src[i];
+        if (codepoint >= 0xD800 && codepoint <= 0xDBFF && i + 1 < n) {
+            const char16_t low = src[i + 1];
             if (low >= 0xDC00 && low <= 0xDFFF) {
                 codepoint = 0x10000 + ((codepoint - 0xD800) << 10) + (low - 0xDC00);
                 ++i;
@@ -180,27 +184,31 @@ std::string Utf16ToUtf8(const std::u16string& in) {
             out.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
         }
     }
-    return out;
+    return false;
 }
 
-std::u16string Utf8ToUtf16(const char* data, int lengthBytes) {
+// Single-pass optimistic ASCII UTF-8 -> UTF-16 decode into a reusable buffer.
+void Utf8ToUtf16Into(const char* data, int lengthBytes, std::u16string& out) {
     if (data == nullptr || lengthBytes <= 0) {
-        return {};
+        out.clear();
+        return;
     }
     const size_t size = static_cast<size_t>(lengthBytes);
-    const auto bytes = reinterpret_cast<const unsigned char*>(data);
-    // Fast path: pure ASCII bytes map 1:1 to UTF-16 code units.
-    bool isAscii = true;
-    for (size_t a = 0; a < size; ++a) if (bytes[a] >= 0x80) { isAscii = false; break; }
-    if (isAscii) {
-        std::u16string out;
-        out.resize(size);
-        for (size_t idx = 0; idx < size; ++idx) out[idx] = static_cast<char16_t>(bytes[idx]);
-        return out;
-    }
-    std::u16string out;
-    out.reserve(size);
+    const auto* const bytes = reinterpret_cast<const unsigned char*>(data);
+    out.resize(size);
+    char16_t* const dst = out.data();
     size_t i = 0;
+    for (; i < size; ++i) {
+        const unsigned char b = bytes[i];
+        if (b >= 0x80) {
+            break;
+        }
+        dst[i] = static_cast<char16_t>(b);
+    }
+    if (i == size) {
+        return;
+    }
+    out.resize(i);
     while (i < size) {
         char32_t codepoint = 0;
         size_t extra = 0;
@@ -245,6 +253,11 @@ std::u16string Utf8ToUtf16(const char* data, int lengthBytes) {
             out.push_back(static_cast<char16_t>(0xDC00 + (codepoint & 0x3FF)));
         }
     }
+}
+
+std::u16string Utf8ToUtf16(const char* data, int lengthBytes) {
+    std::u16string out;
+    Utf8ToUtf16Into(data, lengthBytes, out);
     return out;
 }
 
@@ -325,13 +338,12 @@ FileId ReadFileId(sqlite3_stmt* stmt, int lowCol, int highCol) {
     return id;
 }
 
-EntryRecord ReadEntryRecord(sqlite3_stmt* stmt) {
-    EntryRecord record;
+void ReadEntryRecordInto(sqlite3_stmt* stmt, EntryRecord& record) {
     record.id = ReadFileId(stmt, 0, 1);
     record.parentId = ReadFileId(stmt, 2, 3);
     const unsigned char* nameText = sqlite3_column_text(stmt, 4);
     const int nameBytes = sqlite3_column_bytes(stmt, 4);
-    record.name = Utf8ToUtf16(reinterpret_cast<const char*>(nameText), nameBytes);
+    Utf8ToUtf16Into(reinterpret_cast<const char*>(nameText), nameBytes, record.name);
     record.sizeBytes = static_cast<uint64_t>(sqlite3_column_int64(stmt, 5));
     record.allocatedSizeKnown = sqlite3_column_type(stmt, 6) != SQLITE_NULL;
     record.allocatedSizeBytes = record.allocatedSizeKnown
@@ -340,6 +352,11 @@ EntryRecord ReadEntryRecord(sqlite3_stmt* stmt) {
     record.lastModifiedTime = static_cast<uint64_t>(sqlite3_column_int64(stmt, 8));
     record.lastAccessTime = static_cast<uint64_t>(sqlite3_column_int64(stmt, 9));
     record.attributes = static_cast<uint32_t>(sqlite3_column_int64(stmt, 10));
+}
+
+EntryRecord ReadEntryRecord(sqlite3_stmt* stmt) {
+    EntryRecord record;
+    ReadEntryRecordInto(stmt, record);
     return record;
 }
 
@@ -456,6 +473,8 @@ Store::FolderAggregate QueryFolderAggregate(sqlite3* db, VolumeRowId volumeRowId
 }
 
 } // namespace
+
+Store::Store() = default;
 
 Store::~Store() {
     Close();
@@ -660,6 +679,17 @@ struct CandidateStatements {
         return mapUpsert.Valid() && lookup.Valid() && termsUpdate.Valid() && termsInsert.Valid()
             && markException.Valid() && clearException.Valid() && clearTerm.Valid() && clearMap.Valid();
     }
+
+    void ResetAll() noexcept {
+        if (mapUpsert.Valid()) { sqlite3_reset(mapUpsert); sqlite3_clear_bindings(mapUpsert); }
+        if (lookup.Valid()) { sqlite3_reset(lookup); sqlite3_clear_bindings(lookup); }
+        if (termsUpdate.Valid()) { sqlite3_reset(termsUpdate); sqlite3_clear_bindings(termsUpdate); }
+        if (termsInsert.Valid()) { sqlite3_reset(termsInsert); sqlite3_clear_bindings(termsInsert); }
+        if (markException.Valid()) { sqlite3_reset(markException); sqlite3_clear_bindings(markException); }
+        if (clearException.Valid()) { sqlite3_reset(clearException); sqlite3_clear_bindings(clearException); }
+        if (clearTerm.Valid()) { sqlite3_reset(clearTerm); sqlite3_clear_bindings(clearTerm); }
+        if (clearMap.Valid()) { sqlite3_reset(clearMap); sqlite3_clear_bindings(clearMap); }
+    }
 };
 
 bool CandidateTermRowid(CandidateStatements& stmts, int64_t volumeRowId, uint64_t frnLow,
@@ -674,16 +704,18 @@ bool CandidateTermRowid(CandidateStatements& stmts, int64_t volumeRowId, uint64_
     return step == SQLITE_ROW || step == SQLITE_DONE;
 }
 
-// ASCII-folded UTF-8 copy of the name (FoldAscii semantics: only ASCII A-Z
-// folds; UTF-8 multibyte sequences pass through byte-for-byte, which keeps
-// the folded column's trigram windows identical to the UTF-16-unit windows
-// of the folded name).
-std::string FoldAsciiUtf8(const std::string& utf8) {
-    std::string folded = utf8;
-    for (char& ch : folded) {
-        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 0x20);
+// ASCII-folded UTF-8 copy of the name into a reusable buffer (FoldAscii
+// semantics: only ASCII A-Z folds; UTF-8 multibyte sequences pass through
+// byte-for-byte, keeping folded trigram windows identical to UTF-16).
+void FoldAsciiUtf8Into(const std::string& utf8, std::string& out) {
+    const size_t n = utf8.size();
+    out.resize(n);
+    const char* const src = utf8.data();
+    char* const dst = out.data();
+    for (size_t i = 0; i < n; ++i) {
+        const char ch = src[i];
+        dst[i] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + 0x20) : ch;
     }
-    return folded;
 }
 
 // Upsert the candidate-index row for one entry. When updateName is false the
@@ -691,52 +723,77 @@ std::string FoldAsciiUtf8(const std::string& utf8) {
 // leave the indexed name untouched, matching the entries upsert contract).
 bool CandidateIndexUpsert(sqlite3* db, CandidateStatements& stmts, int64_t volumeRowId,
                           uint64_t frnLow, uint64_t frnHigh,
-                          const std::string& nameUtf8, const std::u16string& nameUtf16, bool updateName) {
+                          const std::string& nameUtf8, const std::u16string& nameUtf16,
+                          bool nameIsAscii, bool updateName, std::string& foldedScratch) {
     if (gCandidateMaintenanceDisabled.load(std::memory_order_acquire)) return true;
     if (CandidateFaultFire()) return false;
     auto* const timings = stmts.timings;
-    const auto mapStart = std::chrono::steady_clock::now();
+    const auto mapStart = timings != nullptr ? std::chrono::steady_clock::now()
+                                             : std::chrono::steady_clock::time_point{};
     sqlite3_reset(stmts.mapUpsert);
     sqlite3_bind_int64(stmts.mapUpsert, 1, volumeRowId);
     sqlite3_bind_int64(stmts.mapUpsert, 2, static_cast<sqlite3_int64>(frnLow));
     sqlite3_bind_int64(stmts.mapUpsert, 3, static_cast<sqlite3_int64>(frnHigh));
     if (sqlite3_step(stmts.mapUpsert) != SQLITE_DONE) return false;
+
+    const bool isNewMapRow = sqlite3_changes(db) > 0;
     int64_t termRowid = -1;
-    if (!CandidateTermRowid(stmts, volumeRowId, frnLow, frnHigh, termRowid) || termRowid < 0) return false;
+    if (isNewMapRow) {
+        // Fresh map insert: sqlite3_last_insert_rowid() is term_rowid directly,
+        // avoiding a redundant B-tree SELECT and a doomed FTS5 UPDATE.
+        termRowid = sqlite3_last_insert_rowid(db);
+    } else {
+        if (!CandidateTermRowid(stmts, volumeRowId, frnLow, frnHigh, termRowid) || termRowid < 0) return false;
+    }
     if (timings != nullptr) {
         timings->candidateMapMs += ElapsedMs(mapStart);
         ++timings->candidateRowsProcessed;
     }
     if (!updateName) return true;
 
-    const auto termsStart = std::chrono::steady_clock::now();
-    const std::string folded = FoldAsciiUtf8(nameUtf8);
-    // fts5 virtual tables do not support the UPSERT conflict clause; the
-    // rowid-keyed UPDATE-then-INSERT pair is the supported idiom and stays
-    // O(log n) through the map identity.
-    sqlite3_reset(stmts.termsUpdate);
-    sqlite3_bind_text(stmts.termsUpdate, 1, folded.data(), static_cast<int>(folded.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmts.termsUpdate, 2, termRowid);
-    if (sqlite3_step(stmts.termsUpdate) != SQLITE_DONE) return false;
-    const bool isNewRow = sqlite3_changes(db) == 0;
-    if (isNewRow) {
+    const auto termsStart = timings != nullptr ? std::chrono::steady_clock::now()
+                                               : std::chrono::steady_clock::time_point{};
+    FoldAsciiUtf8Into(nameUtf8, foldedScratch);
+    bool isNewTermsRow = isNewMapRow;
+    if (isNewMapRow) {
         sqlite3_reset(stmts.termsInsert);
         sqlite3_bind_int64(stmts.termsInsert, 1, termRowid);
-        sqlite3_bind_text(stmts.termsInsert, 2, folded.data(), static_cast<int>(folded.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmts.termsInsert, 2, foldedScratch.data(),
+                          static_cast<int>(foldedScratch.size()), SQLITE_STATIC);
         if (sqlite3_step(stmts.termsInsert) != SQLITE_DONE) return false;
+    } else {
+        // Existing map row: update FTS5 entry by rowid, falling back to insert
+        // if an earlier name-less partial upsert created the map row without
+        // an FTS5 row yet.
+        sqlite3_reset(stmts.termsUpdate);
+        sqlite3_bind_text(stmts.termsUpdate, 1, foldedScratch.data(),
+                          static_cast<int>(foldedScratch.size()), SQLITE_STATIC);
+        sqlite3_bind_int64(stmts.termsUpdate, 2, termRowid);
+        if (sqlite3_step(stmts.termsUpdate) != SQLITE_DONE) return false;
+        isNewTermsRow = sqlite3_changes(db) == 0;
+        if (isNewTermsRow) {
+            sqlite3_reset(stmts.termsInsert);
+            sqlite3_bind_int64(stmts.termsInsert, 1, termRowid);
+            sqlite3_bind_text(stmts.termsInsert, 2, foldedScratch.data(),
+                              static_cast<int>(foldedScratch.size()), SQLITE_STATIC);
+            if (sqlite3_step(stmts.termsInsert) != SQLITE_DONE) return false;
+        }
     }
     if (timings != nullptr) timings->candidateTermsMs += ElapsedMs(termsStart);
 
     // Sharp side-set: host fold-exceptional + surrogate names are always
-    // candidates (the P2-A superset contract). Classification fails closed.
-    const auto exceptionStart = std::chrono::steady_clock::now();
-    const bool exceptional = ffindexstore::foldclassification::NameRequiresCandidateSideSet(
-        nameUtf16.c_str(), nameUtf16.size());
+    // candidates (the P2-A superset contract). Pure ASCII names can never
+    // belong to the side-set.
+    const auto exceptionStart = timings != nullptr ? std::chrono::steady_clock::now()
+                                                   : std::chrono::steady_clock::time_point{};
+    const bool exceptional = !nameIsAscii &&
+        ffindexstore::foldclassification::NameRequiresCandidateSideSet(
+            nameUtf16.c_str(), nameUtf16.size());
     if (exceptional) {
         sqlite3_reset(stmts.markException);
         sqlite3_bind_int64(stmts.markException, 1, termRowid);
         if (sqlite3_step(stmts.markException) != SQLITE_DONE) return false;
-    } else if (!isNewRow) {
+    } else if (!isNewTermsRow) {
         sqlite3_reset(stmts.clearException);
         sqlite3_bind_int64(stmts.clearException, 1, termRowid);
         if (sqlite3_step(stmts.clearException) != SQLITE_DONE) return false;
@@ -840,18 +897,34 @@ bool RebuildCandidateIndex(sqlite3* db, Store::OpenPhaseTimings* timings = nullp
         bool ok = rows.Valid();
         if (ok) {
             sqlite3_bind_int64(rows, 1, volumeRowId);
+            std::string nameUtf8;
+            std::string foldedScratch;
+            std::u16string nameUtf16;
             int stepResult = SQLITE_ERROR;
             while (ok && (stepResult = sqlite3_step(rows)) == SQLITE_ROW) {
                 const uint64_t frnLow = static_cast<uint64_t>(sqlite3_column_int64(rows, 0));
                 const uint64_t frnHigh = static_cast<uint64_t>(sqlite3_column_int64(rows, 1));
                 const char* name = reinterpret_cast<const char*>(sqlite3_column_text(rows, 2));
                 const int nameBytes = sqlite3_column_bytes(rows, 2);
-                const std::string nameUtf8(name ? name : "", name ? static_cast<size_t>(nameBytes) : 0);
-                ok = CandidateIndexUpsert(db, candidateStmts, volumeRowId, frnLow, frnHigh, nameUtf8,
-                                          Utf8ToUtf16(nameUtf8.c_str(), static_cast<int>(nameUtf8.size())), true);
+                nameUtf8.assign(name ? name : "", name ? static_cast<size_t>(nameBytes) : 0);
+                bool nameIsAscii = true;
+                for (unsigned char b : nameUtf8) {
+                    if (b >= 0x80) {
+                        nameIsAscii = false;
+                        break;
+                    }
+                }
+                if (!nameIsAscii) {
+                    Utf8ToUtf16Into(nameUtf8.c_str(), static_cast<int>(nameUtf8.size()), nameUtf16);
+                } else {
+                    nameUtf16.clear();
+                }
+                ok = CandidateIndexUpsert(db, candidateStmts, volumeRowId, frnLow, frnHigh,
+                                          nameUtf8, nameUtf16, nameIsAscii, true, foldedScratch);
             }
             if (ok && stepResult != SQLITE_DONE) ok = false;
         }
+        candidateStmts.ResetAll();
         if (!ok) {
             ExecSql(db, "ROLLBACK;");
             return false;
@@ -963,7 +1036,9 @@ bool Store::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed,
     const auto pragmaStart = std::chrono::steady_clock::now();
     const bool pragmaOk = ExecSql(db_, "PRAGMA journal_mode=WAL;")
         && ExecSql(db_, "PRAGMA synchronous=NORMAL;")
-        && ExecSql(db_, "PRAGMA foreign_keys=ON;");
+        && ExecSql(db_, "PRAGMA foreign_keys=ON;")
+        && ExecSql(db_, "PRAGMA cache_size=-65536;")
+        && ExecSql(db_, "PRAGMA temp_store=MEMORY;");
     if (pragmaOk && !IsInMemoryDatabasePath(dbPathUtf8)) {
         // Best-effort 256 MiB bounded read-ahead mmap; non-fatal if clamped or unsupported.
         (void)ExecSql(db_, kMmapSizePragmaSql);
@@ -1259,7 +1334,61 @@ bool Store::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed,
     return true;
 }
 
+struct Store::PreparedBatchStatements {
+    Statement upsertAll;
+    Statement upsertPartial;
+    Statement removeEntry;
+    CandidateStatements candidate;
+    std::string nameUtf8Scratch;
+    std::string foldedScratch;
+
+    explicit PreparedBatchStatements(sqlite3* db)
+        : upsertAll(db,
+            "INSERT INTO entries(volume_id, frn_low, frn_high, parent_frn_low, parent_frn_high, name, size_bytes, "
+            "allocated_size_bytes, creation_time, last_modified_time, last_access_time, attributes) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(volume_id, frn_low, frn_high) DO UPDATE SET "
+            "parent_frn_low=excluded.parent_frn_low, "
+            "parent_frn_high=excluded.parent_frn_high, "
+            "name=excluded.name, "
+            "size_bytes=excluded.size_bytes, "
+            "allocated_size_bytes=excluded.allocated_size_bytes, "
+            "creation_time=excluded.creation_time, "
+            "last_modified_time=excluded.last_modified_time, "
+            "last_access_time=excluded.last_access_time, "
+            "attributes=excluded.attributes;"),
+          upsertPartial(db,
+            "INSERT INTO entries(volume_id, frn_low, frn_high, parent_frn_low, parent_frn_high, name, size_bytes, "
+            "allocated_size_bytes, creation_time, last_modified_time, last_access_time, attributes) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(volume_id, frn_low, frn_high) DO UPDATE SET "
+            "parent_frn_low=CASE WHEN (? & 1) != 0 THEN excluded.parent_frn_low ELSE entries.parent_frn_low END, "
+            "parent_frn_high=CASE WHEN (? & 1) != 0 THEN excluded.parent_frn_high ELSE entries.parent_frn_high END, "
+            "name=CASE WHEN (? & 2) != 0 THEN excluded.name ELSE entries.name END, "
+            "size_bytes=CASE WHEN (? & 4) != 0 THEN excluded.size_bytes ELSE entries.size_bytes END, "
+            "allocated_size_bytes=CASE WHEN (? & 128) != 0 THEN excluded.allocated_size_bytes "
+            "  ELSE entries.allocated_size_bytes END, "
+            "creation_time=CASE WHEN (? & 8) != 0 THEN excluded.creation_time ELSE entries.creation_time END, "
+            "last_modified_time=CASE WHEN (? & 16) != 0 THEN excluded.last_modified_time ELSE entries.last_modified_time END, "
+            "last_access_time=CASE WHEN (? & 32) != 0 THEN excluded.last_access_time ELSE entries.last_access_time END, "
+            "attributes=CASE WHEN (? & 64) != 0 THEN excluded.attributes ELSE entries.attributes END;"),
+          removeEntry(db, "DELETE FROM entries WHERE volume_id=? AND frn_low=? AND frn_high=?;"),
+          candidate(db) {}
+
+    bool Valid() const {
+        return upsertAll.Valid() && upsertPartial.Valid() && removeEntry.Valid() && candidate.Valid();
+    }
+
+    void ResetAll() noexcept {
+        if (upsertAll.Valid()) { sqlite3_reset(upsertAll); sqlite3_clear_bindings(upsertAll); }
+        if (upsertPartial.Valid()) { sqlite3_reset(upsertPartial); sqlite3_clear_bindings(upsertPartial); }
+        if (removeEntry.Valid()) { sqlite3_reset(removeEntry); sqlite3_clear_bindings(removeEntry); }
+        candidate.ResetAll();
+    }
+};
+
 void Store::Close(const bool truncateWal) {
+    batchStatements_.reset();
     if (db_ != nullptr) {
         if (openComplete_ && !IsInMemoryDatabasePath(dbPathUtf8_)) {
             // Run best-effort planner optimization on clean writer shutdown
@@ -1781,107 +1910,119 @@ bool Store::ApplyBatch(VolumeRowId volumeRowId, const std::vector<EntryChange>& 
         return true;
     }
 
+    if (!batchStatements_) {
+        auto prepared = std::make_unique<PreparedBatchStatements>(db_);
+        if (!prepared->Valid()) {
+            return false;
+        }
+        batchStatements_ = std::move(prepared);
+    }
+
     if (!ExecSql(db_, "BEGIN IMMEDIATE;")) {
         return false;
     }
 
-    Statement upsert(db_,
-        "INSERT INTO entries(volume_id, frn_low, frn_high, parent_frn_low, parent_frn_high, name, size_bytes, "
-        "allocated_size_bytes, creation_time, last_modified_time, last_access_time, attributes) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
-        "ON CONFLICT(volume_id, frn_low, frn_high) DO UPDATE SET "
-        "parent_frn_low=CASE WHEN (? & 1) != 0 THEN excluded.parent_frn_low ELSE entries.parent_frn_low END, "
-        "parent_frn_high=CASE WHEN (? & 1) != 0 THEN excluded.parent_frn_high ELSE entries.parent_frn_high END, "
-        "name=CASE WHEN (? & 2) != 0 THEN excluded.name ELSE entries.name END, "
-        "size_bytes=CASE WHEN (? & 4) != 0 THEN excluded.size_bytes ELSE entries.size_bytes END, "
-        "allocated_size_bytes=CASE WHEN (? & 128) != 0 THEN excluded.allocated_size_bytes "
-        "  ELSE entries.allocated_size_bytes END, "
-        "creation_time=CASE WHEN (? & 8) != 0 THEN excluded.creation_time ELSE entries.creation_time END, "
-        "last_modified_time=CASE WHEN (? & 16) != 0 THEN excluded.last_modified_time ELSE entries.last_modified_time END, "
-        "last_access_time=CASE WHEN (? & 32) != 0 THEN excluded.last_access_time ELSE entries.last_access_time END, "
-        "attributes=CASE WHEN (? & 64) != 0 THEN excluded.attributes ELSE entries.attributes END;");
-    Statement remove(db_, "DELETE FROM entries WHERE volume_id=? AND frn_low=? AND frn_high=?;");
-    if (!upsert.Valid() || !remove.Valid()) {
-        ExecSql(db_, "ROLLBACK;");
-        return false;
-    }
+    PreparedBatchStatements& stmts = *batchStatements_;
+    struct ResetGuard {
+        PreparedBatchStatements& s;
+        ~ResetGuard() noexcept { s.ResetAll(); }
+    } resetGuard{stmts};
 
     bool ok = true;
-    CandidateStatements candidateStmts(db_);
-    if (!candidateStmts.Valid()) {
-        ExecSql(db_, "ROLLBACK;");
-        return false;
-    }
     for (const auto& change : changes) {
         if (change.kind == EntryChangeKind::Upsert) {
             const auto& record = change.record;
-            const std::string nameUtf8 = Utf16ToUtf8(record.name);
-            // large-index-lifecycle-and-search-scalability review-lane C
-            // Finding 4: on the INSERT arm the field mask must zero absent
-            // fields, matching Projection::UpsertPartial's missing-entry
-            // contract ("created with zero/default values only for fields
-            // that were not present"). The UPDATE arm already guards via the
-            // CASE expressions; before this, a partial upsert of a row that
-            // did not yet exist persisted the wire values for absent fields
-            // and hot vs cold planes reported different metadata.
             const EntryFieldMask fields = change.fields;
-            const bool hasParent = HasEntryField(fields, kEntryFieldParentId);
-            const bool hasName = HasEntryField(fields, kEntryFieldName);
-            const bool hasSize = HasEntryField(fields, kEntryFieldSizeBytes);
-            const bool hasAllocated = HasEntryField(fields, kEntryFieldAllocatedSizeBytes);
-            const bool hasCreation = HasEntryField(fields, kEntryFieldCreationTime);
-            const bool hasModified = HasEntryField(fields, kEntryFieldLastModifiedTime);
-            const bool hasAccess = HasEntryField(fields, kEntryFieldLastAccessTime);
-            const bool hasAttributes = HasEntryField(fields, kEntryFieldAttributes);
-            sqlite3_reset(upsert);
-            sqlite3_bind_int64(upsert, 1, static_cast<sqlite3_int64>(volumeRowId));
-            sqlite3_bind_int64(upsert, 2, static_cast<sqlite3_int64>(record.id.low));
-            sqlite3_bind_int64(upsert, 3, static_cast<sqlite3_int64>(record.id.high));
-            sqlite3_bind_int64(upsert, 4,
-                static_cast<sqlite3_int64>(hasParent ? record.parentId.low : 0));
-            sqlite3_bind_int64(upsert, 5,
-                static_cast<sqlite3_int64>(hasParent ? record.parentId.high : 0));
-            sqlite3_bind_text(upsert, 6,
-                hasName ? nameUtf8.data() : "", hasName ? static_cast<int>(nameUtf8.size()) : 0,
-                SQLITE_TRANSIENT);
-            sqlite3_bind_int64(upsert, 7,
-                static_cast<sqlite3_int64>(hasSize ? record.sizeBytes : 0));
-            if (hasAllocated && record.allocatedSizeKnown) {
-                sqlite3_bind_int64(upsert, 8, static_cast<sqlite3_int64>(record.allocatedSizeBytes));
+            const bool isFullMask = (fields == kEntryFieldMaskAll);
+            const bool hasName = isFullMask || HasEntryField(fields, kEntryFieldName);
+            const bool nameIsAscii = hasName ? Utf16ToUtf8Into(record.name, stmts.nameUtf8Scratch) : true;
+            if (!hasName) {
+                stmts.nameUtf8Scratch.clear();
+            }
+
+            if (isFullMask) {
+                sqlite3_stmt* const upsert = stmts.upsertAll;
+                sqlite3_reset(upsert);
+                sqlite3_bind_int64(upsert, 1, static_cast<sqlite3_int64>(volumeRowId));
+                sqlite3_bind_int64(upsert, 2, static_cast<sqlite3_int64>(record.id.low));
+                sqlite3_bind_int64(upsert, 3, static_cast<sqlite3_int64>(record.id.high));
+                sqlite3_bind_int64(upsert, 4, static_cast<sqlite3_int64>(record.parentId.low));
+                sqlite3_bind_int64(upsert, 5, static_cast<sqlite3_int64>(record.parentId.high));
+                sqlite3_bind_text(upsert, 6, stmts.nameUtf8Scratch.data(),
+                                  static_cast<int>(stmts.nameUtf8Scratch.size()), SQLITE_STATIC);
+                sqlite3_bind_int64(upsert, 7, static_cast<sqlite3_int64>(record.sizeBytes));
+                if (record.allocatedSizeKnown) {
+                    sqlite3_bind_int64(upsert, 8, static_cast<sqlite3_int64>(record.allocatedSizeBytes));
+                } else {
+                    sqlite3_bind_null(upsert, 8);
+                }
+                sqlite3_bind_int64(upsert, 9, static_cast<sqlite3_int64>(record.creationTime));
+                sqlite3_bind_int64(upsert, 10, static_cast<sqlite3_int64>(record.lastModifiedTime));
+                sqlite3_bind_int64(upsert, 11, static_cast<sqlite3_int64>(record.lastAccessTime));
+                sqlite3_bind_int64(upsert, 12, static_cast<sqlite3_int64>(record.attributes));
+                ok = sqlite3_step(upsert) == SQLITE_DONE;
             } else {
-                // Unknown is NULL on disk -- a genuine zero is stored as 0.
-                sqlite3_bind_null(upsert, 8);
+                const bool hasParent = HasEntryField(fields, kEntryFieldParentId);
+                const bool hasSize = HasEntryField(fields, kEntryFieldSizeBytes);
+                const bool hasAllocated = HasEntryField(fields, kEntryFieldAllocatedSizeBytes);
+                const bool hasCreation = HasEntryField(fields, kEntryFieldCreationTime);
+                const bool hasModified = HasEntryField(fields, kEntryFieldLastModifiedTime);
+                const bool hasAccess = HasEntryField(fields, kEntryFieldLastAccessTime);
+                const bool hasAttributes = HasEntryField(fields, kEntryFieldAttributes);
+                sqlite3_stmt* const upsert = stmts.upsertPartial;
+                sqlite3_reset(upsert);
+                sqlite3_bind_int64(upsert, 1, static_cast<sqlite3_int64>(volumeRowId));
+                sqlite3_bind_int64(upsert, 2, static_cast<sqlite3_int64>(record.id.low));
+                sqlite3_bind_int64(upsert, 3, static_cast<sqlite3_int64>(record.id.high));
+                sqlite3_bind_int64(upsert, 4,
+                    static_cast<sqlite3_int64>(hasParent ? record.parentId.low : 0));
+                sqlite3_bind_int64(upsert, 5,
+                    static_cast<sqlite3_int64>(hasParent ? record.parentId.high : 0));
+                sqlite3_bind_text(upsert, 6,
+                    hasName ? stmts.nameUtf8Scratch.data() : "",
+                    hasName ? static_cast<int>(stmts.nameUtf8Scratch.size()) : 0,
+                    SQLITE_STATIC);
+                sqlite3_bind_int64(upsert, 7,
+                    static_cast<sqlite3_int64>(hasSize ? record.sizeBytes : 0));
+                if (hasAllocated && record.allocatedSizeKnown) {
+                    sqlite3_bind_int64(upsert, 8, static_cast<sqlite3_int64>(record.allocatedSizeBytes));
+                } else {
+                    // Unknown is NULL on disk -- a genuine zero is stored as 0.
+                    sqlite3_bind_null(upsert, 8);
+                }
+                sqlite3_bind_int64(upsert, 9,
+                    static_cast<sqlite3_int64>(hasCreation ? record.creationTime : 0));
+                sqlite3_bind_int64(upsert, 10,
+                    static_cast<sqlite3_int64>(hasModified ? record.lastModifiedTime : 0));
+                sqlite3_bind_int64(upsert, 11,
+                    static_cast<sqlite3_int64>(hasAccess ? record.lastAccessTime : 0));
+                sqlite3_bind_int64(upsert, 12,
+                    static_cast<sqlite3_int64>(hasAttributes ? record.attributes : 0));
+                const sqlite3_int64 mask = static_cast<sqlite3_int64>(change.fields);
+                for (int parameter = 13; parameter <= 21; ++parameter) {
+                    sqlite3_bind_int64(upsert, parameter, mask);
+                }
+                ok = sqlite3_step(upsert) == SQLITE_DONE;
             }
-            sqlite3_bind_int64(upsert, 9,
-                static_cast<sqlite3_int64>(hasCreation ? record.creationTime : 0));
-            sqlite3_bind_int64(upsert, 10,
-                static_cast<sqlite3_int64>(hasModified ? record.lastModifiedTime : 0));
-            sqlite3_bind_int64(upsert, 11,
-                static_cast<sqlite3_int64>(hasAccess ? record.lastAccessTime : 0));
-            sqlite3_bind_int64(upsert, 12,
-                static_cast<sqlite3_int64>(hasAttributes ? record.attributes : 0));
-            const sqlite3_int64 mask = static_cast<sqlite3_int64>(change.fields);
-            for (int parameter = 13; parameter <= 21; ++parameter) {
-                sqlite3_bind_int64(upsert, parameter, mask);
-            }
-            ok = sqlite3_step(upsert) == SQLITE_DONE;
             // durable-cold-search-index-and-hybrid-residency 3.1: maintain
             // the candidate index in the SAME transaction (crash-safe by
             // construction). name-less partial upserts only ensure the map
             // row (the indexed name stays untouched, matching the entries
             // CASE contract).
             if (ok) {
-                ok = CandidateIndexUpsert(db_, candidateStmts, volumeRowId, record.id.low, record.id.high,
-                                          nameUtf8, record.name, hasName);
+                ok = CandidateIndexUpsert(db_, stmts.candidate, volumeRowId, record.id.low, record.id.high,
+                                          stmts.nameUtf8Scratch, record.name, nameIsAscii, hasName,
+                                          stmts.foldedScratch);
             }
         } else {
+            sqlite3_stmt* const remove = stmts.removeEntry;
             sqlite3_reset(remove);
             sqlite3_bind_int64(remove, 1, static_cast<sqlite3_int64>(volumeRowId));
             sqlite3_bind_int64(remove, 2, static_cast<sqlite3_int64>(change.record.id.low));
             sqlite3_bind_int64(remove, 3, static_cast<sqlite3_int64>(change.record.id.high));
             ok = sqlite3_step(remove) == SQLITE_DONE;
             if (ok) {
-                ok = CandidateIndexRemove(candidateStmts, volumeRowId, change.record.id.low, change.record.id.high);
+                ok = CandidateIndexRemove(stmts.candidate, volumeRowId, change.record.id.low, change.record.id.high);
             }
         }
         if (!ok) {
@@ -1889,6 +2030,7 @@ bool Store::ApplyBatch(VolumeRowId volumeRowId, const std::vector<EntryChange>& 
         }
     }
 
+    stmts.ResetAll();
     if (!ok) {
         ExecSql(db_, "ROLLBACK;");
         return false;
@@ -1915,24 +2057,11 @@ bool Store::ForEachEntry(VolumeRowId volumeRowId, const EntryVisitor& visitor) {
     }
     sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(volumeRowId));
 
+    EntryRecord record;
+    record.name.reserve(128);
     int stepResult;
     while ((stepResult = sqlite3_step(stmt)) == SQLITE_ROW) {
-        EntryRecord record;
-        record.id = ReadFileId(stmt, 0, 1);
-        record.parentId = ReadFileId(stmt, 2, 3);
-        const unsigned char* nameText = sqlite3_column_text(stmt, 4);
-        const int nameBytes = sqlite3_column_bytes(stmt, 4);
-        record.name = Utf8ToUtf16(reinterpret_cast<const char*>(nameText), nameBytes);
-        record.sizeBytes = static_cast<uint64_t>(sqlite3_column_int64(stmt, 5));
-        // allocated-size-storage-accuracy D4: NULL on disk means unknown --
-        // read back as the explicit known flag, never as a fabricated zero.
-        record.allocatedSizeKnown = sqlite3_column_type(stmt, 6) != SQLITE_NULL;
-        record.allocatedSizeBytes =
-            record.allocatedSizeKnown ? static_cast<uint64_t>(sqlite3_column_int64(stmt, 6)) : 0;
-        record.creationTime = static_cast<uint64_t>(sqlite3_column_int64(stmt, 7));
-        record.lastModifiedTime = static_cast<uint64_t>(sqlite3_column_int64(stmt, 8));
-        record.lastAccessTime = static_cast<uint64_t>(sqlite3_column_int64(stmt, 9));
-        record.attributes = static_cast<uint32_t>(sqlite3_column_int64(stmt, 10));
+        ReadEntryRecordInto(stmt, record);
         visitor(record);
     }
     return stepResult == SQLITE_DONE;
@@ -1950,22 +2079,11 @@ bool Store::ForEachEntryUntil(VolumeRowId volumeRowId, const EntryVisitorUntil& 
     }
     sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(volumeRowId));
 
+    EntryRecord record;
+    record.name.reserve(128);
     int stepResult;
     while ((stepResult = sqlite3_step(stmt)) == SQLITE_ROW) {
-        EntryRecord record;
-        record.id = ReadFileId(stmt, 0, 1);
-        record.parentId = ReadFileId(stmt, 2, 3);
-        const unsigned char* nameText = sqlite3_column_text(stmt, 4);
-        const int nameBytes = sqlite3_column_bytes(stmt, 4);
-        record.name = Utf8ToUtf16(reinterpret_cast<const char*>(nameText), nameBytes);
-        record.sizeBytes = static_cast<uint64_t>(sqlite3_column_int64(stmt, 5));
-        record.allocatedSizeKnown = sqlite3_column_type(stmt, 6) != SQLITE_NULL;
-        record.allocatedSizeBytes =
-            record.allocatedSizeKnown ? static_cast<uint64_t>(sqlite3_column_int64(stmt, 6)) : 0;
-        record.creationTime = static_cast<uint64_t>(sqlite3_column_int64(stmt, 7));
-        record.lastModifiedTime = static_cast<uint64_t>(sqlite3_column_int64(stmt, 8));
-        record.lastAccessTime = static_cast<uint64_t>(sqlite3_column_int64(stmt, 9));
-        record.attributes = static_cast<uint32_t>(sqlite3_column_int64(stmt, 10));
+        ReadEntryRecordInto(stmt, record);
         if (!visitor(record)) {
             return true; // bounded early stop requested by the caller
         }
@@ -2157,13 +2275,16 @@ bool StoreReadSession::ForEachEntryUntil(VolumeRowId volumeRowId,
     }
     sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(volumeRowId));
 
+    EntryRecord record;
+    record.name.reserve(128);
     int stepResult;
     while ((stepResult = sqlite3_step(stmt)) == SQLITE_ROW) {
         if (ShouldFail(ReadSessionFaultPoint::Stream)) {
             failed_ = true;
             return false;
         }
-        if (!visitor(ReadEntryRecord(stmt))) return true;
+        ReadEntryRecordInto(stmt, record);
+        if (!visitor(record)) return true;
     }
     if (stepResult != SQLITE_DONE) failed_ = true;
     return stepResult == SQLITE_DONE;
@@ -2496,13 +2617,16 @@ bool StoreReadSession::ForEachEntryWithAsciiNameUntil(
     sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(volumeRowId));
     sqlite3_bind_text(stmt, 2, pattern.data(), static_cast<int>(pattern.size()), SQLITE_TRANSIENT);
 
+    EntryRecord record;
+    record.name.reserve(128);
     int stepResult;
     while ((stepResult = sqlite3_step(stmt)) == SQLITE_ROW) {
         if (ShouldFail(ReadSessionFaultPoint::Stream)) {
             failed_ = true;
             return false;
         }
-        if (!visitor(ReadEntryRecord(stmt))) return true;
+        ReadEntryRecordInto(stmt, record);
+        if (!visitor(record)) return true;
     }
     if (stepResult != SQLITE_DONE) failed_ = true;
     return stepResult == SQLITE_DONE;
@@ -2587,9 +2711,12 @@ bool StoreReadSession::ForEachRootDirectory(VolumeRowId volumeRowId, const Store
         return false;
     }
     sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(volumeRowId));
+    EntryRecord record;
+    record.name.reserve(128);
     int stepResult = SQLITE_DONE;
     while ((stepResult = sqlite3_step(stmt)) == SQLITE_ROW) {
-        if (!visitor(ReadEntryRecord(stmt))) {
+        ReadEntryRecordInto(stmt, record);
+        if (!visitor(record)) {
             return true;
         }
     }
@@ -2614,9 +2741,12 @@ bool StoreReadSession::ForEachDirectChildUntil(VolumeRowId volumeRowId, FileId p
     sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(volumeRowId));
     sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(parentFrn.low));
     sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(parentFrn.high));
+    EntryRecord record;
+    record.name.reserve(128);
     int stepResult = SQLITE_DONE;
     while ((stepResult = sqlite3_step(stmt)) == SQLITE_ROW) {
-        if (!visitor(ReadEntryRecord(stmt))) {
+        ReadEntryRecordInto(stmt, record);
+        if (!visitor(record)) {
             return true;
         }
     }

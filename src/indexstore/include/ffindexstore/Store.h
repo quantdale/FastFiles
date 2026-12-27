@@ -110,7 +110,7 @@ void SetTestingCandidateStagedDelivery(bool staged);
 
 class Store {
 public:
-    Store() = default;
+    Store();
     ~Store();
     Store(const Store&) = delete;
     Store& operator=(const Store&) = delete;
@@ -341,6 +341,7 @@ public:
 
 private:
     friend class StoreReadSession;
+    struct PreparedBatchStatements;
     std::vector<VolumeMetadata> GetAllVolumesImpl(bool includeEntryCounts);
     bool RunCheckpoint(int mode);
 
@@ -351,6 +352,7 @@ private:
     uint64_t lastVacuumSizeBytes_ = 0;
     mutable int cachedPageSize_ = 0;
     CheckpointDiagnostics checkpointDiagnostics_;
+    std::unique_ptr<PreparedBatchStatements> batchStatements_;
 };
 
 // A durable read snapshot owned by one query. Store itself deliberately stays

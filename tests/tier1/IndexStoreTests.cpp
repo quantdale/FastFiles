@@ -1,7 +1,13 @@
 #include "TestHarness.h"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <set>
 #include <span>
@@ -536,6 +542,109 @@ FF_TEST(IndexStoreSqlite, IntegrityClassificationIsFailSafeAgainstDataLoss) {
     for (int code : {5, 6, 7, 10, 13, 14, 1}) {
         FF_EXPECT_EQ(Store::ClassifyIntegrityStep(code), Store::IntegrityVerdict::Inconclusive);
     }
+}
+
+FF_TEST(IndexStoreSqlite, RepeatedBatchUpsertUpdateRemoveAndColdFtsConsistency) {
+    // Use a temporary on-disk database so StoreReadSession can open a concurrent
+    // read connection and query the FTS5 cold trigram index directly.
+    const std::filesystem::path tempDb =
+        std::filesystem::temp_directory_path() /
+        ("ff_tier1_fts_consistency_" + std::to_string(GetCurrentProcessId()) + ".db");
+    std::error_code ec;
+    std::filesystem::remove(tempDb, ec);
+    std::filesystem::remove(tempDb.string() + "-wal", ec);
+    std::filesystem::remove(tempDb.string() + "-shm", ec);
+
+    struct TempCleanup {
+        std::filesystem::path path;
+        ~TempCleanup() {
+            std::error_code cleanupEc;
+            std::filesystem::remove(path, cleanupEc);
+            std::filesystem::remove(path.string() + "-wal", cleanupEc);
+            std::filesystem::remove(path.string() + "-shm", cleanupEc);
+        }
+    } cleanup{tempDb};
+
+    Store store;
+    FF_REQUIRE_TRUE(store.Open(tempDb.string()));
+    VolumeKey key{};
+    key.serialNumber = 0x11223344;
+    const auto volOpt = store.GetOrCreateVolume(key);
+    FF_REQUIRE_TRUE(volOpt.has_value());
+    const VolumeRowId vol = *volOpt;
+
+    // Batch 1: fresh inserts (ASCII, mixed-case, Unicode, surrogate emoji) + name-less partial insert.
+    std::vector<EntryChange> batch1 = {
+        {EntryChangeKind::Upsert, MakeEntry(5, 5, u"C:", 0, 0, true, 0x10), kEntryFieldMaskAll},
+        {EntryChangeKind::Upsert, MakeEntry(10, 5, u"AlphaReport.pdf", 100, 4096, true), kEntryFieldMaskAll},
+        {EntryChangeKind::Upsert, MakeEntry(11, 5, u"Beta_Notes.txt", 200, 4096, true), kEntryFieldMaskAll},
+        {EntryChangeKind::Upsert, MakeEntry(12, 5, u"Caf\u00E9_\U0001F4C4_doc.md", 300, 4096, true), kEntryFieldMaskAll},
+        // Name-less partial insert creates map row without FTS5 row initially.
+        {EntryChangeKind::Upsert, MakeEntry(13, 5, u"ignored.tmp", 50, 4096, true),
+         kEntryFieldParentId | kEntryFieldSizeBytes},
+    };
+    FF_REQUIRE_TRUE(store.ApplyBatch(vol, batch1));
+
+    // Batch 2: rename FRN 10 (AlphaReport -> OmegaSummary), assign name to FRN 13,
+    // delete FRN 11, and insert a brand new FRN 14.
+    std::vector<EntryChange> batch2 = {
+        {EntryChangeKind::Upsert, MakeEntry(10, 5, u"OmegaSummary.pdf", 150, 4096, true), kEntryFieldMaskAll},
+        {EntryChangeKind::Upsert, MakeEntry(13, 5, u"DeltaNamed.log", 75, 4096, true), kEntryFieldName | kEntryFieldSizeBytes},
+        {EntryChangeKind::Remove, MakeEntry(11, 5, u"", 0, 0, false), kEntryFieldMaskAll},
+        {EntryChangeKind::Upsert, MakeEntry(14, 5, u"FreshInsert_2026.cpp", 400, 4096, true), kEntryFieldMaskAll},
+    };
+    FF_REQUIRE_TRUE(store.ApplyBatch(vol, batch2));
+
+    // Batch 3: re-insert previously deleted FRN 11 with a new name.
+    std::vector<EntryChange> batch3 = {
+        {EntryChangeKind::Upsert, MakeEntry(11, 5, u"RebornBeta.rs", 250, 4096, true), kEntryFieldMaskAll},
+    };
+    FF_REQUIRE_TRUE(store.ApplyBatch(vol, batch3));
+
+    auto reader = store.OpenReadSession();
+    FF_REQUIRE_NE(reader.get(), nullptr);
+
+    const auto queryNeedle = [&](std::string_view needle) {
+        std::set<uint64_t> frns;
+        FF_EXPECT_TRUE(reader->ForEachEntryWithAsciiNameUntil(vol, needle, [&](const EntryRecord& r) {
+            frns.insert(r.id.low);
+            return true;
+        }));
+        return frns;
+    };
+
+    // Old name "alphareport" must NOT match FRN 10 anymore; new name "omegasummary" MUST match FRN 10.
+    const auto alphaHits = queryNeedle("alphareport");
+    FF_EXPECT_FALSE(alphaHits.contains(10));
+    const auto omegaHits = queryNeedle("omegasummary");
+    FF_EXPECT_TRUE(omegaHits.contains(10));
+    // Surrogate-bearing FRN 12 stays in the conservative side-set (zero false negatives).
+    FF_EXPECT_TRUE(omegaHits.contains(12));
+
+    // Name-less partial row later named "DeltaNamed.log" must be indexed in FTS5.
+    const auto deltaHits = queryNeedle("deltanamed");
+    FF_EXPECT_TRUE(deltaHits.contains(13));
+
+    // Deleted and re-inserted FRN 11 must match "rebornbeta" and NOT old "beta_notes".
+    FF_EXPECT_FALSE(queryNeedle("beta_notes").contains(11));
+    FF_EXPECT_TRUE(queryNeedle("rebornbeta").contains(11));
+
+    // Fresh insert FRN 14 must match "freshinsert".
+    FF_EXPECT_TRUE(queryNeedle("freshinsert").contains(14));
+
+    // Verify ForEachEntry reused scratch buffer decodes ASCII & Unicode identically.
+    std::set<std::u16string> allNames;
+    FF_EXPECT_TRUE(store.ForEachEntry(vol, [&](const EntryRecord& r) {
+        allNames.insert(r.name);
+    }));
+    FF_EXPECT_TRUE(allNames.contains(u"OmegaSummary.pdf"));
+    FF_EXPECT_TRUE(allNames.contains(u"RebornBeta.rs"));
+    FF_EXPECT_TRUE(allNames.contains(u"Caf\u00E9_\U0001F4C4_doc.md"));
+    FF_EXPECT_TRUE(allNames.contains(u"DeltaNamed.log"));
+    FF_EXPECT_TRUE(allNames.contains(u"FreshInsert_2026.cpp"));
+
+    reader->Close();
+    store.Close(true);
 }
 
 } // namespace
