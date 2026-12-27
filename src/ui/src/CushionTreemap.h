@@ -181,6 +181,7 @@ private:
     std::vector<uint32_t> gridTileIndices_;
     std::vector<ChildWeight> layoutScratch_;
     std::vector<TileCellBounds> gridCellBoundsScratch_;
+    std::vector<uint32_t> gridWriteCursorScratch_;
     std::vector<uint32_t> nodeRectDirect_;
     std::vector<NodeRectSlot> nodeRectTable_;
     uint32_t nodeRectTableMask_ = 0;

@@ -551,9 +551,11 @@ FF_TEST(IndexStoreSqlite, IntegrityClassificationIsFailSafeAgainstDataLoss) {
         FILE* f = nullptr;
         FF_REQUIRE_EQ(fopen_s(&f, corruptDb.string().c_str(), "wb"), 0);
         FF_REQUIRE_NE(f, nullptr);
-        const char garbage[4096] = "NOT A VALID SQLITE DATABASE FILE";
-        fwrite(garbage, 1, sizeof(garbage), f);
-        fclose(f);
+        if (f != nullptr) {
+            const char garbage[4096] = "NOT A VALID SQLITE DATABASE FILE";
+            FF_EXPECT_EQ(fwrite(garbage, 1, sizeof(garbage), f), sizeof(garbage));
+            fclose(f);
+        }
     }
     Store store;
     bool integrityFailed = false;

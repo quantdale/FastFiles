@@ -732,8 +732,8 @@ void CushionTreemap::BuildSpatialGrid() {
     }
 
     gridTileIndices_.resize(gridOffsets_[kCellCount]);
-    std::array<uint32_t, kCellCount> writeCursor{};
-    std::copy_n(gridOffsets_.data(), kCellCount, writeCursor.data());
+    gridWriteCursorScratch_.assign(gridOffsets_.data(), gridOffsets_.data() + kCellCount);
+    uint32_t* const writeCursor = gridWriteCursorScratch_.data();
 
     // Pass 2: scatter leaf tile indices into cells using cached bounds.
     for (uint32_t ti = 0; ti < static_cast<uint32_t>(tileCount); ++ti) {
