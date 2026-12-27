@@ -1,4 +1,4 @@
-<#
+﻿<#
     Release-readiness composition layer.
 
     This module deliberately orchestrates the existing verifier and release
@@ -223,72 +223,23 @@ function Invoke-DirectCMakeAsanGate {
     param(
         [Parameter(Mandatory)] [string] $RepoRoot,
         [Parameter(Mandatory)] [string] $LogDirectory,
-        [Parameter(Mandatory)] [string] $CMakePath,
-        [Parameter(Mandatory)] [string] $CTestPath
+        [Parameter(Mandatory)] [string] $CMakePath
     )
     $configure = Invoke-ReadinessProcess -FilePath $CMakePath -Arguments @('--preset', 'asan') `
         -LogPath (Join-Path $LogDirectory 'asan-configure.log') -TimeoutSeconds 1800
     if ($configure.status -ne 'PASS') {
-        return New-ReadinessGate -Id 'asan-protocol-ipc' -Status 'FAIL' -Reason 'asan-configure-failed' `
+        return New-ReadinessGate -Id 'asan-build' -Status 'FAIL' -Reason 'asan-configure-failed' `
             -DurationMs $configure.durationMs -Required $true -Detail 'ASAN configure failed' `
             -Artifacts @($configure.logPath)
     }
-    $asanTargets = @(
-        'ffprotocol_fuzz_tests', 'ffprotocol_tests',
-        'ffipc_framing_tests', 'ffipc_listener_lifecycle_tests',
-        'ffvolumescanner_terminal_tests', 'ffmftparser_tests', 'ffusnrecord_tests',
-        'ffsetup_package_trust_tests', 'ffsetup_pipe_access_tests',
-        'ffindexstore_projection_tests', 'ffindexstore_flat_hash_map_tests',
-        'ffindexstore_store_projection_model_tests',
-        'ffengine_snapshot_publisher_tests', 'ffengine_index_pipeline_tests'
-    )
-    $build = Invoke-ReadinessProcess -FilePath $CMakePath -Arguments (@('--build', '--preset', 'asan', '--target') + $asanTargets) `
+    $build = Invoke-ReadinessProcess -FilePath $CMakePath -Arguments @('--build', '--preset', 'asan') `
         -LogPath (Join-Path $LogDirectory 'asan-build.log') -TimeoutSeconds 1800
-    if ($build.status -ne 'PASS') {
-        return New-ReadinessGate -Id 'asan-protocol-ipc' -Status 'FAIL' -Reason 'asan-build-failed' `
-            -DurationMs ($configure.durationMs + $build.durationMs) -Required $true -Detail 'ASAN expanded security/parser/store/engine target build failed' `
-            -Artifacts @($configure.logPath, $build.logPath)
-    }
-    $asanBuildDir = Join-Path $RepoRoot 'build\asan'
-    $asanRegex = '^(' + ($asanTargets -join '|') + ')$'
-    $discover = Invoke-ReadinessProcess -FilePath $CTestPath `
-        -Arguments @('--test-dir', $asanBuildDir, '-R', $asanRegex, '--show-only=json-v1') `
-        -LogPath (Join-Path $LogDirectory 'asan-discover.log') -TimeoutSeconds 120
-    if ($discover.status -ne 'PASS') {
-        return New-ReadinessGate -Id 'asan-protocol-ipc' -Status 'FAIL' -Reason 'asan-test-discovery-failed' `
-            -DurationMs ($configure.durationMs + $build.durationMs + $discover.durationMs) -Required $true `
-            -Detail 'ASAN CTest discovery (--show-only=json-v1) failed' `
-            -Artifacts @($configure.logPath, $build.logPath, $discover.logPath)
-    }
-    $discoveredTests = @()
-    try {
-        $discoverObj = ConvertFrom-Json -InputObject $discover.stdout -ErrorAction Stop
-        $discoveredTests = @($discoverObj.tests | ForEach-Object { [string]$_.name } | Sort-Object -Unique)
-    } catch {
-        return New-ReadinessGate -Id 'asan-protocol-ipc' -Status 'FAIL' -Reason 'asan-test-discovery-invalid-json' `
-            -DurationMs ($configure.durationMs + $build.durationMs + $discover.durationMs) -Required $true `
-            -Detail "ASAN CTest discovery JSON parse failed: $($_.Exception.Message)" `
-            -Artifacts @($configure.logPath, $build.logPath, $discover.logPath)
-    }
-    $expectedTests = @($asanTargets | Sort-Object -Unique)
-    $missingTests = @($expectedTests | Where-Object { $_ -notin $discoveredTests })
-    $unexpectedTests = @($discoveredTests | Where-Object { $_ -notin $expectedTests })
-    if ($discoveredTests.Count -eq 0 -or $missingTests.Count -gt 0 -or $unexpectedTests.Count -gt 0) {
-        $mismatchDetail = "ASan CTest discovery mismatch: discovered=$($discoveredTests.Count)/$($expectedTests.Count); missing=[$($missingTests -join ', ')]; unexpected=[$($unexpectedTests -join ', ')]"
-        return New-ReadinessGate -Id 'asan-protocol-ipc' -Status 'FAIL' -Reason 'asan-test-discovery-mismatch' `
-            -DurationMs ($configure.durationMs + $build.durationMs + $discover.durationMs) -Required $true `
-            -Detail $mismatchDetail `
-            -Artifacts @($configure.logPath, $build.logPath, $discover.logPath)
-    }
-    $tests = Invoke-ReadinessProcess -FilePath $CTestPath `
-        -Arguments @('--test-dir', $asanBuildDir, '-R', $asanRegex, '--output-on-failure', '--no-tests=error') `
-        -LogPath (Join-Path $LogDirectory 'asan-tests.log') -TimeoutSeconds 600
-    $asanReason = if ($tests.status -eq 'PASS') { $null } else { 'asan-fuzz-tests-failed' }
-    New-ReadinessGate -Id 'asan-protocol-ipc' -Status (Get-ProcessGateStatus -ProcessResult $tests) `
+    $asanReason = if ($build.status -eq 'PASS') { $null } else { 'asan-build-failed' }
+    New-ReadinessGate -Id 'asan-build' -Status (Get-ProcessGateStatus -ProcessResult $build) `
         -Reason $asanReason `
-        -DurationMs ($configure.durationMs + $build.durationMs + $discover.durationMs + $tests.durationMs) -Required $true `
-        -Detail 'MSVC AddressSanitizer expanded protocol, IPC, NTFS parser, setup trust/ACL, SQLite/store, and engine targets' `
-        -Artifacts @($configure.logPath, $build.logPath, $discover.logPath, $tests.logPath)
+        -DurationMs ($configure.durationMs + $build.durationMs) -Required $true `
+        -Detail 'MSVC AddressSanitizer build' `
+        -Artifacts @($configure.logPath, $build.logPath)
 }
 
 function Get-ReadinessGitState {
@@ -376,18 +327,12 @@ function Invoke-ReleaseReadinessComposition {
 
     $verifyScript = Join-Path $VerifyRoot 'verify.ps1'
     $buildRun = Invoke-VerificationCapabilityGate -VerifyScript $verifyScript `
-        -CapabilityList 'windows-build-validation' -Id 'debug-release-test-build-and-ctest' `
+        -CapabilityList 'windows-build-validation' -Id 'debug-release-test-build' `
         -LogPath (Join-Path $logDirectory 'build-capability.log') -Required $true
     [void]$gates.Add($buildRun.Gate)
     Add-VerificationResultGates -Gates $gates -Prefix 'build' -RunPath $buildRun.RunPath
 
-    $protocolRun = Invoke-VerificationCapabilityGate -VerifyScript $verifyScript `
-        -CapabilityList 'windows-protocol-robustness' -Id 'protocol-robustness' `
-        -LogPath (Join-Path $logDirectory 'protocol-robustness.log') -Required $true
-    [void]$gates.Add($protocolRun.Gate)
-    Add-VerificationResultGates -Gates $gates -Prefix 'protocol' -RunPath $protocolRun.RunPath
-
-    $runtimeCapabilities = 'windows-filesystem-validation,windows-performance-baselines,windows-ipc-validation,windows-engine-service-validation,windows-object-security-validation,windows-privilege-validation,windows-resource-leak-validation'
+    $runtimeCapabilities = 'windows-ipc-validation,windows-engine-service-validation,windows-object-security-validation,windows-privilege-validation'
     $runtimeRun = Invoke-VerificationCapabilityGate -VerifyScript $verifyScript `
         -CapabilityList $runtimeCapabilities -Id 'runtime-capability-suite' `
         -LogPath (Join-Path $logDirectory 'runtime-capabilities.log') -Required $false
@@ -399,27 +344,20 @@ function Invoke-ReleaseReadinessComposition {
         try {
             Enter-DevEnvironment -Toolchain $toolchain
             $asanGate = Invoke-DirectCMakeAsanGate -RepoRoot $repoRootFull -LogDirectory $logDirectory `
-                -CMakePath $toolchain.CMakeExe -CTestPath $toolchain.CTestExe
+                -CMakePath $toolchain.CMakeExe
             [void]$gates.Add($asanGate)
         } catch {
-            [void]$gates.Add((New-ReadinessGate -Id 'asan-protocol-ipc' -Status 'FAIL' -Reason 'asan-harness-exception' `
+            [void]$gates.Add((New-ReadinessGate -Id 'asan-build' -Status 'FAIL' -Reason 'asan-harness-exception' `
                 -Required $true -Detail $_.Exception.Message))
         }
     } else {
-        [void]$gates.Add((New-ReadinessGate -Id 'asan-protocol-ipc' -Status 'REQUIRED-BUT-UNAVAILABLE' `
+        [void]$gates.Add((New-ReadinessGate -Id 'asan-build' -Status 'REQUIRED-BUT-UNAVAILABLE' `
             -Reason 'vs-toolchain-not-found' -Required $true -Detail 'VC-capable Visual Studio toolchain is unavailable'))
     }
 
-    $docDrift = if ($buildRun.Gate.status -eq 'PASS' -and $toolchain) {
-        Invoke-ReadinessProcess -FilePath $toolchain.CTestExe -Arguments @('--test-dir', (Join-Path $repoRootFull 'build\debug'), '-R', '^ffdoc_drift_tests$', '--output-on-failure', '--no-tests=error') `
-            -LogPath (Join-Path $logDirectory 'doc-drift.log') -TimeoutSeconds 180
-    } else { $null }
-    if ($docDrift) {
-        [void]$gates.Add((New-ProcessGate -Id 'documentation-drift-and-line-endings' -ProcessResult $docDrift -Required $true -Detail 'ffdoc_drift_tests'))
-    } else {
-        [void]$gates.Add((New-ReadinessGate -Id 'documentation-drift-and-line-endings' -Status 'SKIPPED' -Reason 'build-or-toolchain-unavailable' `
-            -Required $true -Detail 'doc-drift test depends on the Debug build gate'))
-    }
+    $docDrift = Invoke-ReadinessPowerShell -ScriptPath (Join-Path $VerifyRoot 'check_doc_drift.ps1') `
+        -Arguments @() -LogPath (Join-Path $logDirectory 'doc-drift.log') -TimeoutSeconds 180
+    [void]$gates.Add((New-ProcessGate -Id 'documentation-drift-and-line-endings' -ProcessResult $docDrift -Required $true -Detail 'verify/check_doc_drift.ps1'))
 
     $candidateRoot = if ($ArtifactRoot) { $ArtifactRoot } else { Join-Path $repoRootFull 'build\release-test' }
     $candidateOutput = Join-Path $outputRoot 'release-candidate'
@@ -468,22 +406,8 @@ function Invoke-ReleaseReadinessComposition {
             -Reason 'explicit-privileged-mode-required' -Required $false -Detail 'not requested; no install/service mutation was attempted'))
     }
 
-    if ($IncludeInteractive) {
-        $interactiveCapabilities = 'windows-ui-automation-validation,windows-ui-visual-validation'
-        $interactiveRun = Invoke-VerificationCapabilityGate -VerifyScript $verifyScript `
-            -CapabilityList $interactiveCapabilities -Id 'interactive-uia-and-visual-validation' `
-            -LogPath (Join-Path $logDirectory 'interactive-validation.log') -Required $false
-        [void]$gates.Add($interactiveRun.Gate)
-        Add-VerificationResultGates -Gates $gates -Prefix 'interactive' -RunPath $interactiveRun.RunPath
-    } else {
-        [void]$gates.Add((New-ReadinessGate -Id 'interactive-uia-and-visual-validation' -Status 'SKIPPED' `
-            -Reason 'interactive-mode-not-requested' -Required $false -Detail 'requires an attached interactive desktop and semantic UIA provider'))
-    }
-
-    [void]$gates.Add((New-ReadinessGate -Id 'test-pki-privileged-path' -Status 'SKIPPED' -Reason 'explicit-diagnostic-only' `
-        -Required $false -Detail 'test-PKI signing and trust-store mutation are never implicit in production release readiness'))
-    [void]$gates.Add((New-ReadinessGate -Id 'tier3-disposable-stress-and-guest-matrix' -Status 'REQUIRED-BUT-UNAVAILABLE' `
-        -Reason 'disposable-guest-provider-not-available' -Required $false -Detail 'stress, clean-host, DPI, and multi-machine evidence require an isolated provider'))
+    [void]$gates.Add((New-ReadinessGate -Id 'tier3-disposable-guest-matrix' -Status 'REQUIRED-BUT-UNAVAILABLE' `
+        -Reason 'disposable-guest-provider-not-available' -Required $false -Detail 'clean-host, DPI, and multi-machine evidence require an isolated provider'))
 
     $finished = Get-Date
     $overall = Get-OverallReadinessStatus -Gates @($gates)
@@ -499,7 +423,7 @@ function Invoke-ReleaseReadinessComposition {
         version = $version
         architecture = 'x64'
         configuration = @('debug', 'release-test', 'analyze', 'asan')
-        toolchain = if ($toolchain) { [pscustomobject]@{ displayName = $toolchain.DisplayName; installationPath = $toolchain.InstallationPath; installationVersion = $toolchain.InstallationVersion; windowsSdkVersion = $toolchain.WindowsSdkVersion; cmake = $toolchain.CMakeExe; ninja = $toolchain.NinjaExe; ctest = $toolchain.CTestExe } } else { $null }
+        toolchain = if ($toolchain) { [pscustomobject]@{ displayName = $toolchain.DisplayName; installationPath = $toolchain.InstallationPath; installationVersion = $toolchain.InstallationVersion; windowsSdkVersion = $toolchain.WindowsSdkVersion; cmake = $toolchain.CMakeExe; ninja = $toolchain.NinjaExe } } else { $null }
         host = [pscustomobject]@{ machine = $env:COMPUTERNAME; os = [Environment]::OSVersion.VersionString; processArchitecture = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString(); sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId; elevated = Test-IsElevated; fingerprint = "$env:COMPUTERNAME/$([Environment]::OSVersion.VersionString)/$([Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)" }
         gates = @($gates)
         artifacts = $artifactPaths

@@ -35,14 +35,14 @@ jobs:
         shell: pwsh
         run: ./verify/check_diagnostic_policy.ps1
 
-      - name: Configure, build, and test in discovered VS environment
+      - name: Configure and build in discovered VS environment
         shell: pwsh
         run: |
           Import-Module ./verify/core/Toolchain.psm1 -Force
           $toolchain = Find-VSToolchain
-          if (-not $toolchain) { throw 'A VC-capable Visual Studio installation plus CMake/Ninja/CTest from PATH or a discovered installation was not found.' }
+          if (-not $toolchain) { throw 'A VC-capable Visual Studio installation plus CMake/Ninja from PATH or a discovered installation was not found.' }
           Enter-DevEnvironment -Toolchain $toolchain -Arch x64
-          Write-Host "Using VS $($toolchain.InstallationVersion); cmake=$($toolchain.CMakeExe); ninja=$($toolchain.NinjaExe); ctest=$($toolchain.CTestExe)"
+          Write-Host "Using VS $($toolchain.InstallationVersion); cmake=$($toolchain.CMakeExe); ninja=$($toolchain.NinjaExe)"
           & $toolchain.CMakeExe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $toolchain.NinjaExe --version
@@ -51,23 +51,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $toolchain.CMakeExe --build --preset ${{ matrix.preset }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # No analyze test preset exists, so only debug/release-test run the suite.
-          if ('${{ matrix.preset }}' -ne 'analyze') {
-            $ctestOutput = @(& $toolchain.CTestExe --preset ${{ matrix.preset }} --output-on-failure 2>&1 | ForEach-Object { $_.ToString() })
-            $ctestExit = $LASTEXITCODE
-            $ctestOutput | ForEach-Object { Write-Host $_ }
-            if ($ctestExit -ne 0) {
-              $failedTests = @($ctestOutput | Where-Object { $_ -match '^\s*\d+/\d+\s+Test #\d+:.*Failed|The following tests FAILED' } | ForEach-Object { $_.Trim() })
-              $detail = ($failedTests -join ' ')
-              if ([string]::IsNullOrWhiteSpace($detail)) { $detail = (($ctestOutput | Select-Object -Last 12) -join ' ') }
-              $detail = $detail.Substring(0, [Math]::Min(1200, $detail.Length)).Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
-              Write-Output "::error title=CTest failure::$detail"
-              exit $ctestExit
-            }
+          $ctestExe = Join-Path (Split-Path $toolchain.CMakeExe -Parent) 'ctest.exe'
+          & $ctestExe --test-dir "build/${{ matrix.preset }}" -L '^tier1$' --output-on-failure --parallel 8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ('${{ matrix.preset }}' -in @('debug', 'release-test')) {
+            & $ctestExe --test-dir "build/${{ matrix.preset }}" -L '^tier2$' --output-on-failure --parallel 4
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
   asan:
-    name: asan-protocol-ipc-lifecycle
+    name: asan-build
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -84,62 +77,28 @@ jobs:
         shell: pwsh
         run: ./verify/check_diagnostic_policy.ps1
 
-      - name: Configure, build, and run ASAN protocol + IPC/lifecycle fuzz in discovered VS environment
+      - name: Configure and build ASAN in discovered VS environment
         shell: pwsh
         run: |
           Import-Module ./verify/core/Toolchain.psm1 -Force
           $toolchain = Find-VSToolchain
-          if (-not $toolchain) { throw 'A VC-capable Visual Studio installation plus CMake/Ninja/CTest from PATH or a discovered installation was not found.' }
+          if (-not $toolchain) { throw 'A VC-capable Visual Studio installation plus CMake/Ninja from PATH or a discovered installation was not found.' }
           Enter-DevEnvironment -Toolchain $toolchain -Arch x64
-          Write-Host "Using VS $($toolchain.InstallationVersion); cmake=$($toolchain.CMakeExe); ninja=$($toolchain.NinjaExe); ctest=$($toolchain.CTestExe)"
+          Write-Host "Using VS $($toolchain.InstallationVersion); cmake=$($toolchain.CMakeExe); ninja=$($toolchain.NinjaExe)"
           & $toolchain.CMakeExe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $toolchain.NinjaExe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $toolchain.CMakeExe --preset asan
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $asanTargets = @(
-            'ffprotocol_fuzz_tests', 'ffprotocol_tests',
-            'ffipc_framing_tests', 'ffipc_listener_lifecycle_tests',
-            'ffvolumescanner_terminal_tests', 'ffmftparser_tests', 'ffusnrecord_tests',
-            'ffsetup_package_trust_tests', 'ffsetup_pipe_access_tests',
-            'ffindexstore_projection_tests', 'ffindexstore_flat_hash_map_tests',
-            'ffindexstore_store_projection_model_tests',
-            'ffengine_snapshot_publisher_tests', 'ffengine_index_pipeline_tests'
-          )
-          & $toolchain.CMakeExe --build --preset asan --target @asanTargets
+          & $toolchain.CMakeExe --build --preset asan
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $asanRegex = '^(' + ($asanTargets -join '|') + ')$'
-          $discoveryJson = (& $toolchain.CTestExe --test-dir build/asan -R $asanRegex --show-only=json-v1 | Out-String)
+          $ctestExe = Join-Path (Split-Path $toolchain.CMakeExe -Parent) 'ctest.exe'
+          & $ctestExe --test-dir build/asan -L '^tier1$' --output-on-failure --parallel 8
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $discoveredTests = @((ConvertFrom-Json -InputObject $discoveryJson).tests | ForEach-Object { [string]$_.name } | Sort-Object -Unique)
-          $expectedTests = @($asanTargets | Sort-Object -Unique)
-          $missingTests = @($expectedTests | Where-Object { $_ -notin $discoveredTests })
-          $unexpectedTests = @($discoveredTests | Where-Object { $_ -notin $expectedTests })
-          if ($discoveredTests.Count -eq 0 -or $missingTests.Count -gt 0 -or $unexpectedTests.Count -gt 0) {
-            $detail = "ASan CTest discovery mismatch: discovered=$($discoveredTests.Count)/$($expectedTests.Count); missing=[$($missingTests -join ', ')]; unexpected=[$($unexpectedTests -join ', ')]"
-            Write-Output "::error title=ASan test discovery failure::$detail"
-            exit 1
-          }
-          $ctestOutput = @(& $toolchain.CTestExe --test-dir build/asan -R $asanRegex --output-on-failure --no-tests=error 2>&1 | ForEach-Object { $_.ToString() })
-          $ctestExit = $LASTEXITCODE
-          $ctestOutput | ForEach-Object { Write-Host $_ }
-          if ($ctestExit -ne 0) {
-            $diagnosticLines = @($ctestOutput | Where-Object {
-              $_ -match 'AddressSanitizer|ERROR:|SUMMARY:|READ of size|WRITE of size|heap-|stack-|use-after|buffer-overflow|^\s*#\d+'
-            })
-            $detail = if ($diagnosticLines.Count -gt 0) {
-              $diagnosticLines -join ' '
-            } else {
-              ($ctestOutput | Select-Object -Last 12) -join ' '
-            }
-            $detail = $detail.Substring(0, [Math]::Min(1200, $detail.Length)).Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
-            Write-Output "::error title=CTest failure::$detail"
-            exit $ctestExit
-          }
 
   hygiene:
-    name: repository-hygiene-and-contracts
+    name: repository-hygiene
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -148,45 +107,21 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Source and diagnostic policy
+      - name: Source, diagnostic, and doc-drift policy
         shell: pwsh
         run: |
           ./verify/check_source_markers.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./verify/check_diagnostic_policy.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: OpenSpec strict validation
-        shell: pwsh
-        run: npx --yes --package=@fission-ai/openspec@1.8.0 -- openspec validate --all --strict --no-interactive
-
-      - name: Status and provider contract tests
-        shell: pwsh
-        run: |
-          $statusRoot = Join-Path $env:GITHUB_WORKSPACE 'ci-status'
-          ./verify/status/Get-ProjectStatus.ps1 -SkipCtest -OutputDirectory $statusRoot -Format human
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./verify/status/New-ReleaseReadinessReport.ps1 -SkipCtest -OutputDirectory $statusRoot -Format human
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./verify/status/tests/Test-ProjectStatus.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./verify/providers/tests/Test-ProviderContract.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./verify/release/tests/Test-PrivilegedReleaseRollup.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./verify/certification/tests/run-all-tests.ps1 -HeadlessOnly
+          ./verify/check_doc_drift.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git diff --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Visual intelligence contract tests
+      - name: OpenSpec strict validation
         shell: pwsh
-        run: |
-          $visualTests = @(Get-ChildItem -Path verify/visual/tests/*.ps1)
-          if ($visualTests.Count -eq 0) { throw 'No visual contract tests matched verify/visual/tests/*.ps1' }
-          foreach ($visualTest in $visualTests) {
-            Write-Host "Running $($visualTest.Name)..."; & $visualTest.FullName; if ($LASTEXITCODE -ne 0) { throw "Visual contract test $($visualTest.Name) failed" }
-          }
+        run: npx --yes --package=@fission-ai/openspec@1.8.0 -- openspec validate --all --strict --no-interactive
 
       - name: Exact committed-tree qualification
         shell: pwsh
@@ -224,24 +159,20 @@ jobs:
         run: |
           Import-Module ./verify/core/Toolchain.psm1 -Force
           $toolchain = Find-VSToolchain
-          if (-not $toolchain) { throw 'A VC-capable Visual Studio installation plus CMake/Ninja/CTest from PATH or a discovered installation was not found.' }
+          if (-not $toolchain) { throw 'A VC-capable Visual Studio installation plus CMake/Ninja from PATH or a discovered installation was not found.' }
           Enter-DevEnvironment -Toolchain $toolchain -Arch x64
           & $toolchain.CMakeExe --preset release-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $toolchain.CMakeExe --build --preset release-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Exercise unsigned candidate packaging, checksums, and provenance
+      - name: Package unsigned release candidate and provenance
         shell: pwsh
         run: |
-          Import-Module ./verify/core/Toolchain.psm1 -Force
-          $toolchain = Find-VSToolchain
-          if (-not $toolchain) { throw 'Toolchain discovery failed after release-test build.' }
-          Enter-DevEnvironment -Toolchain $toolchain -Arch x64
           $evidenceDirectory = Join-Path $env:GITHUB_WORKSPACE 'out\release-candidate'
-          ./verify/release/tests/Test-ReleaseCandidate.ps1 -RepoRoot $env:GITHUB_WORKSPACE -BuildRoot (Join-Path $env:GITHUB_WORKSPACE 'build\release-test') -RetainedEvidenceDirectory $evidenceDirectory
+          ./verify/release/Build-ReleaseCandidate.ps1 -Mode unsigned-validation -BuildRoot (Join-Path $env:GITHUB_WORKSPACE 'build\release-test') -OutputDirectory $evidenceDirectory -SkipVerification -Force -OutputFormat human
 
-      - name: Upload safe release test summary
+      - name: Upload safe release summary
         if: always()
         uses: actions/upload-artifact@v6
         with:

@@ -23,7 +23,6 @@ Reference: `openspec/changes/establish-architecture-foundation/design.md` (D1-D6
 - Cross-validate batch record counts against bytes received before parsing any record; out-of-range length-prefixed fields reject the whole record/batch (never silently clamp).
 - Treat raw on-disk NTFS attribute bytes as fully untrusted.
 - Never forward file content: `MftParser` forwards only `$STANDARD_INFORMATION` and `$FILE_NAME`, never `$DATA`.
-- Keep `tests/protocol/test_fuzz.cpp` updated whenever protocol or snapshot parsing changes.
 
 ## Authentication, SCM & DLL Hardening
 - **Symmetric mutual authentication:** Both peers verify the peer image path (under the ACL-locked install directory) AND the pinned Authenticode signature thumbprint (`src/setup/`), re-validated periodically on long-lived connections. Production Release builds remain fail-closed without authorized pins (`FASTFILES_ENGINE_SIGNATURE_THUMBPRINT`, `FASTFILES_INDEX_SVC_SIGNATURE_THUMBPRINT`).

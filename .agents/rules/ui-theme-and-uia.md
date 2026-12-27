@@ -11,7 +11,7 @@ globs: src/ui/**
 - Recover `D2DERR_RECREATE_TARGET` device loss in `Renderer` and fan out dirty-marking to consumers via the `ApplyTheme` pattern.
 
 ## Headless Layout Seams & Home / Quick Access
-- Keep pure geometry, layout policy, settings page definitions, and UIA identity/event contracts in `src/ui/include/ffui/` (`ShellLayout.h`, `ResponsiveLayout.h`, `ChromeLayout.h`, `DetailsLayout.h`, `HomeLayout.h`, `StorageLayout.h`, `TreemapLayout.h`, `SearchLayout.h`, `SettingsPages.h`, `UiaSurface.h`, `UiaIdentity.h`, `UiaEvents.h`) so unit tests compile without a renderer.
+- Keep pure geometry, layout policy, settings page definitions, and UIA identity/event contracts in `src/ui/include/ffui/` (`ShellLayout.h`, `ResponsiveLayout.h`, `ChromeLayout.h`, `DetailsLayout.h`, `HomeLayout.h`, `StorageLayout.h`, `TreemapLayout.h`, `SearchLayout.h`, `SettingsPages.h`, `UiaSurface.h`, `UiaIdentity.h`, `UiaEvents.h`) independent of the renderer.
 - `NavigationLocation` (`src/ui/src/NavigationLocation.h`) distinguishes `FileSystem` vs. `Home`; a `Home` location's path is always empty and must never reach Win32 filesystem APIs. Home must remain fully functional in degraded mode.
 - The UI reads the index exclusively via immutable generation-named memory-mapped snapshots (`EngineClient`) and the control pipe — never link `ffindexstore` into `FastFiles`.
 

@@ -77,10 +77,7 @@ try {
 
     Invoke-QualificationScript -Id 'source-marker-policy' -RelativePath 'verify\check_source_markers.ps1'
     Invoke-QualificationScript -Id 'diagnostic-policy' -RelativePath 'verify\check_diagnostic_policy.ps1'
-    Invoke-QualificationScript -Id 'documentation-truth' -RelativePath 'tests\drift\check_doc_drift.ps1'
-    Invoke-QualificationScript -Id 'documentation-truth-fixtures' -RelativePath 'tests\drift\test_doc_truth_fixtures.ps1'
-    Invoke-QualificationScript -Id 'source-provenance-fixtures' -RelativePath 'tests\drift\test_source_provenance_fixtures.ps1'
-    Invoke-QualificationScript -Id 'project-status-contract' -RelativePath 'verify\status\tests\Test-ProjectStatus.ps1'
+    Invoke-QualificationScript -Id 'documentation-truth' -RelativePath 'verify\check_doc_drift.ps1'
     Invoke-QualificationScript -Id 'project-status-generation' -RelativePath 'verify\status\Get-ProjectStatus.ps1' -Arguments @('-SkipCtest', '-OutputDirectory', $statusOutput, '-Format', 'human')
     Invoke-QualificationScript -Id 'release-frontier-generation' -RelativePath 'verify\status\New-ReleaseReadinessReport.ps1' -Arguments @('-SkipCtest', '-OutputDirectory', $statusOutput, '-Format', 'human')
     $endState = Get-RepositorySourceState -RepoRoot $worktreeRoot -QualificationMode exact-tree

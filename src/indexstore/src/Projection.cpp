@@ -203,6 +203,33 @@ void Projection::SetTestingFailAllocAfter(const uint64_t countdown) noexcept {
 }
 #endif
 
+uint64_t Projection::ComputeAsciiFoldCharMask(const std::u16string_view folded) noexcept {
+    uint64_t mask = 0;
+    for (char16_t ch : folded) {
+        if (ch >= u'A' && ch <= u'Z') {
+            ch = static_cast<char16_t>(ch + (u'a' - u'A'));
+        }
+        unsigned bit = 63u;
+        if (ch >= u'a' && ch <= u'z') {
+            bit = static_cast<unsigned>(ch - u'a');
+        } else if (ch >= u'0' && ch <= u'9') {
+            bit = 26u + static_cast<unsigned>(ch - u'0');
+        } else if (ch == u'.') {
+            bit = 36u;
+        } else if (ch == u'-') {
+            bit = 37u;
+        } else if (ch == u'_') {
+            bit = 38u;
+        } else if (ch == u' ') {
+            bit = 39u;
+        } else if (ch <= 0x7f) {
+            bit = 40u + ((static_cast<unsigned>(ch) * 31u) % 23u);
+        }
+        mask |= (uint64_t{1} << bit);
+    }
+    return mask;
+}
+
 size_t Projection::EstimatedMemoryBytes() const noexcept {
     size_t result = entries_.capacity() * sizeof(ProjectionEntry)
         + freeList_.capacity() * sizeof(uint32_t)
@@ -210,6 +237,7 @@ size_t Projection::EstimatedMemoryBytes() const noexcept {
         + parentToChildren_.MemoryUsageBytes()
         + namePool_.MemoryUsageBytes()
         + filenameExceptionalEntries_.capacity() * sizeof(uint32_t)
+        + nameCharMasks_.capacity() * sizeof(uint64_t)
         + lastAccessTimes_.capacity() * sizeof(uint64_t);
     for (const auto& [trigram, posting] : filenameTrigramPostings_) {
         (void)trigram;
@@ -305,10 +333,14 @@ Projection::MemoryBreakdown Projection::GetMemoryBreakdown() const noexcept {
     result.filenameIndexExceptionalSlots = filenameExceptionalEntries_.capacity();
     result.filenameIndexExceptionalBytes =
         result.filenameIndexExceptionalSlots * sizeof(uint32_t);
+    result.filenameIndexCharMaskSlots = nameCharMasks_.capacity();
+    result.filenameIndexCharMaskBytes =
+        result.filenameIndexCharMaskSlots * sizeof(uint64_t);
     result.filenameIndexBytes = result.filenameIndexPostingBytes
         + result.filenameIndexApproxNodeBytes
         + result.filenameIndexBucketBytes
-        + result.filenameIndexExceptionalBytes;
+        + result.filenameIndexExceptionalBytes
+        + result.filenameIndexCharMaskBytes;
 
     // LRU eviction metadata: one dense uint64 timestamp per entry slot.
     result.lruSlotCapacity = lastAccessTimes_.capacity();
@@ -530,21 +562,27 @@ void Projection::CompactStorage() {
     compacted.reserve(liveCount);
     std::vector<uint64_t> compactedAccessTimes;
     compactedAccessTimes.reserve(liveCount);
+    std::vector<uint64_t> compactedCharMasks;
+    compactedCharMasks.reserve(liveCount);
 
     idToIndex_.ForEach([&](const EntryKey&, const uint32_t oldIndex) {
         compacted.push_back(entries_[oldIndex]);
         compactedAccessTimes.push_back(oldIndex < lastAccessTimes_.size()
             ? lastAccessTimes_[oldIndex] : 0);
+        compactedCharMasks.push_back(oldIndex < nameCharMasks_.size()
+            ? nameCharMasks_[oldIndex] : 0);
     });
 
     // Release old row storage and hash map before compacting names and
     // rebuilding lookup/children indices.
     std::vector<ProjectionEntry>().swap(entries_);
     std::vector<uint64_t>().swap(lastAccessTimes_);
+    std::vector<uint64_t>().swap(nameCharMasks_);
     idToIndex_ = FlatHashMap<EntryKey, uint32_t, EntryKeyHash>{};
 
     entries_ = std::move(compacted);
     lastAccessTimes_ = std::move(compactedAccessTimes);
+    nameCharMasks_ = std::move(compactedCharMasks);
 
     {
         NamePool compactedNames;
@@ -685,6 +723,7 @@ bool Projection::ReloadAllEvictedVolumes(Store& store) {
 void Projection::Reserve(size_t expectedEntryCount) {
     MaybeInjectTestingBadAlloc();
     entries_.reserve(expectedEntryCount);
+    nameCharMasks_.reserve(expectedEntryCount);
     idToIndex_.reserve(expectedEntryCount);
     // Names recur constantly across a real tree (D2's rationale) -- a
     // quarter of the entry count is a reasonable rough estimate for the
@@ -699,16 +738,19 @@ void Projection::CompactEntriesForIterationOrder() {
     std::vector<ProjectionEntry> reordered;
     reordered.reserve(entries_.size());
     // performance-closure-and-multisurface-acceleration 8.3: the dense LRU
-    // timestamps live per entry slot, so they must be permuted with the rows.
-    // Leaving them in the old slot order would make the eviction policy read
-    // another row's access time after this compaction.
+    // timestamps and charMask64 masks live per entry slot, so both must be
+    // permuted with the rows.
     std::vector<uint64_t> reorderedAccessTimes;
     reorderedAccessTimes.reserve(entries_.size());
+    std::vector<uint64_t> reorderedCharMasks;
+    reorderedCharMasks.reserve(entries_.size());
     idToIndex_.ForEach([&](const EntryKey&, const uint32_t oldIndex) {
         remap[oldIndex] = static_cast<uint32_t>(reordered.size());
         reordered.push_back(entries_[oldIndex]);
         reorderedAccessTimes.push_back(oldIndex < lastAccessTimes_.size()
             ? lastAccessTimes_[oldIndex] : 0);
+        reorderedCharMasks.push_back(oldIndex < nameCharMasks_.size()
+            ? nameCharMasks_[oldIndex] : 0);
     });
     if (reordered.size() != entries_.size()) return;
 
@@ -716,6 +758,7 @@ void Projection::CompactEntriesForIterationOrder() {
     parentToChildren_.RemapValues([&](const uint32_t oldIndex) { return remap[oldIndex]; });
     entries_ = std::move(reordered);
     lastAccessTimes_ = std::move(reorderedAccessTimes);
+    nameCharMasks_ = std::move(reorderedCharMasks);
     denseIterationOrderValid_ = true;
     ++structuralMutationCounter_;
 }
@@ -825,12 +868,17 @@ void Projection::Upsert(VolumeRowId volumeRowId, const EntryRecord& record) {
         entry.attributes = record.attributes;
         entry.nameAsciiLower = IsAsciiLower(record.name);
         entry.nameIsAscii = IsAscii(record.name);
+        if (index >= nameCharMasks_.size()) {
+            nameCharMasks_.resize(static_cast<size_t>(index) + 1, 0);
+        }
+        nameCharMasks_[index] = ComputeAsciiFoldCharMask(record.name);
         TouchIndex(index);
         AddFilenameIndexEntry(index);
         return;
     }
 
     const NameId nameId = namePool_.Intern(record.name);
+    const uint64_t nameCharMask = ComputeAsciiFoldCharMask(record.name);
     ProjectionEntry entry;
     entry.volumeRowId = volumeRowId;
     entry.frn = record.id;
@@ -871,6 +919,10 @@ void Projection::Upsert(VolumeRowId volumeRowId, const EntryRecord& record) {
             lastAccessTimes_.resize(static_cast<size_t>(index) + 1, 0);
         }
         lastAccessTimes_[index] = 0;
+        if (index >= nameCharMasks_.size()) {
+            nameCharMasks_.resize(static_cast<size_t>(index) + 1, 0);
+        }
+        nameCharMasks_[index] = nameCharMask;
         idToIndex_.insert(key, index);
         insertedId = true;
         if (record.parentId != record.id) {
@@ -882,7 +934,15 @@ void Projection::Upsert(VolumeRowId volumeRowId, const EntryRecord& record) {
         }
         if (pushedEntry && !entries_.empty()) {
             entries_.pop_back();
+            if (lastAccessTimes_.size() > entries_.size()) {
+                lastAccessTimes_.resize(entries_.size());
+            }
+            if (nameCharMasks_.size() > entries_.size()) {
+                nameCharMasks_.resize(entries_.size());
+            }
         } else if (poppedFreeSlot) {
+            if (index < lastAccessTimes_.size()) lastAccessTimes_[index] = 0;
+            if (index < nameCharMasks_.size()) nameCharMasks_[index] = 0;
             // Re-pushing onto freeList_ never allocates because we just popped from it.
             freeList_.push_back(index);
         }
@@ -991,6 +1051,7 @@ void Projection::Remove(VolumeRowId volumeRowId, FileId frn) {
     }
     idToIndex_.erase(key);
     if (index < lastAccessTimes_.size()) lastAccessTimes_[index] = 0;
+    if (index < nameCharMasks_.size()) nameCharMasks_[index] = 0;
     freeList_.push_back(index);
     // entries_[index] itself is left in place (tombstoned) -- nothing
     // reachable via idToIndex_/parentToChildren_ points at it anymore, and
@@ -1069,21 +1130,32 @@ bool ProjectionEntryCursor::Stale() const noexcept {
            projection_->structuralMutationCounter_ != structuralMutationCounter_;
 }
 
-bool ProjectionEntryCursor::Next(const ProjectionEntry*& entry) {
+bool ProjectionEntryCursor::NextWithIndex(const ProjectionEntry*& entry, uint32_t& outSlotIndex) {
     entry = nullptr;
+    outSlotIndex = 0;
     if (projection_ == nullptr) return false;
     if (Stale()) return false;
     if (dense_) {
         if (denseIndex_ >= projection_->entries_.size()) return false;
-        entry = &projection_->entries_[denseIndex_++];
+        const uint32_t index = static_cast<uint32_t>(denseIndex_++);
+        currentSlotIndex_ = index;
+        outSlotIndex = index;
+        entry = &projection_->entries_[index];
         return true;
     }
     if (!(iterator_ != projection_->idToIndex_.end())) return false;
     const auto [key, index] = *iterator_;
     (void)key;
     ++iterator_;
+    currentSlotIndex_ = index;
+    outSlotIndex = index;
     entry = &projection_->entries_[index];
     return true;
+}
+
+bool ProjectionEntryCursor::Next(const ProjectionEntry*& entry) {
+    uint32_t unusedSlot = 0;
+    return NextWithIndex(entry, unusedSlot);
 }
 
 ProjectionEntryCursor Projection::BeginEntryCursor() const {
@@ -1092,7 +1164,7 @@ ProjectionEntryCursor Projection::BeginEntryCursor() const {
 
 std::optional<std::vector<uint32_t>> Projection::FilenameCandidateIndices(
     const std::u16string_view foldedNeedle, const size_t maximumCandidates) const {
-    if (!filenameIndexValid_ || foldedNeedle.size() < 3 || !IsAscii(foldedNeedle)) {
+    if (!filenameIndexValid_ || foldedNeedle.empty() || !IsAscii(foldedNeedle)) {
         return std::nullopt;
     }
     const std::u16string single(foldedNeedle);
@@ -1106,56 +1178,108 @@ std::optional<std::vector<uint32_t>> Projection::FilenameCandidateIndices(
     }
     try {
         std::vector<uint64_t> trigrams;
+        uint64_t shortCharMask = 0;
+        bool hasShortNeedle = false;
         for (const auto& needle : foldedNeedles) {
-            if (needle.size() < 3 || !IsAscii(needle)) continue;
-            const std::vector<uint64_t> termTrigrams = UniqueTrigrams(needle);
-            trigrams.insert(trigrams.end(), termTrigrams.begin(), termTrigrams.end());
+            if (needle.empty() || !IsAscii(needle)) continue;
+            if (needle.size() >= 3) {
+                const std::vector<uint64_t> termTrigrams = UniqueTrigrams(needle);
+                trigrams.insert(trigrams.end(), termTrigrams.begin(), termTrigrams.end());
+            } else {
+                shortCharMask |= ComputeAsciiFoldCharMask(needle);
+                hasShortNeedle = true;
+            }
         }
-        if (trigrams.empty()) {
+        if (trigrams.empty() && !hasShortNeedle) {
             return std::nullopt;
         }
-        std::sort(trigrams.begin(), trigrams.end());
-        trigrams.erase(std::unique(trigrams.begin(), trigrams.end()), trigrams.end());
 
         std::vector<uint32_t> result;
-        std::vector<const std::vector<uint32_t>*> postings;
-        postings.reserve(trigrams.size());
-        bool anyTrigramMissing = false;
-        for (const uint64_t trigram : trigrams) {
-            const auto it = filenameTrigramPostings_.find(trigram);
-            if (it == filenameTrigramPostings_.end()) {
-                // large-index-lifecycle-and-search-scalability review-lane C
-                // Finding 7: one missing needle trigram proves no row can
-                // match through its ASCII fold -- the candidate set is then
-                // exactly the exceptional merge of an empty intersection,
-                // not a re-intersection over the postings that happened to
-                // exist.
-                anyTrigramMissing = true;
-                break;
+        if (!trigrams.empty()) {
+            std::sort(trigrams.begin(), trigrams.end());
+            trigrams.erase(std::unique(trigrams.begin(), trigrams.end()), trigrams.end());
+
+            std::vector<const std::vector<uint32_t>*> postings;
+            postings.reserve(trigrams.size());
+            bool anyTrigramMissing = false;
+            for (const uint64_t trigram : trigrams) {
+                const auto it = filenameTrigramPostings_.find(trigram);
+                if (it == filenameTrigramPostings_.end()) {
+                    // large-index-lifecycle-and-search-scalability review-lane C
+                    // Finding 7: one missing needle trigram proves no row can
+                    // match through its ASCII fold -- the candidate set is then
+                    // exactly the exceptional merge of an empty intersection,
+                    // not a re-intersection over the postings that happened to
+                    // exist.
+                    anyTrigramMissing = true;
+                    break;
+                }
+                postings.push_back(&it->second);
             }
-            postings.push_back(&it->second);
-        }
-        if (!anyTrigramMissing && !postings.empty()) {
-            std::sort(postings.begin(), postings.end(), [](const auto* left, const auto* right) {
-                return left->size() < right->size();
-            });
-            if (maximumCandidates != 0 && postings.front()->size() > maximumCandidates) {
+            if (!anyTrigramMissing && !postings.empty()) {
+                std::sort(postings.begin(), postings.end(), [](const auto* left, const auto* right) {
+                    return left->size() < right->size();
+                });
+                // Phase 1 Track 1A: intersect postings across ALL trigrams
+                // (smallest posting first, aborting immediately if empty) BEFORE
+                // checking maximumCandidates so a single broad trigram never
+                // prematurely forces a full-index fallback.
+                if (postings.size() == 1) {
+                    const auto& onlyPosting = *postings.front();
+                    if (!hasShortNeedle) {
+                        if (maximumCandidates != 0 && onlyPosting.size() > maximumCandidates) {
+                            return std::nullopt;
+                        }
+                        result = onlyPosting;
+                    } else {
+                        for (const uint32_t slot : onlyPosting) {
+                            if (slot < nameCharMasks_.size() &&
+                                (nameCharMasks_[slot] & shortCharMask) == shortCharMask) {
+                                result.push_back(slot);
+                                if (maximumCandidates != 0 && result.size() > maximumCandidates) {
+                                    return std::nullopt;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    std::set_intersection(postings[0]->begin(), postings[0]->end(),
+                                          postings[1]->begin(), postings[1]->end(),
+                                          std::back_inserter(result));
+                    std::vector<uint32_t> scratch;
+                    for (size_t index = 2; index < postings.size() && !result.empty(); ++index) {
+                        scratch.clear();
+                        std::set_intersection(result.begin(), result.end(),
+                                              postings[index]->begin(), postings[index]->end(),
+                                              std::back_inserter(scratch));
+                        result.swap(scratch);
+                    }
+                    if (hasShortNeedle && !result.empty()) {
+                        result.erase(
+                            std::remove_if(result.begin(), result.end(), [&](const uint32_t slot) {
+                                return slot >= nameCharMasks_.size() ||
+                                       (nameCharMasks_[slot] & shortCharMask) != shortCharMask;
+                            }),
+                            result.end());
+                    }
+                }
+            }
+            if (maximumCandidates != 0 && result.size() > maximumCandidates) {
                 return std::nullopt;
             }
-            result = *postings.front();
-            std::vector<uint32_t> scratch;
-            for (size_t index = 1; index < postings.size() && !result.empty(); ++index) {
-                scratch.clear();
-                std::set_intersection(result.begin(), result.end(), postings[index]->begin(), postings[index]->end(),
-                                      std::back_inserter(scratch));
-                if (maximumCandidates != 0 && scratch.size() > maximumCandidates) {
-                    return std::nullopt;
+        } else {
+            // Pure 1-2 char ASCII query: linear scan over the compact per-slot
+            // charMask64 array (tombstoned slots have mask 0 and never match
+            // any non-zero needle mask), bailing early if maximumCandidates is
+            // exceeded. Slots are emitted in ascending order for set_union.
+            for (uint32_t slot = 0; slot < static_cast<uint32_t>(nameCharMasks_.size()); ++slot) {
+                if ((nameCharMasks_[slot] & shortCharMask) == shortCharMask) {
+                    result.push_back(slot);
+                    if (maximumCandidates != 0 && result.size() > maximumCandidates) {
+                        return std::nullopt;
+                    }
                 }
-                result.swap(scratch);
             }
-        }
-        if (maximumCandidates != 0 && result.size() > maximumCandidates) {
-            return std::nullopt;
         }
         // large-index-lifecycle-and-search-scalability 6.3 + review-
         // remediation (P2-A): the candidate set is the posting intersection
@@ -1163,8 +1287,8 @@ std::optional<std::vector<uint32_t>> Projection::FilenameCandidateIndices(
         // exceptional unit, a canonical match keeps its aligned span entirely
         // ASCII (a non-ASCII unit there would have to fold to the aligned
         // ASCII needle unit -- which is exactly what makes it exceptional),
-        // so the span's ASCII-folded trigrams are in the name's folded
-        // multiset and the posting intersection already retains the row.
+        // so the span's ASCII-folded trigrams / charMask64 bits are present
+        // and the prefilter already retains the row.
         // Every remaining canonical match goes through a non-ASCII unit the
         // HOST ordinal table equates with ASCII (or a surrogate), i.e. an
         // exceptional name -- retained by this merge. The pre-6.3 code unioned
@@ -1422,7 +1546,7 @@ bool Projection::CanReloadVolumeWithinBudget(const uint64_t expectedEntryCount) 
         return true;
     }
     constexpr size_t kMinBytesPerEntry =
-        sizeof(ProjectionEntry) + sizeof(uint64_t) + sizeof(EntryKey) + sizeof(uint32_t) + 16;
+        sizeof(ProjectionEntry) + sizeof(uint64_t) + sizeof(uint64_t) + sizeof(EntryKey) + sizeof(uint32_t) + 16;
     const size_t headroom = lowWatermark - currentBytes;
     return expectedEntryCount <= static_cast<uint64_t>(headroom / kMinBytesPerEntry);
 }
@@ -1441,6 +1565,7 @@ void Projection::ShrinkBulkRebuildCapacity() {
         - parentToChildren_.ChildLinkCount() * sizeof(uint32_t);
     slackBytes += filenameExceptionalEntries_.capacity() * sizeof(uint32_t)
         - filenameExceptionalEntries_.size() * sizeof(uint32_t);
+    slackBytes += (nameCharMasks_.capacity() - nameCharMasks_.size()) * sizeof(uint64_t);
     for (const auto& [trigram, posting] : filenameTrigramPostings_) {
         (void)trigram;
         slackBytes += (posting.capacity() - posting.size()) * sizeof(uint32_t);
@@ -1450,6 +1575,7 @@ void Projection::ShrinkBulkRebuildCapacity() {
     namePool_.ShrinkToFit();
     parentToChildren_.ShrinkToFit();
     filenameExceptionalEntries_.shrink_to_fit();
+    nameCharMasks_.shrink_to_fit();
     for (auto& [trigram, posting] : filenameTrigramPostings_) {
         (void)trigram;
         posting.shrink_to_fit();

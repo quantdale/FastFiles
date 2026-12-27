@@ -20,4 +20,4 @@ This matrix separates what FastFiles supports by design from what this campaign 
 | Production-signed service/index | No current claim | Release prerequisite | Needs authorized signer/elevated host | — |
 | Clean-host install lifecycle | No current claim | Release procedure prepared | Needs clean elevated host/package | — |
 
-CI on `windows-latest` is build/test validation, not proof of every OS, display, network, removable, installer, or privileged-runtime row.
+CI on `windows-latest` covers build and policy validation, not proof of every OS, display, network, removable, installer, or privileged-runtime row.

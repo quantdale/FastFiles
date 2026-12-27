@@ -5,10 +5,12 @@
 #include <chrono>
 #include <cstring>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "ffipc/PipeFraming.h"
 #include "ffprotocol/Diagnostics.h"
+#include "ffprotocol/Frame.h"
 #include "ffprotocol/Records.h"
 
 #include "MftParser.h"
@@ -21,13 +23,45 @@ namespace ffindexsvc {
 namespace {
 
 constexpr uint32_t kBatchSize = 512;
+static_assert(kBatchSize <= ffprotocol::kMaxBatchRecordCount,
+              "kBatchSize must not exceed protocol kMaxBatchRecordCount");
 constexpr size_t kReadBufferSize = 64 * 1024;
 constexpr uint32_t kMaxMftRecordSize = 64 * 1024;
 constexpr size_t kMftSequenceNumberOffset = 16;
-constexpr std::chrono::milliseconds kIdlePollInterval{1000};
-constexpr std::chrono::milliseconds kIdlePollSliceInterval{100};
+constexpr std::chrono::milliseconds kIdlePollInterval{250};
+constexpr std::chrono::milliseconds kIdlePollSliceInterval{25};
 constexpr uint64_t kMftSegmentNumberMask = 0x0000FFFFFFFFFFFFull;
 constexpr uint32_t kUsnReasonFileDelete = 0x00000200;
+
+struct PendingUsnEntry {
+    DecodedUsnRecord decoded{};
+    size_t recordOffset = 0;
+    bool superseded = false;
+};
+
+size_t MaxJournalBatchRecordsBytes(ffprotocol::ProtocolVersion negotiatedVersion) noexcept {
+    size_t headerSize = sizeof(ffprotocol::JournalRecordBatchV3Header);
+    if (negotiatedVersion.major == 1) {
+        headerSize = sizeof(ffprotocol::JournalRecordBatchHeader);
+    } else if (!ffprotocol::ProtocolSupportsAllocatedSize(negotiatedVersion)) {
+        headerSize = sizeof(ffprotocol::JournalRecordBatchV2Header);
+    }
+    return static_cast<size_t>(ffprotocol::kMaxFrameSize)
+        - sizeof(ffprotocol::FrameHeader)
+        - headerSize
+        - 1u;
+}
+
+size_t UsnDeltaWireSizeBytes(const ffprotocol::UsnDeltaV3& delta,
+                             ffprotocol::ProtocolVersion negotiatedVersion) noexcept {
+    size_t fixedSize = sizeof(ffprotocol::UsnDeltaFixedV3);
+    if (negotiatedVersion.major == 1) {
+        fixedSize = sizeof(ffprotocol::UsnDeltaFixedV1);
+    } else if (!ffprotocol::ProtocolSupportsAllocatedSize(negotiatedVersion)) {
+        fixedSize = sizeof(ffprotocol::UsnDeltaFixedV2);
+    }
+    return fixedSize + delta.fileName.size() * sizeof(char16_t);
+}
 
 class ScopedVolumeHandle {
 public:
@@ -86,8 +120,14 @@ bool SendJournalBatch(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId 
         header.recordCount = serializedCount;
         header.latestUsn = latestUsn;
 
+        const uint64_t totalPayloadSize =
+            static_cast<uint64_t>(sizeof(header)) + serializedRecords.size();
+        if (static_cast<uint64_t>(sizeof(ffprotocol::FrameHeader)) + totalPayloadSize > ffprotocol::kMaxFrameSize) {
+            return false;
+        }
+
         std::vector<uint8_t> payload;
-        payload.reserve(sizeof(header) + serializedRecords.size());
+        payload.reserve(static_cast<size_t>(totalPayloadSize));
         const auto* headerBytes = reinterpret_cast<const uint8_t*>(&header);
         payload.insert(payload.end(), headerBytes, headerBytes + sizeof(header));
         payload.insert(payload.end(), serializedRecords.begin(), serializedRecords.end());
@@ -117,8 +157,14 @@ bool SendJournalBatch(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId 
         header.latestUsn = latestUsn;
         header.recordFormatVersion = 2;
 
+        const uint64_t totalPayloadSize =
+            static_cast<uint64_t>(sizeof(header)) + serializedRecords.size();
+        if (static_cast<uint64_t>(sizeof(ffprotocol::FrameHeader)) + totalPayloadSize > ffprotocol::kMaxFrameSize) {
+            return false;
+        }
+
         std::vector<uint8_t> payload;
-        payload.reserve(sizeof(header) + serializedRecords.size());
+        payload.reserve(static_cast<size_t>(totalPayloadSize));
         const auto* headerBytes = reinterpret_cast<const uint8_t*>(&header);
         payload.insert(payload.end(), headerBytes, headerBytes + sizeof(header));
         payload.insert(payload.end(), serializedRecords.begin(), serializedRecords.end());
@@ -137,8 +183,14 @@ bool SendJournalBatch(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId 
     header.latestUsn = latestUsn;
     header.recordFormatVersion = 3;
 
+    const uint64_t totalPayloadSize =
+        static_cast<uint64_t>(sizeof(header)) + serializedRecords.size();
+    if (static_cast<uint64_t>(sizeof(ffprotocol::FrameHeader)) + totalPayloadSize > ffprotocol::kMaxFrameSize) {
+        return false;
+    }
+
     std::vector<uint8_t> payload;
-    payload.reserve(sizeof(header) + serializedRecords.size());
+    payload.reserve(static_cast<size_t>(totalPayloadSize));
     const auto* headerBytes = reinterpret_cast<const uint8_t*>(&header);
     payload.insert(payload.end(), headerBytes, headerBytes + sizeof(header));
     payload.insert(payload.end(), serializedRecords.begin(), serializedRecords.end());
@@ -286,6 +338,9 @@ JournalStreamOutcome RunUsnJournalStream(
     std::vector<uint8_t> readBuffer(kReadBufferSize);
     std::vector<ffprotocol::UsnDeltaV3> batch;
     batch.reserve(kBatchSize);
+    std::vector<PendingUsnEntry> pendingEntries;
+    std::unordered_map<uint64_t, size_t> frnToPendingIndex;
+    const size_t maxBatchRecordsBytes = MaxJournalBatchRecordsBytes(negotiatedVersion);
     uint64_t latestUsnInBatch = resumeUsn;
     JournalStreamOutcome outcome = JournalStreamOutcome::Ended;
 
@@ -324,30 +379,65 @@ JournalStreamOutcome RunUsnJournalStream(
         USN nextUsn = 0;
         std::memcpy(&nextUsn, readBuffer.data(), sizeof(USN));
 
-        bool writeFailed = false;
+        // Pass 1: parse all valid USN records in this 64 KiB buffer and
+        // deduplicate repeated 64-bit FRNs before firing any MFT IOCTLs.
+        // Superseding the older slot in place while appending the newer entry
+        // keeps chronological USN ordering intact (so latestUsnInBatch stays
+        // monotonically non-decreasing) and preserves accumulated reason bits
+        // (e.g., RENAME_NEW_NAME, FILE_DELETE) via bitwise OR.
+        pendingEntries.clear();
+        frnToPendingIndex.clear();
         size_t offset = sizeof(USN);
-        while (offset + sizeof(USN_RECORD_COMMON_HEADER) <= readBytesReturned && !shouldStop.load() && !writeFailed) {
+        while (offset + sizeof(USN_RECORD_COMMON_HEADER) <= readBytesReturned && !shouldStop.load()) {
             USN_RECORD_COMMON_HEADER common{};
             std::memcpy(&common, readBuffer.data() + offset, sizeof(common));
-            if (common.RecordLength == 0 || offset + common.RecordLength > readBytesReturned) {
+            if (common.RecordLength == 0 || common.RecordLength > readBytesReturned - offset) {
                 break; // malformed trailing record -- stop parsing this read, next iteration continues from nextUsn
             }
 
             const auto decoded = DecodeUsnRecord(readBuffer.data() + offset, common.RecordLength);
-            if (!decoded) {
-                offset += common.RecordLength;
+            if (decoded) {
+                DecodedUsnRecord merged = *decoded;
+                const auto existingIt = frnToPendingIndex.find(merged.fileReferenceNumber);
+                if (existingIt != frnToPendingIndex.end()) {
+                    PendingUsnEntry& previous = pendingEntries[existingIt->second];
+                    merged.reason |= previous.decoded.reason;
+                    previous.superseded = true;
+                    existingIt->second = pendingEntries.size();
+                } else {
+                    frnToPendingIndex.emplace(merged.fileReferenceNumber, pendingEntries.size());
+                }
+                pendingEntries.push_back(PendingUsnEntry{merged, offset, false});
+            }
+
+            offset += common.RecordLength;
+        }
+
+        // Pass 2: re-enrich each unique active FRN at most once via MFT, then
+        // stream batched deltas.
+        bool writeFailed = false;
+        size_t batchSerializedBytes = 0;
+        for (const auto& entry : pendingEntries) {
+            if (shouldStop.load() || writeFailed) {
+                break;
+            }
+            if (entry.superseded) {
                 continue;
             }
 
+            const DecodedUsnRecord& decoded = entry.decoded;
             ffprotocol::UsnDeltaV3 delta{};
-            delta.fixed.usn = decoded->usn;
-            delta.fixed.fileReferenceNumber = decoded->fileReferenceNumber;
-            delta.fixed.parentFileReferenceNumber = decoded->parentFileReferenceNumber;
-            delta.fixed.reason = decoded->reason;
-            delta.fixed.timestamp = decoded->timestamp;
+            delta.fixed.usn = decoded.usn;
+            delta.fixed.fileReferenceNumber = decoded.fileReferenceNumber;
+            delta.fixed.parentFileReferenceNumber = decoded.parentFileReferenceNumber;
+            delta.fixed.reason = decoded.reason;
+            delta.fixed.timestamp = decoded.timestamp;
 
-            auto enriched = TryReenrichFromMft(volumeHandle.get(), decoded->fileReferenceNumber, recordSize, bytesPerSector,
-                                                mftOutputBuffer, mftScratch);
+            std::optional<ParsedMftRecord> enriched;
+            if ((decoded.reason & kUsnReasonFileDelete) == 0) {
+                enriched = TryReenrichFromMft(volumeHandle.get(), decoded.fileReferenceNumber, recordSize,
+                                              bytesPerSector, mftOutputBuffer, mftScratch);
+            }
             if (enriched) {
                 delta.fixed.parentFileReferenceNumber = enriched->parentFileReferenceNumber;
                 delta.fixed.creationTime = enriched->creationTime;
@@ -356,39 +446,52 @@ JournalStreamOutcome RunUsnJournalStream(
                 delta.fixed.sizeBytes = enriched->sizeBytes;
                 delta.fixed.allocatedSizeBytes = enriched->allocatedSizeBytes;
                 delta.fixed.fileAttributes = enriched->fileAttributes;
-                delta.fileName = enriched->fileName;
+                delta.fileName = std::move(enriched->fileName);
                 delta.fixed.fieldMask = ffprotocol::kUsnFieldParentId | ffprotocol::kUsnFieldName |
                                         ffprotocol::kUsnFieldSizeBytes | ffprotocol::kUsnFieldCreationTime |
                                         ffprotocol::kUsnFieldLastModifiedTime | ffprotocol::kUsnFieldLastAccessTime |
                                         ffprotocol::kUsnFieldAttributes | ffprotocol::kUsnFieldAllocatedSizeBytes;
             } else {
                 delta.fixed.sizeBytes = 0;
-                delta.fixed.fileAttributes = decoded->fileAttributes;
-                delta.fixed.lastModifiedTime = decoded->timestamp;
+                delta.fixed.fileAttributes = decoded.fileAttributes;
+                delta.fixed.lastModifiedTime = decoded.timestamp;
                 delta.fixed.fieldMask = ffprotocol::kUsnFieldParentId | ffprotocol::kUsnFieldName |
                                         ffprotocol::kUsnFieldLastModifiedTime | ffprotocol::kUsnFieldAttributes;
-                const size_t charCount = decoded->fileNameLength / sizeof(char16_t);
+                const size_t charCount = decoded.fileNameLength / sizeof(char16_t);
                 delta.fileName.resize(charCount);
                 if (charCount > 0) {
-                    std::memcpy(delta.fileName.data(), readBuffer.data() + offset + decoded->fileNameOffset,
+                    std::memcpy(delta.fileName.data(), readBuffer.data() + entry.recordOffset + decoded.fileNameOffset,
                                 charCount * sizeof(char16_t));
                 }
             }
             delta.fixed.fileNameLengthChars = static_cast<uint16_t>(delta.fileName.size());
 
             if (ffprotocol::IsFileNameLengthValid(delta.fixed.fileNameLengthChars)) {
-                batch.push_back(std::move(delta));
-                latestUsnInBatch = decoded->usn;
-                if (batch.size() >= kBatchSize) {
-                    if (!SendJournalBatch(pipe, writeMutex, volumeId, batch, latestUsnInBatch, negotiatedVersion, transportFailed)) {
+                const size_t deltaWireBytes = UsnDeltaWireSizeBytes(delta, negotiatedVersion);
+                if (!batch.empty() &&
+                    (batch.size() >= kBatchSize ||
+                     deltaWireBytes > maxBatchRecordsBytes - batchSerializedBytes)) {
+                    if (!SendJournalBatch(pipe, writeMutex, volumeId, batch, latestUsnInBatch,
+                                          negotiatedVersion, transportFailed)) {
                         writeFailed = true;
                         break;
                     }
                     batch.clear();
+                    batchSerializedBytes = 0;
+                }
+                batchSerializedBytes += deltaWireBytes;
+                batch.push_back(std::move(delta));
+                latestUsnInBatch = decoded.usn;
+                if (batch.size() >= kBatchSize) {
+                    if (!SendJournalBatch(pipe, writeMutex, volumeId, batch, latestUsnInBatch,
+                                          negotiatedVersion, transportFailed)) {
+                        writeFailed = true;
+                        break;
+                    }
+                    batch.clear();
+                    batchSerializedBytes = 0;
                 }
             }
-
-            offset += common.RecordLength;
         }
         if (writeFailed) {
             break;
@@ -401,7 +504,7 @@ JournalStreamOutcome RunUsnJournalStream(
                 break;
             }
             batch.clear();
-        } else {
+        } else if (pendingEntries.empty()) {
             // Caught up to the journal's current end -- task 5.5 requires
             // not blocking indefinitely, so this is a short, cancellable
             // sleep rather than a tight poll loop or a blocking read.

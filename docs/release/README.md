@@ -12,24 +12,18 @@ Use the composed readiness command for one structured local release review:
 pwsh ./verify/verify.ps1 release-readiness -Mode compose -Format json
 ```
 
-It reuses the existing verifier's build, protocol, filesystem, IPC, engine/service,
-policy, documentation, ASAN, and performance capabilities, then adds the existing
-release-candidate and production-artifact reports. The result records the exact
-commit, version, toolchain, host fingerprint, gate status, duration, diagnostics,
-and artifact paths. `SKIPPED` and `REQUIRED-BUT-UNAVAILABLE` remain explicit and are
-never promoted to `PASS`. Add `-IncludeInteractive` only on an attached desktop,
-and add `-IncludePrivileged -Elevate` only for an explicitly authorized disposable
-install/service run. Test-PKI signing is not implicit in release readiness and
-remains non-production diagnostic evidence.
+It reuses the verifier's build, IPC, engine/service, policy, documentation, and
+ASAN capabilities, then adds the release-candidate and production-artifact
+reports. The result records the exact commit, version, toolchain, host
+fingerprint, gate status, duration, diagnostics, and artifact paths. `SKIPPED`
+and `REQUIRED-BUT-UNAVAILABLE` remain explicit and are never promoted to `PASS`.
+Add `-IncludePrivileged -Elevate` only for an explicitly authorized disposable
+install/service run.
 
 Indexed-search release evidence includes the Phase 10 sustained-write contract:
 query-visible epochs invalidate only searchable state, operational scan/journal/
 reconciliation bookkeeping does not restart active searches, and a bounded
-durable SQLite snapshot is the fallback after relevant hybrid churn. Exercise
-the structural contention/fallback coverage through the existing
-`ffengine_index_pipeline_concurrency_tests`, UI lifecycle tests, and
-`ffengine_bench_large_index_scalability`; do not turn host-dependent timings
-into release thresholds.
+durable SQLite snapshot is the fallback after relevant hybrid churn.
 
 ## Portable unsigned validation candidate
 

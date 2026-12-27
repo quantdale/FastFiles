@@ -23,10 +23,6 @@ __pycache__/
 *.pyc
 all-edit-with-results-*.md
 
-# Generated benchmark raw dumps and logs (keep concise Markdown summaries).
-docs/benchmarks/*.json
-docs/benchmarks/*.log
-
 # Scratch wrappers and transient agent/tool workspaces.
 .tmp-ff/
 .kilo/

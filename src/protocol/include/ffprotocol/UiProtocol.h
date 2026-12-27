@@ -46,6 +46,8 @@ enum class UiMessageType : uint16_t {
     IndexedSearchResultV2 = 21, // Engine -> UI: indexed result with allocated-size fields
     ReleaseDirectoryWatches = 22,    // UI -> Engine: release child/target watches before mutation
     ReleaseDirectoryWatchesAck = 23, // Engine -> UI: watch release acknowledgement
+    RequestStorageSnapshot = 24,     // UI -> Engine: export in-RAM StorageSnapshot for a folder/drive
+    StorageSnapshotReady = 25,       // Engine -> UI: shared-memory section name + payload size
 };
 
 std::optional<UiMessageType> ToUiMessageType(uint16_t raw) noexcept;
@@ -297,6 +299,24 @@ struct ReleaseDirectoryWatchesAckPayload {
     uint32_t releasedCount;
 };
 
+enum class StorageSnapshotStatus : uint16_t {
+    Ready = 1,
+    NotIndexed = 2,
+    Failed = 3,
+};
+
+struct RequestStorageSnapshotHeader {
+    uint64_t requestId;
+    uint16_t scopePathLengthChars;
+};
+
+struct StorageSnapshotReadyHeader {
+    uint64_t requestId;
+    StorageSnapshotStatus status;
+    uint16_t sectionNameLengthChars;
+    uint64_t payloadBytes;
+};
+
 #pragma pack(pop)
 
 struct IndexedSearchRequest {
@@ -343,6 +363,7 @@ bool IsFolderAggregateStatusValid(FolderAggregateStatus status) noexcept;
 bool IsIndexedSearchStatusValid(IndexedSearchStatus status) noexcept;
 bool IsIndexedSearchScopeValid(uint8_t scope) noexcept;
 bool IsIndexedSearchSortValid(uint8_t sortField) noexcept;
+bool IsStorageSnapshotStatusValid(StorageSnapshotStatus status) noexcept;
 
 // Exact, overflow-checked request parser. The returned strings are copied only
 // after all fixed fields, lengths, and total payload size have been validated.
@@ -388,6 +409,32 @@ std::optional<ReleaseDirectoryWatchesRequest> ParseReleaseDirectoryWatchesReques
     const uint8_t* payload, size_t payloadSize);
 std::vector<uint8_t> SerializeReleaseDirectoryWatchesRequest(
     uint64_t requestId, const std::vector<std::wstring>& paths);
+
+struct RequestStorageSnapshot {
+    uint64_t requestId = 0;
+    std::wstring scopePath;
+};
+
+struct StorageSnapshotReady {
+    uint64_t requestId = 0;
+    StorageSnapshotStatus status = StorageSnapshotStatus::Failed;
+    uint64_t payloadBytes = 0;
+    std::wstring sectionName;
+};
+
+// Exact, overflow-checked parsers and serializers for the closed
+// StorageSnapshot control-plane messages (24/25). All bounds are checked
+// against kMaxFrameSize and kMaxPathLengthChars before allocation, and
+// trailing bytes are rejected.
+std::optional<RequestStorageSnapshot> ParseRequestStorageSnapshot(
+    const uint8_t* payload, size_t payloadSize);
+std::vector<uint8_t> SerializeRequestStorageSnapshot(
+    const RequestStorageSnapshot& request);
+
+std::optional<StorageSnapshotReady> ParseStorageSnapshotReady(
+    const uint8_t* payload, size_t payloadSize);
+std::vector<uint8_t> SerializeStorageSnapshotReady(
+    const StorageSnapshotReady& response);
 
 enum class UiFrameValidationResult {
     Valid,

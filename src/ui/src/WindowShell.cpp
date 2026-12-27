@@ -1,472 +1,3012 @@
 #include "WindowShell.h"
-#include "ShutdownDiagnostics.h"
-#include "ffui/AsyncWorkAdmission.h"
-#include "IconCache.h"
-#include "ThemeToggle.h"
-#include "UITheme.h"
-#include "UiComponents.h" // ui-v3: shared state-panel presentation for details
-
-#include "ConflictDialog.h"
-#include "ShellContextMenu.h"
-#include "BatchRenameDialog.h"
-#include "ArchiveOperations.h"
-#include "ExtendedPath.h"
-#include "OwnedMessageDrain.h"
-#include "Util.h"
-#include "ffprotocol/Diagnostics.h"
-#include "ffui/DropFeedbackLayout.h" // ui-v3 drag/drop: pure feedback-geometry seam
-#include "ffui/DisplayPath.h"
-#include "ffui/ResponsiveLayout.h"
-#include "ffui/SnapshotAggregate.h"
-#include "ffui/StorageLayout.h"
-#include "ffui/ColumnVisibility.h"
-#include "UiaHostQuery.h"
 
 #include <commctrl.h>
-#include <commdlg.h>
-#include <io.h>
-#include <utility>
-#include "QuickActions.h"
-
-#include <algorithm>
-#include <chrono>
-#include <cmath>
-#include <cstring>
-#include <filesystem>
-#include <iterator>
-#include <limits>
-#include <memory>
+#include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
+#include <shobjidl.h>
 #include <windowsx.h>
 #include <winreg.h>
 
-#ifdef _DEBUG
-#include "ffui/SelectionDiagnostics.h"
-#endif
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cwctype>
+#include <filesystem>
+#include <limits>
+#include <memory>
+#include <queue>
+#include <unordered_set>
+#include <utility>
+
+#include "BatchRenameDialog.h"
+#include "ConflictDialog.h"
+#include "EngineStatusPolicy.h"
+#include "ExtendedPath.h"
+#include "OwnedMessageDrain.h"
+#include "QuickActions.h"
+#include "RecentFolders.h"
+#include "ShellContextMenu.h"
+#include "ShutdownDiagnostics.h"
+#include "Util.h"
+#include "ffprotocol/Diagnostics.h"
+#include "ffprotocol/WindowsPath.h"
+#include "ffsearch/Query.h"
+#include "ffsearch/Search.h"
+#include "ffui/DisplayPath.h"
+#include "ffui/GuiShowCommand.h"
+#include "ffui/SnapshotPathLookup.h"
+
+#pragma comment(lib, "shlwapi.lib")
 
 namespace ffui {
-
 namespace {
-constexpr wchar_t kWindowClassName[] = L"FastFilesMainWindow";
-constexpr UINT WM_APP_REPAINT = WM_APP + 1;
-constexpr UINT WM_APP_SNAPSHOT_UPDATED = WM_APP + 11;
-constexpr UINT kMenuCopy = 1001;
-constexpr UINT kMenuCut = 1002;
-constexpr UINT kMenuPaste = 1003;
-constexpr UINT kMenuDelete = 1004;
-constexpr UINT kMenuPermanentDelete = 1005;
-constexpr UINT kMenuNewFolder = 1006;
-constexpr UINT kMenuThemeLight = 40001;
-constexpr UINT kMenuThemeDark = 40002;
-constexpr UINT kMenuThemeSystem = 40003;
-constexpr UINT kMenuResetSettings = 40004;
-constexpr UINT kMenuOperationDetails = 40009;
-constexpr UINT kMenuForgetUnavailableDrive = 40010;
-constexpr UINT kMenuExportDiagnostics = 40011;
-constexpr UINT kForgetDriveCommandBase = 41000;
-constexpr size_t kMaxForgetDriveMenuItems = 1000;
-constexpr UINT WM_APP_PREVIEW_READY = WM_APP + 3;
-constexpr UINT WM_APP_UNAVAILABLE_VOLUMES = WM_APP + 4;
-constexpr UINT WM_APP_FORGET_VOLUME_RESULT = WM_APP + 5;
-constexpr UINT WM_APP_FOLDER_AGGREGATE = WM_APP + 9;
-constexpr UINT WM_APP_ENGINE_STATUS = WM_APP + 7;
-constexpr UINT WM_APP_DRIVES_READY = WM_APP + 62;
-constexpr UINT WM_APP_ARCHIVE_DONE = WM_APP + 63;
-constexpr UINT WM_APP_PRERELEASE_QUICKLOOK = WM_APP + 64;
-constexpr UINT kContextCommandBase = 20000;
-constexpr UINT kMenuMoreWindowsOptions = 40020;
-constexpr UINT_PTR kWorkspaceSaveTimer = 0xF1F1;
-constexpr UINT_PTR kUiScrollAnimTimer = 0xF1F2;
-// Bounds for the per-path type-name cache and its in-flight lookup list.
-constexpr size_t kMaxFileTypeCacheEntries = 4096;
-constexpr size_t kMaxInFlightFileTypeLookups = 32;
 
-struct ShellPreReleaseState {
-    std::atomic<bool> shuttingDown{false};
-    std::atomic<bool> uiWindowClosing{false};
-    std::mutex mutex;
-    uintptr_t nextToken = 1;
-    std::map<uintptr_t, std::vector<std::wstring>> pendingQuickLook;
+constexpr wchar_t kWindowClassName[] = L"FastFilesMainWindow";
+
+// Private shell-owned WM_APP messages (non-overlapping with FileOperations,
+// IconCache, ThumbnailCache, QuickLookWindow, GalleryView, SettingsDialog).
+constexpr UINT WM_APP_SNAPSHOT_UPDATED     = WM_APP + 80;
+constexpr UINT WM_APP_ENGINE_STATUS        = WM_APP + 81;
+constexpr UINT WM_APP_DIRECTORY_ERROR      = WM_APP + 82;
+constexpr UINT WM_APP_FOLDER_AGGREGATE     = WM_APP + 83;
+constexpr UINT WM_APP_PREVIEW_READY        = WM_APP + 84;
+constexpr UINT WM_APP_LOCAL_FOLDER_READY   = WM_APP + 85;
+constexpr UINT WM_APP_INDEXED_SEARCH_RESULT = WM_APP + 86;
+constexpr UINT WM_APP_LOCAL_SEARCH_RESULT  = WM_APP + 87;
+constexpr UINT WM_APP_STORAGE_PROGRESS     = WM_APP + 88;
+constexpr UINT WM_APP_ARCHIVE_DONE         = WM_APP + 89;
+constexpr UINT WM_APP_DRIVES_READY         = WM_APP + 90;
+constexpr UINT WM_APP_STORAGE_SNAPSHOT_READY = WM_APP + 91;
+
+// Timers
+constexpr UINT_PTR kTimerSearchDebounce    = 1001;
+constexpr UINT_PTR kTimerStatusNoticeClear = 1002;
+constexpr UINT_PTR kTimerMarqueeScroll     = 1003;
+constexpr UINT_PTR kTimerTypeAheadClear    = 1004;
+constexpr UINT_PTR kTimerTreemapRebake     = 1005;
+
+constexpr UINT kSearchDebounceMs           = 25;
+constexpr UINT kStatusNoticeDurationMs     = 4000;
+constexpr UINT kMarqueeScrollIntervalMs    = 16;
+constexpr UINT kTypeAheadCheckIntervalMs   = 400;
+constexpr UINT kTreemapRebakeDelayMs       = 65;
+
+constexpr size_t kMaxClosedTabs            = 20;
+constexpr size_t kMaxFolderAggregateBatch  = 64;
+constexpr size_t kMaxStorageTreeCacheEntries = 6;
+constexpr uint64_t kLocalSearchCacheTtlMs  = 60000;
+constexpr uint32_t kMaxSearchResults       = 1000;
+constexpr size_t kLocalFallbackMaxVisited  = 15000;
+constexpr uint64_t kLocalFallbackBudgetMs  = 350;
+constexpr float kSplitDividerDip           = 4.0f;
+
+struct LocalFolderPayload {
+    int paneIndex = 0;
+    uint64_t generation = 0;
+    std::wstring path;
+    bool preserveSelection = false;
+    std::wstring selectName;
+    std::optional<ffprotocol::SnapshotDirectory> directory;
 };
 
-std::mutex gShellPreReleaseMapMutex;
-std::map<const WindowShell*, std::shared_ptr<ShellPreReleaseState>> gShellPreReleaseStates;
+struct IndexedSearchPayload {
+    uint64_t generation = 0;
+    ffprotocol::IndexedSearchResponse response;
+};
 
-std::shared_ptr<ShellPreReleaseState> GetOrCreatePreReleaseState(const WindowShell* shell) {
-    std::lock_guard<std::mutex> lock(gShellPreReleaseMapMutex);
-    auto& entry = gShellPreReleaseStates[shell];
-    if (!entry) {
-        entry = std::make_shared<ShellPreReleaseState>();
+struct LocalSearchPayload {
+    uint64_t generation = 0;
+    std::vector<ffsearch::SearchResult> results;
+    bool truncated = false;
+    double elapsedMs = 0.0;
+};
+
+struct StorageProgressPayload {
+    uint64_t generation = 0;
+    uint64_t filesScanned = 0;
+    uint64_t foldersScanned = 0;
+    uint64_t totalBytes = 0;
+    std::shared_ptr<const StorageTree> snapshot;
+};
+
+struct StorageSnapshotReadyPayload {
+    uint64_t generation = 0;
+    std::wstring scopePath;
+    ffprotocol::StorageSnapshotStatus status = ffprotocol::StorageSnapshotStatus::Failed;
+    std::shared_ptr<const StorageTree> tree;
+};
+
+struct PreviewReadyPayload {
+    uint64_t requestId = 0;
+    PreviewResult result;
+};
+
+struct DirectoryErrorMsgPayload {
+    std::wstring path;
+    ffprotocol::DirectoryErrorReason reason = ffprotocol::DirectoryErrorReason::AccessDenied;
+};
+
+struct DrivesReadyPayload {
+    std::vector<DriveMetadata> drives;
+};
+
+std::wstring LowerWide(std::wstring_view text) {
+    std::wstring out;
+    out.reserve(text.size());
+    for (wchar_t ch : text) {
+        out.push_back(static_cast<wchar_t>(std::towlower(ch)));
     }
-    return entry;
+    return out;
 }
 
-std::shared_ptr<ShellPreReleaseState> FindPreReleaseState(const WindowShell* shell) {
-    std::lock_guard<std::mutex> lock(gShellPreReleaseMapMutex);
-    const auto it = gShellPreReleaseStates.find(shell);
-    return it != gShellPreReleaseStates.end() ? it->second : nullptr;
+std::wstring UpperWide(std::wstring_view text) {
+    std::wstring out;
+    out.reserve(text.size());
+    for (wchar_t ch : text) {
+        out.push_back(static_cast<wchar_t>(std::towupper(ch)));
+    }
+    return out;
 }
 
-void RemovePreReleaseState(const WindowShell* shell) {
-    std::lock_guard<std::mutex> lock(gShellPreReleaseMapMutex);
-    gShellPreReleaseStates.erase(shell);
+std::wstring ExtractExtensionLower(std::wstring_view name) {
+    const size_t dot = name.rfind(L'.');
+    if (dot == std::wstring_view::npos || dot == 0 || dot + 1 >= name.size()) {
+        return {};
+    }
+    return LowerWide(name.substr(dot));
 }
 
-bool IsNativeTextInput(HWND hwnd) {
-    if (hwnd == nullptr) return false;
-    wchar_t className[32]{};
-    const int length = GetClassNameW(hwnd, className, static_cast<int>(std::size(className)));
-    return length > 0 && (_wcsicmp(className, L"Edit") == 0 || _wcsicmp(className, L"RichEdit20W") == 0);
+std::wstring DescribeTypeLabel(bool isDirectory, const std::wstring& extLower) {
+    if (isDirectory) return L"File folder";
+    if (extLower.empty()) return L"File";
+    if (extLower == L".txt") return L"Text Document";
+    if (extLower == L".md") return L"Markdown Document";
+    if (extLower == L".pdf") return L"PDF Document";
+    if (extLower == L".doc" || extLower == L".docx") return L"Word Document";
+    if (extLower == L".xls" || extLower == L".xlsx") return L"Excel Worksheet";
+    if (extLower == L".ppt" || extLower == L".pptx") return L"PowerPoint Presentation";
+    if (extLower == L".png") return L"PNG Image";
+    if (extLower == L".jpg" || extLower == L".jpeg") return L"JPEG Image";
+    if (extLower == L".webp") return L"WebP Image";
+    if (extLower == L".gif") return L"GIF Image";
+    if (extLower == L".svg") return L"SVG Image";
+    if (extLower == L".mp4" || extLower == L".mkv" || extLower == L".mov" || extLower == L".avi") {
+        return L"Video File";
+    }
+    if (extLower == L".mp3" || extLower == L".wav" || extLower == L".flac" || extLower == L".ogg") {
+        return L"Audio File";
+    }
+    if (extLower == L".zip") return L"Compressed (zipped) Folder";
+    if (extLower == L".7z" || extLower == L".rar" || extLower == L".tar" || extLower == L".gz") {
+        return L"Archive File";
+    }
+    if (extLower == L".exe") return L"Application";
+    if (extLower == L".dll") return L"Application extension";
+    if (extLower == L".lnk") return L"Shortcut";
+    if (extLower == L".json") return L"JSON File";
+    if (extLower == L".xml") return L"XML File";
+    if (extLower == L".html" || extLower == L".htm") return L"HTML Document";
+    if (extLower == L".cpp" || extLower == L".cc" || extLower == L".cxx") return L"C++ Source";
+    if (extLower == L".h" || extLower == L".hpp") return L"C/C++ Header";
+    if (extLower == L".py") return L"Python Source";
+    if (extLower == L".js" || extLower == L".ts") return L"Script File";
+    if (extLower == L".ps1") return L"Windows PowerShell Script";
+    if (extLower == L".bat" || extLower == L".cmd") return L"Windows Batch File";
+
+    std::wstring upperExt = UpperWide(extLower.substr(1));
+    return upperExt + L" File";
 }
 
-bool UiInteractionDiagnosticsEnabled() {
-    wchar_t value[8]{};
-    const DWORD length = GetEnvironmentVariableW(L"FASTFILES_UIA_DIAGNOSTICS", value,
-                                                  static_cast<DWORD>(std::size(value)));
-    return length == 1 && value[0] == L'1';
+std::wstring FormatDisplayName(const std::wstring& rawName, bool isDirectory,
+                               const std::wstring& extLower, bool showExtensions) {
+    if (showExtensions || isDirectory || extLower.empty()) return rawName;
+    if (rawName.size() > extLower.size()) {
+        return rawName.substr(0, rawName.size() - extLower.size());
+    }
+    return rawName;
 }
 
-void AppendUiCommandDiagnostic(const std::wstring& commandId, bool accepted,
-                               size_t workspacePaneCountBefore, size_t workspacePaneCountAfter,
-                               size_t activePaneBefore, size_t activePaneAfter,
-                               bool viewDualBefore, bool viewDualAfter) {
-    if (!UiInteractionDiagnosticsEnabled()) return;
-    ffprotocol::DiagnosticEvent event{};
-    event.category = ffprotocol::DiagnosticCategory::UiInteraction;
-    event.code = ffprotocol::DiagnosticCode::FFDIAG_UI_COMMAND_DISPATCHED;
-    event.state = L"command=" + commandId + L";accepted=" + (accepted ? L"true" : L"false") +
-        L";workspacePaneCountBefore=" + std::to_wstring(workspacePaneCountBefore) +
-        L";workspacePaneCountAfter=" + std::to_wstring(workspacePaneCountAfter) +
-        L";activePaneBefore=" + std::to_wstring(activePaneBefore) +
-        L";activePaneAfter=" + std::to_wstring(activePaneAfter) +
-        L";viewDualBefore=" + (viewDualBefore ? L"true" : L"false") +
-        L";viewDualAfter=" + (viewDualAfter ? L"true" : L"false");
-    event.outcome = accepted ? L"accepted" : L"rejected";
-    ffprotocol::AppendDiagnostic(event, ffprotocol::DiagnosticFormat::Json);
+std::wstring NormalizeFolderPath(std::wstring path) {
+    if (path.empty()) return path;
+    std::replace(path.begin(), path.end(), L'/', L'\\');
+    path = StripDisplayPathPrefix(std::move(path));
+    if (path.size() == 2 && std::iswalpha(path[0]) && path[1] == L':') {
+        path.push_back(L'\\');
+        return path;
+    }
+    while (path.size() > 3 && path.back() == L'\\') {
+        path.pop_back();
+    }
+    return path;
+}
+
+std::wstring ParentDirectoryOf(const std::wstring& path) {
+    if (path.empty()) return {};
+    const std::wstring norm = NormalizeFolderPath(path);
+    if (norm.size() <= 3 && norm.size() >= 2 && norm[1] == L':') {
+        return {};
+    }
+    const size_t sep = norm.find_last_of(L'\\');
+    if (sep == std::wstring::npos) return {};
+    if (sep == 2 && norm[1] == L':') {
+        return norm.substr(0, 3);
+    }
+    if (sep == 0) return {};
+    return norm.substr(0, sep);
 }
 
 std::wstring FileNameOf(const std::wstring& path) {
-    const size_t slash = path.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? path : path.substr(slash + 1);
-}
-
-std::wstring ExtensionOf(const std::wstring& path) {
-    const std::wstring name = FileNameOf(path);
-    const size_t dot = name.find_last_of(L'.');
-    return dot == std::wstring::npos ? L"" : name.substr(dot);
-}
-
-std::wstring FormatTime(const FILETIME& time) {
-    // A zero FILETIME is "no timestamp available" (e.g. a failed attribute
-    // fetch), not the year 1601 -- render it as an em-dash.
-    if (time.dwHighDateTime == 0 && time.dwLowDateTime == 0) return L"\u2014";
-    FILETIME localFileTime{};
-    SYSTEMTIME local{};
-    if (!FileTimeToLocalFileTime(&time, &localFileTime) || !FileTimeToSystemTime(&localFileTime, &local)) return L"Unavailable";
-    wchar_t buffer[64]{};
-    swprintf_s(buffer, L"%04u-%02u-%02u %02u:%02u", local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute);
-    return buffer;
-}
-
-std::wstring FormatAttributes(uint32_t attributes) {
-    std::wstring result;
-    const auto add = [&result](const wchar_t* name) { if (!result.empty()) result += L", "; result += name; };
-    if ((attributes & FILE_ATTRIBUTE_READONLY) != 0) add(L"Read-only");
-    if ((attributes & FILE_ATTRIBUTE_HIDDEN) != 0) add(L"Hidden");
-    if ((attributes & FILE_ATTRIBUTE_SYSTEM) != 0) add(L"System");
-    if ((attributes & FILE_ATTRIBUTE_ARCHIVE) != 0) add(L"Archive");
-    return result.empty() ? L"Normal" : result;
-}
-
-std::wstring FormatUnavailableVolume(const ffprotocol::UnavailableVolumeRecord& record) {
-    GUID guid{};
-    static_assert(sizeof(guid) == sizeof(record.volumeGuid));
-    std::memcpy(&guid, record.volumeGuid, sizeof(guid));
-    wchar_t guidText[40]{};
-    if (StringFromGUID2(guid, guidText, static_cast<int>(std::size(guidText))) == 0) {
-        wcscpy_s(guidText, L"{unknown-volume-guid}");
+    if (path.empty()) return {};
+    const std::wstring norm = NormalizeFolderPath(path);
+    if (norm.size() <= 3 && norm.size() >= 2 && norm[1] == L':') {
+        return norm;
     }
-    wchar_t serialText[16]{};
-    swprintf_s(serialText, L"%08X", record.serialNumber);
-    return std::wstring(guidText) + L"  (serial " + serialText + L", "
-        + std::to_wstring(record.entryCount) + L" indexed entries)";
+    const size_t sep = norm.find_last_of(L'\\');
+    if (sep == std::wstring::npos || sep + 1 >= norm.size()) return norm;
+    return norm.substr(sep + 1);
 }
 
-#ifdef _DEBUG
-std::wstring FormatSelectionProbeIdentity(const std::optional<SelectionIdentity>& identity) {
-    if (!identity) return {};
-    if (!identity->hasStableFileId) return L"path:" + identity->path;
-    return L"indexed:" + std::to_wstring(identity->volumeRowId) + L":" +
-           std::to_wstring(identity->fileIdHigh) + L":" + std::to_wstring(identity->fileIdLow);
+bool PathExistsOnDisk(const std::wstring& path) {
+    if (path.empty()) return false;
+    return GetFileAttributesW(ExtendedLengthPath(path).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-std::wstring FormatSelectionProbeState(const SelectionDiagnostics& diagnostics) {
-    const std::wstring selectedPath = diagnostics.selectedIdentity
-        ? diagnostics.selectedIdentity->path : std::wstring{};
-    const std::wstring focusedIdentity = FormatSelectionProbeIdentity(diagnostics.focusedIdentity);
-    const std::wstring selectedIdentity = FormatSelectionProbeIdentity(diagnostics.selectedIdentity);
-    std::wstring visibleItems;
-    for (const auto& item : diagnostics.visibleItemNames) {
-        if (!visibleItems.empty()) visibleItems += L"|";
-        visibleItems += item;
+bool IsDirectoryOnDisk(const std::wstring& path) {
+    if (path.empty()) return false;
+    const DWORD attrs = GetFileAttributesW(ExtendedLengthPath(path).c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+std::wstring ReadEnvVarString(const wchar_t* name) {
+    if (!name || name[0] == L'\0') return {};
+    const DWORD len = GetEnvironmentVariableW(name, nullptr, 0);
+    if (len <= 1) return {};
+    std::wstring buf(len, L'\0');
+    const DWORD written = GetEnvironmentVariableW(name, buf.data(), len);
+    if (written == 0 || written >= len) return {};
+    buf.resize(written);
+    return buf;
+}
+
+std::wstring GetKnownFolderPathSafe(REFKNOWNFOLDERID folderId) {
+    PWSTR raw = nullptr;
+    if (FAILED(SHGetKnownFolderPath(folderId, KF_FLAG_DEFAULT, nullptr, &raw)) || raw == nullptr) {
+        return {};
     }
-    return L"ActivePath=" + diagnostics.activePath + L"\n" +
-           L"VisibleItems=" + visibleItems + L"\n" +
-           L"SelectedPath=" + selectedPath + L"\n" +
-           L"SelectedIdentity=" + selectedIdentity + L"\n" +
-           L"SelectedIndex=" + std::to_wstring(diagnostics.selectedIndex) + L"\n" +
-           L"FocusedIdentity=" + focusedIdentity + L"\n" +
-           L"FocusedIndex=" + std::to_wstring(diagnostics.focusedIndex) + L"\n" +
-           L"OperationTarget=" + diagnostics.operationTarget + L"\n";
-}
-#endif
+    std::wstring result(raw);
+    CoTaskMemFree(raw);
+    return NormalizeFolderPath(std::move(result));
 }
 
-WindowShell::WindowShell() : previewController_([this](uint64_t requestId, PreviewResult result) {
-    // Publish immutably: RenderDetails takes only this shared_ptr under the
-    // lock, so a large decoded image is never deep-copied per paint frame.
-    const auto state = result.state;
-    auto payload = std::make_shared<const PreviewResult>(std::move(result));
-    std::lock_guard<std::mutex> lock(previewMutex_);
-    if (requestId == activePreviewRequest_) {
-        preview_ = std::move(payload);
-        switch (state) {
-            case PreviewState::Ready: columnView_.SetUiaDetailsStatus(L"Preview: Ready"); break;
-            case PreviewState::TooLarge: columnView_.SetUiaDetailsStatus(L"Preview: Too large"); break;
-            case PreviewState::PermissionDenied: columnView_.SetUiaDetailsStatus(L"Preview: Permission denied"); break;
-            case PreviewState::Unavailable: columnView_.SetUiaDetailsStatus(L"Preview: Unavailable"); break;
-            case PreviewState::CloudPlaceholder: columnView_.SetUiaDetailsStatus(L"Preview: Cloud-only file"); break;
-            case PreviewState::Disabled: columnView_.SetUiaDetailsStatus(L"Preview: Disabled"); break;
-            case PreviewState::Loading: columnView_.SetUiaDetailsStatus(L"Preview: Loading"); break;
-            case PreviewState::Unsupported: columnView_.SetUiaDetailsStatus(L"Preview: Unsupported"); break;
+std::wstring DefaultSystemDriveRoot() {
+    wchar_t winDir[MAX_PATH]{};
+    const UINT n = GetWindowsDirectoryW(winDir, static_cast<UINT>(std::size(winDir)));
+    if (n >= 2 && winDir[1] == L':') {
+        return std::wstring{static_cast<wchar_t>(std::towupper(winDir[0])), L':', L'\\'};
+    }
+    return L"C:\\";
+}
+
+uint64_t FileTimeToU64(const FILETIME& ft) noexcept {
+    ULARGE_INTEGER ui{};
+    ui.LowPart = ft.dwLowDateTime;
+    ui.HighPart = ft.dwHighDateTime;
+    return ui.QuadPart;
+}
+
+std::wstring PickUniqueNameInFolder(const std::wstring& dir, const std::wstring& stem,
+                                    const std::wstring& ext) {
+    std::wstring candidate = stem + ext;
+    if (!PathExistsOnDisk(JoinPath(dir, candidate))) {
+        return candidate;
+    }
+    for (int i = 2; i < 10000; ++i) {
+        candidate = stem + L" (" + std::to_wstring(i) + L")" + ext;
+        if (!PathExistsOnDisk(JoinPath(dir, candidate))) {
+            return candidate;
         }
-        const HWND target = hwnd_.load();
-        if (target != nullptr) PostMessageW(target, WM_APP_PREVIEW_READY, 0, 0);
     }
-}) {}
+    return stem + L" (new)" + ext;
+}
+
+ExplorerFileItem SnapshotEntryToExplorerItem(const std::wstring& folderPath,
+                                             const ffprotocol::SnapshotDirectoryEntry& entry,
+                                             bool showExtensions) {
+    ExplorerFileItem item{};
+    item.isDirectory = entry.isDirectory;
+    item.extension = item.isDirectory ? std::wstring{} : ExtractExtensionLower(entry.name);
+    item.name = FormatDisplayName(entry.name, item.isDirectory, item.extension, showExtensions);
+    item.parentPath = folderPath;
+    item.fullPath = JoinPath(folderPath, entry.name);
+    item.typeLabel = DescribeTypeLabel(item.isDirectory, item.extension);
+    item.sizeBytes = entry.sizeBytes;
+    item.allocatedSizeBytes = entry.allocatedSizeBytes;
+    item.allocatedSizeKnown = entry.allocatedSizeKnown;
+    item.modifiedTime = entry.lastModifiedTime;
+    item.createdTime = entry.creationTime;
+    item.attributes = entry.attributes;
+    item.isCloudPlaceholder = IsCloudPlaceholderAttributes(entry.attributes);
+    item.isHidden = (entry.attributes & FILE_ATTRIBUTE_HIDDEN) != 0;
+    item.persistentIndexed = (entry.volumeRowId != 0);
+    item.volumeRowId = entry.volumeRowId;
+    item.frn = entry.fileIdLow;
+    item.parentFrn = entry.parentIdLow;
+    return item;
+}
+
+ExplorerFileItem IndexedCandidateToExplorerItem(const ffprotocol::IndexedSearchCandidate& cand,
+                                                const std::wstring& primaryTerm,
+                                                bool showExtensions) {
+    ExplorerFileItem item{};
+    item.isDirectory = cand.isDirectory;
+    item.extension = item.isDirectory ? std::wstring{} : ExtractExtensionLower(cand.name);
+    item.name = FormatDisplayName(cand.name, item.isDirectory, item.extension, showExtensions);
+    item.parentPath = NormalizeFolderPath(cand.folder);
+    item.fullPath = JoinPath(item.parentPath, cand.name);
+    item.typeLabel = DescribeTypeLabel(item.isDirectory, item.extension);
+    item.sizeBytes = cand.sizeBytes;
+    item.allocatedSizeBytes = cand.allocatedSizeBytes;
+    item.allocatedSizeKnown = cand.allocatedSizeKnown;
+    item.modifiedTime = cand.modifiedTime;
+    item.createdTime = cand.createdTime;
+    item.persistentIndexed = cand.persistentIndexed;
+    item.volumeRowId = cand.volumeId;
+    item.frn = cand.id;
+    item.parentFrn = cand.parentId;
+    if (!primaryTerm.empty()) {
+        ffsearch::Candidate c{};
+        c.name = cand.name;
+        c.folder = item.parentPath;
+        item.matchTier = ffsearch::ClassifyMatch(c, primaryTerm);
+    }
+    return item;
+}
+
+ExplorerFileItem SearchResultToExplorerItem(const ffsearch::SearchResult& res,
+                                            bool showExtensions) {
+    ExplorerFileItem item{};
+    item.isDirectory = res.candidate.isDirectory;
+    item.extension = item.isDirectory ? std::wstring{} : ExtractExtensionLower(res.candidate.name);
+    item.name = FormatDisplayName(res.candidate.name, item.isDirectory, item.extension, showExtensions);
+    item.parentPath = NormalizeFolderPath(res.candidate.folder);
+    item.fullPath = JoinPath(item.parentPath, res.candidate.name);
+    item.typeLabel = DescribeTypeLabel(item.isDirectory, item.extension);
+    item.sizeBytes = res.candidate.sizeBytes;
+    item.allocatedSizeBytes = res.candidate.allocatedSizeBytes;
+    item.allocatedSizeKnown = res.candidate.allocatedSizeKnown;
+    item.modifiedTime = res.candidate.modifiedTime;
+    item.createdTime = res.candidate.createdTime;
+    item.persistentIndexed = res.candidate.persistentIndexed;
+    item.volumeRowId = res.candidate.volumeId;
+    item.frn = res.candidate.id;
+    item.parentFrn = res.candidate.parentId;
+    item.matchTier = res.tier;
+    return item;
+}
+
+bool IsPathUnderPrefix(const std::wstring& path, const std::wstring& prefix) {
+    if (prefix.empty()) return true;
+    const std::wstring normPath = NormalizeFolderPath(path);
+    const std::wstring normPrefix = NormalizeFolderPath(prefix);
+    if (normPath.size() < normPrefix.size()) return false;
+    if (_wcsnicmp(normPath.c_str(), normPrefix.c_str(), normPrefix.size()) != 0) return false;
+    if (normPath.size() == normPrefix.size()) return true;
+    if (normPrefix.back() == L'\\') return true;
+    return normPath[normPrefix.size()] == L'\\';
+}
+
+bool HasVisibleMonitorIntersection(const RECT& r) {
+    return MonitorFromRect(&r, MONITOR_DEFAULTTONULL) != nullptr;
+}
+
+// Cloud-placeholder-safe bounded BFS used only when FastFilesEngine is offline
+// or lacks persistent coverage for the requested search scope. Never opens file
+// content and skips reparse-point directories to prevent loops/hydration.
+void CollectLocalSearchCandidates(std::stop_token stopToken,
+                                  const std::vector<std::wstring>& roots,
+                                  const std::shared_ptr<const SnapshotReadResult>& snapshot,
+                                  const std::wstring& scopeFilterPath,
+                                  std::vector<ffsearch::Candidate>& outCandidates) {
+    std::unordered_set<std::wstring> seen;
+    seen.reserve(2048);
+
+    auto tryAdd = [&](ffsearch::Candidate&& c) {
+        std::wstring key = LowerWide(JoinPath(c.folder, c.name));
+        if (seen.insert(std::move(key)).second) {
+            outCandidates.push_back(std::move(c));
+        }
+    };
+
+    // 1. Seed instantaneously from cached engine snapshot directories.
+    if (snapshot) {
+        for (const auto& [dirPath, dir] : snapshot->directories) {
+            if (stopToken.stop_requested()) return;
+            if (dir.status != ffprotocol::DirectoryEnumerationStatus::Success) continue;
+            if (!scopeFilterPath.empty() && !IsPathUnderPrefix(dirPath, scopeFilterPath)) continue;
+            const std::wstring normDir = NormalizeFolderPath(dirPath);
+            for (const auto& entry : dir.entries) {
+                ffsearch::Candidate c{};
+                c.name = entry.name;
+                c.folder = normDir;
+                c.sizeBytes = entry.sizeBytes;
+                c.allocatedSizeBytes = entry.allocatedSizeBytes;
+                c.allocatedSizeKnown = entry.allocatedSizeKnown;
+                c.modifiedTime = entry.lastModifiedTime;
+                c.createdTime = entry.creationTime;
+                c.isDirectory = entry.isDirectory;
+                c.volumeId = entry.volumeRowId;
+                c.id = entry.fileIdLow;
+                c.parentId = entry.parentIdLow;
+                c.persistentIndexed = (entry.volumeRowId != 0);
+                tryAdd(std::move(c));
+                if (outCandidates.size() >= kLocalFallbackMaxVisited) return;
+            }
+        }
+    }
+
+    // 2. Bounded cloud-safe local BFS walk.
+    const uint64_t deadlineMs = GetTickCount64() + kLocalFallbackBudgetMs;
+    std::queue<std::pair<std::wstring, int>> dirQueue;
+    std::unordered_set<std::wstring> visitedDirs;
+    for (const auto& r : roots) {
+        const std::wstring norm = NormalizeFolderPath(r);
+        if (norm.empty()) continue;
+        if (visitedDirs.insert(LowerWide(norm)).second) {
+            dirQueue.emplace(norm, 0);
+        }
+    }
+
+    constexpr int kMaxDepth = 10;
+    size_t visitedCount = 0;
+
+    while (!dirQueue.empty() && !stopToken.stop_requested()) {
+        if ((visitedCount & 127u) == 0u && GetTickCount64() >= deadlineMs) {
+            break;
+        }
+        auto [currentDir, depth] = std::move(dirQueue.front());
+        dirQueue.pop();
+
+        const std::wstring pattern = ExtendedLengthPath(JoinPath(currentDir, L"*"));
+        WIN32_FIND_DATAW fd{};
+        HANDLE hFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd,
+                                        FindExSearchNameMatch, nullptr,
+                                        FIND_FIRST_EX_LARGE_FETCH);
+        if (hFind == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+
+        do {
+            if (stopToken.stop_requested()) break;
+            if (fd.cFileName[0] == L'.' &&
+                (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0'))) {
+                continue;
+            }
+            const bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            const bool isReparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+            ffsearch::Candidate c{};
+            c.name = fd.cFileName;
+            c.folder = currentDir;
+            c.isDirectory = isDir;
+            c.sizeBytes = isDir ? 0ULL : ((static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow);
+            c.modifiedTime = FileTimeToU64(fd.ftLastWriteTime);
+            c.createdTime = FileTimeToU64(fd.ftCreationTime);
+            c.persistentIndexed = false;
+            tryAdd(std::move(c));
+
+            ++visitedCount;
+            if (visitedCount >= kLocalFallbackMaxVisited) break;
+
+            if (isDir && !isReparse && depth < kMaxDepth) {
+                // Skip noisy system/VCS folders when doing broad user-profile fallback.
+                const std::wstring lowerName = LowerWide(fd.cFileName);
+                if (lowerName != L"$recycle.bin" && lowerName != L"system volume information" &&
+                    lowerName != L"node_modules" && lowerName != L".git") {
+                    std::wstring childDir = JoinPath(currentDir, fd.cFileName);
+                    if (visitedDirs.insert(LowerWide(childDir)).second) {
+                        dirQueue.emplace(std::move(childDir), depth + 1);
+                    }
+                }
+            }
+        } while (FindNextFileW(hFind, &fd) != FALSE);
+
+        FindClose(hFind);
+        if (visitedCount >= kLocalFallbackMaxVisited) break;
+    }
+}
+
+std::shared_ptr<StorageTree> BuildStorageTreeFromSnapshot(
+    const ffprotocol::StorageSnapshotPayload& payload,
+    bool useAllocatedForOrder,
+    uint64_t elapsedMs) {
+    if (payload.nodes.empty()) {
+        return nullptr;
+    }
+
+    auto tree = std::make_shared<StorageTree>();
+    tree->rootPath = NormalizeFolderPath(payload.rootPath);
+    tree->extensions.emplace_back(); // id 0 = none / folder
+    tree->namePool = payload.namePool;
+
+    const uint32_t nodeCount = static_cast<uint32_t>(payload.nodes.size());
+
+    // Build CSR adjacency lists in O(N) so every directory's children are emitted
+    // as a strictly contiguous slice [firstChildIdx, firstChildIdx + childCount),
+    // matching StorageTree::FinalizeRollups()'s exact invariant.
+    std::vector<uint32_t> childCounts(nodeCount, 0);
+    for (uint32_t i = 1; i < nodeCount; ++i) {
+        const uint32_t parent = payload.nodes[i].parentIdx;
+        if (parent < nodeCount && parent != i) {
+            ++childCounts[parent];
+        }
+    }
+    std::vector<uint32_t> childOffsets(static_cast<size_t>(nodeCount) + 1u, 0);
+    for (uint32_t i = 0; i < nodeCount; ++i) {
+        childOffsets[static_cast<size_t>(i) + 1u] = childOffsets[i] + childCounts[i];
+    }
+    std::vector<uint32_t> childrenFlat(childOffsets[nodeCount]);
+    std::vector<uint32_t> writeCursor = childOffsets;
+    for (uint32_t i = 1; i < nodeCount; ++i) {
+        const uint32_t parent = payload.nodes[i].parentIdx;
+        if (parent < nodeCount && parent != i) {
+            childrenFlat[writeCursor[parent]++] = i;
+        }
+    }
+
+    std::unordered_map<std::wstring, uint16_t> extIntern;
+    extIntern.reserve(256);
+    auto internExt = [&tree, &extIntern](std::wstring_view fileName, uint8_t& outCat) -> uint16_t {
+        std::wstring lowerExt = StorageTree::ExtractLowerExtension(fileName);
+        if (lowerExt.empty()) {
+            outCat = kStorageCategoryOther;
+            return 0;
+        }
+        outCat = StorageTree::ClassifyExtension(lowerExt);
+        const auto it = extIntern.find(lowerExt);
+        if (it != extIntern.end()) {
+            return it->second;
+        }
+        if (tree->extensions.size() >= static_cast<size_t>((std::numeric_limits<uint16_t>::max)())) {
+            return 0;
+        }
+        const uint16_t id = static_cast<uint16_t>(tree->extensions.size());
+        tree->extensions.push_back(lowerExt);
+        extIntern.emplace(std::move(lowerExt), id);
+        return id;
+    };
+
+    auto mapFlags = [](uint8_t wireFlags) noexcept -> uint8_t {
+        uint8_t f = 0;
+        if ((wireFlags & ffprotocol::kStorageSnapFlagDir) != 0) f |= kStorageFlagDir;
+        if ((wireFlags & ffprotocol::kStorageSnapFlagCloudPlaceholder) != 0) f |= kStorageFlagCloudPlaceholder;
+        if ((wireFlags & ffprotocol::kStorageSnapFlagAllocatedKnown) != 0) f |= kStorageFlagAllocatedKnown;
+        if ((wireFlags & ffprotocol::kStorageSnapFlagPartial) != 0) f |= kStorageFlagPartial;
+        if ((wireFlags & ffprotocol::kStorageSnapFlagSparseOrCompressed) != 0) f |= kStorageFlagSparseOrCompressed;
+        return f;
+    };
+
+    auto makeNode = [&](uint32_t srcIdx, uint32_t dstParentIdx) -> StorageNode {
+        const ffprotocol::StorageSnapshotNodeWire& w = payload.nodes[srcIdx];
+        StorageNode node{};
+        node.parentIdx = dstParentIdx;
+        node.nameOffset = w.nameOffset;
+        node.nameLen = w.nameLen;
+        node.flags = mapFlags(w.flags);
+        if (srcIdx == 0) {
+            node.flags |= kStorageFlagDir;
+            if (node.nameLen == 0) {
+                const std::wstring rootLabel = FileNameOf(tree->rootPath);
+                tree->AppendName(rootLabel, node.nameOffset, node.nameLen);
+            }
+        }
+        node.logicalBytes = w.logicalBytes;
+        node.allocatedBytes = w.allocatedBytes;
+        node.modifiedTime = w.modifiedTime;
+
+        if (!node.IsDir() && node.nameLen > 0 &&
+            static_cast<size_t>(node.nameOffset) <= tree->namePool.size() &&
+            static_cast<size_t>(node.nameLen) <= tree->namePool.size() - static_cast<size_t>(node.nameOffset)) {
+            const std::wstring_view nameView(tree->namePool.data() + node.nameOffset, node.nameLen);
+            node.extId = internExt(nameView, node.categoryIndex);
+        }
+        return node;
+    };
+
+    std::vector<uint8_t> visited(nodeCount, 0);
+    tree->nodes.reserve(nodeCount);
+    visited[0] = 1;
+    tree->nodes.push_back(makeNode(0u, UINT32_MAX));
+
+    struct PendingDir {
+        uint32_t dstIdx;
+        uint32_t srcIdx;
+    };
+    std::vector<PendingDir> queue;
+    queue.reserve(static_cast<size_t>(nodeCount / 4u) + 16u);
+    queue.push_back(PendingDir{0u, 0u});
+
+    for (size_t cursor = 0; cursor < queue.size(); ++cursor) {
+        const PendingDir cur = queue[cursor];
+        const uint32_t begin = childOffsets[cur.srcIdx];
+        const uint32_t end = childOffsets[static_cast<size_t>(cur.srcIdx) + 1u];
+        if (begin >= end) {
+            continue;
+        }
+
+        const uint32_t firstDstChild = static_cast<uint32_t>(tree->nodes.size());
+        uint32_t emitted = 0;
+        for (uint32_t k = begin; k < end; ++k) {
+            const uint32_t childSrc = childrenFlat[k];
+            if (childSrc >= nodeCount || visited[childSrc] != 0) {
+                continue;
+            }
+            visited[childSrc] = 1;
+            const uint32_t childDst = static_cast<uint32_t>(tree->nodes.size());
+            StorageNode childNode = makeNode(childSrc, cur.dstIdx);
+            const bool isDir = childNode.IsDir();
+            tree->nodes.push_back(childNode);
+            ++emitted;
+            if (isDir && childOffsets[childSrc] < childOffsets[static_cast<size_t>(childSrc) + 1u]) {
+                queue.push_back(PendingDir{childDst, childSrc});
+            }
+        }
+        if (emitted > 0) {
+            tree->nodes[cur.dstIdx].firstChildIdx = firstDstChild;
+            tree->nodes[cur.dstIdx].childCount = emitted;
+        }
+    }
+
+    tree->isPartial = payload.isPartial;
+    tree->scanComplete = true;
+    tree->scanElapsedMs = elapsedMs;
+    tree->FinalizeRollups(useAllocatedForOrder);
+    return tree;
+}
+
+} // namespace
+
+// ============================================================================
+// Construction, Destruction, Initialization & Message Loop
+// ============================================================================
+
+WindowShell::WindowShell()
+    : previewController_([this](uint64_t requestId, PreviewResult result) {
+          const HWND target = hwnd_.load(std::memory_order_acquire);
+          if (!target) return;
+          auto* payload = new PreviewReadyPayload{requestId, std::move(result)};
+          if (!PostMessageW(target, WM_APP_PREVIEW_READY, 0, reinterpret_cast<LPARAM>(payload))) {
+              delete payload;
+          }
+      }) {}
 
 WindowShell::~WindowShell() {
-    if (windowBgBrush_ != nullptr) {
-        DeleteObject(windowBgBrush_);
-        windowBgBrush_ = nullptr;
-        windowBgBrushColor_ = CLR_INVALID;
+    ShutdownAll();
+}
+
+bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
+    instance_ = instance;
+    settings_ = ffprotocol::LoadSettings(/*preserveCorruptFile=*/true);
+    compactMode_ = (settings_.density == ffprotocol::DensityPreference::Compact);
+
+    // Resolve initial dark/light theme before window creation.
+    if (settings_.theme == ffprotocol::ThemePreference::Dark) {
+        darkTheme_ = true;
+    } else if (settings_.theme == ffprotocol::ThemePreference::Light) {
+        darkTheme_ = false;
+    } else {
+        darkTheme_ = IsSystemDark();
     }
-    if (inlineRenameBgBrush_ != nullptr) {
-        DeleteObject(inlineRenameBgBrush_);
-        inlineRenameBgBrush_ = nullptr;
-        inlineRenameBgBrushColor_ = CLR_INVALID;
+    gUiDarkTheme = darkTheme_;
+    theme_ = GetUiTheme(darkTheme_);
+    EnableNativeDarkPopupMenus(darkTheme_);
+
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_TREEVIEW_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_DBLCLKS;
+    wc.lpfnWndProc = WndProcThunk;
+    wc.hInstance = instance;
+    wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
+    wc.hIconSm = LoadIconW(instance, MAKEINTRESOURCEW(101));
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr; // DirectComposition swap chain owns all pixels
+    wc.lpszClassName = kWindowClassName;
+    if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return false;
     }
-}
 
-void WindowShell::NavigateWorkspace(const std::wstring& path, const std::wstring& selectName) {
-    if (path.empty()) return;
-    // quick-access-home 5.4: delegate the model + view sync to the single
-    // Home-aware entry, then re-apply the requested selection (NavigateToLocation
-    // performs a plain path navigation that cannot carry it).
-    NavigateToLocation(NavigationLocation::FromPath(path));
-    if (!selectName.empty()) {
-        columnView_.NavigateToPath(path, selectName);
-        // ui-v3 hardening V3-03: a rebuilt column chain can leave the new leaf
-        // off-screen; reveal it with the same animated ensure-visible path the
-        // click/keyboard flows use.
-        EnsureColumnVisible(columnView_.FocusedColumnIndex(), NavigationViewportWidth());
-        RefreshSelectionPresentation();
-        RequestRepaint();
+    // Restore persisted window geometry or center 1340x840 DIP on primary work area.
+    const float sysDpiScale = UiDpiScale();
+    int winX = CW_USEDEFAULT;
+    int winY = CW_USEDEFAULT;
+    int winW = static_cast<int>(1340.0f * sysDpiScale + 0.5f);
+    int winH = static_cast<int>(840.0f * sysDpiScale + 0.5f);
+    bool startMaximized = false;
+
+    const auto& ws = navigationWorkspace_.State();
+    sidebarVisible_ = !ws.sidebarCollapsed;
+    if (ws.hasWindowRect && ws.windowWidth >= 640 && ws.windowHeight >= 480) {
+        RECT candidate{ws.windowLeft, ws.windowTop,
+                       ws.windowLeft + ws.windowWidth, ws.windowTop + ws.windowHeight};
+        if (HasVisibleMonitorIntersection(candidate)) {
+            winX = ws.windowLeft;
+            winY = ws.windowTop;
+            winW = ws.windowWidth;
+            winH = ws.windowHeight;
+            startMaximized = ws.windowMaximized;
+        }
     }
+    if (winX == CW_USEDEFAULT) {
+        RECT workArea{};
+        if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0)) {
+            const int workW = workArea.right - workArea.left;
+            const int workH = workArea.bottom - workArea.top;
+            winW = (std::min)(winW, workW - 40);
+            winH = (std::min)(winH, workH - 40);
+            winX = workArea.left + (workW - winW) / 2;
+            winY = workArea.top + (workH - winH) / 2;
+        }
+    }
+
+    // Do NOT use WS_EX_NOREDIRECTIONBITMAP: DCompositionCreateTargetForHwnd(..., FALSE)
+    // composites Direct2D over Mica Alt while keeping native child EDIT controls
+    // (searchEdit_, addressEdit_, inline F2 rename) fully visible and interactive.
+    HWND created = CreateWindowExW(
+        0,
+        kWindowClassName,
+        L"FastFiles",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        winX, winY, winW, winH,
+        nullptr, nullptr, instance, this);
+    if (!created) {
+        return false;
+    }
+    hwnd_.store(created, std::memory_order_release);
+
+    // Apply authentic Windows 11 Mica Alt custom-frame backdrop.
+    micaActive_ = ApplyMicaAltBackdrop(created, darkTheme_);
+    renderer_.SetMicaActive(micaActive_);
+    if (!renderer_.Initialize(created)) {
+        DestroyWindow(created);
+        return false;
+    }
+
+    iconCache_ = std::make_unique<IconCache>(created);
+    thumbnailCache_ = std::make_unique<ThumbnailCache>(created);
+
+    // Initialize child chrome, views, commands, palette, settings, and OLE drag-drop.
+    chrome_.Initialize(created);
+    chrome_.ApplyTheme(darkTheme_);
+    primaryFileList_.AttachParentHwnd(created);
+    secondaryFileList_.AttachParentHwnd(created);
+    primaryFileList_.SetCompactMode(compactMode_);
+    secondaryFileList_.SetCompactMode(compactMode_);
+    galleryView_.SetNotifyHwnd(created);
+    diskMapView_.SetOwnerHwnd(created);
+    storageAnalysisView_.SetOwnerHwnd(created);
+
+    WireSubcomponentCallbacks();
+    InitializeCommands();
+
+    settingsDialog_.Initialize(
+        created, &settings_, &commandRegistry_, &shortcuts_, &navigationWorkspace_,
+        [this]() { SaveAndApplySettings(); });
+    settingsDialog_.SetEngineClient(&engineClient_);
+    settingsDialog_.SetDarkTheme(darkTheme_);
+
+    commandPalette_.Initialize(
+        created, &commandRegistry_, &shortcuts_,
+        [this](const std::wstring& commandId) { InvokeCommand(commandId); });
+    commandPalette_.SetDarkTheme(darkTheme_);
+
+    // Register OLE Drop Target.
+    if (SUCCEEDED(CreateFileDropTarget(
+            [this](POINTL pt) { return ResolveDropDestination(pt); },
+            [this](std::vector<std::wstring> paths, DWORD effect, std::wstring dest) {
+                dragDropHandledInWindow_ = true;
+                if (dest.empty() || paths.empty()) return;
+                if (effect == DROPEFFECT_LINK) {
+                    auto linkPlan = BuildLinkPlan(paths, dest, PathExistsOnDisk);
+                    FileOperationRequest req{};
+                    req.kind = FileOperationKind::Link;
+                    req.sources = std::move(paths);
+                    req.destination = std::move(dest);
+                    req.transferPlan = std::move(linkPlan);
+                    fileOperations_.Enqueue(std::move(req));
+                } else {
+                    const FileOperationKind kind =
+                        (effect == DROPEFFECT_MOVE) ? FileOperationKind::Move : FileOperationKind::Copy;
+                    QueueTransfer(paths, dest, kind);
+                }
+            },
+            [this](bool active, POINTL pt, DWORD effect) { UpdateDropFeedback(active, pt, effect); },
+            &dropTarget_)) && dropTarget_) {
+        RegisterDragDrop(created, dropTarget_.Get());
+    }
+
+    // Start background FileOperations worker with safe pre-mutation watch/handle release.
+    fileOperations_.SetPreMutationHook([this](const std::vector<std::wstring>& paths) {
+        if (paths.empty()) return;
+        engineClient_.ReleaseDirectoryWatches(paths, 750);
+        previewController_.CancelAndWaitForPaths(paths, 750);
+        if (thumbnailCache_) {
+            thumbnailCache_->ReleaseMatchingPaths(paths, 750);
+        }
+        quickLook_.CloseIfMatchingPaths(paths);
+    });
+    fileOperations_.Start(created);
+
+    // Populate Sidebar, Home, and This PC immediately (and refresh drives asynchronously).
+    RefreshPinnedAndHomeViews();
+    thisPcView_.RefreshDrives();
+    diskMapView_.RefreshDrives();
+    storageAnalysisView_.RefreshDrives();
+
+    // Start FastFilesEngine client (non-blocking; local fallback works immediately if offline).
+    const std::wstring pipeOverride = ReadEnvVarString(L"FASTFILES_UI_PIPE");
+    engineClient_.Start(
+        [this](uint64_t generation) {
+            pendingSnapshotGeneration_.store(generation, std::memory_order_release);
+            bool expected = false;
+            if (snapshotRefreshPosted_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+                const HWND target = hwnd_.load(std::memory_order_acquire);
+                if (target) {
+                    PostMessageW(target, WM_APP_SNAPSHOT_UPDATED, 0, 0);
+                } else {
+                    snapshotRefreshPosted_.store(false, std::memory_order_release);
+                }
+            }
+        },
+        [this](EngineConnectionState state, bool privilegedActive) {
+            const HWND target = hwnd_.load(std::memory_order_acquire);
+            if (target) {
+                PostMessageW(target, WM_APP_ENGINE_STATUS,
+                             static_cast<WPARAM>(state),
+                             privilegedActive ? 1 : 0);
+            }
+        },
+        [this](const std::wstring& path, ffprotocol::DirectoryErrorReason reason) {
+            const HWND target = hwnd_.load(std::memory_order_acquire);
+            if (!target) return;
+            auto* payload = new DirectoryErrorMsgPayload{path, reason};
+            if (!PostMessageW(target, WM_APP_DIRECTORY_ERROR, 0, reinterpret_cast<LPARAM>(payload))) {
+                delete payload;
+            }
+        },
+        pipeOverride);
+
+    // Determine initial destination (CLI path argument takes priority, else Home/startup setting).
+    ExplorerViewKind initialView = ExplorerViewKind::Home;
+    std::wstring initialPath;
+    int argc = 0;
+    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        for (int i = 1; i < argc; ++i) {
+            if (argv[i] && argv[i][0] != L'-' && argv[i][0] != L'/') {
+                const auto parsed = ParseNavigationPath(argv[i]);
+                if (!parsed.path.empty() && IsDirectoryOnDisk(parsed.path)) {
+                    initialView = ExplorerViewKind::Folder;
+                    initialPath = NormalizeFolderPath(parsed.path);
+                    break;
+                }
+            }
+        }
+        LocalFree(argv);
+    }
+
+    if (initialPath.empty()) {
+        const std::wstring& startup = settings_.startupLocation;
+        if (_wcsicmp(startup.c_str(), L"This PC") == 0) {
+            initialView = ExplorerViewKind::ThisPc;
+        } else if (_wcsicmp(startup.c_str(), L"Home") == 0 || startup.empty()) {
+            initialView = ExplorerViewKind::Home;
+        } else if (_wcsicmp(startup.c_str(), L"Gallery") == 0) {
+            initialView = ExplorerViewKind::Gallery;
+        } else {
+            const auto parsed = ParseNavigationPath(startup);
+            if (!parsed.path.empty() && IsDirectoryOnDisk(parsed.path)) {
+                initialView = ExplorerViewKind::Folder;
+                initialPath = NormalizeFolderPath(parsed.path);
+            }
+        }
+    }
+
+    CreateTab(initialView, initialPath, /*activate=*/true);
+
+    // Force frame recalculation so WM_NCCALCSIZE applies immediately before first paint.
+    SetWindowPos(created, nullptr, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+
+    int effectiveShow = NormalizeGuiShowCommand(showCommand);
+    if (startMaximized && effectiveShow == SW_SHOWNORMAL) {
+        effectiveShow = SW_SHOWMAXIMIZED;
+    }
+    ShowWindow(created, effectiveShow);
+    UpdateLayout();
+    Render();
+    UpdateWindow(created);
+
+    RefreshDrivesAsync();
+    return true;
 }
 
-void WindowShell::NavigateColumnViewTo(const std::wstring& path) {
-    // View-only filesystem navigation (the model is already in sync -- used by
-    // back/forward where the model moved first). quick-access-home 5.4: clear
-    // the pane's Home kind; an empty path is "This PC", not Home.
-    columnView_.SetPaneHome(static_cast<int>(navigationWorkspace_.ActivePaneIndex()), false);
-    if (path.empty()) columnView_.NavigateToComputerRoot();
-    else columnView_.NavigateToPath(path);
-    // ui-v3 hardening V3-03: back/forward rebuilds the whole chain too.
-    EnsureColumnVisible(columnView_.FocusedColumnIndex(), NavigationViewportWidth());
+int WindowShell::RunMessageLoop() {
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (settingsDialog_.Visible() && settingsDialog_.HandleMessage(msg)) {
+            continue;
+        }
+        if (commandPalette_.Visible() && commandPalette_.HandleMessage(msg)) {
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
+            const HWND targetHwnd = hwnd_.load(std::memory_order_acquire);
+            if (targetHwnd && (msg.hwnd == targetHwnd || IsChild(targetHwnd, msg.hwnd))) {
+                if (HandleGlobalShortcut(msg, IsNativeEditFocused())) {
+                    continue;
+                }
+            }
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return static_cast<int>(msg.wParam);
 }
 
-void WindowShell::HideToolWorkspaces() {
-    searchPanel_.Hide();
-    storageAnalysis_.Hide();
-    navigationChrome_.SetSearchActive(false);
-    SyncWorkspaceChrome();
-    SetFocus(hwnd_);
+void WindowShell::ShutdownAll() {
+    if (destroying_) return;
+    destroying_ = true;
+
+    const HWND window = hwnd_.exchange(nullptr, std::memory_order_acq_rel);
+
+    if (window && IsWindow(window)) {
+        KillTimer(window, kTimerSearchDebounce);
+        KillTimer(window, kTimerStatusNoticeClear);
+        KillTimer(window, kTimerMarqueeScroll);
+        KillTimer(window, kTimerTypeAheadClear);
+        KillTimer(window, kTimerTreemapRebake);
+    }
+
+    // Cancel all background scanners & workers before tearing down UI state.
+    storageScanner_.CancelAndWait();
+    galleryView_.StopScan();
+    localSearchThread_.request_stop();
+    if (localSearchThread_.joinable()) localSearchThread_.join();
+    primaryFallbackThread_.request_stop();
+    if (primaryFallbackThread_.joinable()) primaryFallbackThread_.join();
+    secondaryFallbackThread_.request_stop();
+    if (secondaryFallbackThread_.joinable()) secondaryFallbackThread_.join();
+    drivesRefreshThread_.request_stop();
+    if (drivesRefreshThread_.joinable()) drivesRefreshThread_.join();
+
+    archiveWorker_.CancelAndJoin();
+    previewController_.Clear();
+    quickLook_.Close();
+    settingsDialog_.Hide();
+    commandPalette_.Hide();
+    primaryFileList_.CancelInlineRename();
+    secondaryFileList_.CancelInlineRename();
+    chrome_.Shutdown();
+
+    if (window && IsWindow(window)) {
+        if (dropTarget_) {
+            RevokeDragDrop(window);
+        }
+    }
+    dropTarget_.Reset();
+
+    fileOperations_.Stop();
+    engineClient_.Stop();
+
+    if (window && IsWindow(window)) {
+        DrainOwnedMessages(window, WM_APP_FILE_OPERATION_EVENT, [](const MSG& m) {
+            delete reinterpret_cast<FileOperationEvent*>(m.lParam);
+        });
+        DrainOwnedMessages(window, WM_APP_FOLDER_AGGREGATE, [](const MSG& m) {
+            delete reinterpret_cast<ffprotocol::FolderAggregateResultV2Payload*>(m.lParam);
+        });
+        DrainOwnedMessages(window, WM_APP_PREVIEW_READY, [](const MSG& m) {
+            delete reinterpret_cast<PreviewReadyPayload*>(m.lParam);
+        });
+        DrainOwnedMessages(window, WM_APP_LOCAL_FOLDER_READY, [](const MSG& m) {
+            delete reinterpret_cast<LocalFolderPayload*>(m.lParam);
+        });
+        DrainOwnedMessages(window, WM_APP_INDEXED_SEARCH_RESULT, [](const MSG& m) {
+            delete reinterpret_cast<IndexedSearchPayload*>(m.lParam);
+        });
+        DrainOwnedMessages(window, WM_APP_LOCAL_SEARCH_RESULT, [](const MSG& m) {
+            delete reinterpret_cast<LocalSearchPayload*>(m.lParam);
+        });
+        DrainOwnedMessages(window, WM_APP_STORAGE_PROGRESS, [](const MSG& m) {
+            delete reinterpret_cast<StorageProgressPayload*>(m.lParam);
+        });
+        DrainOwnedMessages(window, WM_APP_STORAGE_SNAPSHOT_READY, [](const MSG& m) {
+            delete reinterpret_cast<StorageSnapshotReadyPayload*>(m.lParam);
+        });
+        DrainOwnedMessages(window, WM_APP_DIRECTORY_ERROR, [](const MSG& m) {
+            delete reinterpret_cast<DirectoryErrorMsgPayload*>(m.lParam);
+        });
+        DrainOwnedMessages(window, WM_APP_ARCHIVE_DONE, [](const MSG& m) {
+            delete reinterpret_cast<ArchiveOperationResult*>(m.lParam);
+        });
+        DrainOwnedMessages(window, WM_APP_DRIVES_READY, [](const MSG& m) {
+            delete reinterpret_cast<DrivesReadyPayload*>(m.lParam);
+        });
+    }
+
+    InvalidateLocalSearchCache();
+    storageTreeCache_.clear();
+    storageTreeCacheOrder_.clear();
+    diskMapView_.ClearDeviceResources();
+    storageAnalysisView_.ClearDeviceResources();
+    inspectorPane_.ClearPreviewBitmap();
+    thumbnailCache_.reset();
+    iconCache_.reset();
 }
 
-void WindowShell::OpenSearchWorkspace() {
-    storageAnalysis_.Hide();
-    searchPanel_.ShowAndFocus(columnView_.ActivePanePath(), engineActive_,
-                              CurrentShellLayout().contentRect);
-    navigationChrome_.SetSearchActive(true);
-    SyncWorkspaceChrome();
+// ============================================================================
+// Theme, Layout & Direct2D Rendering
+// ============================================================================
+
+bool WindowShell::IsSystemDark() const {
+    DWORD appsUseLightTheme = 1;
+    DWORD dataSize = sizeof(appsUseLightTheme);
+    const LONG status = RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme",
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &appsUseLightTheme,
+        &dataSize);
+    if (status != ERROR_SUCCESS) {
+        return true; // Default to modern Windows 11 dark theme
+    }
+    return appsUseLightTheme == 0;
+}
+
+void WindowShell::ApplyTheme() {
+    if (settings_.theme == ffprotocol::ThemePreference::Dark) {
+        darkTheme_ = true;
+    } else if (settings_.theme == ffprotocol::ThemePreference::Light) {
+        darkTheme_ = false;
+    } else {
+        darkTheme_ = IsSystemDark();
+    }
+
+    gUiDarkTheme = darkTheme_;
+    theme_ = GetUiTheme(darkTheme_);
+    const D2D1_COLOR_F accent = QuerySystemAccentColor(darkTheme_);
+    theme_.accent = accent;
+    theme_.focusStroke = accent;
+    theme_.dropTargetStroke = accent;
+    theme_.selectionFill = D2D1::ColorF(accent.r, accent.g, accent.b, darkTheme_ ? 0.16f : 0.11f);
+    theme_.selectionStroke = D2D1::ColorF(accent.r, accent.g, accent.b, darkTheme_ ? 0.45f : 0.40f);
+    theme_.selectionSoft = D2D1::ColorF(accent.r, accent.g, accent.b, darkTheme_ ? 0.10f : 0.08f);
+
+    EnableNativeDarkPopupMenus(darkTheme_);
+
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (window) {
+        micaActive_ = ApplyMicaAltBackdrop(window, darkTheme_);
+        renderer_.SetMicaActive(micaActive_);
+    }
+
+    chrome_.ApplyTheme(darkTheme_);
+    settingsDialog_.SetDarkTheme(darkTheme_);
+    commandPalette_.SetDarkTheme(darkTheme_);
+    quickLook_.ApplyTheme(darkTheme_);
     RequestRepaint();
 }
 
-void WindowShell::OpenStorageWorkspace() {
-    searchPanel_.Hide();
-    navigationChrome_.SetSearchActive(false);
-    const std::wstring scope = columnView_.ActivePanePath();
-    storageAnalysis_.ShowAndFocus(scope, engineActive_, CurrentShellLayout().contentRect);
-    SyncWorkspaceChrome();
-    RequestRepaint();
+float WindowShell::CurrentDpiScale() const noexcept {
+    const float s = renderer_.DpiScale();
+    return s > 0.0f ? s : 1.0f;
 }
 
-void WindowShell::SyncWorkspaceChrome() {
-    columnView_.SetBrowseContentActive(!searchPanel_.Visible() && !storageAnalysis_.Visible());
-    NavigationSidebar::ActiveWorkspace workspace = NavigationSidebar::ActiveWorkspace::Browse;
-    if (searchPanel_.Visible()) workspace = NavigationSidebar::ActiveWorkspace::Search;
-    else if (storageAnalysis_.Visible()) workspace = NavigationSidebar::ActiveWorkspace::Storage;
-    else if (navigationWorkspace_.ActiveContext().isHomeLocation) {
-        workspace = NavigationSidebar::ActiveWorkspace::Home;
+POINT WindowShell::DipToScreen(float xDip, float yDip) const noexcept {
+    const float scale = CurrentDpiScale();
+    POINT pt{static_cast<LONG>(xDip * scale + 0.5f), static_cast<LONG>(yDip * scale + 0.5f)};
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (window) {
+        ClientToScreen(window, &pt);
     }
-    navigationSidebar_.SetActiveWorkspace(workspace);
-    navigationSidebar_.Refresh();
-    navigationChrome_.SetActiveViewMode(static_cast<int>(columnView_.ViewMode()));
-    navigationChrome_.SetDualPaneActive(columnView_.IsDualPane());
-    navigationChrome_.SetDetailsPaneActive(detailsPaneVisible_);
-    navigationChrome_.Refresh();
-    UpdateWindowTitle();
+    return pt;
+}
+
+void WindowShell::UpdateLayout() {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window) return;
+    maximized_ = (IsZoomed(window) != FALSE);
+
+    const bool searchStripVisible = !tabs_.empty() && ActiveTab().viewKind == ExplorerViewKind::Search;
+    const bool inspectorVisible = (inspectorMode_ != InspectorPaneMode::None);
+
+    rects_ = ComputeExplorerShellRects(
+        renderer_.DipWidth(),
+        renderer_.DipHeight(),
+        maximized_,
+        sidebarVisible_,
+        sidebarWidthDip_,
+        searchStripVisible,
+        inspectorVisible,
+        inspectorWidthDip_);
+
+    ComputeSplitPaneRects();
+
+    chrome_.UpdateLayout(rects_, CurrentDpiScale());
+    homeView_.SetBounds(rects_.content);
+    thisPcView_.SetBounds(rects_.content);
+    galleryView_.SetBounds(rects_.content);
+    diskMapView_.SetBounds(rects_.content);
+    storageAnalysisView_.SetBounds(rects_.content);
+
+    if (primaryFileList_.IsRenaming()) {
+        primaryFileList_.UpdateInlineRenameBounds(primaryContentRect_, CurrentDpiScale());
+    }
+    if (secondaryFileList_.IsRenaming()) {
+        secondaryFileList_.UpdateInlineRenameBounds(secondaryContentRect_, CurrentDpiScale());
+    }
+}
+
+void WindowShell::ComputeSplitPaneRects() {
+    if (!tabs_.empty() && ActiveTab().splitPaneActive &&
+        ActiveTab().viewKind == ExplorerViewKind::Folder &&
+        RectWidth(rects_.content) >= 480.0f) {
+        const float midX = std::floor((rects_.content.left + rects_.content.right) * 0.5f);
+        const float halfDiv = kSplitDividerDip * 0.5f;
+        primaryContentRect_ = D2D1::RectF(rects_.content.left, rects_.content.top,
+                                          midX - halfDiv, rects_.content.bottom);
+        splitDividerRect_ = D2D1::RectF(midX - halfDiv, rects_.content.top,
+                                        midX + halfDiv, rects_.content.bottom);
+        secondaryContentRect_ = D2D1::RectF(midX + halfDiv, rects_.content.top,
+                                            rects_.content.right, rects_.content.bottom);
+    } else {
+        primaryContentRect_ = rects_.content;
+        splitDividerRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+        secondaryContentRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+}
+
+void WindowShell::Render() {
+    if (destroying_) return;
+    ID2D1DeviceContext* ctx = renderer_.BeginFrame();
+    if (!ctx) return;
+
+    // Step 1: Clear full frame (transparent for Windows 11 Mica Alt, opaque fallback otherwise).
+    if (renderer_.MicaActive() && !UiSystemHighContrast()) {
+        ctx->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    } else {
+        ctx->Clear(theme_.micaFallback);
+    }
+
+    const TabState& tab = ActiveTab();
+    const bool hasSelection = !ActiveSelectedPaths().empty();
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    const bool canPaste = (tab.viewKind == ExplorerViewKind::Folder) &&
+                          (window && HasFilesOnClipboard(window));
+
+    // Step 2: Paint main content layer backdrop (Rung 2) so active view is crisp and legible.
+    const D2D1_COLOR_F contentBg = (renderer_.MicaActive() && !UiSystemHighContrast())
+                                       ? theme_.contentLayer
+                                       : theme_.contentLayerOpaque;
+    if (RectWidth(rects_.content) > 0.0f && RectHeight(rects_.content) > 0.0f) {
+        ctx->FillRectangle(rects_.content, renderer_.SolidBrush(contentBg));
+    }
+
+    // Step 3: Left Navigation Sidebar (directly over translucent Mica Alt!).
+    if (RectWidth(rects_.sidebar) > 0.0f) {
+        sidebar_.Render(ctx, renderer_, theme_, rects_.sidebar, iconCache_.get());
+        // Hairline structural divider on right edge of sidebar
+        ctx->FillRectangle(
+            D2D1::RectF(rects_.sidebar.right - 1.0f, rects_.sidebar.top,
+                        rects_.sidebar.right, rects_.sidebar.bottom),
+            renderer_.SolidBrush(theme_.dividerSubtle));
+    }
+
+    // Step 4: Active Main View (strictly isolated by viewKind).
+    if (RectWidth(rects_.content) > 0.0f && RectHeight(rects_.content) > 0.0f) {
+        ctx->PushAxisAlignedClip(rects_.content, D2D1_ANTIALIAS_MODE_ALIASED);
+        switch (tab.viewKind) {
+            case ExplorerViewKind::Home:
+                homeView_.Render(ctx, renderer_, theme_, iconCache_.get());
+                break;
+            case ExplorerViewKind::ThisPc:
+                thisPcView_.Render(ctx, renderer_, theme_, iconCache_.get());
+                break;
+            case ExplorerViewKind::Gallery:
+                galleryView_.Render(ctx, renderer_, theme_, thumbnailCache_.get(), iconCache_.get());
+                break;
+            case ExplorerViewKind::Folder: {
+                const bool split = tab.splitPaneActive && RectWidth(secondaryContentRect_) > 1.0f;
+                primaryFileList_.SetFocused(!split || tab.activePaneIndex == 0);
+                primaryFileList_.Render(renderer_, ctx, primaryContentRect_, theme_,
+                                        iconCache_.get(), thumbnailCache_.get(), darkTheme_);
+                if (split) {
+                    // Accent 2 DIP top focus bar on active pane
+                    const D2D1_RECT_F& activeRect =
+                        (tab.activePaneIndex == 0) ? primaryContentRect_ : secondaryContentRect_;
+                    ctx->FillRectangle(
+                        D2D1::RectF(activeRect.left, activeRect.top,
+                                    activeRect.right, activeRect.top + 2.0f),
+                        renderer_.SolidBrush(theme_.accent));
+                    // Center divider between primary and secondary panes
+                    ctx->FillRectangle(splitDividerRect_, renderer_.SolidBrush(theme_.dividerSubtle));
+                    secondaryFileList_.SetFocused(tab.activePaneIndex == 1);
+                    secondaryFileList_.Render(renderer_, ctx, secondaryContentRect_, theme_,
+                                              iconCache_.get(), thumbnailCache_.get(), darkTheme_);
+                }
+                break;
+            }
+            case ExplorerViewKind::Search:
+                primaryFileList_.SetFocused(true);
+                primaryFileList_.Render(renderer_, ctx, rects_.content, theme_,
+                                        iconCache_.get(), thumbnailCache_.get(), darkTheme_);
+                break;
+            case ExplorerViewKind::DiskMap:
+                diskMapView_.Render(ctx, renderer_, theme_, iconCache_.get(), darkTheme_);
+                if (diskMapView_.NeedsRebake() && window) {
+                    SetTimer(window, kTimerTreemapRebake, kTreemapRebakeDelayMs, nullptr);
+                }
+                break;
+            case ExplorerViewKind::StorageAnalysis:
+                storageAnalysisView_.Render(ctx, renderer_, theme_, iconCache_.get(), darkTheme_);
+                break;
+        }
+        ctx->PopAxisAlignedClip();
+    }
+
+    // Step 5: Right Inspector Pane (Details / Preview).
+    if (inspectorMode_ != InspectorPaneMode::None && RectWidth(rects_.inspector) > 0.0f) {
+        inspectorPane_.Render(ctx, renderer_, theme_, rects_.inspector, inspectorMode_,
+                              iconCache_.get(), thumbnailCache_.get());
+    }
+
+    // Step 6: Explorer Chrome (Tab Bar, Nav Bar, Command Bar, Search Strip, Status Bar).
+    const std::wstring chromePath =
+        (tab.viewKind == ExplorerViewKind::Folder) ? ActivePanePath()
+        : (tab.viewKind == ExplorerViewKind::DiskMap || tab.viewKind == ExplorerViewKind::StorageAnalysis)
+            ? tab.storageScopePath
+            : tab.currentPath;
+
+    chrome_.Render(
+        renderer_, ctx, theme_, rects_,
+        BuildTabInfoList(),
+        chromePath,
+        tab.viewKind,
+        tab.search,
+        BuildStatusInfo(),
+        CanGoBack(),
+        CanGoForward(),
+        CanGoUp(),
+        hasSelection,
+        canPaste,
+        tab.splitPaneActive,
+        inspectorMode_,
+        tab.displayMode,
+        maximized_,
+        windowActive_);
+
+    renderer_.EndFrame();
+
+    if (renderer_.ConsumeDeviceRecreated()) {
+        OnDeviceRecreated();
+    }
+}
+
+void WindowShell::RequestRepaint() {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (window && IsWindow(window)) {
+        InvalidateRect(window, nullptr, FALSE);
+    }
+}
+
+void WindowShell::OnDeviceRecreated() {
+    primaryFileList_.OnDeviceLost();
+    secondaryFileList_.OnDeviceLost();
+    diskMapView_.ClearDeviceResources();
+    storageAnalysisView_.ClearDeviceResources();
+    inspectorPane_.ClearPreviewBitmap();
+    if (iconCache_) iconCache_->Flush();
+    if (thumbnailCache_) thumbnailCache_->Flush();
+    RequestRepaint();
 }
 
 void WindowShell::UpdateWindowTitle() {
-    if (!hwnd_ || galleryMode_) return;
-    if (fileOpOutstanding_) return; // active progress title owns caption until finished
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window || tabs_.empty()) return;
+
+    const TabState& tab = ActiveTab();
     std::wstring label;
-    if (searchPanel_.Visible()) label = L"Fast Search";
-    else if (storageAnalysis_.Visible()) label = L"Storage Analysis";
-    else if (navigationWorkspace_.ActiveContext().isHomeLocation) label = L"Home";
-    else {
-        const std::wstring path = columnView_.ActivePanePath();
-        if (path.empty()) label = L"This PC";
-        else {
-            const std::wstring disp = NormalizeDisplayPath(path);
-            const size_t slash = disp.find_last_of(L"\\/");
-            label = (slash == std::wstring::npos || slash + 1 >= disp.size()) ? disp : disp.substr(slash + 1);
+    switch (tab.viewKind) {
+        case ExplorerViewKind::Home:
+            label = L"Home";
+            break;
+        case ExplorerViewKind::Gallery:
+            label = L"Gallery";
+            break;
+        case ExplorerViewKind::ThisPc:
+            label = L"This PC";
+            break;
+        case ExplorerViewKind::Folder: {
+            const std::wstring active = ActivePanePath();
+            label = active.empty() ? L"This PC" : FileNameOf(active);
+            break;
         }
+        case ExplorerViewKind::Search:
+            label = tab.search.query.empty() ? L"Search" : (L"Search: " + tab.search.query);
+            break;
+        case ExplorerViewKind::DiskMap:
+            label = tab.storageScopePath.empty()
+                        ? L"Disk Map"
+                        : (L"Disk Map (" + tab.storageScopePath + L")");
+            break;
+        case ExplorerViewKind::StorageAnalysis:
+            label = tab.storageScopePath.empty()
+                        ? L"Storage Analysis"
+                        : (L"Storage Analysis (" + tab.storageScopePath + L")");
+            break;
     }
-    const std::wstring full = label.empty() ? L"FastFiles" : (label + L" \u2014 FastFiles");
-    SetWindowTextW(hwnd_, full.c_str());
+    const std::wstring title = label + L" \u2014 FastFiles";
+    SetWindowTextW(window, title.c_str());
 }
 
-void WindowShell::ApplyBrowseSettings() {
-    columnView_.SetViewMode(settings_.defaultViewMode);
-    columnView_.SetShowHiddenFiles(settings_.showHiddenFiles);
-    columnView_.SetFoldersFirst(settings_.foldersFirst);
-    columnView_.SetNaturalSort(settings_.naturalSort);
-    navigationChrome_.SetActiveViewMode(static_cast<int>(settings_.defaultViewMode));
-}
-
-void WindowShell::RefreshDriveMetadataAsync() {
-    const HWND initialTarget = hwnd_.load();
-    if (initialTarget == nullptr || !IsWindow(initialTarget)) return;
-    if (!AdmitAsyncWork(driveMetadataWork_, 4)) return;
-    driveMetadataWork_.push_back(std::async(std::launch::async, [this]() {
-        auto* drives = new std::vector<DriveMetadata>(QueryAllDriveMetadata());
-        const HWND target = hwnd_.load();
-        if (target == nullptr || !IsWindow(target) ||
-            !PostMessageW(target, WM_APP_DRIVES_READY, 0, reinterpret_cast<LPARAM>(drives))) {
-            delete drives;
-        }
-    }).share());
-}
-
-void WindowShell::SaveWindowGeometryAndTabs() {
-    if (!hwnd_ || !IsWindow(hwnd_)) return;
-    WINDOWPLACEMENT wp{};
-    wp.length = sizeof(wp);
-    if (GetWindowPlacement(hwnd_, &wp)) {
-        const RECT& r = wp.rcNormalPosition;
-        navigationWorkspace_.SetWindowGeometry(
-            r.left, r.top, r.right - r.left, r.bottom - r.top, wp.showCmd == SW_SHOWMAXIMIZED);
-    }
-    SaveActiveTabViewState();
-    navigationWorkspace_.CaptureOpenTabsForPersistence();
-}
-
-void WindowShell::ShowSortMenu(POINT screenPoint) {
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-    const BrowseSortField cur = columnView_.SortField();
-    const bool desc = columnView_.SortDescending();
-    auto addRadio = [&](UINT id, const wchar_t* text, bool checked) {
-        AppendMenuW(menu, MF_STRING | (checked ? MF_CHECKED : 0), id, text);
-    };
-    addRadio(1, L"Name", cur == BrowseSortField::Name);
-    addRadio(2, L"Date Modified", cur == BrowseSortField::Modified);
-    addRadio(3, L"Size", cur == BrowseSortField::Size);
-    addRadio(4, L"Type", cur == BrowseSortField::Type);
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    addRadio(5, L"Ascending", !desc);
-    addRadio(6, L"Descending", desc);
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (columnView_.FoldersFirst() ? MF_CHECKED : 0), 7, L"Folders First");
-    AppendMenuW(menu, MF_STRING | (columnView_.NaturalSort() ? MF_CHECKED : 0), 8, L"Natural Number Sort");
-    AppendMenuW(menu, MF_STRING | (columnView_.ShowHiddenFiles() ? MF_CHECKED : 0), 9, L"Show Hidden Files");
-    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
-                                      screenPoint.x, screenPoint.y, hwnd_, nullptr);
-    DestroyMenu(menu);
-    switch (cmd) {
-        case 1: columnView_.SetSort(BrowseSortField::Name, desc); break;
-        case 2: columnView_.SetSort(BrowseSortField::Modified, desc); break;
-        case 3: columnView_.SetSort(BrowseSortField::Size, desc); break;
-        case 4: columnView_.SetSort(BrowseSortField::Type, desc); break;
-        case 5: columnView_.SetSort(cur, false); break;
-        case 6: columnView_.SetSort(cur, true); break;
-        case 7: settings_.foldersFirst = !settings_.foldersFirst; columnView_.SetFoldersFirst(settings_.foldersFirst); SaveAndNotifySettings(); break;
-        case 8: settings_.naturalSort = !settings_.naturalSort; columnView_.SetNaturalSort(settings_.naturalSort); SaveAndNotifySettings(); break;
-        case 9: settings_.showHiddenFiles = !settings_.showHiddenFiles; columnView_.SetShowHiddenFiles(settings_.showHiddenFiles); SaveAndNotifySettings(); break;
-        default: return;
+void WindowShell::ShowStatusNotice(const std::wstring& message) {
+    statusNotice_ = message;
+    statusNoticeUntilMs_ = GetTickCount64() + kStatusNoticeDurationMs;
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (window) {
+        SetTimer(window, kTimerStatusNoticeClear, kStatusNoticeDurationMs, nullptr);
     }
     RequestRepaint();
 }
 
-void WindowShell::ShowHomeContextMenu(const HomeActivation& act, POINT screenPoint) {
-    if (act.kind != HomeActionKind::Folder || act.value.empty()) return;
+ExplorerStatusInfo WindowShell::BuildStatusInfo() const {
+    ExplorerStatusInfo info{};
+    const TabState& tab = ActiveTab();
+
+    switch (tab.viewKind) {
+        case ExplorerViewKind::Folder: {
+            const auto& fl = ActiveFileList();
+            info.itemCount = fl.ItemCount();
+            info.selectedCount = fl.SelectedCount();
+            info.selectedBytes = fl.SelectedTotalBytes(&info.selectedBytesKnown);
+            break;
+        }
+        case ExplorerViewKind::Search: {
+            info.itemCount = primaryFileList_.ItemCount();
+            info.selectedCount = primaryFileList_.SelectedCount();
+            info.selectedBytes = primaryFileList_.SelectedTotalBytes(&info.selectedBytesKnown);
+            break;
+        }
+        case ExplorerViewKind::Home:
+            info.itemCount = homeView_.TotalItemCount();
+            if (auto sel = homeView_.SelectedItem()) {
+                info.selectedCount = 1;
+                if (!sel->isDirectory) {
+                    info.selectedBytes = sel->sizeBytes;
+                    info.selectedBytesKnown = true;
+                }
+            }
+            break;
+        case ExplorerViewKind::ThisPc:
+            info.itemCount = thisPcView_.TotalItemCount();
+            if (auto sel = thisPcView_.SelectedItem()) {
+                info.selectedCount = 1;
+            }
+            break;
+        case ExplorerViewKind::Gallery:
+            info.itemCount = galleryView_.ItemCount();
+            if (auto sel = galleryView_.SelectedItem()) {
+                info.selectedCount = 1;
+                info.selectedBytes = sel->sizeBytes;
+                info.selectedBytesKnown = true;
+            }
+            break;
+        case ExplorerViewKind::DiskMap:
+        case ExplorerViewKind::StorageAnalysis:
+            if (activeStorageTree_ && !activeStorageTree_->Empty()) {
+                info.itemCount = activeStorageTree_->nodes[0].fileCount +
+                                 activeStorageTree_->nodes[0].folderCount;
+            }
+            break;
+    }
+
+    info.engineConnected = (engineConnectionState_ == EngineConnectionState::Connected);
+    info.privilegedLiveIndex = privilegedPathActive_;
+    info.backgroundIndexReady = info.engineConnected && engineClient_.HasPersistentCoverage();
+
+    if (info.engineConnected && info.privilegedLiveIndex) {
+        info.indexBadgeText = L"Live MFT";
+    } else if (info.engineConnected) {
+        info.indexBadgeText = info.backgroundIndexReady ? L"Fast Index" : L"Folder watch";
+    } else if (engineConnectionState_ == EngineConnectionState::Starting) {
+        info.indexBadgeText = L"Starting\u2026";
+    } else {
+        info.indexBadgeText = L"Local mode";
+    }
+
+    if (!statusNotice_.empty() && GetTickCount64() < statusNoticeUntilMs_) {
+        info.transientNotice = statusNotice_;
+    }
+    return info;
+}
+
+std::vector<ExplorerTabInfo> WindowShell::BuildTabInfoList() const {
+    std::vector<ExplorerTabInfo> result;
+    result.reserve(tabs_.size());
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        const TabState& t = tabs_[i];
+        ExplorerTabInfo info{};
+        info.id = t.id;
+        info.viewKind = t.viewKind;
+        info.path = t.currentPath;
+        info.active = (i == activeTabIndex_);
+        info.loading = (t.viewKind == ExplorerViewKind::Search && t.search.searching) ||
+                       ((t.viewKind == ExplorerViewKind::DiskMap ||
+                         t.viewKind == ExplorerViewKind::StorageAnalysis) &&
+                        (storageScanner_.IsScanning() || diskMapView_.IsScanning() ||
+                         storageAnalysisView_.IsScanning()));
+        switch (t.viewKind) {
+            case ExplorerViewKind::Home:
+                info.title = L"Home";
+                break;
+            case ExplorerViewKind::Gallery:
+                info.title = L"Gallery";
+                break;
+            case ExplorerViewKind::ThisPc:
+                info.title = L"This PC";
+                break;
+            case ExplorerViewKind::Folder:
+                info.title = t.currentPath.empty() ? L"This PC" : FileNameOf(t.currentPath);
+                break;
+            case ExplorerViewKind::Search:
+                info.title = t.search.query.empty() ? L"Search" : (L"Search: " + t.search.query);
+                break;
+            case ExplorerViewKind::DiskMap:
+                info.title = L"Disk Map";
+                break;
+            case ExplorerViewKind::StorageAnalysis:
+                info.title = L"Storage";
+                break;
+        }
+        result.push_back(std::move(info));
+    }
+    return result;
+}
+
+// ============================================================================
+// Tab Management
+// ============================================================================
+
+WindowShell::TabState& WindowShell::ActiveTab() {
+    if (tabs_.empty()) {
+        CreateTab(ExplorerViewKind::Home, {}, true);
+    }
+    return tabs_[activeTabIndex_];
+}
+
+const WindowShell::TabState& WindowShell::ActiveTab() const {
+    return tabs_[activeTabIndex_];
+}
+
+FileListView& WindowShell::ActiveFileList() {
+    const TabState& tab = ActiveTab();
+    if (tab.viewKind == ExplorerViewKind::Folder && tab.splitPaneActive && tab.activePaneIndex == 1) {
+        return secondaryFileList_;
+    }
+    return primaryFileList_;
+}
+
+const FileListView& WindowShell::ActiveFileList() const {
+    const TabState& tab = ActiveTab();
+    if (tab.viewKind == ExplorerViewKind::Folder && tab.splitPaneActive && tab.activePaneIndex == 1) {
+        return secondaryFileList_;
+    }
+    return primaryFileList_;
+}
+
+D2D1_RECT_F WindowShell::ActiveFileListRect() const noexcept {
+    if (!tabs_.empty() && ActiveTab().viewKind == ExplorerViewKind::Folder &&
+        ActiveTab().splitPaneActive && ActiveTab().activePaneIndex == 1) {
+        return secondaryContentRect_;
+    }
+    return primaryContentRect_;
+}
+
+std::wstring WindowShell::ActivePanePath() const {
+    if (tabs_.empty()) return {};
+    const TabState& tab = ActiveTab();
+    if (tab.viewKind == ExplorerViewKind::Folder && tab.splitPaneActive && tab.activePaneIndex == 1) {
+        return tab.secondaryPath;
+    }
+    return tab.currentPath;
+}
+
+void WindowShell::CreateTab(ExplorerViewKind viewKind, const std::wstring& path, bool activate) {
+    TabState tab{};
+    tab.id = nextTabId_++;
+    tab.viewKind = viewKind;
+    tab.currentPath = NormalizeFolderPath(path);
+    tab.displayMode = (settings_.defaultViewMode == ffprotocol::BrowseViewMode::Grid)
+                          ? FileDisplayMode::LargeIcons
+                          : FileDisplayMode::Details;
+    tab.sortField = ExplorerSortField::Name;
+    tab.sortAscending = true;
+    tab.history.push_back({viewKind, tab.currentPath});
+    tab.historyIndex = 0;
+
+    if (viewKind == ExplorerViewKind::DiskMap || viewKind == ExplorerViewKind::StorageAnalysis) {
+        tab.storageScopePath = tab.currentPath.empty() ? DefaultSystemDriveRoot() : tab.currentPath;
+    }
+
+    tabs_.push_back(std::move(tab));
+    if (activate) {
+        activeTabIndex_ = tabs_.size() - 1;
+        SyncTabViewToUi(/*reloadContent=*/true);
+    } else {
+        RequestRepaint();
+    }
+}
+
+void WindowShell::SelectTab(size_t index) {
+    if (index >= tabs_.size() || index == activeTabIndex_) return;
+    primaryFileList_.CancelInlineRename();
+    secondaryFileList_.CancelInlineRename();
+    chrome_.CancelAddressEdit(/*restoreOwnerFocus=*/false);
+    activeTabIndex_ = index;
+    SyncTabViewToUi(/*reloadContent=*/true);
+}
+
+void WindowShell::CloseTab(size_t index) {
+    if (index >= tabs_.size()) return;
+    primaryFileList_.CancelInlineRename();
+    secondaryFileList_.CancelInlineRename();
+
+    const TabState closing = tabs_[index];
+    closedTabs_.push_front({closing.viewKind, closing.currentPath});
+    if (closedTabs_.size() > kMaxClosedTabs) {
+        closedTabs_.pop_back();
+    }
+
+    if (tabs_.size() == 1) {
+        const HWND window = hwnd_.load(std::memory_order_acquire);
+        if (window) {
+            PostMessageW(window, WM_CLOSE, 0, 0);
+        }
+        return;
+    }
+
+    tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(index));
+    if (activeTabIndex_ >= tabs_.size()) {
+        activeTabIndex_ = tabs_.size() - 1;
+    } else if (index < activeTabIndex_) {
+        --activeTabIndex_;
+    }
+    SyncTabViewToUi(/*reloadContent=*/true);
+}
+
+void WindowShell::DuplicateTab(size_t index) {
+    if (index >= tabs_.size()) return;
+    const TabState& src = tabs_[index];
+    CreateTab(src.viewKind,
+              (src.viewKind == ExplorerViewKind::DiskMap || src.viewKind == ExplorerViewKind::StorageAnalysis)
+                  ? src.storageScopePath
+                  : src.currentPath,
+              /*activate=*/true);
+}
+
+void WindowShell::ReopenClosedTab() {
+    if (closedTabs_.empty()) {
+        ShowStatusNotice(L"No recently closed tabs to reopen.");
+        return;
+    }
+    const HistoryEntry entry = closedTabs_.front();
+    closedTabs_.pop_front();
+    CreateTab(entry.viewKind, entry.path, /*activate=*/true);
+}
+
+void WindowShell::ReorderTab(size_t fromIndex, size_t toIndex) {
+    if (fromIndex >= tabs_.size() || toIndex >= tabs_.size() || fromIndex == toIndex) return;
+    const uint64_t activeId = tabs_[activeTabIndex_].id;
+    TabState moved = std::move(tabs_[fromIndex]);
+    tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(fromIndex));
+    tabs_.insert(tabs_.begin() + static_cast<ptrdiff_t>(toIndex), std::move(moved));
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        if (tabs_[i].id == activeId) {
+            activeTabIndex_ = i;
+            break;
+        }
+    }
+    RequestRepaint();
+}
+
+void WindowShell::CycleTab(int delta) {
+    if (tabs_.size() <= 1) return;
+    const size_t n = tabs_.size();
+    const size_t next = (activeTabIndex_ + n + static_cast<size_t>(delta % static_cast<int>(n))) % n;
+    SelectTab(next);
+}
+
+void WindowShell::ShowTabContextMenu(size_t index, POINT screenPt) {
+    if (index >= tabs_.size()) return;
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window) return;
+
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    const auto& bms = navigationWorkspace_.State().bookmarks;
-    size_t pinnedIndex = std::wstring::npos;
-    for (size_t i = 0; i < bms.size(); ++i) {
-        if (_wcsicmp(bms[i].path.c_str(), act.value.c_str()) == 0) { pinnedIndex = i; break; }
-    }
-    const bool pinned = pinnedIndex != std::wstring::npos;
-    AppendMenuW(menu, MF_STRING, 1, L"Open");
-    AppendMenuW(menu, MF_STRING, 2, L"Open in New Tab");
+    AppendMenuW(menu, MF_STRING, 1, L"Duplicate tab");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 3, pinned ? L"Unpin from Home & Sidebar" : L"Pin to Home & Sidebar");
-    AppendMenuW(menu, MF_STRING, 4, L"Analyze Storage");
-    AppendMenuW(menu, MF_STRING, 5, L"Copy Path");
-    AppendMenuW(menu, MF_STRING, 6, L"Open Terminal Here");
-    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPoint.x, screenPoint.y, hwnd_, nullptr);
+    AppendMenuW(menu, MF_STRING, 2, L"Close tab");
+    AppendMenuW(menu, MF_STRING | (tabs_.size() <= 1 ? MF_GRAYED : 0), 3, L"Close other tabs");
+    AppendMenuW(menu, MF_STRING | (index + 1 >= tabs_.size() ? MF_GRAYED : 0), 4, L"Close tabs to the right");
+    if (!closedTabs_.empty()) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 5, L"Reopen closed tab");
+    }
+
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                      screenPt.x, screenPt.y, window, nullptr);
     DestroyMenu(menu);
+
     if (cmd == 1) {
-        NavigateToLocation(NavigationLocation::FromPath(act.value));
+        DuplicateTab(index);
     } else if (cmd == 2) {
-        SaveActiveTabViewState();
-        navigationWorkspace_.OpenTab(act.value);
-        RestoreActiveTabViewState();
-        SyncWorkspaceChrome();
-        RefreshHomeData();
-        RequestRepaint();
+        CloseTab(index);
     } else if (cmd == 3) {
-        if (pinned) navigationWorkspace_.RemoveBookmark(pinnedIndex);
-        else navigationWorkspace_.AddBookmark(act.value);
-        navigationWorkspace_.FlushState();
-        navigationSidebar_.Refresh();
-        RefreshHomeData();
-        RequestRepaint();
+        TabState kept = std::move(tabs_[index]);
+        tabs_.clear();
+        tabs_.push_back(std::move(kept));
+        activeTabIndex_ = 0;
+        SyncTabViewToUi(/*reloadContent=*/true);
     } else if (cmd == 4) {
-        searchPanel_.Hide();
-        storageAnalysis_.ShowAndFocus(act.value, engineActive_, CurrentShellLayout().contentRect);
-        SyncWorkspaceChrome();
-        RequestRepaint();
+        tabs_.resize(index + 1);
+        if (activeTabIndex_ >= tabs_.size()) {
+            activeTabIndex_ = tabs_.size() - 1;
+            SyncTabViewToUi(/*reloadContent=*/true);
+        } else {
+            RequestRepaint();
+        }
     } else if (cmd == 5) {
-        CopyPathsToClipboard(hwnd_, {act.value});
-        ShowStatusNotice(L"Copied path to clipboard.");
-    } else if (cmd == 6) {
-        LaunchTerminalHere(hwnd_, act.value, settings_.preferredTerminal);
+        ReopenClosedTab();
+    }
+}
+
+void WindowShell::SyncTabViewToUi(bool reloadContent) {
+    TabState& tab = ActiveTab();
+
+    // Sync Search Box text without firing redundant change events.
+    if (tab.viewKind == ExplorerViewKind::Search) {
+        chrome_.SetSearchText(tab.search.query, /*notify=*/false);
+    } else {
+        chrome_.SetSearchText(L"", /*notify=*/false);
+    }
+
+    primaryFileList_.SetDisplayMode(tab.displayMode);
+    primaryFileList_.SetSort(tab.sortField, tab.sortAscending);
+    primaryFileList_.SetCompactMode(compactMode_);
+    primaryFileList_.SetShowCheckboxes(showCheckboxes_);
+
+    secondaryFileList_.SetDisplayMode(tab.displayMode);
+    secondaryFileList_.SetSort(tab.sortField, tab.sortAscending);
+    secondaryFileList_.SetCompactMode(compactMode_);
+    secondaryFileList_.SetShowCheckboxes(showCheckboxes_);
+
+    const std::wstring sidebarPath =
+        (tab.viewKind == ExplorerViewKind::Folder) ? ActivePanePath() : tab.storageScopePath;
+    sidebar_.SetActiveDestination(tab.viewKind, sidebarPath);
+    if (tab.viewKind == ExplorerViewKind::Folder && !sidebarPath.empty()) {
+        sidebar_.ExpandPathInTree(sidebarPath);
+    }
+
+    UpdateLayout();
+    UpdateWindowTitle();
+
+    if (reloadContent) {
+        switch (tab.viewKind) {
+            case ExplorerViewKind::Home:
+                RefreshPinnedAndHomeViews();
+                break;
+            case ExplorerViewKind::ThisPc:
+                thisPcView_.RefreshDrives();
+                break;
+            case ExplorerViewKind::Gallery:
+                galleryView_.StartRefresh();
+                break;
+            case ExplorerViewKind::Folder:
+                primaryFileList_.SetSearchMode(false);
+                LoadFolderIntoPane(0, tab.currentPath, /*preserveSelection=*/false, tab.pendingSelectName);
+                tab.pendingSelectName.clear();
+                if (tab.splitPaneActive) {
+                    if (tab.secondaryPath.empty()) tab.secondaryPath = tab.currentPath;
+                    secondaryFileList_.SetSearchMode(false);
+                    LoadFolderIntoPane(1, tab.secondaryPath, /*preserveSelection=*/false);
+                }
+                break;
+            case ExplorerViewKind::Search:
+                TriggerSearchNow();
+                break;
+            case ExplorerViewKind::DiskMap:
+                OpenDiskMap(tab.storageScopePath.empty() ? DefaultSystemDriveRoot() : tab.storageScopePath);
+                break;
+            case ExplorerViewKind::StorageAnalysis:
+                OpenStorageAnalysis(tab.storageScopePath.empty() ? DefaultSystemDriveRoot() : tab.storageScopePath);
+                break;
+        }
+    }
+
+    SyncInspectorSelection();
+    RequestRepaint();
+}
+
+// ============================================================================
+// Navigation & Zero-Lag Browsing
+// ============================================================================
+
+void WindowShell::NavigateTo(ExplorerViewKind viewKind, const std::wstring& path,
+                             bool pushHistory, const std::wstring& selectName) {
+    primaryFileList_.CancelInlineRename();
+    secondaryFileList_.CancelInlineRename();
+    chrome_.CancelAddressEdit(/*restoreOwnerFocus=*/false);
+
+    if (viewKind == ExplorerViewKind::DiskMap) {
+        OpenDiskMap(path.empty() ? DefaultSystemDriveRoot() : path);
+        return;
+    }
+    if (viewKind == ExplorerViewKind::StorageAnalysis) {
+        OpenStorageAnalysis(path.empty() ? DefaultSystemDriveRoot() : path);
+        return;
+    }
+
+    TabState& tab = ActiveTab();
+    const std::wstring normPath = NormalizeFolderPath(path);
+
+    if (viewKind == ExplorerViewKind::Folder && tab.splitPaneActive && tab.activePaneIndex == 1 &&
+        tab.viewKind == ExplorerViewKind::Folder) {
+        NavigateActivePaneFolder(normPath, pushHistory, selectName);
+        return;
+    }
+
+    // Cancel any in-flight search when navigating away from Search.
+    if (tab.viewKind == ExplorerViewKind::Search && viewKind != ExplorerViewKind::Search) {
+        if (activeIndexedSearchId_ != 0) {
+            engineClient_.CancelIndexedSearch(activeIndexedSearchId_);
+            activeIndexedSearchId_ = 0;
+        }
+        localSearchThread_.request_stop();
+        tab.search.active = false;
+        tab.search.searching = false;
+        tab.search.query.clear();
+        tab.search.typeChip.clear();
+        tab.search.sizeChip.clear();
+        tab.search.dateChip.clear();
+        tab.preSearchItems.clear();
+        tab.instantFilteredQuery.clear();
+    }
+
+    const bool changed = (tab.viewKind != viewKind) ||
+                         !ffprotocol::WindowsPathEqual(tab.currentPath, normPath);
+
+    tab.viewKind = viewKind;
+    tab.currentPath = (viewKind == ExplorerViewKind::Folder) ? normPath : std::wstring{};
+    tab.pendingSelectName = selectName;
+
+    if (pushHistory && changed) {
+        if (tab.historyIndex + 1 < tab.history.size()) {
+            tab.history.resize(tab.historyIndex + 1);
+        }
+        tab.history.push_back({tab.viewKind, tab.currentPath});
+        tab.historyIndex = tab.history.size() - 1;
+    }
+
+    if (viewKind == ExplorerViewKind::Folder && !normPath.empty()) {
+        RecentFolderHistory::Record(navigationWorkspace_.State().recentFolders, normPath);
+        navigationWorkspace_.State().lastLocation = normPath;
+        navigationWorkspace_.State().lastLocationIsHome = false;
+        navigationWorkspace_.MarkStateDirty();
+    } else if (viewKind == ExplorerViewKind::Home) {
+        navigationWorkspace_.State().lastLocationIsHome = true;
+        navigationWorkspace_.MarkStateDirty();
+    }
+
+    SyncTabViewToUi(/*reloadContent=*/true);
+}
+
+void WindowShell::NavigateActivePaneFolder(const std::wstring& path, bool pushHistory,
+                                           const std::wstring& selectName) {
+    const std::wstring normPath = NormalizeFolderPath(path);
+    if (normPath.empty()) {
+        NavigateTo(ExplorerViewKind::ThisPc, {}, pushHistory);
+        return;
+    }
+    TabState& tab = ActiveTab();
+    if (tab.viewKind == ExplorerViewKind::Folder && tab.splitPaneActive && tab.activePaneIndex == 1) {
+        tab.secondaryPath = normPath;
+        LoadFolderIntoPane(1, normPath, /*preserveSelection=*/false, selectName);
+        sidebar_.SetActiveDestination(ExplorerViewKind::Folder, normPath);
+        UpdateWindowTitle();
+        SyncInspectorSelection();
+        RequestRepaint();
+        return;
+    }
+    NavigateTo(ExplorerViewKind::Folder, normPath, pushHistory, selectName);
+}
+
+bool WindowShell::CanGoBack() const noexcept {
+    return !tabs_.empty() && ActiveTab().historyIndex > 0;
+}
+
+bool WindowShell::CanGoForward() const noexcept {
+    return !tabs_.empty() && ActiveTab().historyIndex + 1 < ActiveTab().history.size();
+}
+
+bool WindowShell::CanGoUp() const noexcept {
+    if (tabs_.empty()) return false;
+    const TabState& tab = ActiveTab();
+    if (tab.viewKind == ExplorerViewKind::Folder) return !ActivePanePath().empty();
+    if (tab.viewKind == ExplorerViewKind::DiskMap) return diskMapView_.ZoomRootIdx() != 0;
+    return false;
+}
+
+void WindowShell::NavigateBack() {
+    if (!CanGoBack()) return;
+    TabState& tab = ActiveTab();
+    --tab.historyIndex;
+    const HistoryEntry target = tab.history[tab.historyIndex];
+    NavigateTo(target.viewKind, target.path, /*pushHistory=*/false);
+}
+
+void WindowShell::NavigateForward() {
+    if (!CanGoForward()) return;
+    TabState& tab = ActiveTab();
+    ++tab.historyIndex;
+    const HistoryEntry target = tab.history[tab.historyIndex];
+    NavigateTo(target.viewKind, target.path, /*pushHistory=*/false);
+}
+
+void WindowShell::NavigateUp() {
+    TabState& tab = ActiveTab();
+    if (tab.viewKind == ExplorerViewKind::DiskMap) {
+        diskMapView_.ZoomOut();
+        return;
+    }
+    if (tab.viewKind == ExplorerViewKind::Search) {
+        ClearSearch(/*restoreLocation=*/true);
+        return;
+    }
+    if (tab.viewKind != ExplorerViewKind::Folder) return;
+
+    const std::wstring current = ActivePanePath();
+    if (current.empty()) return;
+    const std::wstring parent = ParentDirectoryOf(current);
+    const std::wstring childName = FileNameOf(current);
+    if (parent.empty()) {
+        NavigateTo(ExplorerViewKind::ThisPc, {}, /*pushHistory=*/true);
+    } else {
+        NavigateActivePaneFolder(parent, /*pushHistory=*/true, childName);
+    }
+}
+
+void WindowShell::RefreshActiveView() {
+    InvalidateLocalSearchCache();
+    TabState& tab = ActiveTab();
+    switch (tab.viewKind) {
+        case ExplorerViewKind::Home:
+            RefreshPinnedAndHomeViews();
+            break;
+        case ExplorerViewKind::ThisPc:
+            thisPcView_.RefreshDrives();
+            RefreshDrivesAsync();
+            break;
+        case ExplorerViewKind::Gallery:
+            galleryView_.StartRefresh();
+            break;
+        case ExplorerViewKind::Folder:
+            LoadFolderIntoPane(0, tab.currentPath, /*preserveSelection=*/true);
+            if (tab.splitPaneActive && !tab.secondaryPath.empty()) {
+                LoadFolderIntoPane(1, tab.secondaryPath, /*preserveSelection=*/true);
+            }
+            break;
+        case ExplorerViewKind::Search:
+            TriggerSearchNow();
+            break;
+        case ExplorerViewKind::DiskMap:
+        case ExplorerViewKind::StorageAnalysis:
+            StartStorageScan(tab.storageScopePath.empty() ? DefaultSystemDriveRoot() : tab.storageScopePath,
+                             /*forceDiskRescan=*/true);
+            break;
+    }
+    RequestRepaint();
+}
+
+void WindowShell::LoadFolderIntoPane(int paneIndex, const std::wstring& path,
+                                     bool preserveSelection, const std::wstring& selectName) {
+    const std::wstring normPath = NormalizeFolderPath(path);
+    FileListView& listView = (paneIndex == 1) ? secondaryFileList_ : primaryFileList_;
+    if (normPath.empty()) {
+        listView.SetItems({}, false);
+        listView.SetLoading(false);
+        return;
+    }
+
+    // 1. Instant 0 ms synchronous read from cached memory-mapped snapshot!
+    bool renderedFromSnapshot = false;
+    if (auto snap = engineClient_.ReadSnapshotCached()) {
+        if (const auto* dir = FindSnapshotDirectory(snap->directories, normPath)) {
+            if (dir->status == ffprotocol::DirectoryEnumerationStatus::Success) {
+                ApplyDirectoryEntriesToPane(paneIndex, normPath, *dir, preserveSelection, selectName);
+                renderedFromSnapshot = true;
+            }
+        }
+    }
+
+    // 2. Always ask FastFilesEngine to enumerate/watch this folder for live updates.
+    engineClient_.RequestDirectory(normPath);
+
+    // 3. If not yet in snapshot (or engine offline/starting), enumerate locally on
+    //    a background thread right away so browsing NEVER stalls!
+    if (!renderedFromSnapshot) {
+        if (!preserveSelection) {
+            listView.SetItems({}, false);
+            listView.SetLoading(true);
+            listView.SetEmptyState(L"Loading folder\u2026");
+        }
+        StartLocalFolderFallback(paneIndex, normPath, preserveSelection, selectName);
+    }
+}
+
+void WindowShell::StartLocalFolderFallback(int paneIndex, const std::wstring& path,
+                                           bool preserveSelection, const std::wstring& selectName) {
+    auto& genAtomic = (paneIndex == 1) ? secondaryFallbackGen_ : primaryFallbackGen_;
+    auto& worker = (paneIndex == 1) ? secondaryFallbackThread_ : primaryFallbackThread_;
+    const uint64_t gen = genAtomic.fetch_add(1, std::memory_order_acq_rel) + 1;
+    worker.request_stop();
+
+    const HWND targetHwnd = hwnd_.load(std::memory_order_acquire);
+    worker = std::jthread([targetHwnd, paneIndex, gen, path, preserveSelection, selectName](std::stop_token st) {
+        if (st.stop_requested()) return;
+        auto dir = EngineClient::EnumerateDirectoryLocalFallback(path);
+        if (st.stop_requested() || !targetHwnd) return;
+        auto* payload = new LocalFolderPayload{
+            paneIndex, gen, path, preserveSelection, selectName, std::move(dir)};
+        if (!PostMessageW(targetHwnd, WM_APP_LOCAL_FOLDER_READY, 0, reinterpret_cast<LPARAM>(payload))) {
+            delete payload;
+        }
+    });
+}
+
+void WindowShell::ApplyDirectoryEntriesToPane(int paneIndex, const std::wstring& path,
+                                              const ffprotocol::SnapshotDirectory& dir,
+                                              bool preserveSelection, const std::wstring& selectName) {
+    FileListView& listView = (paneIndex == 1) ? secondaryFileList_ : primaryFileList_;
+    const TabState& tab = ActiveTab();
+
+    std::vector<ExplorerFileItem> items;
+    items.reserve(dir.entries.size());
+    for (const auto& entry : dir.entries) {
+        const bool isHidden = (entry.attributes & FILE_ATTRIBUTE_HIDDEN) != 0;
+        if (isHidden && !settings_.showHiddenFiles) {
+            continue;
+        }
+        items.push_back(SnapshotEntryToExplorerItem(path, entry, showFileExtensions_));
+    }
+
+    SortExplorerItems(items, tab.sortField, tab.sortAscending);
+
+    listView.SetLoading(false);
+    listView.SetEmptyState(L"This folder is empty.");
+    listView.SetItems(std::move(items), preserveSelection);
+
+    if (!selectName.empty()) {
+        const std::wstring targetFull = JoinPath(path, selectName);
+        listView.SelectByPath(targetFull, /*scrollIntoView=*/true);
+    }
+
+    // Populate folder sizes asynchronously from the engine index for indexed folders.
+    DispatchFolderAggregatesForPane(paneIndex, listView.Items());
+
+    // If we just created a new folder or text file here, start inline F2 rename!
+    if (pendingRenameAfterCreate_ && !pendingRenameAfterCreateDir_.empty() &&
+        ffprotocol::WindowsPathEqual(path, pendingRenameAfterCreateDir_) &&
+        !selectName.empty()) {
+        pendingRenameAfterCreate_ = false;
+        pendingRenameAfterCreateDir_.clear();
+        const HWND window = hwnd_.load(std::memory_order_acquire);
+        const D2D1_RECT_F rect = (paneIndex == 1) ? secondaryContentRect_ : primaryContentRect_;
+        if (window) {
+            listView.BeginInlineRename(window, rect, CurrentDpiScale(), darkTheme_);
+        }
+    }
+
+    SyncInspectorSelection();
+    RequestRepaint();
+}
+
+void WindowShell::SortExplorerItems(std::vector<ExplorerFileItem>& items,
+                                    ExplorerSortField field, bool ascending) const {
+    const bool foldersFirst = settings_.foldersFirst;
+    const bool naturalSort = settings_.naturalSort;
+
+    auto cmpStrings = [naturalSort](const std::wstring& a, const std::wstring& b) -> int {
+        if (naturalSort) {
+            return StrCmpLogicalW(a.c_str(), b.c_str());
+        }
+        return _wcsicmp(a.c_str(), b.c_str());
+    };
+
+    std::stable_sort(items.begin(), items.end(),
+                     [&](const ExplorerFileItem& a, const ExplorerFileItem& b) {
+                         if (foldersFirst && a.isDirectory != b.isDirectory) {
+                             return a.isDirectory && !b.isDirectory;
+                         }
+                         int cmp = 0;
+                         switch (field) {
+                             case ExplorerSortField::Name:
+                                 cmp = cmpStrings(a.name, b.name);
+                                 break;
+                             case ExplorerSortField::DateModified:
+                                 if (a.modifiedTime != b.modifiedTime) {
+                                     cmp = (a.modifiedTime < b.modifiedTime) ? -1 : 1;
+                                 } else {
+                                     cmp = cmpStrings(a.name, b.name);
+                                 }
+                                 break;
+                             case ExplorerSortField::Type:
+                                 cmp = cmpStrings(a.typeLabel, b.typeLabel);
+                                 if (cmp == 0) cmp = cmpStrings(a.name, b.name);
+                                 break;
+                             case ExplorerSortField::Size: {
+                                 const uint64_t sa = a.isDirectory ? (a.folderSizeKnown ? a.folderSizeBytes : 0) : a.sizeBytes;
+                                 const uint64_t sb = b.isDirectory ? (b.folderSizeKnown ? b.folderSizeBytes : 0) : b.sizeBytes;
+                                 if (sa != sb) {
+                                     cmp = (sa < sb) ? -1 : 1;
+                                 } else {
+                                     cmp = cmpStrings(a.name, b.name);
+                                 }
+                                 break;
+                             }
+                             case ExplorerSortField::Path:
+                                 cmp = cmpStrings(a.parentPath, b.parentPath);
+                                 if (cmp == 0) cmp = cmpStrings(a.name, b.name);
+                                 break;
+                             case ExplorerSortField::Relevance:
+                                 if (a.matchTier != b.matchTier) {
+                                     cmp = (static_cast<int>(a.matchTier) < static_cast<int>(b.matchTier)) ? -1 : 1;
+                                 } else {
+                                     cmp = cmpStrings(a.name, b.name);
+                                 }
+                                 break;
+                         }
+                         return ascending ? (cmp < 0) : (cmp > 0);
+                     });
+}
+
+void WindowShell::DispatchFolderAggregatesForPane(int paneIndex, const std::vector<ExplorerFileItem>& items) {
+    if (engineConnectionState_ != EngineConnectionState::Connected) return;
+    const HWND targetHwnd = hwnd_.load(std::memory_order_acquire);
+    if (!targetHwnd) return;
+
+    size_t dispatched = 0;
+    for (const auto& item : items) {
+        if (!item.isDirectory || item.volumeRowId == 0 || item.frn == 0 || item.folderSizeKnown) {
+            continue;
+        }
+        const uint64_t reqId = engineClient_.RequestFolderAggregate(
+            item.volumeRowId, item.frn, 0,
+            [targetHwnd](uint64_t requestId, ffprotocol::FolderAggregateStatus status,
+                         uint64_t itemCount, uint64_t totalSizeBytes,
+                         uint64_t totalAllocatedSizeBytes, uint64_t allocKnown, uint64_t allocTotal) {
+                PostFolderAggregateResult(targetHwnd, WM_APP_FOLDER_AGGREGATE, requestId, status,
+                                          itemCount, totalSizeBytes, totalAllocatedSizeBytes,
+                                          allocKnown, allocTotal);
+            });
+        if (reqId != 0) {
+            pendingAggregates_[reqId] = PendingAggregateInfo{item.fullPath, paneIndex, false};
+            if (++dispatched >= kMaxFolderAggregateBatch) break;
+        }
+    }
+}
+
+void WindowShell::RefreshVisibleFolderPanesFromSnapshot() {
+    if (tabs_.empty()) return;
+    const TabState& tab = ActiveTab();
+    // CRITICAL: Never drop or overwrite active Search results on snapshot updates!
+    if (tab.viewKind != ExplorerViewKind::Folder) return;
+
+    auto snap = engineClient_.ReadSnapshotCached();
+    if (!snap) return;
+
+    if (!tab.currentPath.empty()) {
+        if (const auto* dir = FindSnapshotDirectory(snap->directories, tab.currentPath)) {
+            if (dir->status == ffprotocol::DirectoryEnumerationStatus::Success) {
+                ApplyDirectoryEntriesToPane(0, tab.currentPath, *dir, /*preserveSelection=*/true, {});
+            }
+        }
+    }
+    if (tab.splitPaneActive && !tab.secondaryPath.empty()) {
+        if (const auto* dir = FindSnapshotDirectory(snap->directories, tab.secondaryPath)) {
+            if (dir->status == ffprotocol::DirectoryEnumerationStatus::Success) {
+                ApplyDirectoryEntriesToPane(1, tab.secondaryPath, *dir, /*preserveSelection=*/true, {});
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Integrated Character-1 Live Instant Search
+// ============================================================================
+
+void WindowShell::OnSearchTextChanged(const std::wstring& text) {
+    TabState& tab = ActiveTab();
+    tab.search.query = text;
+
+    const bool hasAnyFilter = !tab.search.query.empty() || !tab.search.typeChip.empty() ||
+                              !tab.search.sizeChip.empty() || !tab.search.dateChip.empty();
+    if (!hasAnyFilter) {
+        ClearSearch(/*restoreLocation=*/true);
+        return;
+    }
+
+    if (tab.viewKind != ExplorerViewKind::Search) {
+        tab.preSearchViewKind = tab.viewKind;
+        tab.preSearchPath = (tab.viewKind == ExplorerViewKind::Folder) ? ActivePanePath() : tab.currentPath;
+        if (tab.viewKind == ExplorerViewKind::Folder) {
+            tab.preSearchItems = ActiveFileList().Items();
+        } else {
+            tab.preSearchItems.clear();
+        }
+        tab.instantFilteredQuery.clear();
+        tab.viewKind = ExplorerViewKind::Search;
+        tab.search.active = true;
+        tab.search.scopeEverywhere = (tab.preSearchViewKind != ExplorerViewKind::Folder ||
+                                      tab.preSearchPath.empty());
+        UpdateLayout();
+    }
+
+    // 0 ms instant first-paint filter against the already-loaded current folder items
+    // while the debounced full recursive/indexed search completes milliseconds later.
+    if (!tab.search.scopeEverywhere && !tab.preSearchItems.empty()) {
+        ApplyInstantPreSearchFilter(tab, BuildCombinedSearchQuery(tab.search));
+    }
+
+    UpdateWindowTitle();
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (window) {
+        SetTimer(window, kTimerSearchDebounce, kSearchDebounceMs, nullptr);
+    }
+    RequestRepaint();
+}
+
+void WindowShell::ApplyInstantPreSearchFilter(TabState& tab, const std::wstring& combined) {
+    if (tab.search.scopeEverywhere || tab.preSearchItems.empty() || combined.empty()) {
+        return;
+    }
+    if (tab.instantFilteredQuery == combined && primaryFileList_.ItemCount() > 0) {
+        tab.search.active = true;
+        tab.search.searching = true;
+        return;
+    }
+
+    const ffsearch::Query parsedQ = ffsearch::ParseQuery(combined, ffsearch::FilterRegistry::WithDefaults());
+    std::vector<ExplorerFileItem> matches;
+    matches.reserve((std::min)(tab.preSearchItems.size(), static_cast<size_t>(kMaxSearchResults)));
+
+    for (const ExplorerFileItem& src : tab.preSearchItems) {
+        ffsearch::Candidate c{};
+        c.name = FileNameOf(src.fullPath);
+        if (c.name.empty()) {
+            c.name = src.name;
+        }
+        c.folder = src.parentPath;
+        c.sizeBytes = src.sizeBytes;
+        c.allocatedSizeBytes = src.allocatedSizeBytes;
+        c.allocatedSizeKnown = src.allocatedSizeKnown;
+        c.modifiedTime = src.modifiedTime;
+        c.createdTime = src.createdTime;
+        c.isDirectory = src.isDirectory;
+        c.volumeId = src.volumeRowId;
+        c.id = src.frn;
+        c.parentId = src.parentFrn;
+        c.persistentIndexed = src.persistentIndexed;
+
+        if (!parsedQ.Matches(c)) {
+            continue;
+        }
+        ExplorerFileItem hit = src;
+        if (!parsedQ.primaryTerm.empty()) {
+            hit.matchTier = ffsearch::ClassifyMatch(c, parsedQ.primaryTerm);
+        }
+        matches.push_back(std::move(hit));
+        if (matches.size() >= kMaxSearchResults) {
+            break;
+        }
+    }
+
+    if (!parsedQ.primaryTerm.empty() && matches.size() > 1) {
+        SortExplorerItems(matches, ExplorerSortField::Relevance, /*ascending=*/true);
+    }
+
+    tab.instantFilteredQuery = combined;
+    tab.search.active = true;
+    tab.search.searching = true;
+    tab.search.resultCount = matches.size();
+    tab.search.truncated = false;
+    tab.search.elapsedMs = 0.0;
+
+    primaryFileList_.SetSearchMode(true, combined, tab.search.scopeEverywhere);
+    primaryFileList_.SetHighlightTerms(FileListView::ParseHighlightTerms(combined));
+    if (!matches.empty()) {
+        primaryFileList_.SetLoading(false);
+    } else {
+        primaryFileList_.SetLoading(true);
+        primaryFileList_.SetEmptyState(L"Searching\u2026");
+    }
+    primaryFileList_.SetItems(std::move(matches), /*preserveSelection=*/false);
+}
+
+void WindowShell::InvalidateLocalSearchCache() {
+    std::lock_guard<std::mutex> lock(localSearchCacheMutex_);
+    cachedSearchRoot_.clear();
+    cachedSearchTimestampMs_ = 0;
+    cachedSearchCandidates_.clear();
+}
+
+std::wstring WindowShell::BuildCombinedSearchQuery(const ExplorerSearchState& search) const {
+    std::wstring combined = search.query;
+    auto appendToken = [&](const std::wstring& tok) {
+        if (tok.empty()) return;
+        if (!combined.empty() && combined.back() != L' ') combined.push_back(L' ');
+        combined += tok;
+    };
+
+    if (!search.typeChip.empty()) {
+        if (search.typeChip == L"folders") appendToken(L"folder:");
+        else if (search.typeChip == L"images") appendToken(L"pic:");
+        else if (search.typeChip == L"videos") appendToken(L"video:");
+        else if (search.typeChip == L"audio") appendToken(L"audio:");
+        else if (search.typeChip == L"docs") appendToken(L"doc:");
+        else if (search.typeChip == L"code") appendToken(L"code:");
+        else if (search.typeChip == L"archives") appendToken(L"zip:");
+    }
+    if (!search.sizeChip.empty()) {
+        appendToken(L"size:" + search.sizeChip);
+    }
+    if (!search.dateChip.empty()) {
+        appendToken(L"dm:" + search.dateChip);
+    }
+    return combined;
+}
+
+void WindowShell::TriggerSearchNow() {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (window) {
+        KillTimer(window, kTimerSearchDebounce);
+    }
+
+    TabState& tab = ActiveTab();
+    const std::wstring combined = BuildCombinedSearchQuery(tab.search);
+    if (combined.empty()) {
+        ClearSearch(/*restoreLocation=*/true);
+        return;
+    }
+
+    if (activeIndexedSearchId_ != 0) {
+        engineClient_.CancelIndexedSearch(activeIndexedSearchId_);
+        activeIndexedSearchId_ = 0;
+    }
+    localSearchThread_.request_stop();
+
+    const uint64_t generation = ++searchGeneration_;
+    searchStartMs_ = GetTickCount64();
+
+    tab.search.active = true;
+    tab.search.searching = true;
+
+    const bool scopeEverywhere = tab.search.scopeEverywhere || tab.preSearchPath.empty();
+    const std::wstring scopePath = scopeEverywhere ? std::wstring{} : tab.preSearchPath;
+
+    if (!scopeEverywhere && !tab.preSearchItems.empty()) {
+        ApplyInstantPreSearchFilter(tab, combined);
+    } else {
+        primaryFileList_.SetSearchMode(true, combined, tab.search.scopeEverywhere);
+        primaryFileList_.SetHighlightTerms(FileListView::ParseHighlightTerms(combined));
+        primaryFileList_.SetLoading(true);
+        primaryFileList_.SetEmptyState(L"Searching\u2026");
+    }
+
+    const bool useEngineIndexed =
+        (engineConnectionState_ == EngineConnectionState::Connected) &&
+        (engineClient_.HasPersistentCoverage() || scopeEverywhere);
+
+    if (useEngineIndexed && window) {
+        const uint8_t scopeByte = static_cast<uint8_t>(
+            scopeEverywhere ? ffsearch::SearchScope::AllIndexedLocations
+                            : ffsearch::SearchScope::CurrentFolderAndSubfolders);
+        uint8_t sortByte = static_cast<uint8_t>(ffsearch::SortField::Relevance);
+        switch (tab.sortField) {
+            case ExplorerSortField::Name:         sortByte = static_cast<uint8_t>(ffsearch::SortField::Filename); break;
+            case ExplorerSortField::DateModified: sortByte = static_cast<uint8_t>(ffsearch::SortField::Modified); break;
+            case ExplorerSortField::Size:         sortByte = static_cast<uint8_t>(ffsearch::SortField::Size); break;
+            case ExplorerSortField::Path:         sortByte = static_cast<uint8_t>(ffsearch::SortField::Path); break;
+            default:                              sortByte = static_cast<uint8_t>(ffsearch::SortField::Relevance); break;
+        }
+        const bool descending = (tab.sortField == ExplorerSortField::Relevance) ? false : !tab.sortAscending;
+
+        activeIndexedSearchId_ = engineClient_.RequestIndexedSearch(
+            combined, scopeByte, scopePath, sortByte, descending, kMaxSearchResults,
+            [window, generation](ffprotocol::IndexedSearchResponse response) {
+                auto* payload = new IndexedSearchPayload{generation, std::move(response)};
+                if (!PostMessageW(window, WM_APP_INDEXED_SEARCH_RESULT, 0, reinterpret_cast<LPARAM>(payload))) {
+                    delete payload;
+                }
+            });
+        if (activeIndexedSearchId_ != 0) {
+            RequestRepaint();
+            return;
+        }
+    }
+
+    StartLocalFallbackSearch(generation, combined, scopeEverywhere, scopePath);
+    RequestRepaint();
+}
+
+void WindowShell::StartLocalFallbackSearch(uint64_t generation,
+                                           const std::wstring& combinedQuery,
+                                           bool scopeEverywhere,
+                                           const std::wstring& scopePath) {
+    localSearchThread_.request_stop();
+    const HWND targetHwnd = hwnd_.load(std::memory_order_acquire);
+    if (!targetHwnd) return;
+
+    auto snapshot = engineClient_.ReadSnapshotCached();
+    std::vector<std::wstring> roots;
+    if (!scopeEverywhere && !scopePath.empty()) {
+        roots.push_back(scopePath);
+    } else {
+        const std::wstring desktop = GetKnownFolderPathSafe(FOLDERID_Desktop);
+        const std::wstring downloads = GetKnownFolderPathSafe(FOLDERID_Downloads);
+        const std::wstring documents = GetKnownFolderPathSafe(FOLDERID_Documents);
+        const std::wstring profile = GetKnownFolderPathSafe(FOLDERID_Profile);
+        if (!desktop.empty()) roots.push_back(desktop);
+        if (!downloads.empty()) roots.push_back(downloads);
+        if (!documents.empty()) roots.push_back(documents);
+        if (!profile.empty()) roots.push_back(profile);
+        if (roots.empty()) roots.push_back(DefaultSystemDriveRoot());
+    }
+
+    localSearchThread_ = std::jthread([this, targetHwnd, generation, combinedQuery, scopeEverywhere,
+                                       scopePath, snapshot = std::move(snapshot),
+                                       roots = std::move(roots)](std::stop_token st) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<ffsearch::Candidate> candidates;
+        bool cacheHit = false;
+        const std::wstring normScope = (!scopeEverywhere && !scopePath.empty())
+                                           ? NormalizeFolderPath(scopePath)
+                                           : std::wstring{};
+
+        if (!normScope.empty()) {
+            const uint64_t nowMs = GetTickCount64();
+            std::lock_guard<std::mutex> lock(localSearchCacheMutex_);
+            if (!cachedSearchRoot_.empty() &&
+                ffprotocol::WindowsPathEqual(cachedSearchRoot_, normScope) &&
+                nowMs >= cachedSearchTimestampMs_ &&
+                (nowMs - cachedSearchTimestampMs_) < kLocalSearchCacheTtlMs &&
+                !cachedSearchCandidates_.empty()) {
+                candidates = cachedSearchCandidates_;
+                cacheHit = true;
+            }
+        }
+
+        if (!cacheHit) {
+            CollectLocalSearchCandidates(st, roots, snapshot,
+                                         scopeEverywhere ? std::wstring{} : normScope,
+                                         candidates);
+            if (st.stop_requested()) return;
+            if (!normScope.empty() && !candidates.empty()) {
+                const uint64_t nowMs = GetTickCount64();
+                std::lock_guard<std::mutex> lock(localSearchCacheMutex_);
+                cachedSearchRoot_ = normScope;
+                cachedSearchTimestampMs_ = nowMs;
+                cachedSearchCandidates_ = candidates;
+            }
+        }
+        if (st.stop_requested()) return;
+
+        ffsearch::SearchRequest req{};
+        req.query = ffsearch::ParseQuery(combinedQuery, ffsearch::FilterRegistry::WithDefaults());
+        req.scope = scopeEverywhere ? ffsearch::SearchScope::AllIndexedLocations
+                                    : ffsearch::SearchScope::CurrentFolderAndSubfolders;
+        req.scopePath = scopeEverywhere ? std::wstring{} : normScope;
+        req.sortField = ffsearch::SortField::Relevance;
+        req.descending = false;
+        req.maxResults = kMaxSearchResults;
+
+        ffsearch::SearchResponse resp = ffsearch::ExecuteSearch(
+            candidates, req, [&st]() { return st.stop_requested(); });
+        if (st.stop_requested() || resp.cancelled) return;
+
+        const double elapsedMs = std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - t0)
+                                     .count();
+
+        auto* payload = new LocalSearchPayload{
+            generation, std::move(resp.results), resp.truncated, elapsedMs};
+        if (!PostMessageW(targetHwnd, WM_APP_LOCAL_SEARCH_RESULT, 0, reinterpret_cast<LPARAM>(payload))) {
+            delete payload;
+        }
+    });
+}
+
+void WindowShell::ClearSearch(bool restoreLocation) {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (window) {
+        KillTimer(window, kTimerSearchDebounce);
+    }
+    if (activeIndexedSearchId_ != 0) {
+        engineClient_.CancelIndexedSearch(activeIndexedSearchId_);
+        activeIndexedSearchId_ = 0;
+    }
+    localSearchThread_.request_stop();
+    ++searchGeneration_;
+
+    TabState& tab = ActiveTab();
+    const bool wasSearch = (tab.viewKind == ExplorerViewKind::Search);
+    const ExplorerViewKind prevKind = tab.preSearchViewKind;
+    const std::wstring prevPath = tab.preSearchPath;
+
+    tab.search = ExplorerSearchState{};
+    tab.preSearchItems.clear();
+    tab.instantFilteredQuery.clear();
+    chrome_.SetSearchText(L"", /*notify=*/false);
+    primaryFileList_.SetSearchMode(false);
+    primaryFileList_.SetHighlightTerms({});
+    primaryFileList_.SetLoading(false);
+
+    if (restoreLocation && wasSearch) {
+        tab.viewKind = prevKind;
+        tab.currentPath = (prevKind == ExplorerViewKind::Folder) ? prevPath : std::wstring{};
+        SyncTabViewToUi(/*reloadContent=*/true);
+        if (window) SetFocus(window);
+    } else {
+        UpdateLayout();
+        UpdateWindowTitle();
+        RequestRepaint();
+    }
+}
+
+// ============================================================================
+// WizTree Disk Map & Storage Analysis
+// ============================================================================
+
+void WindowShell::CacheStorageTree(const std::wstring& rootPath,
+                                   std::shared_ptr<const StorageTree> tree) {
+    if (!tree || tree->Empty() || rootPath.empty()) {
+        return;
+    }
+    const std::wstring key = LowerWide(NormalizeFolderPath(rootPath));
+    if (key.empty()) {
+        return;
+    }
+    storageTreeCache_[key] = std::move(tree);
+    storageTreeCacheOrder_.erase(
+        std::remove(storageTreeCacheOrder_.begin(), storageTreeCacheOrder_.end(), key),
+        storageTreeCacheOrder_.end());
+    storageTreeCacheOrder_.push_back(key);
+    while (storageTreeCache_.size() > kMaxStorageTreeCacheEntries && !storageTreeCacheOrder_.empty()) {
+        const std::wstring oldest = std::move(storageTreeCacheOrder_.front());
+        storageTreeCacheOrder_.pop_front();
+        storageTreeCache_.erase(oldest);
+    }
+}
+
+std::shared_ptr<const StorageTree> WindowShell::FindCachedStorageTree(
+    const std::wstring& scopePath,
+    std::wstring* outMatchedRoot) const {
+    const std::wstring normScope = NormalizeFolderPath(scopePath);
+    if (normScope.empty()) {
+        return nullptr;
+    }
+    const std::wstring lowerScope = LowerWide(normScope);
+    const auto exactIt = storageTreeCache_.find(lowerScope);
+    if (exactIt != storageTreeCache_.end() && exactIt->second && !exactIt->second->Empty()) {
+        if (outMatchedRoot != nullptr) {
+            *outMatchedRoot = exactIt->second->rootPath.empty() ? normScope : exactIt->second->rootPath;
+        }
+        return exactIt->second;
+    }
+
+    std::shared_ptr<const StorageTree> best;
+    size_t bestRootLen = 0;
+    for (const auto& [cachedKey, cachedTree] : storageTreeCache_) {
+        (void)cachedKey;
+        if (!cachedTree || cachedTree->Empty() || cachedTree->rootPath.empty()) {
+            continue;
+        }
+        if (IsPathUnderPrefix(normScope, cachedTree->rootPath) &&
+            cachedTree->rootPath.size() > bestRootLen) {
+            best = cachedTree;
+            bestRootLen = cachedTree->rootPath.size();
+        }
+    }
+    if (best && outMatchedRoot != nullptr) {
+        *outMatchedRoot = best->rootPath;
+    }
+    return best;
+}
+
+void WindowShell::OpenDiskMap(const std::wstring& scopePath, uint16_t highlightExtId) {
+    const std::wstring normScope = NormalizeFolderPath(
+        scopePath.empty() ? DefaultSystemDriveRoot() : scopePath);
+
+    TabState& tab = ActiveTab();
+    const bool changed = (tab.viewKind != ExplorerViewKind::DiskMap) ||
+                         !ffprotocol::WindowsPathEqual(tab.storageScopePath, normScope);
+    tab.viewKind = ExplorerViewKind::DiskMap;
+    tab.storageScopePath = normScope;
+    if (changed) {
+        if (tab.historyIndex + 1 < tab.history.size()) {
+            tab.history.resize(tab.historyIndex + 1);
+        }
+        tab.history.push_back({ExplorerViewKind::DiskMap, normScope});
+        tab.historyIndex = tab.history.size() - 1;
+    }
+
+    diskMapView_.SetScopePath(normScope);
+    storageAnalysisView_.SetScopePath(normScope);
+    if (highlightExtId != 0) {
+        diskMapView_.SetHighlightExtension(highlightExtId);
+    }
+
+    sidebar_.SetActiveDestination(ExplorerViewKind::DiskMap, normScope);
+    UpdateLayout();
+    UpdateWindowTitle();
+
+    bool resolvedFromCache = false;
+    if (activeStorageTree_ && !activeStorageTree_->Empty() &&
+        ffprotocol::WindowsPathEqual(activeStorageRoot_, normScope)) {
+        diskMapView_.SetTree(activeStorageTree_);
+        diskMapView_.SetScanProgress(storageScanner_.IsScanning(),
+                                     storageScanner_.FilesScanned(),
+                                     storageScanner_.FoldersScanned(),
+                                     storageScanner_.BytesScanned());
+        resolvedFromCache = true;
+    } else if (activeStorageTree_ && !activeStorageTree_->Empty() &&
+               IsPathUnderPrefix(normScope, activeStorageRoot_) &&
+               diskMapView_.ZoomToPath(normScope)) {
+        resolvedFromCache = true;
+    } else {
+        std::wstring matchedRoot;
+        if (auto cached = FindCachedStorageTree(normScope, &matchedRoot)) {
+            if (ffprotocol::WindowsPathEqual(matchedRoot, normScope)) {
+                activeStorageTree_ = cached;
+                activeStorageRoot_ = matchedRoot;
+                diskMapView_.SetTree(activeStorageTree_);
+                storageAnalysisView_.SetTree(activeStorageTree_);
+                const auto& root = activeStorageTree_->nodes[0];
+                diskMapView_.SetScanProgress(false, root.fileCount, root.folderCount, root.logicalBytes);
+                storageAnalysisView_.SetScanProgress(false, root.fileCount, root.folderCount, root.logicalBytes);
+                resolvedFromCache = true;
+            } else {
+                activeStorageTree_ = cached;
+                activeStorageRoot_ = matchedRoot;
+                diskMapView_.SetTree(activeStorageTree_);
+                storageAnalysisView_.SetTree(activeStorageTree_);
+                if (diskMapView_.ZoomToPath(normScope)) {
+                    const auto& root = activeStorageTree_->nodes[0];
+                    diskMapView_.SetScanProgress(false, root.fileCount, root.folderCount, root.logicalBytes);
+                    storageAnalysisView_.SetScanProgress(false, root.fileCount, root.folderCount, root.logicalBytes);
+                    resolvedFromCache = true;
+                }
+            }
+        }
+    }
+
+    if (!resolvedFromCache) {
+        StartStorageScan(normScope, /*forceDiskRescan=*/false);
+    }
+
+    SyncInspectorSelection();
+    RequestRepaint();
+}
+
+void WindowShell::OpenStorageAnalysis(const std::wstring& scopePath) {
+    const std::wstring normScope = NormalizeFolderPath(
+        scopePath.empty() ? DefaultSystemDriveRoot() : scopePath);
+
+    TabState& tab = ActiveTab();
+    const bool changed = (tab.viewKind != ExplorerViewKind::StorageAnalysis) ||
+                         !ffprotocol::WindowsPathEqual(tab.storageScopePath, normScope);
+    tab.viewKind = ExplorerViewKind::StorageAnalysis;
+    tab.storageScopePath = normScope;
+    if (changed) {
+        if (tab.historyIndex + 1 < tab.history.size()) {
+            tab.history.resize(tab.historyIndex + 1);
+        }
+        tab.history.push_back({ExplorerViewKind::StorageAnalysis, normScope});
+        tab.historyIndex = tab.history.size() - 1;
+    }
+
+    storageAnalysisView_.SetScopePath(normScope);
+    diskMapView_.SetScopePath(normScope);
+
+    sidebar_.SetActiveDestination(ExplorerViewKind::StorageAnalysis, normScope);
+    UpdateLayout();
+    UpdateWindowTitle();
+
+    bool resolvedFromCache = false;
+    if (activeStorageTree_ && !activeStorageTree_->Empty() &&
+        ffprotocol::WindowsPathEqual(activeStorageRoot_, normScope)) {
+        storageAnalysisView_.SetTree(activeStorageTree_);
+        storageAnalysisView_.SetScanProgress(storageScanner_.IsScanning(),
+                                             storageScanner_.FilesScanned(),
+                                             storageScanner_.FoldersScanned(),
+                                             storageScanner_.BytesScanned());
+        resolvedFromCache = true;
+    } else {
+        std::wstring matchedRoot;
+        if (auto cached = FindCachedStorageTree(normScope, &matchedRoot);
+            cached && ffprotocol::WindowsPathEqual(matchedRoot, normScope)) {
+            activeStorageTree_ = cached;
+            activeStorageRoot_ = matchedRoot;
+            storageAnalysisView_.SetTree(activeStorageTree_);
+            diskMapView_.SetTree(activeStorageTree_);
+            const auto& root = activeStorageTree_->nodes[0];
+            storageAnalysisView_.SetScanProgress(false, root.fileCount, root.folderCount, root.logicalBytes);
+            diskMapView_.SetScanProgress(false, root.fileCount, root.folderCount, root.logicalBytes);
+            resolvedFromCache = true;
+        }
+    }
+
+    if (!resolvedFromCache) {
+        StartStorageScan(normScope, /*forceDiskRescan=*/false);
+    }
+
+    SyncInspectorSelection();
+    RequestRepaint();
+}
+
+void WindowShell::StartStorageScan(const std::wstring& scopePath, bool forceDiskRescan) {
+    const std::wstring normScope = NormalizeFolderPath(
+        scopePath.empty() ? DefaultSystemDriveRoot() : scopePath);
+
+    if (!forceDiskRescan) {
+        std::wstring matchedRoot;
+        if (auto cached = FindCachedStorageTree(normScope, &matchedRoot);
+            cached && ffprotocol::WindowsPathEqual(matchedRoot, normScope)) {
+            activeStorageTree_ = cached;
+            activeStorageRoot_ = matchedRoot;
+            diskMapView_.SetScopePath(normScope);
+            storageAnalysisView_.SetScopePath(normScope);
+            diskMapView_.SetTree(activeStorageTree_);
+            storageAnalysisView_.SetTree(activeStorageTree_);
+            const auto& root = activeStorageTree_->nodes[0];
+            diskMapView_.SetScanProgress(false, root.fileCount, root.folderCount, root.logicalBytes);
+            storageAnalysisView_.SetScanProgress(false, root.fileCount, root.folderCount, root.logicalBytes);
+            SyncInspectorSelection();
+            RequestRepaint();
+            return;
+        }
+    }
+
+    storageScanner_.Cancel();
+    const uint64_t gen = ++storageScanGeneration_;
+
+    if (!ffprotocol::WindowsPathEqual(activeStorageRoot_, normScope)) {
+        activeStorageTree_.reset();
+        diskMapView_.SetTree(nullptr);
+        storageAnalysisView_.SetTree(nullptr);
+    }
+    activeStorageRoot_ = normScope;
+    diskMapView_.SetScopePath(normScope);
+    storageAnalysisView_.SetScopePath(normScope);
+    diskMapView_.SetScanProgress(true, 0, 0, 0);
+    storageAnalysisView_.SetScanProgress(true, 0, 0, 0);
+
+    const HWND targetHwnd = hwnd_.load(std::memory_order_acquire);
+    if (engineConnectionState_ == EngineConnectionState::Connected && targetHwnd) {
+        const uint64_t t0 = GetTickCount64();
+        const bool useAlloc = diskMapView_.UseAllocated();
+        const uint64_t reqId = engineClient_.RequestStorageSnapshot(
+            normScope,
+            [targetHwnd, gen, normScope, useAlloc, t0](
+                uint64_t /*requestId*/,
+                ffprotocol::StorageSnapshotStatus status,
+                std::optional<ffprotocol::StorageSnapshotPayload> payload) {
+                std::shared_ptr<const StorageTree> tree;
+                if (status == ffprotocol::StorageSnapshotStatus::Ready &&
+                    payload.has_value() && !payload->nodes.empty()) {
+                    const uint64_t elapsedMs = GetTickCount64() - t0;
+                    tree = BuildStorageTreeFromSnapshot(*payload, useAlloc, elapsedMs);
+                }
+                auto* msgPayload = new StorageSnapshotReadyPayload{
+                    gen, normScope, status, std::move(tree)};
+                if (!PostMessageW(targetHwnd, WM_APP_STORAGE_SNAPSHOT_READY, 0,
+                                  reinterpret_cast<LPARAM>(msgPayload))) {
+                    delete msgPayload;
+                }
+            });
+        if (reqId != 0) {
+            RequestRepaint();
+            return;
+        }
+    }
+
+    StartParallelDiskScan(gen, normScope);
+}
+
+void WindowShell::StartParallelDiskScan(uint64_t generation, const std::wstring& normScope) {
+    ParallelStorageScanner::ScanOptions opts{};
+    opts.useAllocatedForOrder = diskMapView_.UseAllocated();
+    opts.progressIntervalMs = 150;
+    opts.snapshotIntervalMs = 750;
+    opts.emitProgressiveSnapshots = true;
+
+    const HWND targetHwnd = hwnd_.load(std::memory_order_acquire);
+    storageScanner_.StartScan(
+        normScope,
+        [targetHwnd, generation](uint64_t files, uint64_t folders, uint64_t bytes,
+                                 std::shared_ptr<const StorageTree> snap) {
+            if (!targetHwnd) return;
+            auto* payload = new StorageProgressPayload{generation, files, folders, bytes, std::move(snap)};
+            if (!PostMessageW(targetHwnd, WM_APP_STORAGE_PROGRESS, 0, reinterpret_cast<LPARAM>(payload))) {
+                delete payload;
+            }
+        },
+        opts);
+    RequestRepaint();
+}
+
+std::wstring WindowShell::PickFolderDialog(const std::wstring& title) const {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&dialog))) || !dialog) {
+        return {};
+    }
+    DWORD options = 0;
+    if (SUCCEEDED(dialog->GetOptions(&options))) {
+        dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    }
+    if (!title.empty()) {
+        dialog->SetTitle(title.c_str());
+    }
+    if (FAILED(dialog->Show(window))) {
+        return {};
+    }
+    Microsoft::WRL::ComPtr<IShellItem> item;
+    if (FAILED(dialog->GetResult(&item)) || !item) {
+        return {};
+    }
+    PWSTR rawPath = nullptr;
+    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &rawPath)) || !rawPath) {
+        return {};
+    }
+    std::wstring selected(rawPath);
+    CoTaskMemFree(rawPath);
+    return NormalizeFolderPath(std::move(selected));
+}
+
+void WindowShell::ShowStorageScopePicker(POINT screenPt) {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window) return;
+
+    const auto drives = QueryAllDriveMetadata();
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    constexpr UINT kDriveBase = 100;
+    constexpr UINT kCurrentFolderCmd = 500;
+    constexpr UINT kChooseFolderCmd = 501;
+
+    for (size_t i = 0; i < drives.size(); ++i) {
+        std::wstring label = drives[i].DisplayName();
+        if (drives[i].spaceKnown) {
+            label += L"  \u2014  " + FormatSize(drives[i].freeBytes) + L" free of " +
+                     FormatSize(drives[i].totalBytes);
+        }
+        const UINT flags = MF_STRING |
+            (ffprotocol::WindowsPathEqual(drives[i].rootPath, activeStorageRoot_) ? MF_CHECKED : 0u);
+        AppendMenuW(menu, flags, kDriveBase + static_cast<UINT>(i), label.c_str());
+    }
+
+    const std::wstring activeFolder = ActiveTab().currentPath;
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    if (!activeFolder.empty() && IsDirectoryOnDisk(activeFolder)) {
+        const std::wstring curLabel = L"Current Folder (" + FileNameOf(activeFolder) + L")";
+        AppendMenuW(menu, MF_STRING, kCurrentFolderCmd, curLabel.c_str());
+    }
+    AppendMenuW(menu, MF_STRING, kChooseFolderCmd, L"Choose Folder\u2026");
+
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                      screenPt.x, screenPt.y, window, nullptr);
+    DestroyMenu(menu);
+
+    std::wstring chosen;
+    if (cmd >= kDriveBase && static_cast<size_t>(cmd - kDriveBase) < drives.size()) {
+        chosen = drives[static_cast<size_t>(cmd - kDriveBase)].rootPath;
+    } else if (cmd == kCurrentFolderCmd) {
+        chosen = activeFolder;
+    } else if (cmd == kChooseFolderCmd) {
+        chosen = PickFolderDialog(L"Select folder to analyze");
+    }
+
+    if (!chosen.empty()) {
+        TabState& tab = ActiveTab();
+        if (tab.viewKind == ExplorerViewKind::DiskMap) {
+            OpenDiskMap(chosen);
+        } else if (tab.viewKind == ExplorerViewKind::StorageAnalysis) {
+            OpenStorageAnalysis(chosen);
+        } else {
+            tab.storageScopePath = chosen;
+            StartStorageScan(chosen, /*forceDiskRescan=*/false);
+            UpdateWindowTitle();
+        }
+    }
+}
+
+// ============================================================================
+// Selection, Inspector Pane & Spacebar Quick Look
+// ============================================================================
+
+std::vector<ExplorerFileItem> WindowShell::ActiveSelectedItems() const {
+    std::vector<ExplorerFileItem> out;
+    if (tabs_.empty()) return out;
+    const TabState& tab = ActiveTab();
+    switch (tab.viewKind) {
+        case ExplorerViewKind::Folder: {
+            for (const auto* ptr : ActiveFileList().SelectedItems()) {
+                if (ptr) out.push_back(*ptr);
+            }
+            break;
+        }
+        case ExplorerViewKind::Search: {
+            for (const auto* ptr : primaryFileList_.SelectedItems()) {
+                if (ptr) out.push_back(*ptr);
+            }
+            break;
+        }
+        case ExplorerViewKind::Home:
+            if (auto item = homeView_.SelectedItem()) out.push_back(std::move(*item));
+            break;
+        case ExplorerViewKind::ThisPc:
+            if (auto item = thisPcView_.SelectedItem()) out.push_back(std::move(*item));
+            break;
+        case ExplorerViewKind::Gallery:
+            if (auto item = galleryView_.SelectedItem()) out.push_back(std::move(*item));
+            break;
+        case ExplorerViewKind::DiskMap:
+            if (auto item = diskMapView_.SelectedItem()) out.push_back(std::move(*item));
+            break;
+        case ExplorerViewKind::StorageAnalysis:
+            if (auto item = storageAnalysisView_.SelectedItem()) out.push_back(std::move(*item));
+            break;
+    }
+    return out;
+}
+
+std::vector<std::wstring> WindowShell::ActiveSelectedPaths() const {
+    const auto items = ActiveSelectedItems();
+    std::vector<std::wstring> paths;
+    paths.reserve(items.size());
+    for (const auto& item : items) {
+        if (!item.fullPath.empty()) {
+            paths.push_back(item.fullPath);
+        }
+    }
+    return paths;
+}
+
+void WindowShell::SyncInspectorSelection() {
+    if (tabs_.empty()) return;
+    const TabState& tab = ActiveTab();
+    const auto selected = ActiveSelectedItems();
+
+    std::wstring summaryTitle;
+    std::wstring summaryPath;
+    size_t summaryCount = 0;
+    uint64_t summaryBytes = 0;
+    bool summaryBytesKnown = false;
+
+    if (tab.viewKind == ExplorerViewKind::Folder) {
+        summaryPath = ActivePanePath();
+        summaryTitle = summaryPath.empty() ? L"This PC" : FileNameOf(summaryPath);
+        const auto& fl = ActiveFileList();
+        summaryCount = fl.ItemCount();
+        for (const auto& it : fl.Items()) {
+            if (!it.isDirectory) {
+                summaryBytes += it.sizeBytes;
+                summaryBytesKnown = true;
+            }
+        }
+    } else if (tab.viewKind == ExplorerViewKind::Home) {
+        summaryTitle = L"Home";
+        summaryCount = homeView_.TotalItemCount();
+    } else if (tab.viewKind == ExplorerViewKind::ThisPc) {
+        summaryTitle = L"This PC";
+        summaryCount = thisPcView_.TotalItemCount();
+    } else if (tab.viewKind == ExplorerViewKind::Gallery) {
+        summaryTitle = L"Gallery";
+        summaryCount = galleryView_.ItemCount();
+    } else if (tab.viewKind == ExplorerViewKind::Search) {
+        summaryTitle = tab.search.query.empty() ? L"Search" : (L"Search: " + tab.search.query);
+        summaryCount = primaryFileList_.ItemCount();
+    } else if (tab.viewKind == ExplorerViewKind::DiskMap ||
+               tab.viewKind == ExplorerViewKind::StorageAnalysis) {
+        summaryTitle = FileNameOf(tab.storageScopePath);
+        summaryPath = tab.storageScopePath;
+        if (activeStorageTree_ && !activeStorageTree_->Empty()) {
+            summaryCount = activeStorageTree_->nodes[0].fileCount + activeStorageTree_->nodes[0].folderCount;
+            summaryBytes = activeStorageTree_->nodes[0].logicalBytes;
+            summaryBytesKnown = true;
+        }
+    }
+
+    inspectorPane_.SetSelection(selected, summaryTitle, summaryCount,
+                                summaryBytes, summaryBytesKnown, summaryPath);
+
+    // Request async folder rollup for single inspected directory when available.
+    const HWND targetHwnd = hwnd_.load(std::memory_order_acquire);
+    if (inspectorMode_ != InspectorPaneMode::None && selected.size() == 1 &&
+        selected[0].isDirectory && selected[0].volumeRowId != 0 && selected[0].frn != 0 &&
+        engineConnectionState_ == EngineConnectionState::Connected && targetHwnd) {
+        const uint64_t reqId = engineClient_.RequestFolderAggregate(
+            selected[0].volumeRowId, selected[0].frn, 0,
+            [targetHwnd](uint64_t requestId, ffprotocol::FolderAggregateStatus status,
+                         uint64_t itemCount, uint64_t totalSizeBytes,
+                         uint64_t totalAllocatedSizeBytes, uint64_t allocKnown, uint64_t allocTotal) {
+                PostFolderAggregateResult(targetHwnd, WM_APP_FOLDER_AGGREGATE, requestId, status,
+                                          itemCount, totalSizeBytes, totalAllocatedSizeBytes,
+                                          allocKnown, allocTotal);
+            });
+        if (reqId != 0) {
+            pendingAggregates_[reqId] = PendingAggregateInfo{selected[0].fullPath, -1, true};
+        }
+    }
+
+    // Request Preview ONLY when Inspector is actively in Preview mode!
+    if (inspectorMode_ == InspectorPaneMode::Preview && selected.size() == 1 &&
+        !selected[0].isDirectory && !selected[0].fullPath.empty()) {
+        if (!settings_.previewEnabled) {
+            PreviewResult disabled{};
+            disabled.kind = PreviewKind::None;
+            disabled.state = PreviewState::Disabled;
+            inspectorPane_.SetPreviewResult(disabled);
+            previewController_.Clear();
+            activePreviewRequestId_ = 0;
+        } else if (selected[0].isCloudPlaceholder) {
+            PreviewResult cloud{};
+            cloud.kind = PreviewKind::None;
+            cloud.state = PreviewState::CloudPlaceholder;
+            inspectorPane_.SetPreviewResult(cloud);
+            previewController_.Clear();
+            activePreviewRequestId_ = 0;
+        } else {
+            FileDescriptor desc{};
+            desc.path = selected[0].fullPath;
+            desc.sizeBytes = selected[0].sizeBytes;
+            desc.allocatedSizeBytes = selected[0].allocatedSizeBytes;
+            desc.allocatedSizeKnown = selected[0].allocatedSizeKnown;
+            desc.maxBytes = settings_.maxAutoPreviewBytes;
+            desc.attributes = selected[0].attributes;
+            desc.isDirectory = false;
+            desc.fileIdLow = selected[0].frn;
+            desc.volumeRowId = selected[0].volumeRowId;
+
+            PreviewResult loading{};
+            loading.kind = PreviewKind::None;
+            loading.state = PreviewState::Loading;
+            inspectorPane_.SetPreviewResult(loading);
+            activePreviewRequestId_ = previewController_.Request(desc);
+        }
+    } else {
+        previewController_.Clear();
+        activePreviewRequestId_ = 0;
     }
 }
 
@@ -475,3600 +3015,2594 @@ void WindowShell::OpenQuickLookForSelection() {
         quickLook_.Close();
         return;
     }
-    const auto selection = CurrentCommandSelection();
-    if (selection.size() != 1) return;
-    const std::wstring target = selection.front().path;
-    if (target.empty()) return;
+    const auto selected = ActiveSelectedItems();
+    if (selected.size() != 1 || selected[0].fullPath.empty()) return;
+
+    const std::wstring targetPath = selected[0].fullPath;
     std::vector<std::wstring> siblings;
     size_t initialIndex = 0;
-    bool foundTarget = false;
-    if (!searchPanel_.Visible() && !storageAnalysis_.Visible()) {
-        for (const auto& p : columnView_.OrderedDisplayPaths()) {
-            if (_wcsicmp(p.c_str(), target.c_str()) == 0) {
+    bool found = false;
+
+    const TabState& tab = ActiveTab();
+    if (tab.viewKind == ExplorerViewKind::Folder || tab.viewKind == ExplorerViewKind::Search) {
+        const auto& items = (tab.viewKind == ExplorerViewKind::Search)
+                                ? primaryFileList_.Items()
+                                : ActiveFileList().Items();
+        siblings.reserve(items.size());
+        for (const auto& item : items) {
+            if (ffprotocol::WindowsPathEqual(item.fullPath, targetPath)) {
                 initialIndex = siblings.size();
-                foundTarget = true;
+                found = true;
             }
-            siblings.push_back(p);
+            siblings.push_back(item.fullPath);
         }
     }
-    if (!foundTarget) {
-        siblings.clear();
-        siblings.push_back(target);
+    if (!found) {
+        siblings = {targetPath};
         initialIndex = 0;
     }
-    quickLook_.SetOpenFileCallback([this](const std::wstring& p) { OpenWithDefaultApplication(hwnd_, p); });
-    quickLook_.SetCopyPathCallback([this](const std::wstring& p) {
-        CopyPathsToClipboard(hwnd_, {p});
-        ShowStatusNotice(L"Copied path to clipboard.");
+
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    quickLook_.SetOpenFileCallback([this](const std::wstring& p) {
+        const HWND w = hwnd_.load(std::memory_order_acquire);
+        if (IsDirectoryOnDisk(p)) {
+            quickLook_.Close();
+            NavigateTo(ExplorerViewKind::Folder, p);
+        } else if (w) {
+            OpenWithDefaultApplication(w, p);
+        }
     });
-    quickLook_.Show(hwnd_, siblings, initialIndex, darkTheme_, settings_.maxAutoPreviewBytes);
+    quickLook_.SetCopyPathCallback([this](const std::wstring& p) {
+        const HWND w = hwnd_.load(std::memory_order_acquire);
+        if (w && CopyPathsToClipboard(w, {p})) {
+            ShowStatusNotice(L"Copied path to clipboard.");
+        }
+    });
+    quickLook_.Show(window, siblings, initialIndex, darkTheme_, settings_.maxAutoPreviewBytes);
 }
 
-void WindowShell::NavigateToLocation(const NavigationLocation& location,
-                                     const std::function<void()>& populateFileSystem) {
-    HideToolWorkspaces();
-    // quick-access-home 5.4: Home and filesystem destinations take separate
-    // model + view paths. `Navigate` no-ops when the model is already at the
-    // target location, so callers that moved the model first (back/forward,
-    // address/drive/breadcrumb commits) stay history-safe here.
-    const int activePane = static_cast<int>(navigationWorkspace_.ActivePaneIndex());
-    if (location.IsHome()) {
-        navigationWorkspace_.Navigate(NavigationLocation::Home());
-        columnView_.SetPaneHome(activePane, true);
+void WindowShell::SetInspectorMode(InspectorPaneMode mode) {
+    if (inspectorMode_ == mode) return;
+    inspectorMode_ = mode;
+    UpdateLayout();
+    SyncInspectorSelection();
+    RequestRepaint();
+}
+
+void WindowShell::ToggleSplitPane() {
+    TabState& tab = ActiveTab();
+    if (tab.viewKind != ExplorerViewKind::Folder) {
+        NavigateTo(ExplorerViewKind::Folder,
+                   tab.currentPath.empty() ? DefaultSystemDriveRoot() : tab.currentPath);
+    }
+    tab.splitPaneActive = !tab.splitPaneActive;
+    if (tab.splitPaneActive) {
+        if (tab.secondaryPath.empty()) {
+            tab.secondaryPath = tab.currentPath.empty() ? DefaultSystemDriveRoot() : tab.currentPath;
+        }
+        LoadFolderIntoPane(1, tab.secondaryPath, /*preserveSelection=*/false);
     } else {
-        navigationWorkspace_.Navigate(location.path);
-        columnView_.SetPaneHome(activePane, false);
-        if (populateFileSystem) populateFileSystem();
-        else if (location.path.empty()) columnView_.NavigateToComputerRoot();
-        else columnView_.NavigateToPath(location.path);
-        // ui-v3 hardening V3-03: address-bar/breadcrumb/drive/sidebar commits
-        // rebuild the column chain from scratch, which used to keep the
-        // horizontal scroll anchored at the old position and left the new leaf
-        // column off-screen (the viewport kept showing stale root columns).
-        EnsureColumnVisible(columnView_.FocusedColumnIndex(), NavigationViewportWidth());
+        tab.activePaneIndex = 0;
     }
-    RefreshSelectionPresentation();
-    // original-vision-journey-recovery 3.1: workspace chrome must observe the
-    // new location, after Home/filesystem state and the columns agree.
-    SyncWorkspaceChrome();
-    RefreshHomeData();
+    UpdateLayout();
+    SyncInspectorSelection();
     RequestRepaint();
 }
 
-void WindowShell::RefreshHomeData() {
-    // quick-access-home 5.5: rebuild the Home snapshot from live state. Called
-    // from every data-mutation refresh point (navigation, back/forward, tabs,
-    // panes, bookmarks, recents, search history, known-folder re-resolve).
-    HomeData data;
-    data.pinned = navigationWorkspace_.State().bookmarks;
-    data.recentFolders = navigationWorkspace_.RecentFoldersForHome(10);
-    data.recentSearches = searchPanel_.RecentQueries(10);
-    data.knownFolders = navigationWorkspace_.EnumerateKnownFolders();
-    data.showActions = true;
-    columnView_.SetHomeData(data);
-    RequestRepaint();
+// ============================================================================
+// Command Bar Menus & Context Menus
+// ============================================================================
+
+void WindowShell::ShowNewMenu(POINT screenPt) {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window) return;
+    const std::wstring targetDir = (ActiveTab().viewKind == ExplorerViewKind::Folder) ? ActivePanePath() : L"";
+    const UINT dis = targetDir.empty() ? MF_GRAYED : 0u;
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING | dis, 1, L"Folder\tCtrl+Shift+N");
+    AppendMenuW(menu, MF_STRING | dis, 2, L"Text Document");
+
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                      screenPt.x, screenPt.y, window, nullptr);
+    DestroyMenu(menu);
+
+    if (cmd == 1) ExecuteNewFolder(targetDir);
+    else if (cmd == 2) ExecuteNewTextFile(targetDir);
 }
 
-void WindowShell::SaveActiveTabViewState() {
-    // A mouse click updates the workspace pane after ColumnView hit-testing;
-    // keep the model's active-pane choice authoritative before persisting.
-    navigationWorkspace_.ActivatePane(static_cast<size_t>(columnView_.ActivePane()));
-    const size_t paneCount = navigationWorkspace_.ActivePaneCount();
-    for (size_t pane = 0; pane < paneCount; ++pane) {
-        auto& context = navigationWorkspace_.PaneContext(pane);
-        std::vector<std::wstring> columnPaths;
-        int focusedIndex = 0;
-        float scrollOffset = 0.0f;
-        columnView_.SavePaneState(static_cast<int>(pane), columnPaths, focusedIndex, scrollOffset);
-        context.columnPaths = std::move(columnPaths);
-        context.columnSelections = {focusedIndex};
-        context.columnScrollOffsets = {scrollOffset};
-        if (focusedIndex >= 0 && focusedIndex < static_cast<int>(context.columnPaths.size())) {
-            context.currentPath = context.columnPaths[static_cast<size_t>(focusedIndex)];
+void WindowShell::ShowSortMenu(POINT screenPt) {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window) return;
+    TabState& tab = ActiveTab();
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    auto checkField = [&](ExplorerSortField f) -> UINT {
+        return MF_STRING | (tab.sortField == f ? MF_CHECKED : 0u);
+    };
+    AppendMenuW(menu, checkField(ExplorerSortField::Name), 1, L"Name");
+    AppendMenuW(menu, checkField(ExplorerSortField::DateModified), 2, L"Date modified");
+    AppendMenuW(menu, checkField(ExplorerSortField::Type), 3, L"Type");
+    AppendMenuW(menu, checkField(ExplorerSortField::Size), 4, L"Size");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (tab.sortAscending ? MF_CHECKED : 0u), 10, L"Ascending");
+    AppendMenuW(menu, MF_STRING | (!tab.sortAscending ? MF_CHECKED : 0u), 11, L"Descending");
+
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                      screenPt.x, screenPt.y, window, nullptr);
+    DestroyMenu(menu);
+
+    bool changed = false;
+    if (cmd == 1) { tab.sortField = ExplorerSortField::Name; changed = true; }
+    else if (cmd == 2) { tab.sortField = ExplorerSortField::DateModified; changed = true; }
+    else if (cmd == 3) { tab.sortField = ExplorerSortField::Type; changed = true; }
+    else if (cmd == 4) { tab.sortField = ExplorerSortField::Size; changed = true; }
+    else if (cmd == 10) { tab.sortAscending = true; changed = true; }
+    else if (cmd == 11) { tab.sortAscending = false; changed = true; }
+
+    if (changed) {
+        primaryFileList_.SetSort(tab.sortField, tab.sortAscending);
+        secondaryFileList_.SetSort(tab.sortField, tab.sortAscending);
+        if (tab.viewKind == ExplorerViewKind::Folder) {
+            auto pItems = primaryFileList_.Items();
+            SortExplorerItems(pItems, tab.sortField, tab.sortAscending);
+            primaryFileList_.SetItems(std::move(pItems), true);
+            if (tab.splitPaneActive) {
+                auto sItems = secondaryFileList_.Items();
+                SortExplorerItems(sItems, tab.sortField, tab.sortAscending);
+                secondaryFileList_.SetItems(std::move(sItems), true);
+            }
+        } else if (tab.viewKind == ExplorerViewKind::Search) {
+            auto pItems = primaryFileList_.Items();
+            SortExplorerItems(pItems, tab.sortField, tab.sortAscending);
+            primaryFileList_.SetItems(std::move(pItems), true);
         }
+        RequestRepaint();
     }
 }
 
-void WindowShell::RestoreActiveTabViewState() {
-    HideToolWorkspaces();
-    const bool dualPane = navigationWorkspace_.ActivePaneCount() == 2;
-    columnView_.SetDualPane(dualPane);
-    for (size_t pane = 0; pane < navigationWorkspace_.ActivePaneCount(); ++pane) {
-        const auto& context = navigationWorkspace_.PaneContext(pane);
-        columnView_.ActivatePane(static_cast<int>(pane));
-        if (context.isHomeLocation) {
-            // quick-access-home 5.4: a Home pane carries no column state; keep
-            // the pane in Home mode and skip column restoration entirely.
-            columnView_.SetPaneHome(static_cast<int>(pane), true);
-            continue;
-        }
-        columnView_.SetPaneHome(static_cast<int>(pane), false);
-        if (context.columnPaths.empty() ||
-            (context.columnPaths.size() == 1 && context.columnPaths.front().empty())) {
-            if (context.currentPath.empty()) columnView_.NavigateToComputerRoot();
-            else columnView_.NavigateToPath(context.currentPath);
-            // ui-v3 hardening V3-03: same reveal for restored fallback chains.
-            EnsureColumnVisible(columnView_.FocusedColumnIndex(), NavigationViewportWidth());
-            continue;
-        }
-        columnView_.RestorePaneState(
-            static_cast<int>(pane), context.columnPaths,
-            context.columnSelections.empty() ? 0 : context.columnSelections.front(),
-            context.columnScrollOffsets.empty() ? 0.0f : context.columnScrollOffsets.front());
+void WindowShell::ShowViewMenu(POINT screenPt) {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window) return;
+    TabState& tab = ActiveTab();
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    auto checkMode = [&](FileDisplayMode m) -> UINT {
+        return MF_STRING | (tab.displayMode == m ? MF_CHECKED : 0u);
+    };
+    AppendMenuW(menu, checkMode(FileDisplayMode::ExtraLargeIcons), 1, L"Extra large icons");
+    AppendMenuW(menu, checkMode(FileDisplayMode::LargeIcons), 2, L"Large icons");
+    AppendMenuW(menu, checkMode(FileDisplayMode::MediumIcons), 3, L"Medium icons");
+    AppendMenuW(menu, checkMode(FileDisplayMode::SmallIcons), 4, L"Small icons");
+    AppendMenuW(menu, checkMode(FileDisplayMode::List), 5, L"List");
+    AppendMenuW(menu, checkMode(FileDisplayMode::Details), 6, L"Details");
+    AppendMenuW(menu, checkMode(FileDisplayMode::Tiles), 7, L"Tiles");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (compactMode_ ? MF_CHECKED : 0u), 20, L"Compact view");
+    AppendMenuW(menu, MF_STRING | (showCheckboxes_ ? MF_CHECKED : 0u), 21, L"Item check boxes");
+    AppendMenuW(menu, MF_STRING | (showFileExtensions_ ? MF_CHECKED : 0u), 22, L"File name extensions");
+    AppendMenuW(menu, MF_STRING | (settings_.showHiddenFiles ? MF_CHECKED : 0u), 23, L"Hidden items");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (sidebarVisible_ ? MF_CHECKED : 0u), 24, L"Navigation pane\tCtrl+B");
+    AppendMenuW(menu, MF_STRING | (inspectorMode_ == InspectorPaneMode::Details ? MF_CHECKED : 0u), 25, L"Details pane\tAlt+Shift+P");
+    AppendMenuW(menu, MF_STRING | (inspectorMode_ == InspectorPaneMode::Preview ? MF_CHECKED : 0u), 26, L"Preview pane\tAlt+P");
+    AppendMenuW(menu, MF_STRING | (tab.splitPaneActive ? MF_CHECKED : 0u), 27, L"Split pane\tCtrl+Shift+2");
+
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                      screenPt.x, screenPt.y, window, nullptr);
+    DestroyMenu(menu);
+
+    auto setMode = [&](FileDisplayMode m) {
+        tab.displayMode = m;
+        primaryFileList_.SetDisplayMode(m);
+        secondaryFileList_.SetDisplayMode(m);
+        RequestRepaint();
+    };
+    if (cmd == 1) setMode(FileDisplayMode::ExtraLargeIcons);
+    else if (cmd == 2) setMode(FileDisplayMode::LargeIcons);
+    else if (cmd == 3) setMode(FileDisplayMode::MediumIcons);
+    else if (cmd == 4) setMode(FileDisplayMode::SmallIcons);
+    else if (cmd == 5) setMode(FileDisplayMode::List);
+    else if (cmd == 6) setMode(FileDisplayMode::Details);
+    else if (cmd == 7) setMode(FileDisplayMode::Tiles);
+    else if (cmd == 20) {
+        compactMode_ = !compactMode_;
+        settings_.density = compactMode_ ? ffprotocol::DensityPreference::Compact
+                                         : ffprotocol::DensityPreference::Comfortable;
+        primaryFileList_.SetCompactMode(compactMode_);
+        secondaryFileList_.SetCompactMode(compactMode_);
+        ffprotocol::SaveSettings(settings_);
+        RequestRepaint();
+    } else if (cmd == 21) {
+        showCheckboxes_ = !showCheckboxes_;
+        primaryFileList_.SetShowCheckboxes(showCheckboxes_);
+        secondaryFileList_.SetShowCheckboxes(showCheckboxes_);
+        RequestRepaint();
+    } else if (cmd == 22) {
+        showFileExtensions_ = !showFileExtensions_;
+        RefreshActiveView();
+    } else if (cmd == 23) {
+        settings_.showHiddenFiles = !settings_.showHiddenFiles;
+        ffprotocol::SaveSettings(settings_);
+        RefreshActiveView();
+    } else if (cmd == 24) {
+        sidebarVisible_ = !sidebarVisible_;
+        navigationWorkspace_.State().sidebarCollapsed = !sidebarVisible_;
+        navigationWorkspace_.MarkStateDirty();
+        UpdateLayout();
+        RequestRepaint();
+    } else if (cmd == 25) {
+        SetInspectorMode(inspectorMode_ == InspectorPaneMode::Details
+                             ? InspectorPaneMode::None
+                             : InspectorPaneMode::Details);
+    } else if (cmd == 26) {
+        SetInspectorMode(inspectorMode_ == InspectorPaneMode::Preview
+                             ? InspectorPaneMode::None
+                             : InspectorPaneMode::Preview);
+    } else if (cmd == 27) {
+        ToggleSplitPane();
     }
-    columnView_.ActivatePane(static_cast<int>(navigationWorkspace_.ActivePaneIndex()));
 }
 
-float WindowShell::NavigationViewportWidth() const {
-    return CurrentShellLayout().details.availableColumnWidthDip;
+void WindowShell::ShowMoreMenu(POINT screenPt) {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window) return;
+
+    const auto selPaths = ActiveSelectedPaths();
+    const bool isFolderView = (ActiveTab().viewKind == ExplorerViewKind::Folder);
+    const std::wstring activeDir = isFolderView ? ActivePanePath() : std::wstring{};
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING | (operationHistory_.Empty() ? MF_GRAYED : 0u), 1, L"Undo\tCtrl+Z");
+    AppendMenuW(menu, MF_STRING | (redoStack_.empty() ? MF_GRAYED : 0u), 2, L"Redo\tCtrl+Y");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | ((isFolderView || ActiveTab().viewKind == ExplorerViewKind::Search) ? 0u : MF_GRAYED),
+                3, L"Select all\tCtrl+A");
+    AppendMenuW(menu, MF_STRING | (selPaths.empty() ? MF_GRAYED : 0u), 4, L"Copy path\tCtrl+Shift+C");
+    AppendMenuW(menu, MF_STRING | (selPaths.size() < 2 ? MF_GRAYED : 0u), 5, L"Batch Rename\u2026\tCtrl+Shift+R");
+    AppendMenuW(menu, MF_STRING | (selPaths.empty() ? MF_GRAYED : 0u), 6, L"Compress to ZIP");
+    AppendMenuW(menu, MF_STRING | (selPaths.size() == 1 && IsSupportedArchivePath(selPaths[0]) ? 0u : MF_GRAYED),
+                7, L"Extract Archive Here");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (activeDir.empty() ? MF_GRAYED : 0u), 8, L"Open in Terminal");
+    AppendMenuW(menu, MF_STRING, 9, L"Analyze in Disk Map");
+    AppendMenuW(menu, MF_STRING, 10, L"Storage Analysis");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 11, L"Command Palette\tCtrl+K");
+    AppendMenuW(menu, MF_STRING, 12, darkTheme_ ? L"Switch to Light Theme\tF9" : L"Switch to Dark Theme\tF9");
+    AppendMenuW(menu, MF_STRING, 13, L"Settings\u2026\tCtrl+,");
+
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                      screenPt.x, screenPt.y, window, nullptr);
+    DestroyMenu(menu);
+
+    if (cmd == 1) ExecuteUndo();
+    else if (cmd == 2) ExecuteRedo();
+    else if (cmd == 3) { ActiveFileList().SelectAll(); SyncInspectorSelection(); RequestRepaint(); }
+    else if (cmd == 4) {
+        if (CopyPathsToClipboard(window, selPaths)) ShowStatusNotice(L"Copied path to clipboard.");
+    } else if (cmd == 5) ExecuteBatchRename(selPaths);
+    else if (cmd == 6) ExecuteCompressZip(selPaths);
+    else if (cmd == 7 && selPaths.size() == 1) ExecuteExtractArchive(selPaths[0]);
+    else if (cmd == 8 && !activeDir.empty()) LaunchTerminalHere(window, activeDir, settings_.preferredTerminal);
+    else if (cmd == 9) OpenDiskMap(activeDir.empty() ? DefaultSystemDriveRoot() : activeDir);
+    else if (cmd == 10) OpenStorageAnalysis(activeDir.empty() ? DefaultSystemDriveRoot() : activeDir);
+    else if (cmd == 11) commandPalette_.Show(CurrentCommandContext());
+    else if (cmd == 12) {
+        settings_.theme = darkTheme_ ? ffprotocol::ThemePreference::Light : ffprotocol::ThemePreference::Dark;
+        ffprotocol::SaveSettings(settings_);
+        ApplyTheme();
+    } else if (cmd == 13) {
+        settingsDialog_.Show();
+    }
 }
 
-ffui::MainShellLayout WindowShell::CurrentShellLayout() const {
-    RECT client{};
-    GetClientRect(hwnd_, &client);
+void WindowShell::ShowBreadcrumbSubfolderMenu(const std::wstring& parentPath, POINT screenPt) {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window) return;
+
+    std::vector<std::pair<std::wstring, std::wstring>> subdirs;
+    if (parentPath.empty()) {
+        for (const auto& d : QueryAllDriveMetadata()) {
+            subdirs.emplace_back(d.DisplayName(), d.rootPath);
+        }
+    } else {
+        const std::wstring pattern = ExtendedLengthPath(JoinPath(parentPath, L"*"));
+        WIN32_FIND_DATAW fd{};
+        HANDLE hFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd,
+                                        FindExSearchLimitToDirectories, nullptr,
+                                        FIND_FIRST_EX_LARGE_FETCH);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+                if (fd.cFileName[0] == L'.' &&
+                    (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0'))) {
+                    continue;
+                }
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != 0 && !settings_.showHiddenFiles) {
+                    continue;
+                }
+                subdirs.emplace_back(fd.cFileName, JoinPath(parentPath, fd.cFileName));
+                if (subdirs.size() >= 60) break;
+            } while (FindNextFileW(hFind, &fd) != FALSE);
+            FindClose(hFind);
+        }
+        std::sort(subdirs.begin(), subdirs.end(), [](const auto& a, const auto& b) {
+            return StrCmpLogicalW(a.first.c_str(), b.first.c_str()) < 0;
+        });
+    }
+
+    if (subdirs.empty()) return;
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    for (size_t i = 0; i < subdirs.size(); ++i) {
+        AppendMenuW(menu, MF_STRING, static_cast<UINT>(i + 1), subdirs[i].first.c_str());
+    }
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                      screenPt.x, screenPt.y, window, nullptr);
+    DestroyMenu(menu);
+
+    if (cmd >= 1 && static_cast<size_t>(cmd) <= subdirs.size()) {
+        NavigateActivePaneFolder(subdirs[static_cast<size_t>(cmd - 1)].second, /*pushHistory=*/true);
+    }
+}
+
+void WindowShell::ShowItemContextMenu(const std::vector<std::wstring>& paths, bool isDir,
+                                      POINT screenPt, bool fromSearch, bool fromDiskMap,
+                                      bool fromStorage) {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window || paths.empty()) return;
+
+    // Shift + Right-Click opens the native Windows Shell IContextMenu3 directly in 1 click!
+    if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+        ShowNativeShellContextMenu(window, paths, screenPt);
+        return;
+    }
+
+    const bool single = (paths.size() == 1);
+    const std::wstring& primaryPath = paths.front();
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    if (fromDiskMap && single && isDir) {
+        AppendMenuW(menu, MF_STRING, 1, L"Zoom into Folder");
+    }
+    AppendMenuW(menu, MF_STRING, 2, L"Open");
+    if (single && isDir) {
+        AppendMenuW(menu, MF_STRING, 3, L"Open in New Tab");
+    }
+    if ((fromSearch || fromDiskMap || fromStorage) && single) {
+        AppendMenuW(menu, MF_STRING, 4, L"Open file location");
+    }
+    if (single && !isDir) {
+        AppendMenuW(menu, MF_STRING, 5, L"Quick Look\tSpace");
+        AppendMenuW(menu, MF_STRING, 6, L"Open with\u2026");
+    }
+    if (single && isDir) {
+        AppendMenuW(menu, MF_STRING, 7, L"Analyze in Disk Map");
+        AppendMenuW(menu, MF_STRING, 8,
+                    IsFolderPinned(primaryPath) ? L"Unpin from Quick Access" : L"Pin to Quick Access");
+        AppendMenuW(menu, MF_STRING, 9, L"Open in Terminal");
+    }
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 10, L"Cut\tCtrl+X");
+    AppendMenuW(menu, MF_STRING, 11, L"Copy\tCtrl+C");
+    AppendMenuW(menu, MF_STRING, 12, L"Copy path\tCtrl+Shift+C");
+    if (single) {
+        AppendMenuW(menu, MF_STRING, 13, L"Rename\tF2");
+    } else {
+        AppendMenuW(menu, MF_STRING, 14, L"Batch Rename\u2026\tCtrl+Shift+R");
+    }
+    AppendMenuW(menu, MF_STRING, 15, L"Compress to ZIP");
+    if (single && !isDir && IsSupportedArchivePath(primaryPath)) {
+        AppendMenuW(menu, MF_STRING, 16, L"Extract Archive Here");
+    }
+    AppendMenuW(menu, MF_STRING, 17, L"Delete\tDel");
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 18, L"Show more options (Windows Shell Menu)\u2026");
+    AppendMenuW(menu, MF_STRING, 19, L"Properties\tAlt+Enter");
+
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                      screenPt.x, screenPt.y, window, nullptr);
+    DestroyMenu(menu);
+
+    switch (cmd) {
+        case 1:
+            diskMapView_.ZoomToPath(primaryPath);
+            break;
+        case 2:
+            if (single && isDir) NavigateTo(ExplorerViewKind::Folder, primaryPath);
+            else if (single) OpenWithDefaultApplication(window, primaryPath);
+            break;
+        case 3:
+            if (single && isDir) CreateTab(ExplorerViewKind::Folder, primaryPath, /*activate=*/true);
+            break;
+        case 4: {
+            const std::wstring parent = ParentDirectoryOf(primaryPath);
+            const std::wstring leaf = FileNameOf(primaryPath);
+            if (!parent.empty()) {
+                NavigateTo(ExplorerViewKind::Folder, parent, /*pushHistory=*/true, leaf);
+            } else if (isDir) {
+                NavigateTo(ExplorerViewKind::Folder, primaryPath, /*pushHistory=*/true);
+            }
+            break;
+        }
+        case 5:
+            OpenQuickLookForSelection();
+            break;
+        case 6:
+            ShowOpenWithPicker(window, primaryPath);
+            break;
+        case 7:
+            OpenDiskMap(primaryPath);
+            break;
+        case 8:
+            TogglePinFolder(primaryPath);
+            break;
+        case 9:
+            LaunchTerminalHere(window, primaryPath, settings_.preferredTerminal);
+            break;
+        case 10:
+            ExecuteCopy(paths, /*cut=*/true);
+            break;
+        case 11:
+            ExecuteCopy(paths, /*cut=*/false);
+            break;
+        case 12:
+            if (CopyPathsToClipboard(window, paths)) ShowStatusNotice(L"Copied path to clipboard.");
+            break;
+        case 13:
+            if (ActiveTab().viewKind == ExplorerViewKind::Folder) {
+                ActiveFileList().BeginInlineRename(window, ActiveFileListRect(), CurrentDpiScale(), darkTheme_);
+            } else {
+                const auto name = PromptForLeafName(window, L"Rename", FileNameOf(primaryPath));
+                if (name && !name->empty()) {
+                    FileOperationRequest req{};
+                    req.kind = FileOperationKind::Rename;
+                    req.sources = {primaryPath};
+                    req.destination = ParentDirectoryOf(primaryPath);
+                    req.newName = *name;
+                    fileOperations_.Enqueue(std::move(req));
+                }
+            }
+            break;
+        case 14:
+            ExecuteBatchRename(paths);
+            break;
+        case 15:
+            ExecuteCompressZip(paths);
+            break;
+        case 16:
+            ExecuteExtractArchive(primaryPath);
+            break;
+        case 17:
+            ExecuteDelete(paths, /*permanent=*/false);
+            break;
+        case 18:
+            ShowNativeShellContextMenu(window, paths, screenPt);
+            break;
+        case 19:
+            ShowItemProperties(paths);
+            break;
+        default:
+            break;
+    }
+}
+
+void WindowShell::ShowFolderBackgroundMenu(POINT screenPt) {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window) return;
+    const std::wstring dir = ActivePanePath();
+    if (dir.empty()) return;
+
+    const bool canPaste = HasFilesOnClipboard(window);
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, 1, L"Refresh\tF5");
+    AppendMenuW(menu, MF_STRING | (canPaste ? 0u : MF_GRAYED), 2, L"Paste\tCtrl+V");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 3, L"New Folder\tCtrl+Shift+N");
+    AppendMenuW(menu, MF_STRING, 4, L"New Text Document");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 5, L"Open in Terminal");
+    AppendMenuW(menu, MF_STRING, 6, L"Analyze in Disk Map");
+    AppendMenuW(menu, MF_STRING, 7, IsFolderPinned(dir) ? L"Unpin from Quick Access" : L"Pin to Quick Access");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 8, L"Properties");
+
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                      screenPt.x, screenPt.y, window, nullptr);
+    DestroyMenu(menu);
+
+    if (cmd == 1) RefreshActiveView();
+    else if (cmd == 2) ExecutePaste(dir);
+    else if (cmd == 3) ExecuteNewFolder(dir);
+    else if (cmd == 4) ExecuteNewTextFile(dir);
+    else if (cmd == 5) LaunchTerminalHere(window, dir, settings_.preferredTerminal);
+    else if (cmd == 6) OpenDiskMap(dir);
+    else if (cmd == 7) TogglePinFolder(dir);
+    else if (cmd == 8) ShowItemProperties({dir});
+}
+
+void WindowShell::ShowSidebarContextMenu(const SidebarItem& item, POINT screenPt) {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window) return;
+
+    if (!item.path.empty() && (GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+        ShowNativeShellContextMenu(window, {item.path}, screenPt);
+        return;
+    }
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, 1, L"Open");
+    AppendMenuW(menu, MF_STRING, 2, L"Open in New Tab");
+    if (!item.path.empty()) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 3, L"Analyze in Disk Map");
+        AppendMenuW(menu, MF_STRING, 4, L"Storage Analysis");
+        AppendMenuW(menu, MF_STRING, 5, L"Open in Terminal");
+        AppendMenuW(menu, MF_STRING, 6, L"Copy path");
+        if (item.kind == SidebarItemKind::Folder || item.kind == SidebarItemKind::PinnedFolder) {
+            AppendMenuW(menu, MF_STRING, 7,
+                        IsFolderPinned(item.path) ? L"Unpin from Quick Access" : L"Pin to Quick Access");
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 8, L"Show more options (Windows Shell Menu)\u2026");
+        AppendMenuW(menu, MF_STRING, 9, L"Properties");
+    }
+
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                      screenPt.x, screenPt.y, window, nullptr);
+    DestroyMenu(menu);
+
+    if (cmd == 1) NavigateTo(item.viewKind, item.path);
+    else if (cmd == 2) CreateTab(item.viewKind, item.path, /*activate=*/true);
+    else if (cmd == 3 && !item.path.empty()) OpenDiskMap(item.path);
+    else if (cmd == 4 && !item.path.empty()) OpenStorageAnalysis(item.path);
+    else if (cmd == 5 && !item.path.empty()) LaunchTerminalHere(window, item.path, settings_.preferredTerminal);
+    else if (cmd == 6 && !item.path.empty()) {
+        if (CopyPathsToClipboard(window, {item.path})) ShowStatusNotice(L"Copied path to clipboard.");
+    } else if (cmd == 7 && !item.path.empty()) TogglePinFolder(item.path);
+    else if (cmd == 8 && !item.path.empty()) ShowNativeShellContextMenu(window, {item.path}, screenPt);
+    else if (cmd == 9 && !item.path.empty()) ShowItemProperties({item.path});
+}
+
+void WindowShell::ShowItemProperties(const std::vector<std::wstring>& paths) {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window || paths.empty()) return;
+
+    if (paths.size() == 1) {
+        SHObjectProperties(window, SHOP_FILEPATH, paths[0].c_str(), nullptr);
+        return;
+    }
+
+    Microsoft::WRL::ComPtr<IDataObject> dataObj;
+    if (SUCCEEDED(CreateFileDataObject(paths, &dataObj)) && dataObj) {
+        SHMultiFileProperties(dataObj.Get(), 0);
+    } else {
+        SHObjectProperties(window, SHOP_FILEPATH, paths[0].c_str(), nullptr);
+    }
+}
+
+// ============================================================================
+// File Operations, Clipboard, Undo/Redo, Drag & Drop
+// ============================================================================
+
+void WindowShell::ExecuteCopy(const std::vector<std::wstring>& paths, bool cut) {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window || paths.empty()) return;
+    if (!CopyFilesToClipboard(window, paths, cut)) {
+        ShowStatusNotice(L"Could not place items on clipboard.");
+        return;
+    }
+    localCutPaths_ = cut ? paths : std::vector<std::wstring>{};
+    localClipboardCut_ = cut;
+    localClipboardSeq_ = GetClipboardSequenceNumber();
+    ShowStatusNotice(cut ? (L"Cut " + std::to_wstring(paths.size()) + L" item(s)")
+                         : (L"Copied " + std::to_wstring(paths.size()) + L" item(s)"));
+}
+
+void WindowShell::ExecutePaste(const std::wstring& destinationDir) {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window || destinationDir.empty()) return;
+
+    bool cut = false;
+    std::vector<std::wstring> paths = ReadFilesFromClipboard(window, cut);
+    if (paths.empty()) {
+        ShowStatusNotice(L"Clipboard has no files to paste.");
+        return;
+    }
+
+    const DWORD seq = GetClipboardSequenceNumber();
+    if (!cut && CanUseLocalCutClipboardFallback(paths, localCutPaths_, cut,
+                                                localClipboardCut_, seq, localClipboardSeq_)) {
+        cut = true;
+    }
+
+    QueueTransfer(paths, destinationDir,
+                  cut ? FileOperationKind::Move : FileOperationKind::Copy,
+                  cut, seq);
+}
+
+void WindowShell::QueueTransfer(const std::vector<std::wstring>& paths,
+                                const std::wstring& destination,
+                                FileOperationKind kind,
+                                bool clearsCutClipboard,
+                                DWORD cutClipboardSeq) {
+    if (paths.empty() || destination.empty()) return;
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+
+    auto plan = BuildTransferPlan(
+        paths, destination, PathExistsOnDisk,
+        [window](const std::wstring& src, const std::wstring& dst) {
+            return ShowConflictDialog(window, src, dst);
+        });
+    if (!plan || plan->empty()) return;
+
+    FileOperationRequest req{};
+    req.kind = kind;
+    req.sources = paths;
+    req.destination = destination;
+    req.transferPlan = std::move(*plan);
+    req.clearsCutClipboard = clearsCutClipboard;
+    req.cutClipboardSequence = cutClipboardSeq;
+    fileOperations_.Enqueue(std::move(req));
+}
+
+void WindowShell::ExecuteDelete(const std::vector<std::wstring>& paths, bool permanent) {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window || paths.empty()) return;
+
+    if (permanent) {
+        std::wstring prompt = (paths.size() == 1)
+                                  ? (L"Permanently delete \"" + FileNameOf(paths[0]) + L"\"?\n\nThis cannot be undone.")
+                                  : (L"Permanently delete " + std::to_wstring(paths.size()) + L" items?\n\nThis cannot be undone.");
+        if (MessageBoxW(window, prompt.c_str(), L"Delete Permanently",
+                        MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING) != IDOK) {
+            return;
+        }
+    }
+
+    FileOperationRequest req{};
+    req.kind = FileOperationKind::Delete;
+    req.sources = paths;
+    req.recycle = !permanent;
+    fileOperations_.Enqueue(std::move(req));
+}
+
+void WindowShell::ExecuteNewFolder(const std::wstring& parentDir) {
+    if (parentDir.empty()) return;
+    const std::wstring uniqueName = PickUniqueNameInFolder(parentDir, L"New folder", L"");
+    pendingRenameAfterCreate_ = true;
+    pendingRenameAfterCreateDir_ = parentDir;
+
+    FileOperationRequest req{};
+    req.kind = FileOperationKind::CreateFolder;
+    req.destination = parentDir;
+    req.newName = uniqueName;
+    fileOperations_.Enqueue(std::move(req));
+}
+
+void WindowShell::ExecuteNewTextFile(const std::wstring& parentDir) {
+    if (parentDir.empty()) return;
+    const std::wstring uniqueName = PickUniqueNameInFolder(parentDir, L"New Text Document", L".txt");
+    pendingRenameAfterCreate_ = true;
+    pendingRenameAfterCreateDir_ = parentDir;
+
+    FileOperationRequest req{};
+    req.kind = FileOperationKind::CreateFile;
+    req.destination = parentDir;
+    req.newName = uniqueName;
+    fileOperations_.Enqueue(std::move(req));
+}
+
+void WindowShell::ExecuteBatchRename(const std::vector<std::wstring>& paths) {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window || paths.size() < 2) return;
+    auto pairs = ShowBatchRenameDialog(window, paths, darkTheme_);
+    if (!pairs.empty()) {
+        fileOperations_.EnqueueBatchRename(std::move(pairs), /*recordHistory=*/true, 0);
+    }
+}
+
+void WindowShell::ExecuteCompressZip(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return;
+    std::wstring destDir = (ActiveTab().viewKind == ExplorerViewKind::Folder)
+                               ? ActivePanePath()
+                               : ParentDirectoryOf(paths.front());
+    if (destDir.empty()) destDir = ParentDirectoryOf(paths.front());
+    if (destDir.empty()) return;
+
+    ShowStatusNotice(L"Compressing to ZIP\u2026");
+    const HWND targetHwnd = hwnd_.load(std::memory_order_acquire);
+    archiveWorker_.CompressToZipAsync(paths, destDir, [targetHwnd](ArchiveOperationResult result) {
+        if (!targetHwnd) return;
+        auto* payload = new ArchiveOperationResult(std::move(result));
+        if (!PostMessageW(targetHwnd, WM_APP_ARCHIVE_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
+            delete payload;
+        }
+    });
+}
+
+void WindowShell::ExecuteExtractArchive(const std::wstring& archivePath) {
+    if (archivePath.empty() || !IsSupportedArchivePath(archivePath)) {
+        ShowStatusNotice(L"Selected file is not a supported archive.");
+        return;
+    }
+    const std::wstring destDir = ParentDirectoryOf(archivePath);
+    if (destDir.empty()) return;
+
+    ShowStatusNotice(L"Extracting archive\u2026");
+    const HWND targetHwnd = hwnd_.load(std::memory_order_acquire);
+    archiveWorker_.ExtractArchiveAsync(archivePath, destDir, [targetHwnd](ArchiveOperationResult result) {
+        if (!targetHwnd) return;
+        auto* payload = new ArchiveOperationResult(std::move(result));
+        if (!PostMessageW(targetHwnd, WM_APP_ARCHIVE_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
+            delete payload;
+        }
+    });
+}
+
+void WindowShell::ExecuteUndo() {
+    auto undo = operationHistory_.Pop();
+    if (!undo) {
+        ShowStatusNotice(L"Nothing to undo.");
+        return;
+    }
+    const uint64_t token = nextUndoToken_++;
+    pendingUndos_.emplace(token, *undo);
+
+    if (undo->kind == ReversibleOperationKind::RecycleDelete) {
+        FileOperationRequest req{};
+        req.kind = FileOperationKind::Restore;
+        req.restorePaths = undo->paths;
+        req.recordHistory = false;
+        req.undoToken = token;
+        for (const auto& p : undo->paths) req.sources.push_back(p.originalPath);
+        fileOperations_.Enqueue(std::move(req));
+    } else if (undo->kind == ReversibleOperationKind::Rename && undo->paths.size() == 1) {
+        FileOperationRequest req{};
+        req.kind = FileOperationKind::Rename;
+        req.sources = {undo->paths.front().resultingPath};
+        req.newName = FileNameOf(undo->paths.front().originalPath);
+        req.recordHistory = false;
+        req.undoToken = token;
+        fileOperations_.Enqueue(std::move(req));
+    } else if (undo->kind == ReversibleOperationKind::Rename && undo->paths.size() > 1) {
+        std::vector<std::pair<std::wstring, std::wstring>> pairs;
+        pairs.reserve(undo->paths.size());
+        for (const auto& rp : undo->paths) {
+            pairs.emplace_back(rp.resultingPath, FileNameOf(rp.originalPath));
+        }
+        fileOperations_.EnqueueBatchRename(std::move(pairs), /*recordHistory=*/false, token);
+    } else {
+        FileOperationRequest req{};
+        req.kind = FileOperationKind::Move;
+        req.restorePaths = undo->paths;
+        for (const auto& p : undo->paths) req.sources.push_back(p.resultingPath);
+        req.recordHistory = false;
+        req.undoToken = token;
+        fileOperations_.Enqueue(std::move(req));
+    }
+}
+
+void WindowShell::ExecuteRedo() {
+    if (redoStack_.empty()) {
+        ShowStatusNotice(L"Nothing to redo.");
+        return;
+    }
+    ReversibleOperation op = std::move(redoStack_.back());
+    redoStack_.pop_back();
+
+    if (op.kind == ReversibleOperationKind::Rename && op.paths.size() == 1) {
+        FileOperationRequest req{};
+        req.kind = FileOperationKind::Rename;
+        req.sources = {op.paths.front().originalPath};
+        req.newName = FileNameOf(op.paths.front().resultingPath);
+        req.recordHistory = true;
+        fileOperations_.Enqueue(std::move(req));
+    } else if (op.kind == ReversibleOperationKind::Rename && op.paths.size() > 1) {
+        std::vector<std::pair<std::wstring, std::wstring>> pairs;
+        pairs.reserve(op.paths.size());
+        for (const auto& rp : op.paths) {
+            pairs.emplace_back(rp.originalPath, FileNameOf(rp.resultingPath));
+        }
+        fileOperations_.EnqueueBatchRename(std::move(pairs), /*recordHistory=*/true, 0);
+    } else if (op.kind == ReversibleOperationKind::Move && !op.paths.empty()) {
+        std::vector<std::wstring> sources;
+        sources.reserve(op.paths.size());
+        for (const auto& rp : op.paths) sources.push_back(rp.originalPath);
+        const std::wstring dest = ParentDirectoryOf(op.paths.front().resultingPath);
+        if (!dest.empty()) {
+            QueueTransfer(sources, dest, FileOperationKind::Move);
+        }
+    } else if (op.kind == ReversibleOperationKind::RecycleDelete && !op.paths.empty()) {
+        std::vector<std::wstring> sources;
+        sources.reserve(op.paths.size());
+        for (const auto& rp : op.paths) sources.push_back(rp.originalPath);
+        ExecuteDelete(sources, /*permanent=*/false);
+    }
+}
+
+DWORD WindowShell::ExecuteDragOut(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return DROPEFFECT_NONE;
+    dragDropHandledInWindow_ = false;
+    DWORD keyState = 0;
+    if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) keyState |= MK_CONTROL;
+    if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) keyState |= MK_SHIFT;
+    if ((GetKeyState(VK_MENU) & 0x8000) != 0) keyState |= MK_ALT;
+
+    const DWORD effect = BeginFileDrag(paths, keyState);
+    if (!dragDropHandledInWindow_) {
+        const auto toDelete = SourcePathsToDeleteAfterDrag(effect, paths, PathExistsOnDisk);
+        if (!toDelete.empty()) {
+            ExecuteDelete(toDelete, /*permanent=*/false);
+        }
+    }
+    return effect;
+}
+
+std::wstring WindowShell::ResolveDropDestination(POINTL screenPt) const {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window || tabs_.empty()) return {};
+
+    POINT clientPt{screenPt.x, screenPt.y};
+    ScreenToClient(window, &clientPt);
     const float scale = CurrentDpiScale();
-    // Search and Storage are alternate workspace surfaces.  They replace the
-    // browse/details board, so their native controls and treemap receive the
-    // full post-navigation content rect rather than reserving a stale details
-    // pane underneath them.
-    const bool reserveDetails = detailsPaneVisible_ &&
-        !searchPanel_.Visible() && !storageAnalysis_.Visible() &&
-        !navigationWorkspace_.ActiveContext().isHomeLocation;
-    return ffui::ComputeMainShellLayout(
-        static_cast<float>((std::max)(0L, client.right - client.left)),
-        static_cast<float>((std::max)(0L, client.bottom - client.top)),
-        static_cast<float>(navigationSidebar_.Width()),
-        ffui::UiMetrics::kChromeHeight,
-        reserveDetails,
-        scale,
-        columnView_.IsDualPane());
+    const float xDip = static_cast<float>(clientPt.x) / scale;
+    const float yDip = static_cast<float>(clientPt.y) / scale;
+
+    if (RectContainsPoint(rects_.sidebar, xDip, yDip)) {
+        return sidebar_.HitTestDropPath(xDip, yDip, rects_.sidebar);
+    }
+
+    const TabState& tab = ActiveTab();
+    if (tab.viewKind == ExplorerViewKind::Folder) {
+        if (tab.splitPaneActive && RectContainsPoint(secondaryContentRect_, xDip, yDip)) {
+            const int folderIdx = secondaryFileList_.HitTestDropFolder(xDip, yDip, secondaryContentRect_);
+            if (folderIdx >= 0 && static_cast<size_t>(folderIdx) < secondaryFileList_.Items().size()) {
+                return secondaryFileList_.Items()[static_cast<size_t>(folderIdx)].fullPath;
+            }
+            return tab.secondaryPath;
+        }
+        if (RectContainsPoint(primaryContentRect_, xDip, yDip)) {
+            const int folderIdx = primaryFileList_.HitTestDropFolder(xDip, yDip, primaryContentRect_);
+            if (folderIdx >= 0 && static_cast<size_t>(folderIdx) < primaryFileList_.Items().size()) {
+                return primaryFileList_.Items()[static_cast<size_t>(folderIdx)].fullPath;
+            }
+            return tab.currentPath;
+        }
+    }
+    return {};
 }
 
-CommandContext WindowShell::CurrentCommandContext() const {
-    return {ClassifySelection(CurrentCommandSelection()),
-            !clipboardPaths_.empty() || HasFilesOnClipboard(hwnd_),
-            !storageAnalysis_.Visible() && !searchPanel_.Visible(),
-            fileOperations_.HasOutstandingWork()};
+void WindowShell::UpdateDropFeedback(bool active, POINTL screenPt, DWORD /*effect*/) {
+    if (!active) {
+        sidebar_.ClearDropTarget();
+        primaryFileList_.SetDropTargetIndex(-1);
+        secondaryFileList_.SetDropTargetIndex(-1);
+        RequestRepaint();
+        return;
+    }
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (!window) return;
+
+    POINT clientPt{screenPt.x, screenPt.y};
+    ScreenToClient(window, &clientPt);
+    const float scale = CurrentDpiScale();
+    const float xDip = static_cast<float>(clientPt.x) / scale;
+    const float yDip = static_cast<float>(clientPt.y) / scale;
+
+    sidebar_.ClearDropTarget();
+    primaryFileList_.SetDropTargetIndex(-1);
+    secondaryFileList_.SetDropTargetIndex(-1);
+
+    if (RectContainsPoint(rects_.sidebar, xDip, yDip)) {
+        (void)sidebar_.SetDropTargetPoint(xDip, yDip, rects_.sidebar);
+    } else if (!tabs_.empty() && ActiveTab().viewKind == ExplorerViewKind::Folder) {
+        if (ActiveTab().splitPaneActive && RectContainsPoint(secondaryContentRect_, xDip, yDip)) {
+            secondaryFileList_.SetDropTargetIndex(
+                secondaryFileList_.HitTestDropFolder(xDip, yDip, secondaryContentRect_));
+        } else if (RectContainsPoint(primaryContentRect_, xDip, yDip)) {
+            primaryFileList_.SetDropTargetIndex(
+                primaryFileList_.HitTestDropFolder(xDip, yDip, primaryContentRect_));
+        }
+    }
+    RequestRepaint();
 }
 
-std::vector<SelectionItem> WindowShell::CurrentCommandSelection() const {
-    if (storageAnalysis_.Visible()) return storageAnalysis_.ActiveSelectionItems();
-    if (searchPanel_.Visible()) return searchPanel_.ActiveSelectionItems();
-    return columnView_.ActiveSelectionItems();
-}
+// ============================================================================
+// Callback Wiring, Command System & Persistence
+// ============================================================================
 
-bool WindowShell::InitializeCommands() {
-    const BaselineHandlers handlers{[this](const std::wstring& commandId) -> CommandHandler {
-        return [this, commandId](const std::vector<std::wstring>& paths) {
-            if (commandId == L"file.cancel-operations") {
-                CancelFileOperations();
+void WindowShell::WireSubcomponentCallbacks() {
+    // --- ExplorerChrome ---
+    ExplorerChrome::Callbacks cc{};
+    cc.onBack = [this]() { NavigateBack(); };
+    cc.onForward = [this]() { NavigateForward(); };
+    cc.onUp = [this]() { NavigateUp(); };
+    cc.onRefresh = [this]() { RefreshActiveView(); };
+    cc.onNavigatePath = [this](const std::wstring& path) {
+        if (path.empty() || _wcsicmp(path.c_str(), L"This PC") == 0) {
+            NavigateTo(ExplorerViewKind::ThisPc);
+            return;
+        }
+        if (_wcsicmp(path.c_str(), L"Home") == 0) {
+            NavigateTo(ExplorerViewKind::Home);
+            return;
+        }
+        if (_wcsicmp(path.c_str(), L"Gallery") == 0) {
+            NavigateTo(ExplorerViewKind::Gallery);
+            return;
+        }
+        const auto parsed = ParseNavigationPath(path);
+        if (parsed.path.empty()) {
+            ShowStatusNotice(parsed.error.empty() ? L"Invalid path." : parsed.error);
+            return;
+        }
+        if (IsDirectoryOnDisk(parsed.path)) {
+            NavigateActivePaneFolder(parsed.path, /*pushHistory=*/true);
+        } else if (PathExistsOnDisk(parsed.path)) {
+            const HWND w = hwnd_.load(std::memory_order_acquire);
+            if (w) OpenWithDefaultApplication(w, parsed.path);
+        } else {
+            ShowStatusNotice(L"Path not found: " + parsed.path);
+        }
+    };
+    cc.onShowBreadcrumbMenu = [this](const std::wstring& parentPath, POINT pt) {
+        ShowBreadcrumbSubfolderMenu(parentPath, pt);
+    };
+    cc.onSelectTab = [this](size_t index) { SelectTab(index); };
+    cc.onCloseTab = [this](size_t index) { CloseTab(index); };
+    cc.onNewTab = [this]() { CreateTab(ExplorerViewKind::Home, {}, /*activate=*/true); };
+    cc.onReorderTab = [this](size_t fromIdx, size_t toIdx) { ReorderTab(fromIdx, toIdx); };
+    cc.onTabContextMenu = [this](size_t index, POINT pt) { ShowTabContextMenu(index, pt); };
+    cc.onCommand = [this](ExplorerChrome::CommandId id) {
+        const auto paths = ActiveSelectedPaths();
+        const HWND w = hwnd_.load(std::memory_order_acquire);
+        switch (id) {
+            case ExplorerChrome::CommandId::Cut:
+                ExecuteCopy(paths, /*cut=*/true);
+                break;
+            case ExplorerChrome::CommandId::Copy:
+                ExecuteCopy(paths, /*cut=*/false);
+                break;
+            case ExplorerChrome::CommandId::Paste:
+                if (ActiveTab().viewKind == ExplorerViewKind::Folder) {
+                    ExecutePaste(ActivePanePath());
+                }
+                break;
+            case ExplorerChrome::CommandId::Rename:
+                if (paths.size() == 1 && ActiveTab().viewKind == ExplorerViewKind::Folder && w) {
+                    ActiveFileList().BeginInlineRename(w, ActiveFileListRect(), CurrentDpiScale(), darkTheme_);
+                }
+                break;
+            case ExplorerChrome::CommandId::Share:
+                if (!paths.empty() && w && CopyPathsToClipboard(w, paths)) {
+                    ShowStatusNotice(L"Copied path(s) to clipboard for sharing.");
+                }
+                break;
+            case ExplorerChrome::CommandId::Delete:
+                ExecuteDelete(paths, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+                break;
+        }
+    };
+    cc.onShowNewMenu = [this](POINT pt) { ShowNewMenu(pt); };
+    cc.onShowSortMenu = [this](POINT pt) { ShowSortMenu(pt); };
+    cc.onShowViewMenu = [this](POINT pt) { ShowViewMenu(pt); };
+    cc.onShowMoreMenu = [this](POINT pt) { ShowMoreMenu(pt); };
+    cc.onToggleInspector = [this]() {
+        SetInspectorMode(inspectorMode_ == InspectorPaneMode::None
+                             ? InspectorPaneMode::Details
+                             : InspectorPaneMode::None);
+    };
+    cc.onToggleSplitPane = [this]() { ToggleSplitPane(); };
+    cc.onSearchTextChanged = [this](const std::wstring& text) { OnSearchTextChanged(text); };
+    cc.onSearchSubmit = [this]() { TriggerSearchNow(); };
+    cc.onSearchFocusResults = [this]() {
+        const HWND w = hwnd_.load(std::memory_order_acquire);
+        if (w) SetFocus(w);
+        if (primaryFileList_.ItemCount() > 0) {
+            primaryFileList_.SelectIndex(0, true);
+            SyncInspectorSelection();
+            RequestRepaint();
+        }
+    };
+    cc.onSearchClear = [this]() { ClearSearch(/*restoreLocation=*/true); };
+    cc.onToggleSearchScope = [this](bool everywhere) {
+        TabState& tab = ActiveTab();
+        tab.search.scopeEverywhere = everywhere;
+        tab.instantFilteredQuery.clear();
+        TriggerSearchNow();
+    };
+    cc.onToggleSearchChip = [this](ExplorerChrome::SearchChipCategory cat, const std::wstring& val) {
+        TabState& tab = ActiveTab();
+        auto toggleVal = [](std::wstring& field, const std::wstring& v) {
+            field = (field == v) ? std::wstring{} : v;
+        };
+        if (cat == ExplorerChrome::SearchChipCategory::Type) toggleVal(tab.search.typeChip, val);
+        else if (cat == ExplorerChrome::SearchChipCategory::Size) toggleVal(tab.search.sizeChip, val);
+        else if (cat == ExplorerChrome::SearchChipCategory::Date) toggleVal(tab.search.dateChip, val);
+        tab.instantFilteredQuery.clear();
+        TriggerSearchNow();
+    };
+    cc.onSetDisplayMode = [this](FileDisplayMode mode) {
+        TabState& tab = ActiveTab();
+        tab.displayMode = mode;
+        primaryFileList_.SetDisplayMode(mode);
+        secondaryFileList_.SetDisplayMode(mode);
+        RequestRepaint();
+    };
+    cc.onIndexBadgeClick = [this]() {
+        if (engineConnectionState_ == EngineConnectionState::Unavailable) {
+            engineClient_.RetryConnect();
+            ShowStatusNotice(L"Reconnecting to FastFiles Engine\u2026");
+        } else {
+            settingsDialog_.Show();
+        }
+    };
+    cc.onMinimize = [this]() {
+        const HWND w = hwnd_.load(std::memory_order_acquire);
+        if (w) ShowWindow(w, SW_MINIMIZE);
+    };
+    cc.onMaximizeRestore = [this]() {
+        const HWND w = hwnd_.load(std::memory_order_acquire);
+        if (w) ShowWindow(w, IsZoomed(w) ? SW_RESTORE : SW_MAXIMIZE);
+    };
+    cc.onClose = [this]() {
+        const HWND w = hwnd_.load(std::memory_order_acquire);
+        if (w) PostMessageW(w, WM_CLOSE, 0, 0);
+    };
+    cc.onRequestRepaint = [this]() { RequestRepaint(); };
+    chrome_.SetCallbacks(std::move(cc));
+
+    // --- ExplorerSidebar ---
+    sidebar_.onNavigate = [this](const SidebarItem& item) {
+        if (item.kind == SidebarItemKind::RecycleBin) {
+            const HWND w = hwnd_.load(std::memory_order_acquire);
+            if (w) ShellExecuteW(w, L"open", L"shell:RecycleBinFolder", nullptr, nullptr, SW_SHOWNORMAL);
+            return;
+        }
+        if (item.kind == SidebarItemKind::Network) {
+            const HWND w = hwnd_.load(std::memory_order_acquire);
+            if (w) ShellExecuteW(w, L"open", L"shell:NetworkPlacesFolder", nullptr, nullptr, SW_SHOWNORMAL);
+            return;
+        }
+        NavigateTo(item.viewKind, item.path);
+    };
+    sidebar_.onOpenInNewTab = [this](const SidebarItem& item) {
+        CreateTab(item.viewKind, item.path, /*activate=*/true);
+    };
+    sidebar_.onContextMenu = [this](const SidebarItem& item, POINT pt) {
+        ShowSidebarContextMenu(item, pt);
+    };
+
+    // --- Primary & Secondary FileListViews ---
+    auto wireFileList = [this](FileListView& view, int paneIdx) {
+        view.onActivateItem = [this, paneIdx](const ExplorerFileItem& item) {
+            const HWND w = hwnd_.load(std::memory_order_acquire);
+            if (item.isDirectory) {
+                if (ActiveTab().viewKind == ExplorerViewKind::Folder && ActiveTab().splitPaneActive) {
+                    ActiveTab().activePaneIndex = paneIdx;
+                }
+                NavigateActivePaneFolder(item.fullPath, /*pushHistory=*/true);
+            } else if (w) {
+                if (!OpenWithDefaultApplication(w, item.fullPath)) {
+                    ShowStatusNotice(L"Could not open \"" + item.name + L"\".");
+                }
+            }
+        };
+        view.onSelectionChanged = [this]() {
+            SyncInspectorSelection();
+            RequestRepaint();
+        };
+        view.onSortChanged = [this](ExplorerSortField field, bool asc) {
+            TabState& tab = ActiveTab();
+            tab.sortField = field;
+            tab.sortAscending = asc;
+            primaryFileList_.SetSort(field, asc);
+            secondaryFileList_.SetSort(field, asc);
+            auto items0 = primaryFileList_.Items();
+            SortExplorerItems(items0, field, asc);
+            primaryFileList_.SetItems(std::move(items0), true);
+            if (tab.splitPaneActive) {
+                auto items1 = secondaryFileList_.Items();
+                SortExplorerItems(items1, field, asc);
+                secondaryFileList_.SetItems(std::move(items1), true);
+            }
+            RequestRepaint();
+        };
+        view.onStartDrag = [this](const std::vector<std::wstring>& paths) {
+            ExecuteDragOut(paths);
+        };
+        view.onContextMenu = [this, paneIdx](int itemIndex, POINT screenPt) {
+            const bool isSearch = (ActiveTab().viewKind == ExplorerViewKind::Search);
+            if (!isSearch && ActiveTab().splitPaneActive) {
+                ActiveTab().activePaneIndex = paneIdx;
+            }
+            FileListView& fl = (paneIdx == 1) ? secondaryFileList_ : primaryFileList_;
+            if (itemIndex < 0) {
+                if (!isSearch) ShowFolderBackgroundMenu(screenPt);
                 return;
             }
-            const std::wstring activePath = columnView_.ActivePanePath();
-            if (!activePath.empty() && activePath != navigationWorkspace_.ActiveContext().currentPath) {
-                navigationWorkspace_.Navigate(activePath);
-                RefreshHomeData(); // quick-access-home 5.5: navigation records recents
+            const auto paths = fl.SelectedPaths();
+            const bool isDir = (static_cast<size_t>(itemIndex) < fl.Items().size()) &&
+                               fl.Items()[static_cast<size_t>(itemIndex)].isDirectory;
+            ShowItemContextMenu(paths, isDir, screenPt, isSearch, false, false);
+        };
+        view.onNavigateUp = [this]() { NavigateUp(); };
+        view.onRenameItem = [this](const ExplorerFileItem& item, const std::wstring& newNameRaw) {
+            std::wstring newName = newNameRaw;
+            if (!showFileExtensions_ && !item.isDirectory && !item.extension.empty()) {
+                if (ExtractExtensionLower(newName).empty()) {
+                    newName += item.extension;
+                }
             }
-            if (commandId == L"file.copy" || commandId == L"file.cut") {
-                clipboardPaths_ = paths;
-                clipboardIsCut_ = commandId == L"file.cut";
-                // Keep the app-local vector as a fallback for a clipboard that
-                // is temporarily owned by another process, but publish the
-                // normal shell format whenever possible so Explorer and other
-                // file managers can paste this selection.
-                const bool published = CopyFilesToClipboard(hwnd_, paths, clipboardIsCut_);
-                clipboardSequenceNumber_ = published ? GetClipboardSequenceNumber() : 0;
-                SyncCutGhost();
-            } else if (commandId == L"file.paste") {
-                const std::wstring destination = columnView_.ActivePanePath();
-                // The shell clipboard is authoritative: read it fresh at paste
-                // time so content copied elsewhere after our last app-local
-                // copy wins. The app-local vector is only a fallback for a
-                // clipboard another process temporarily owns or has cleared --
-                // it must never shadow fresher clipboard content.
-                bool externalCut = false;
-                std::vector<std::wstring> pathsToPaste = ReadFilesFromClipboard(hwnd_, externalCut);
-                // Preferred DropEffect is the interoperable source of truth,
-                // but clipboard managers are allowed to preserve CF_HDROP and
-                // drop that auxiliary format. Recover the app's own Cut only
-                // while the sequence number and path list still match; this
-                // cannot turn a later external clipboard copy into a move.
-                const DWORD currentClipboardSeq = GetClipboardSequenceNumber();
-                const bool localClipboardCut = CanUseLocalCutClipboardFallback(
-                    pathsToPaste, clipboardPaths_, externalCut, clipboardIsCut_,
-                    currentClipboardSeq, clipboardSequenceNumber_);
-                bool cut = externalCut || localClipboardCut;
-                if (pathsToPaste.empty() && !clipboardPaths_.empty()) {
-                    if (clipboardSequenceNumber_ != 0 && currentClipboardSeq == clipboardSequenceNumber_) {
-                        pathsToPaste = clipboardPaths_;
-                        cut = clipboardIsCut_;
-                    } else {
-                        clipboardPaths_.clear();
-                        clipboardIsCut_ = false;
-                        clipboardSequenceNumber_ = 0;
-                        SyncCutGhost();
-                    }
+            std::wstring reason;
+            if (!IsValidFileName(newName, &reason)) {
+                ShowStatusNotice(reason);
+                return;
+            }
+            if (newName == FileNameOf(item.fullPath)) return;
+            FileOperationRequest req{};
+            req.kind = FileOperationKind::Rename;
+            req.sources = {item.fullPath};
+            req.destination = item.parentPath;
+            req.newName = std::move(newName);
+            fileOperations_.Enqueue(std::move(req));
+        };
+        view.onSearchEverywhere = [this]() {
+            TabState& tab = ActiveTab();
+            tab.search.scopeEverywhere = true;
+            TriggerSearchNow();
+        };
+        view.onRequestRepaint = [this]() { RequestRepaint(); };
+    };
+    wireFileList(primaryFileList_, 0);
+    wireFileList(secondaryFileList_, 1);
+
+    // --- HomeView ---
+    HomeViewCallbacks hc{};
+    hc.onOpenFolder = [this](const std::wstring& path) { NavigateTo(ExplorerViewKind::Folder, path); };
+    hc.onOpenFile = [this](const std::wstring& path) {
+        const HWND w = hwnd_.load(std::memory_order_acquire);
+        if (w) OpenWithDefaultApplication(w, path);
+    };
+    hc.onSelectionChanged = [this](const std::optional<ExplorerFileItem>&) {
+        SyncInspectorSelection();
+        RequestRepaint();
+    };
+    hc.onContextMenu = [this](const std::wstring& path, POINT pt) {
+        if (!path.empty()) ShowItemContextMenu({path}, IsDirectoryOnDisk(path), pt, false, false, false);
+    };
+    hc.onTogglePin = [this](const std::wstring& path, bool) { TogglePinFolder(path); };
+    hc.onRequestRepaint = [this]() { RequestRepaint(); };
+    homeView_.SetCallbacks(std::move(hc));
+
+    // --- ThisPcView ---
+    ThisPcViewCallbacks pc{};
+    pc.onOpenPath = [this](const std::wstring& path) { NavigateTo(ExplorerViewKind::Folder, path); };
+    pc.onOpenDiskMap = [this](const std::wstring& driveRoot) { OpenDiskMap(driveRoot); };
+    pc.onSelectionChanged = [this](const std::optional<ExplorerFileItem>&) {
+        SyncInspectorSelection();
+        RequestRepaint();
+    };
+    pc.onContextMenu = [this](const std::wstring& path, POINT pt) {
+        if (!path.empty()) ShowItemContextMenu({path}, true, pt, false, false, false);
+    };
+    pc.onRequestRepaint = [this]() { RequestRepaint(); };
+    thisPcView_.SetCallbacks(std::move(pc));
+
+    // --- GalleryView ---
+    GalleryViewCallbacks gc{};
+    gc.onOpenFile = [this](const std::wstring& path) {
+        const HWND w = hwnd_.load(std::memory_order_acquire);
+        if (w) OpenWithDefaultApplication(w, path);
+    };
+    gc.onSelectionChanged = [this](const std::optional<ExplorerFileItem>&) {
+        SyncInspectorSelection();
+        RequestRepaint();
+    };
+    gc.onQuickLook = [this](const ExplorerFileItem&) { OpenQuickLookForSelection(); };
+    gc.onContextMenu = [this](const std::wstring& path, POINT pt) {
+        if (!path.empty()) ShowItemContextMenu({path}, false, pt, false, false, false);
+    };
+    gc.onRequestRepaint = [this]() { RequestRepaint(); };
+    galleryView_.SetCallbacks(std::move(gc));
+
+    // --- DiskMapView ---
+    DiskMapViewCallbacks dmc{};
+    dmc.onPickDrive = [this](POINT pt) { ShowStorageScopePicker(pt); };
+    dmc.onRequestScan = [this](const std::wstring& scope) {
+        StartStorageScan(scope, /*forceDiskRescan=*/true);
+    };
+    dmc.onCancelScan = [this]() {
+        ++storageScanGeneration_;
+        storageScanner_.Cancel();
+        diskMapView_.SetScanProgress(false, storageScanner_.FilesScanned(),
+                                     storageScanner_.FoldersScanned(), storageScanner_.BytesScanned());
+        storageAnalysisView_.SetScanProgress(false, storageScanner_.FilesScanned(),
+                                             storageScanner_.FoldersScanned(), storageScanner_.BytesScanned());
+        RequestRepaint();
+    };
+    dmc.onOpenPath = [this](const std::wstring& path, bool isDir) {
+        const HWND w = hwnd_.load(std::memory_order_acquire);
+        if (isDir) NavigateTo(ExplorerViewKind::Folder, path);
+        else if (w) OpenWithDefaultApplication(w, path);
+    };
+    dmc.onRevealPath = [this](const std::wstring& path, bool isDir) {
+        const std::wstring parent = ParentDirectoryOf(path);
+        const std::wstring leaf = FileNameOf(path);
+        if (!parent.empty()) NavigateTo(ExplorerViewKind::Folder, parent, true, leaf);
+        else if (isDir) NavigateTo(ExplorerViewKind::Folder, path, true);
+    };
+    dmc.onContextMenu = [this](const std::wstring& path, bool isDir, POINT pt) {
+        ShowItemContextMenu({path}, isDir, pt, false, /*fromDiskMap=*/true, false);
+    };
+    dmc.onSelectionChanged = [this](const std::optional<ExplorerFileItem>&) {
+        SyncInspectorSelection();
+        RequestRepaint();
+    };
+    dmc.onMetricModeChanged = [this](bool useAlloc) {
+        storageAnalysisView_.SetUseAllocated(useAlloc);
+        RequestRepaint();
+    };
+    dmc.onRequestRepaint = [this]() { RequestRepaint(); };
+    diskMapView_.SetCallbacks(std::move(dmc));
+
+    // --- StorageAnalysisView ---
+    StorageAnalysisViewCallbacks sac{};
+    sac.onPickScope = [this](POINT pt) { ShowStorageScopePicker(pt); };
+    sac.onRequestScan = [this](const std::wstring& scope) {
+        if (ffprotocol::WindowsPathEqual(scope, activeStorageRoot_)) {
+            StartStorageScan(scope, /*forceDiskRescan=*/true);
+        } else {
+            OpenStorageAnalysis(scope);
+        }
+    };
+    sac.onCancelScan = [this]() {
+        ++storageScanGeneration_;
+        storageScanner_.Cancel();
+        diskMapView_.SetScanProgress(false, storageScanner_.FilesScanned(),
+                                     storageScanner_.FoldersScanned(), storageScanner_.BytesScanned());
+        storageAnalysisView_.SetScanProgress(false, storageScanner_.FilesScanned(),
+                                             storageScanner_.FoldersScanned(), storageScanner_.BytesScanned());
+        RequestRepaint();
+    };
+    sac.onOpenDiskMap = [this](const std::wstring& path) { OpenDiskMap(path); };
+    sac.onOpenDiskMapExtension = [this](const std::wstring& scope, uint16_t extId) {
+        OpenDiskMap(scope, extId);
+    };
+    sac.onOpenPath = [this](const std::wstring& path, bool isDir) {
+        const HWND w = hwnd_.load(std::memory_order_acquire);
+        if (isDir) NavigateTo(ExplorerViewKind::Folder, path);
+        else if (w) OpenWithDefaultApplication(w, path);
+    };
+    sac.onRevealPath = [this](const std::wstring& path, bool isDir) {
+        const std::wstring parent = ParentDirectoryOf(path);
+        const std::wstring leaf = FileNameOf(path);
+        if (!parent.empty()) NavigateTo(ExplorerViewKind::Folder, parent, true, leaf);
+        else if (isDir) NavigateTo(ExplorerViewKind::Folder, path, true);
+    };
+    sac.onContextMenu = [this](const std::wstring& path, bool isDir, POINT pt) {
+        ShowItemContextMenu({path}, isDir, pt, false, false, /*fromStorage=*/true);
+    };
+    sac.onSelectionChanged = [this](const std::optional<ExplorerFileItem>&) {
+        SyncInspectorSelection();
+        RequestRepaint();
+    };
+    sac.onMetricModeChanged = [this](bool useAlloc) {
+        diskMapView_.SetUseAllocated(useAlloc);
+        RequestRepaint();
+    };
+    sac.onRequestRepaint = [this]() { RequestRepaint(); };
+    storageAnalysisView_.SetCallbacks(std::move(sac));
+
+    // --- ExplorerInspectorPane ---
+    inspectorPane_.onSetMode = [this](InspectorPaneMode mode) { SetInspectorMode(mode); };
+    inspectorPane_.onClose = [this]() { SetInspectorMode(InspectorPaneMode::None); };
+    inspectorPane_.onOpenItem = [this](const std::wstring& path) {
+        const HWND w = hwnd_.load(std::memory_order_acquire);
+        if (IsDirectoryOnDisk(path)) NavigateTo(ExplorerViewKind::Folder, path);
+        else if (w) OpenWithDefaultApplication(w, path);
+    };
+    inspectorPane_.onCopyPath = [this](const std::wstring& path) {
+        const HWND w = hwnd_.load(std::memory_order_acquire);
+        if (w && CopyPathsToClipboard(w, {path})) ShowStatusNotice(L"Copied path to clipboard.");
+    };
+    inspectorPane_.onCopyText = [this](const std::wstring& text) {
+        const HWND w = hwnd_.load(std::memory_order_acquire);
+        if (w && CopyTextToClipboard(w, text)) ShowStatusNotice(L"Copied to clipboard.");
+    };
+    inspectorPane_.onProperties = [this](const std::vector<std::wstring>& paths) {
+        ShowItemProperties(paths);
+    };
+    inspectorPane_.onOpenDiskMap = [this](const std::wstring& path) { OpenDiskMap(path); };
+    inspectorPane_.onNavigateLocation = [this](const std::wstring& path) {
+        if (!path.empty()) NavigateTo(ExplorerViewKind::Folder, path);
+    };
+    inspectorPane_.onQuickLook = [this](const std::wstring&) { OpenQuickLookForSelection(); };
+    inspectorPane_.onDeleteItems = [this](const std::vector<std::wstring>& paths) {
+        ExecuteDelete(paths, /*permanent=*/false);
+    };
+}
+
+void WindowShell::InitializeCommands() {
+    BaselineHandlers handlers{[this](const std::wstring& id) -> CommandHandler {
+        return [this, id](const std::vector<std::wstring>& paths) {
+            const HWND w = hwnd_.load(std::memory_order_acquire);
+            const std::wstring activeDir = (ActiveTab().viewKind == ExplorerViewKind::Folder)
+                                               ? ActivePanePath()
+                                               : std::wstring{};
+            if (id == L"file.new-folder") ExecuteNewFolder(activeDir);
+            else if (id == L"file.new-file") ExecuteNewTextFile(activeDir);
+            else if (id == L"file.copy") ExecuteCopy(paths, false);
+            else if (id == L"file.cut") ExecuteCopy(paths, true);
+            else if (id == L"file.paste") ExecutePaste(activeDir);
+            else if (id == L"file.duplicate" && !paths.empty() && !activeDir.empty()) {
+                QueueTransfer(paths, activeDir, FileOperationKind::Copy);
+            } else if (id == L"file.rename" && paths.size() == 1 && w) {
+                if (ActiveTab().viewKind == ExplorerViewKind::Folder) {
+                    ActiveFileList().BeginInlineRename(w, ActiveFileListRect(), CurrentDpiScale(), darkTheme_);
                 }
-                if (!pathsToPaste.empty() && (!cut || (clipboardSequenceNumber_ != 0 && currentClipboardSeq != clipboardSequenceNumber_))) {
-                    clipboardPaths_.clear();
-                    clipboardIsCut_ = false;
-                    clipboardSequenceNumber_ = 0;
-                    SyncCutGhost();
-                }
-                if (!pathsToPaste.empty() && !destination.empty()) {
-                    FileOperationRequest request{};
-                    request.kind = cut ? FileOperationKind::Move : FileOperationKind::Copy;
-                    request.sources = pathsToPaste;
-                    request.destination = destination;
-                    request.recordHistory = true;
-                    // FF-P1-13: defer clearing Cut clipboard until Move actually completes.
-                    request.clearsCutClipboard = cut;
-                    request.cutClipboardSequence = cut ? currentClipboardSeq : 0;
-                    EnqueueFileOperation(std::move(request));
-                }
-            } else if (commandId == L"file.new-folder") {
-                const std::wstring destination = columnView_.ActivePanePath();
-                if (!destination.empty()) {
-                    const auto exists = [](const std::wstring& path) { return GetFileAttributesW(ExtendedLengthPath(path).c_str()) != INVALID_FILE_ATTRIBUTES; };
-                    const std::wstring suggested = exists((std::filesystem::path(destination) / L"New folder").wstring())
-                        ? GenerateKeepBothName(destination, L"New folder", exists) : L"New folder";
-                    EnqueueFileOperation({FileOperationKind::CreateFolder, {}, destination, suggested, true});
-                }
-            } else if (commandId == L"file.new-file") {
-                const std::wstring destination = columnView_.ActivePanePath();
-                if (!destination.empty()) {
-                    const auto exists = [](const std::wstring& path) { return GetFileAttributesW(ExtendedLengthPath(path).c_str()) != INVALID_FILE_ATTRIBUTES; };
-                    const std::wstring suggested = exists((std::filesystem::path(destination) / L"New file.txt").wstring())
-                        ? GenerateKeepBothName(destination, L"New file.txt", exists) : L"New file.txt";
-                    EnqueueFileOperation({FileOperationKind::CreateFile, {}, destination, suggested, true});
-                }
-            } else if (commandId == L"file.duplicate" && !paths.empty()) {
-                std::map<std::wstring, std::vector<std::wstring>, ffprotocol::CaseInsensitivePathLess> byParent;
-                std::vector<std::wstring> parentOrder;
-                for (const auto& p : paths) {
-                    const std::wstring parent = std::filesystem::path(p).parent_path().wstring();
-                    if (parent.empty()) continue;
-                    if (!byParent.contains(parent)) parentOrder.push_back(parent);
-                    byParent[parent].push_back(p);
-                }
-                for (size_t i = 0; i < parentOrder.size(); ++i) {
-                    const auto& parent = parentOrder[i];
-                    FileOperationRequest request{};
-                    request.kind = FileOperationKind::Copy;
-                    request.sources = std::move(byParent[parent]);
-                    request.destination = parent;
-                    request.recordHistory = true;
-                    EnqueueFileOperation(std::move(request), /*preservePriorFailures=*/i > 0);
-                }
-            } else if (commandId == L"file.delete" || commandId == L"file.delete-permanently") {
-                const bool permanent = commandId == L"file.delete-permanently";
-                if (paths.empty()) return;
-                if (permanent) {
-                    std::wstring prompt = L"Permanently delete " + std::to_wstring(paths.size()) +
-                        (paths.size() == 1 ? L" item" : L" items") + L"? This cannot be undone.\n";
-                    constexpr size_t kMaxShown = 5;
-                    const size_t shown = (std::min)(paths.size(), kMaxShown);
-                    for (size_t i = 0; i < shown; ++i) {
-                        prompt += L"\n\u2022 " + ffui::NormalizeDisplayPath(paths[i]);
-                    }
-                    if (paths.size() > kMaxShown) {
-                        prompt += L"\n\u2026 and " + std::to_wstring(paths.size() - kMaxShown) + L" more";
-                    }
-                    if (MessageBoxW(hwnd_, prompt.c_str(), L"Delete permanently", MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING) != IDOK) return;
-                }
-                EnqueueFileOperation({FileOperationKind::Delete, paths, {}, {}, !permanent});
-            } else if (commandId == L"file.undo") {
-                const auto undo = operationHistory_.Pop();
-                if (!undo) {
-                    ShowStatusNotice(L"Nothing to undo in this session.");
-                    return;
-                }
-                const uint64_t undoToken = nextUndoToken_++;
-                pendingUndos_.emplace(undoToken, *undo);
-                if (undo->kind == ReversibleOperationKind::RecycleDelete) {
-                    FileOperationRequest request{};
-                    request.kind = FileOperationKind::Restore;
-                    request.restorePaths = undo->paths;
-                    request.recordHistory = false;
-                    request.undoToken = undoToken;
-                    for (const auto& path : undo->paths) request.sources.push_back(path.originalPath);
-                    EnqueueFileOperation(std::move(request));
-                } else if (undo->kind == ReversibleOperationKind::Rename && undo->paths.size() == 1) {
-                    FileOperationRequest request{};
-                    request.kind = FileOperationKind::Rename;
-                    request.sources = {undo->paths.front().resultingPath};
-                    request.newName = std::filesystem::path(undo->paths.front().originalPath).filename().wstring();
-                    request.recordHistory = false;
-                    request.undoToken = undoToken;
-                    EnqueueFileOperation(std::move(request));
-                } else if (undo->kind == ReversibleOperationKind::Rename && undo->paths.size() > 1) {
-                    std::vector<std::pair<std::wstring, std::wstring>> pairs;
-                    pairs.reserve(undo->paths.size());
-                    for (const auto& entry : undo->paths) {
-                        pairs.emplace_back(
-                            entry.resultingPath,
-                            std::filesystem::path(entry.originalPath).filename().wstring());
-                    }
-                    EnqueueBatchRenameOperation(std::move(pairs), /*recordHistory=*/false, undoToken);
-                } else {
-                    FileOperationRequest request{};
-                    request.kind = FileOperationKind::Move;
-                    request.restorePaths = undo->paths;
-                    for (const auto& path : undo->paths) request.sources.push_back(path.resultingPath);
-                    request.recordHistory = false;
-                    request.undoToken = undoToken;
-                    EnqueueFileOperation(std::move(request));
-                }
-            } else if (commandId == L"item.open" && paths.size() == 1) {
-                if (searchPanel_.Visible()) {
-                    searchPanel_.ActivateSelection();
-                    return;
-                }
-                const DWORD attributes = GetFileAttributesW(paths.front().c_str());
-                if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) NavigateWorkspace(paths.front());
-                else if (!OpenWithDefaultApplication(hwnd_, paths.front())) MessageBoxW(hwnd_, L"The item could not be opened.", L"Open", MB_OK | MB_ICONERROR);
-            } else if (commandId == L"item.open-with" && paths.size() == 1) {
-                if (!ShowOpenWithPicker(hwnd_, paths.front())) MessageBoxW(hwnd_, L"The application picker could not be opened.", L"Open with", MB_OK | MB_ICONERROR);
-            } else if (commandId == L"item.copy-path") {
-                if (!CopyPathsToClipboard(hwnd_, paths)) {
-                    ShowStatusNotice(L"Could not copy the path to the clipboard.");
-                }
-            } else if (commandId == L"item.copy-relative-path") {
-                // Base folder: the other pane's current location when dual-pane
-                // mode is active, else the current view's root (leftmost)
-                // column location (spec, "Copy Relative Path Action").
-                // PathsRelativeTo falls back to the absolute path when no
-                // relative path exists (cross-volume), surfaced to the user
-                // via the notification below.
-                const std::optional<std::wstring> otherPane = navigationWorkspace_.OtherPanePath();
-                const std::wstring base = otherPane ? *otherPane : columnView_.RootPath();
-                bool fallback = false;
-                const auto relative = PathsRelativeTo(paths, base, fallback);
-                if (!CopyPathsToClipboard(hwnd_, relative)) {
-                    ShowStatusNotice(L"Could not copy the path to the clipboard.");
-                }
-                if (fallback) ShowStatusNotice(L"Cross-volume selection: copied absolute path instead.");
-            } else if (commandId == L"item.open-containing-folder" && paths.size() == 1) {
-                const std::filesystem::path selected(paths.front());
-                NavigateWorkspace(selected.parent_path().wstring(), selected.filename().wstring());
-            } else if (commandId == L"item.reveal-in-explorer" && paths.size() == 1) {
-                if (!RevealInExplorer(hwnd_, paths.front())) {
-                    ShowStatusNotice(L"Could not reveal the selected item in File Explorer.");
-                }
-            } else if (commandId == L"item.open-terminal") {
-                const std::wstring target = paths.size() == 1 ? paths.front() : columnView_.ActivePanePath();
-                if (!target.empty()) LaunchTerminalHere(hwnd_, target, settings_.preferredTerminal);
-            } else if (commandId == L"item.properties") {
-                bool ok = false;
-                if (paths.size() == 1) {
-                    ok = SHObjectProperties(hwnd_, SHOP_FILEPATH, paths.front().c_str(), nullptr) != FALSE;
-                } else if (paths.size() > 1) {
-                    std::vector<PIDLIST_ABSOLUTE> pidls;
-                    pidls.reserve(paths.size());
-                    for (const auto& p : paths) {
-                        PIDLIST_ABSOLUTE pidl = nullptr;
-                        if (SUCCEEDED(SHParseDisplayName(p.c_str(), nullptr, &pidl, 0, nullptr)) && pidl != nullptr) {
-                            pidls.push_back(pidl);
-                        }
-                    }
-                    if (!pidls.empty()) {
-                        Microsoft::WRL::ComPtr<IShellItemArray> itemArray;
-                        Microsoft::WRL::ComPtr<IDataObject> dataObject;
-                        std::vector<LPCITEMIDLIST> constPidls(pidls.begin(), pidls.end());
-                        if (SUCCEEDED(SHCreateShellItemArrayFromIDLists(
-                                static_cast<UINT>(constPidls.size()), constPidls.data(), &itemArray)) &&
-                            itemArray &&
-                            SUCCEEDED(itemArray->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&dataObject))) &&
-                            dataObject) {
-                            ok = SUCCEEDED(SHMultiFileProperties(dataObject.Get(), 0));
-                        }
-                        for (PIDLIST_ABSOLUTE pidl : pidls) {
-                            ILFree(pidl);
-                        }
-                    }
-                }
-                if (!paths.empty() && !ok) {
-                    MessageBoxW(hwnd_, L"Windows could not open the item properties.",
-                                L"Properties", MB_OK | MB_ICONERROR);
-                }
-            } else if (commandId == L"selection.select-all") {
-                columnView_.SelectAll();
-                RefreshSelectionPresentation();
+            } else if (id == L"file.batch-rename") ExecuteBatchRename(paths);
+            else if (id == L"file.compress-zip") ExecuteCompressZip(paths);
+            else if (id == L"file.extract-here" && paths.size() == 1) ExecuteExtractArchive(paths[0]);
+            else if (id == L"file.delete") ExecuteDelete(paths, false);
+            else if (id == L"file.delete-permanently") ExecuteDelete(paths, true);
+            else if (id == L"file.cancel-operations") fileOperations_.CancelCurrent();
+            else if (id == L"file.undo") ExecuteUndo();
+            else if (id == L"navigation.back") NavigateBack();
+            else if (id == L"navigation.forward") NavigateForward();
+            else if (id == L"navigation.home") NavigateTo(ExplorerViewKind::Home);
+            else if (id == L"navigation.up") NavigateUp();
+            else if (id == L"navigation.refresh") RefreshActiveView();
+            else if (id == L"navigation.focus-path") {
+                chrome_.FocusAddressBar(ActiveTab().viewKind == ExplorerViewKind::Folder ? ActivePanePath() : L"");
+            } else if (id == L"navigation.new-tab") CreateTab(ExplorerViewKind::Home, {}, true);
+            else if (id == L"navigation.close-tab") CloseTab(activeTabIndex_);
+            else if (id == L"navigation.next-tab") CycleTab(1);
+            else if (id == L"navigation.previous-tab") CycleTab(-1);
+            else if (id == L"navigation.reopen-tab") ReopenClosedTab();
+            else if (id == L"navigation.duplicate-tab") DuplicateTab(activeTabIndex_);
+            else if (id == L"navigation.add-bookmark" && !activeDir.empty()) TogglePinFolder(activeDir);
+            else if (id == L"navigation.toggle-sidebar") {
+                sidebarVisible_ = !sidebarVisible_;
+                navigationWorkspace_.State().sidebarCollapsed = !sidebarVisible_;
+                navigationWorkspace_.MarkStateDirty();
+                UpdateLayout();
                 RequestRepaint();
-            } else if (commandId == L"navigation.up") {
-                // quick-access-home 5.4: from Home the active pane reports an
-                // empty path, so ParentNavigationPath returns nullopt and Up is
-                // a no-op -- Home has no filesystem parent.
-                const auto parentPath = ParentNavigationPath(columnView_.ActivePanePath());
-                if (parentPath.has_value()) {
-                    if (parentPath->empty()) {
-                        HideToolWorkspaces();
-                        navigationWorkspace_.Navigate(std::wstring{});
-                        columnView_.NavigateToComputerRoot();
-                        RefreshSelectionPresentation();
-                        SyncWorkspaceChrome();
-                        RefreshHomeData(); // quick-access-home 5.5: navigation records recents
-                        RequestRepaint();
-                    } else {
-                        NavigateWorkspace(*parentPath);
-                    }
-                }
-            } else if (commandId == L"navigation.refresh") {
-                columnView_.RefreshActiveColumn();
-            } else if (commandId == L"search.focus") {
-                OpenSearchWorkspace();
-            } else if (commandId == L"storage.analyze") {
-                OpenStorageWorkspace();
-            } else if (commandId == L"app.settings") {
-                settingsDialog_.Show();
-            } else if (commandId == L"app.export-diagnostics") {
-                SendMessageW(hwnd_, WM_COMMAND, kMenuExportDiagnostics, 0);
-            } else if (commandId == L"app.forget-unavailable-drive") {
-                SendMessageW(hwnd_, WM_COMMAND, kMenuForgetUnavailableDrive, 0);
-            } else if (commandId == L"app.last-operation-errors") {
-                SendMessageW(hwnd_, WM_COMMAND, kMenuOperationDetails, 0);
-            } else if (commandId == L"app.command-palette") {
-                paletteTargets_ = SelectionPaths(CurrentCommandSelection());
-                paletteStorage_ = storageAnalysis_.Visible();
-                paletteSearch_ = searchPanel_.Visible();
-                commandPalette_.Show(CurrentCommandContext());
-            } else if (commandId == L"navigation.focus-path") {
-                navigationChrome_.FocusAddressBar();
-            } else if (commandId == L"navigation.add-bookmark") {
-                const std::wstring path = columnView_.ActivePanePath();
-                if (!path.empty()) {
-                    navigationWorkspace_.AddBookmark(path);
-                    navigationWorkspace_.FlushState();
-                    navigationSidebar_.Refresh();
-                    RefreshHomeData(); // quick-access-home 5.5: keep Home Pinned in sync
-                    RequestRepaint();
-                }
-            } else if (commandId == L"navigation.new-tab") {
-                SaveActiveTabViewState();
-                navigationWorkspace_.OpenTab(); // quick-access-home D7: Home default
-                RestoreActiveTabViewState();
-                RefreshSelectionPresentation();
-                SyncWorkspaceChrome();
-                RefreshHomeData();
+            } else if (id == L"navigation.toggle-dual-pane" || id == L"navigation.toggle-column-view") {
+                ToggleSplitPane();
+            } else if (id == L"view.toggle-details-pane") {
+                SetInspectorMode(inspectorMode_ == InspectorPaneMode::Preview
+                                     ? InspectorPaneMode::None
+                                     : InspectorPaneMode::Preview);
+            } else if (id == L"view.mode.details" || id == L"view.mode.columns") {
+                ActiveTab().displayMode = FileDisplayMode::Details;
+                primaryFileList_.SetDisplayMode(FileDisplayMode::Details);
+                secondaryFileList_.SetDisplayMode(FileDisplayMode::Details);
                 RequestRepaint();
-            } else if (commandId == L"navigation.close-tab") {
-                SaveActiveTabViewState();
-                if (navigationWorkspace_.CloseActiveTab()) {
-                    RestoreActiveTabViewState();
-                    RefreshSelectionPresentation();
-                    SyncWorkspaceChrome();
-                    RefreshHomeData();
-                    RequestRepaint();
-                }
-            } else if (commandId == L"navigation.next-tab" || commandId == L"navigation.previous-tab") {
-                const size_t count = navigationWorkspace_.TabCount();
-                if (count > 1) {
-                    const size_t current = navigationWorkspace_.ActiveTabIndex();
-                    SaveActiveTabViewState();
-                    const size_t next = commandId == L"navigation.next-tab"
-                        ? (current + 1) % count
-                        : (current + count - 1) % count;
-                    if (navigationWorkspace_.SwitchTab(next)) {
-                        RestoreActiveTabViewState();
-                        RefreshSelectionPresentation();
-                        SyncWorkspaceChrome();
-                        RefreshHomeData();
-                        RequestRepaint();
-                    }
-                }
-            } else if (commandId == L"navigation.reopen-tab") {
-                if (navigationWorkspace_.ReopenClosedTab()) {
-                    RestoreActiveTabViewState();
-                    RefreshSelectionPresentation();
-                    SyncWorkspaceChrome();
-                    RefreshHomeData();
-                    RequestRepaint();
-                }
-            } else if (commandId == L"navigation.back" || commandId == L"navigation.forward") {
-                const bool moved = commandId == L"navigation.back" ? navigationWorkspace_.GoBack() : navigationWorkspace_.GoForward();
-                if (moved) {
-                    // quick-access-home 5.4: GoBack/GoForward already moved the
-                    // model, so calling Navigate here would push a duplicate
-                    // history entry. Sync the view only, restoring the pane's
-                    // Home/FS kind from the active context.
-                    const auto& context = navigationWorkspace_.ActiveContext();
-                    const int activePane = static_cast<int>(navigationWorkspace_.ActivePaneIndex());
-                    if (context.isHomeLocation) {
-                        columnView_.SetPaneHome(activePane, true);
-                    } else {
-                        columnView_.SetPaneHome(activePane, false);
-                        NavigateColumnViewTo(context.currentPath);
-                    }
-                    RefreshSelectionPresentation();
-                    SyncWorkspaceChrome();
-                    RefreshHomeData();
-                    RequestRepaint();
-                }
-            } else if (commandId == L"navigation.home") {
-                // quick-access-home 5.3: Alt+Home navigates the active context
-                // to the Home surface.
-                NavigateToLocation(NavigationLocation::Home());
-            } else if (commandId == L"navigation.toggle-column-view" || commandId == L"navigation.toggle-dual-pane") {
-                const bool enabled = !navigationWorkspace_.IsDualPane();
-                if (enabled) navigationWorkspace_.EnableDualPane();
-                else navigationWorkspace_.DisableDualPane();
-                // Keep the rendered ColumnView model in lockstep with the
-                // workspace state. Previously the command only changed the
-                // model, leaving ColumnView's dual-pane renderer disabled.
-                columnView_.SetDualPane(enabled);
-                // quick-access-home 5.4: after a pane-count change, sync each
-                // pane's Home kind so a Home pane stays Home and an FS pane
-                // renders columns.
-                for (size_t pane = 0; pane < navigationWorkspace_.ActivePaneCount(); ++pane) {
-                    columnView_.SetPaneHome(static_cast<int>(pane),
-                                            navigationWorkspace_.PaneContext(pane).isHomeLocation);
-                }
-                RefreshHomeData();
-                navigationChrome_.Refresh();
+            } else if (id == L"view.mode.grid") {
+                ActiveTab().displayMode = FileDisplayMode::LargeIcons;
+                primaryFileList_.SetDisplayMode(FileDisplayMode::LargeIcons);
+                secondaryFileList_.SetDisplayMode(FileDisplayMode::LargeIcons);
                 RequestRepaint();
-            } else if (commandId == L"view.toggle-details-pane") {
-                detailsPaneVisible_ = !detailsPaneVisible_;
-                navigationChrome_.SetDetailsPaneActive(detailsPaneVisible_);
-                RequestRepaint();
-            } else if (commandId == L"navigation.toggle-sidebar") {
-                updatingResponsiveSidebar_ = true;
-                navigationSidebar_.ToggleCollapsed();
-                updatingResponsiveSidebar_ = false;
-                sidebarAutoCollapsed_ = false;
-            } else if (commandId == L"navigation.duplicate-tab") {
-                SaveActiveTabViewState();
-                navigationWorkspace_.DuplicateTab(navigationWorkspace_.ActiveTabIndex());
-                RestoreActiveTabViewState();
-                RefreshSelectionPresentation();
-                SyncWorkspaceChrome();
-                RefreshHomeData();
-                RequestRepaint();
-            } else if (commandId == L"view.mode.columns" || commandId == L"view.mode.details" || commandId == L"view.mode.grid") {
-                settings_.defaultViewMode = commandId == L"view.mode.details"
-                    ? ffprotocol::BrowseViewMode::Details
-                    : (commandId == L"view.mode.grid" ? ffprotocol::BrowseViewMode::Grid
-                                                      : ffprotocol::BrowseViewMode::Columns);
-                columnView_.SetViewMode(settings_.defaultViewMode);
-                navigationChrome_.SetActiveViewMode(static_cast<int>(settings_.defaultViewMode));
-                SaveAndNotifySettings();
-                RequestRepaint();
-            } else if (commandId == L"view.sort-menu") {
-                POINT pt{};
-                GetCursorPos(&pt);
-                ShowSortMenu(pt);
-            } else if (commandId == L"view.toggle-hidden") {
+            } else if (id == L"view.sort-menu") {
+                ShowSortMenu(DipToScreen(rects_.commandBar.left + 280.0f, rects_.commandBar.bottom));
+            } else if (id == L"view.toggle-hidden") {
                 settings_.showHiddenFiles = !settings_.showHiddenFiles;
-                columnView_.SetShowHiddenFiles(settings_.showHiddenFiles);
-                SaveAndNotifySettings();
-                ShowStatusNotice(settings_.showHiddenFiles ? L"Showing hidden files." : L"Hiding hidden files.");
-                RequestRepaint();
-            } else if (commandId == L"view.quick-filter") {
-                const auto filter = PromptForLeafName(hwnd_, L"Filter current folder (leave empty to clear)", columnView_.QuickFilter());
-                if (filter.has_value()) {
-                    columnView_.SetQuickFilter(*filter);
-                    if (filter->empty()) ShowStatusNotice(L"Folder filter cleared.");
-                    else ShowStatusNotice(L"Filtering folder by \"" + *filter + L"\".");
-                    RequestRepaint();
-                }
-            } else if (commandId == L"view.quick-look") {
+                ffprotocol::SaveSettings(settings_);
+                RefreshActiveView();
+            } else if (id == L"view.quick-filter" || id == L"search.focus") {
+                chrome_.FocusSearchBox(true);
+            } else if (id == L"view.quick-look") {
                 OpenQuickLookForSelection();
-            } else if (commandId == L"app.toggle-theme") {
-                settings_.theme = ffui::NextThemeTogglePreference(settings_.theme, IsSystemDark());
-                SaveAndNotifySettings();
+            } else if (id == L"selection.select-all") {
+                ActiveFileList().SelectAll();
+                SyncInspectorSelection();
+                RequestRepaint();
+            } else if (id == L"storage.analyze") {
+                OpenStorageAnalysis(activeDir.empty() ? DefaultSystemDriveRoot() : activeDir);
+            } else if (id == L"item.properties") {
+                ShowItemProperties(paths);
+            } else if (id == L"item.open" && paths.size() == 1 && w) {
+                if (IsDirectoryOnDisk(paths[0])) NavigateTo(ExplorerViewKind::Folder, paths[0]);
+                else OpenWithDefaultApplication(w, paths[0]);
+            } else if (id == L"item.open-with" && paths.size() == 1 && w) {
+                ShowOpenWithPicker(w, paths[0]);
+            } else if (id == L"item.copy-path" && w) {
+                if (CopyPathsToClipboard(w, paths)) ShowStatusNotice(L"Copied path to clipboard.");
+            } else if (id == L"item.copy-relative-path" && w) {
+                bool fallback = false;
+                const auto rel = PathsRelativeTo(paths, activeDir, fallback);
+                if (CopyPathsToClipboard(w, rel)) ShowStatusNotice(L"Copied relative path.");
+            } else if (id == L"item.open-containing-folder" && paths.size() == 1) {
+                const std::wstring parent = ParentDirectoryOf(paths[0]);
+                if (!parent.empty()) NavigateTo(ExplorerViewKind::Folder, parent, true, FileNameOf(paths[0]));
+            } else if (id == L"item.reveal-in-explorer" && paths.size() == 1 && w) {
+                RevealInExplorer(w, paths[0]);
+            } else if (id == L"item.open-terminal" && w) {
+                const std::wstring dir = (paths.size() == 1 && IsDirectoryOnDisk(paths[0])) ? paths[0] : activeDir;
+                if (!dir.empty()) LaunchTerminalHere(w, dir, settings_.preferredTerminal);
+            } else if (id == L"app.toggle-theme") {
+                settings_.theme = darkTheme_ ? ffprotocol::ThemePreference::Light
+                                             : ffprotocol::ThemePreference::Dark;
+                ffprotocol::SaveSettings(settings_);
                 ApplyTheme();
-            } else if (commandId == L"file.batch-rename" && paths.size() >= 2) {
-                const auto renames = ShowBatchRenameDialog(hwnd_, paths, darkTheme_);
-                if (!renames.empty()) {
-                    EnqueueBatchRenameOperation(renames);
-                }
-            } else if (commandId == L"file.compress-zip" && !paths.empty()) {
-                std::wstring destDir = (!searchPanel_.Visible() && !storageAnalysis_.Visible())
-                    ? columnView_.ActivePanePath()
-                    : std::filesystem::path(paths.front()).parent_path().wstring();
-                if (destDir.empty()) {
-                    destDir = std::filesystem::path(paths.front()).parent_path().wstring();
-                }
-                if (destDir.empty()) {
-                    ShowStatusNotice(L"Cannot determine a destination folder for the ZIP archive.");
-                    return;
-                }
-                ShowStatusNotice(L"Compressing to ZIP\u2026");
-                const HWND targetHwnd = hwnd_.load();
-                CompressToZipAsync(paths, destDir, [targetHwnd](ArchiveOperationResult result) {
-                    auto* payload = new ArchiveOperationResult(std::move(result));
-                    if (!targetHwnd || !PostMessageW(targetHwnd, WM_APP_ARCHIVE_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
-                        delete payload;
-                    }
-                });
-            } else if (commandId == L"file.extract-here" && paths.size() == 1) {
-                if (!IsSupportedArchivePath(paths.front())) {
-                    ShowStatusNotice(L"Selected file is not a supported archive (.zip/.tar/.gz/.tgz/.jar/.nupkg/.whl).");
-                    return;
-                }
-                ShowStatusNotice(L"Extracting archive\u2026");
-                const HWND targetHwnd = hwnd_.load();
-                const std::wstring destDir = std::filesystem::path(paths.front()).parent_path().wstring();
-                ExtractArchiveAsync(paths.front(), destDir, [targetHwnd](ArchiveOperationResult result) {
-                    auto* payload = new ArchiveOperationResult(std::move(result));
-                    if (!targetHwnd || !PostMessageW(targetHwnd, WM_APP_ARCHIVE_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
-                        delete payload;
-                    }
-                });
-            } else if (commandId == L"file.rename" && paths.size() == 1) {
-                if (!searchPanel_.Visible() && !storageAnalysis_.Visible()) {
-                    BeginInlineRename(paths.front());
-                    return;
-                }
-                const std::filesystem::path source(paths.front());
-                const auto name = PromptForLeafName(hwnd_, L"Rename", source.filename().wstring());
-                if (name && !name->empty() && *name != source.filename().wstring()) {
-                    std::wstring reason;
-                    const auto sibling = source.parent_path() / *name;
-                    const bool caseOnlyRename = _wcsicmp(name->c_str(), source.filename().c_str()) == 0;
-                    if (!IsValidFileName(*name, &reason)) {
-                        ShowStatusNotice(reason);
-                    } else if (!caseOnlyRename && GetFileAttributesW(ExtendedLengthPath(sibling.wstring()).c_str()) != INVALID_FILE_ATTRIBUTES) {
-                        ShowStatusNotice(L"An item with that name already exists in this folder.");
-                    } else {
-                        EnqueueFileOperation({FileOperationKind::Rename, paths, {}, *name, true});
-                    }
-                }
+            } else if (id == L"app.settings") {
+                settingsDialog_.Show();
             }
         };
     }};
-    if (!RegisterBaselineCommands(commandRegistry_, handlers)) return false;
+
+    RegisterBaselineCommands(commandRegistry_, handlers);
+
+    // Additional modern Explorer commands
+    constexpr SelectionApplicability kAny =
+        SelectionKind::Empty | SelectionKind::SingleFile | SelectionKind::SingleFolder |
+        SelectionKind::MultipleFiles | SelectionKind::MultipleFolders | SelectionKind::Mixed;
+    commandRegistry_.Register({
+        L"view.disk-map", L"Open Disk Map (WizTree Treemap)", L"Storage",
+        KeyChord{'D', static_cast<uint8_t>(ModifierControl | ModifierShift)}, kAny,
+        ShortcutScope::Global, {},
+        [this](const std::vector<std::wstring>&) {
+            const std::wstring dir = (ActiveTab().viewKind == ExplorerViewKind::Folder) ? ActivePanePath() : L"";
+            OpenDiskMap(dir.empty() ? DefaultSystemDriveRoot() : dir);
+        }, {}, false});
+    commandRegistry_.Register({
+        L"view.this-pc", L"This PC", L"Navigation", std::nullopt, kAny, ShortcutScope::Global, {},
+        [this](const std::vector<std::wstring>&) { NavigateTo(ExplorerViewKind::ThisPc); }, {}, false});
+    commandRegistry_.Register({
+        L"view.gallery", L"Gallery", L"Navigation", std::nullopt, kAny, ShortcutScope::Global, {},
+        [this](const std::vector<std::wstring>&) { NavigateTo(ExplorerViewKind::Gallery); }, {}, false});
+    commandRegistry_.Register({
+        L"file.redo", L"Redo Last File Operation", L"File",
+        KeyChord{'Y', ModifierControl}, kAny, ShortcutScope::ActiveView, {},
+        [this](const std::vector<std::wstring>&) { ExecuteRedo(); }, {}, false});
+
     const auto shortcutPath = ffprotocol::ShortcutSettingsPath();
-    std::error_code shortcutError;
-    const bool canonicalExists = !shortcutPath.empty() && std::filesystem::exists(shortcutPath, shortcutError);
-    if (canonicalExists) {
-        shortcuts_.Load(shortcutPath, commandRegistry_, [](const std::wstring& message) {
-            OutputDebugStringW((message + L"\n").c_str());
-        });
+    std::error_code ec;
+    if (!shortcutPath.empty() && std::filesystem::exists(shortcutPath, ec)) {
+        shortcuts_.Load(shortcutPath, commandRegistry_);
     } else {
         shortcuts_.ResetDefaults(commandRegistry_);
-        const ffprotocol::LegacyShortcutSettings legacy = ffprotocol::LoadLegacyShortcutSettings();
-        if (legacy.sectionPresent) {
-            if (!legacy.valid) {
-                OutputDebugStringW(L"Legacy shortcut settings were malformed; defaults retained.\n");
-            } else {
-                shortcuts_.ImportLegacy(legacy.bindings, commandRegistry_, [](const std::wstring& message) {
-                    OutputDebugStringW((message + L"\n").c_str());
-                });
-            }
-            // Persist the migration result once. From this point forward the
-            // general settings shortcut section is never consulted again.
-            if (!shortcutPath.empty()) shortcuts_.Save(shortcutPath);
-        }
     }
-    if (!commandPalette_.Initialize(hwnd_, &commandRegistry_, &shortcuts_,
-        [this](const std::wstring& id) {
-            const auto* command = commandRegistry_.Find(id);
-            if (command != nullptr && CommandUsesSelection(*command) &&
-                (paletteStorage_ != storageAnalysis_.Visible() || paletteSearch_ != searchPanel_.Visible() ||
-                 paletteTargets_ != SelectionPaths(CurrentCommandSelection()))) {
-                ShowStatusNotice(L"The selection changed. Select the item again to run that command.");
-                return;
-            }
-            InvokeCommand(id);
-        })) return false;
-    if (!searchPanel_.Initialize(hwnd_, &engineClient_, [this](const ffsearch::Candidate& candidate,
-                                                                  const ffsearch::PathReconstruction& path) {
-        const std::wstring navigationPath = candidate.isDirectory
-            ? (std::filesystem::path(candidate.folder) / candidate.name).wstring()
-            : candidate.folder;
-        if (navigationPath.empty()) {
-            SyncWorkspaceChrome();
-            return;
-        }
-        // original-vision-journey-recovery 3.1: use the Home-aware shell
-        // transition, retaining the engine's reconstructed ancestry without
-        // first rebuilding/enumerating a second, path-only column chain.
-        NavigateToLocation(NavigationLocation::FromPath(navigationPath), [this, &candidate, &path]() {
-            if (path.complete) columnView_.NavigateToHierarchy(path.segments, candidate.isDirectory);
-            else columnView_.NavigateToHierarchy(
-                (std::filesystem::path(candidate.folder) / candidate.name).wstring(), candidate.isDirectory);
-        });
-    }, settings_.retainSearchHistory)) return false;
-    searchPanel_.SetDefaultScope(settings_.defaultSearchScope);
-    // quick-access-home 5.6: search history changes refresh Home's Recent
-    // searches section.
-    searchPanel_.SetHistoryChangedCallback([this] { RefreshHomeData(); });
-    searchPanel_.SetDragOutCallback([this](const std::vector<std::wstring>& paths, DWORD keyState) {
-        ExecuteFileDragOut(paths, keyState);
-    });
-    return true;
 }
 
-void WindowShell::EnqueueFileOperation(FileOperationRequest request, bool preservePriorFailures) {
-    pendingPreservePriorFailures_.push_back(preservePriorFailures);
-    fileOperations_.Enqueue(std::move(request));
-}
-
-void WindowShell::EnqueueBatchRenameOperation(std::vector<std::pair<std::wstring, std::wstring>> pairs,
-                                              bool recordHistory, uint64_t undoToken) {
-    pendingPreservePriorFailures_.push_back(false);
-    fileOperations_.EnqueueBatchRename(std::move(pairs), recordHistory, undoToken);
-}
-
-DWORD WindowShell::ExecuteFileDragOut(const std::vector<std::wstring>& paths, DWORD keyState) {
-    if (paths.empty()) return DROPEFFECT_NONE;
-    dragDropHandledInWindow_ = false;
-    // complete-ole-drag-source-move-effect D1 + FF-P0-03: consume the
-    // negotiated drag effect ONLY for external targets. An intra-app
-    // drop sets dragDropHandledInWindow_ = true and queues its own
-    // transfer; the drag source must NEVER additionally delete the
-    // still-unmoved source files!
-    const DWORD dragEffect = BeginFileDrag(paths, keyState);
-    if (!dragDropHandledInWindow_) {
-        auto remainingSources = SourcePathsToDeleteAfterDrag(dragEffect, paths,
-            [](const std::wstring& path) {
-                return GetFileAttributesW(ExtendedLengthPath(path).c_str()) != INVALID_FILE_ATTRIBUTES;
-            });
-        if (!remainingSources.empty()) {
-            EnqueueFileOperation({FileOperationKind::Delete, std::move(remainingSources), {}, {}, true});
-        }
+CommandContext WindowShell::CurrentCommandContext() const {
+    CommandContext ctx{};
+    const auto items = ActiveSelectedItems();
+    std::vector<SelectionItem> sel;
+    sel.reserve(items.size());
+    for (const auto& item : items) {
+        sel.push_back({item.fullPath, item.isDirectory});
     }
-    return dragEffect;
-}
-
-bool WindowShell::QueueTransfer(const std::vector<std::wstring>& paths, const std::wstring& destination,
-                                FileOperationKind kind) {
-    if (paths.empty() || destination.empty()) return false;
-    EnqueueFileOperation({kind, paths, destination, {}, true});
-    return true;
-}
-
-int WindowShell::Scaled(int dipValue) const {
-    return static_cast<int>(ffui::UiScaleForWindow(hwnd_, static_cast<float>(dipValue)) + 0.5f);
-}
-
-float WindowShell::CurrentDpiScale() const {
-    return (std::max)(0.01f, ffui::UiDpiScaleForWindow(hwnd_));
-}
-
-LRESULT CALLBACK WindowShell::InlineRenameProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
-                                                UINT_PTR, DWORD_PTR referenceData) {
-    auto* shell = reinterpret_cast<WindowShell*>(referenceData);
-    if (message == WM_KEYDOWN && shell != nullptr) {
-        if (wParam == VK_RETURN) {
-            shell->FinishInlineRename(true);
-            return 0;
-        }
-        if (wParam == VK_ESCAPE) {
-            shell->FinishInlineRename(false);
-            return 0;
-        }
-    }
-    if (message == WM_KILLFOCUS && shell != nullptr && shell->inlineRename_ == hwnd) {
-        // Do not steal focus back from the newly focused control/app and do
-        // not spawn a modal MessageBox synchronously inside WM_KILLFOCUS.
-        shell->FinishInlineRename(true, /*restoreFocus=*/false, /*allowModalError=*/false);
-        return 0;
-    }
-    return DefSubclassProc(hwnd, message, wParam, lParam);
-}
-
-void WindowShell::BeginInlineRename(const std::wstring& path) {
-    FinishInlineRename(false);
-    inlineRenamePath_ = path;
-    const auto shellLayout = CurrentShellLayout();
-    const float viewportWidth = NavigationViewportWidth();
-    const float scale = CurrentDpiScale();
-    D2D1_RECT_F editRectDip{};
-    int x = 0, y = 0, w = Scaled(205);
-    const int editHeight = Scaled(static_cast<int>(ffui::GetUiDensity(ffui::gUiDensityProfile).controlHeight));
-    if (columnView_.FocusedItemEditRect(scrollOffset_, viewportWidth, editRectDip)) {
-        x = static_cast<int>((shellLayout.contentRect.left + editRectDip.left) * scale + 0.5f);
-        y = static_cast<int>((shellLayout.contentRect.top + editRectDip.top) * scale + 0.5f);
-        w = (std::max)(Scaled(140), static_cast<int>((editRectDip.right - editRectDip.left) * scale + 0.5f));
-    } else {
-        const int pane = columnView_.ActivePane();
-        const float paneWidth = columnView_.IsDualPane() ? viewportWidth / 2.0f : viewportWidth;
-        const float paneX = columnView_.IsDualPane() ? pane * paneWidth : 0.0f;
-        const float paneScroll = pane == 0 ? scrollAnim_.Value() : columnView_.ScrollOffset2();
-        const float verticalScroll = columnView_.VerticalScrollOffset(pane);
-        x = static_cast<int>((shellLayout.contentRect.left + paneX +
-                              columnView_.FocusedColumnIndex() * ColumnView::kColumnWidth -
-                              paneScroll + 24.0f) * scale + 0.5f);
-        const int itemIndex = (std::max)(0, columnView_.FocusedItemIndex());
-        y = static_cast<int>((shellLayout.contentRect.top + ColumnView::kBadgeHeight +
-                              static_cast<float>(itemIndex) * BrowseRowHeight() - verticalScroll) * scale + 0.5f);
-    }
-    const std::wstring leafName = std::filesystem::path(path).filename().wstring();
-    inlineRename_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", leafName.c_str(),
-                                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, x, y, w, editHeight, hwnd_,
-                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(7201)), nullptr, nullptr);
-    if (inlineRename_ == nullptr) {
-        inlineRenamePath_.clear();
-        return;
-    }
-    if (inlineRenameFont_ != nullptr) {
-        DeleteObject(inlineRenameFont_);
-        inlineRenameFont_ = nullptr;
-    }
-    inlineRenameFont_ = CreateFontW(-Scaled(static_cast<int>(ffui::UiTypeSize(ffui::UiTypeRole::Body))), 0, 0, 0,
-                                    FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                    CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    SendMessageW(inlineRename_, WM_SETFONT,
-                 reinterpret_cast<WPARAM>(inlineRenameFont_ != nullptr ? inlineRenameFont_ : GetStockObject(DEFAULT_GUI_FONT)),
-                 TRUE);
-    ffui::ApplyNativeExplorerTheme(inlineRename_, darkTheme_ && !ffui::UiSystemHighContrast(), ffui::NativeExplorerTheme::Combo);
-    SetWindowSubclass(inlineRename_, InlineRenameProc, 1, reinterpret_cast<DWORD_PTR>(this));
-    // Select stem only (excluding extension) for files; full name for folders!
-    const DWORD attrs = GetFileAttributesW(ExtendedLengthPath(path).c_str());
-    const bool isDir = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    const size_t dot = isDir ? std::wstring::npos : leafName.find_last_of(L'.');
-    const LPARAM selEnd = (dot != std::wstring::npos && dot > 0) ? static_cast<LPARAM>(dot) : static_cast<LPARAM>(-1);
-    SendMessageW(inlineRename_, EM_SETSEL, 0, selEnd);
-    SetFocus(inlineRename_);
-}
-
-void WindowShell::FinishInlineRename(bool commit, bool restoreFocus, bool allowModalError) {
-    if (inlineRename_ == nullptr) return;
-    const HWND edit = inlineRename_;
-    inlineRename_ = nullptr;
-    RemoveWindowSubclass(edit, InlineRenameProc, 1);
-    std::wstring value(static_cast<size_t>(GetWindowTextLengthW(edit)) + 1, L'\0');
-    GetWindowTextW(edit, value.data(), static_cast<int>(value.size()));
-    value.resize(wcslen(value.c_str()));
-    DestroyWindow(edit);
-    if (inlineRenameFont_ != nullptr) {
-        DeleteObject(inlineRenameFont_);
-        inlineRenameFont_ = nullptr;
-    }
-    const std::wstring path = std::exchange(inlineRenamePath_, {});
-    if (restoreFocus) {
-        SetFocus(hwnd_);
-    }
-    if (!commit || value == std::filesystem::path(path).filename().wstring()) return;
-    std::wstring reason;
-    const auto sibling = std::filesystem::path(path).parent_path() / value;
-    if (!IsValidFileName(value, &reason)) {
-        if (allowModalError) {
-            MessageBoxW(hwnd_, reason.c_str(), L"Invalid name", MB_OK | MB_ICONWARNING);
-            BeginInlineRename(path);
-        } else {
-            ShowStatusNotice(reason.empty() ? L"Invalid file or folder name; rename cancelled." : reason);
-        }
-        return;
-    }
-    const bool caseOnlyRename = _wcsicmp(value.c_str(), std::filesystem::path(path).filename().c_str()) == 0;
-    if (!caseOnlyRename && GetFileAttributesW(ExtendedLengthPath(sibling.wstring()).c_str()) != INVALID_FILE_ATTRIBUTES) {
-        if (allowModalError) {
-            MessageBoxW(hwnd_, L"An item with that name already exists in this folder.", L"Rename", MB_OK | MB_ICONWARNING);
-            BeginInlineRename(path);
-        } else {
-            ShowStatusNotice(L"An item with that name already exists in this folder.");
-        }
-        return;
-    }
-    EnqueueFileOperation({FileOperationKind::Rename, {path}, {}, value, true});
-}
-
-void WindowShell::CancelFileOperations() {
-    if (!fileOperations_.HasOutstandingWork()) return;
-    fileOperations_.CancelCurrent();
-    // original-vision-journey-recovery 4.7: a terminal event can reach the UI
-    // before the worker clears executing_. Request cancellation from live worker
-    // state, but never overwrite an already presented terminal caption.
-    if (fileOpOutstanding_) SetWindowTextW(hwnd_, L"FastFiles \u2014 cancelling operation\u2026");
+    ctx.selectionKind = ClassifySelection(sel);
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    ctx.clipboardCompatible = window && HasFilesOnClipboard(window);
+    ctx.browseWorkspace = !tabs_.empty() && (ActiveTab().viewKind == ExplorerViewKind::Folder);
+    ctx.fileOperationsOutstanding = fileOpOutstanding_;
+    return ctx;
 }
 
 bool WindowShell::InvokeCommand(const std::wstring& commandId) {
-    return InvokeCommandInternal(commandId, CurrentCommandSelection(), {});
+    return commandRegistry_.Invoke(commandId, CurrentCommandContext(), ActiveSelectedPaths());
 }
 
-bool WindowShell::InvokeCommandWithExplicitPaths(const std::wstring& commandId,
-                                                 const std::vector<std::wstring>& explicitPaths) {
-    return InvokeCommandInternal(commandId, std::nullopt, explicitPaths);
+bool WindowShell::IsNativeEditFocused() const noexcept {
+    const HWND focused = GetFocus();
+    if (!focused) return false;
+    return focused == chrome_.AddressEditHwnd() ||
+           focused == chrome_.SearchEditHwnd() ||
+           focused == primaryFileList_.RenameEditHwnd() ||
+           focused == secondaryFileList_.RenameEditHwnd();
 }
 
-bool WindowShell::InvokeCommandInternal(const std::wstring& commandId,
-                                        std::optional<std::vector<SelectionItem>> selectionOverride,
-                                        const std::vector<std::wstring>& explicitPaths) {
-    const size_t workspacePaneCountBefore = navigationWorkspace_.ActivePaneCount();
-    const size_t activePaneBefore = navigationWorkspace_.ActivePaneIndex();
-    const bool viewDualBefore = columnView_.IsDualPane();
-    const auto* descriptor = commandRegistry_.Find(commandId);
-    const bool usesSelection = descriptor != nullptr && CommandUsesSelection(*descriptor);
-    const std::vector<std::wstring> paths = !usesSelection
-        ? std::vector<std::wstring>{}
-        : (selectionOverride ? SelectionPaths(*selectionOverride) : explicitPaths);
-    const bool browseWorkspace = !storageAnalysis_.Visible() && !searchPanel_.Visible();
-    // Alternate-workspace rows may have become stale since rendering. Never
-    // recover by borrowing a selection from the hidden browsing surface.
-    const std::optional<std::vector<SelectionItem>> liveSelection = !usesSelection
-        ? std::optional<std::vector<SelectionItem>>{std::vector<SelectionItem>{}}
-        : ((browseWorkspace && selectionOverride) ? selectionOverride : ResolveExistingSelection(paths));
-    if (!liveSelection) {
-        ShowStatusNotice(L"The selected item is no longer available. Refresh its location and try again.");
+bool WindowShell::HandleGlobalShortcut(const MSG& msg, bool nativeEditFocused) {
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    const WPARAM vk = msg.wParam;
+
+    // Command Palette: Ctrl+K or Ctrl+Shift+P
+    if ((ctrl && !alt && !shift && vk == 'K') || (ctrl && shift && !alt && vk == 'P')) {
+        if (commandPalette_.Visible()) commandPalette_.Hide();
+        else commandPalette_.Show(CurrentCommandContext());
+        return true;
+    }
+    // Address bar focus: Ctrl+L or Alt+D or F4
+    if ((ctrl && !shift && !alt && vk == 'L') || (!ctrl && !shift && alt && vk == 'D') ||
+        (!ctrl && !shift && !alt && vk == VK_F4)) {
+        chrome_.FocusAddressBar(ActiveTab().viewKind == ExplorerViewKind::Folder ? ActivePanePath() : L"");
+        return true;
+    }
+    // Search box focus: Ctrl+F or Ctrl+E or F3
+    if ((ctrl && !shift && !alt && (vk == 'F' || vk == 'E')) || (!ctrl && !shift && !alt && vk == VK_F3)) {
+        chrome_.FocusSearchBox(true);
+        return true;
+    }
+    // Split Pane: Ctrl+Shift+2 or Ctrl+\ (explicitly required!)
+    if ((ctrl && shift && !alt && vk == '2') || (ctrl && !shift && !alt && vk == VK_OEM_5)) {
+        ToggleSplitPane();
+        return true;
+    }
+    // Details Pane (Alt+Shift+P) & Preview Pane (Alt+P)
+    if (!ctrl && shift && alt && vk == 'P') {
+        SetInspectorMode(inspectorMode_ == InspectorPaneMode::Details
+                             ? InspectorPaneMode::None
+                             : InspectorPaneMode::Details);
+        return true;
+    }
+    if (!ctrl && !shift && alt && vk == 'P') {
+        SetInspectorMode(inspectorMode_ == InspectorPaneMode::Preview
+                             ? InspectorPaneMode::None
+                             : InspectorPaneMode::Preview);
+        return true;
+    }
+    // Tabs: Ctrl+T, Ctrl+W, Ctrl+Shift+T, Ctrl+Tab, Ctrl+Shift+Tab
+    if (ctrl && !shift && !alt && vk == 'T') { CreateTab(ExplorerViewKind::Home, {}, true); return true; }
+    if (ctrl && shift && !alt && vk == 'T') { ReopenClosedTab(); return true; }
+    if (ctrl && !shift && !alt && vk == 'W') { CloseTab(activeTabIndex_); return true; }
+    if (ctrl && !alt && vk == VK_TAB) { CycleTab(shift ? -1 : 1); return true; }
+    // Alt+Left / Alt+Right / Alt+Up / Alt+Home
+    if (!ctrl && !shift && alt && vk == VK_LEFT) { NavigateBack(); return true; }
+    if (!ctrl && !shift && alt && vk == VK_RIGHT) { NavigateForward(); return true; }
+    if (!ctrl && !shift && alt && vk == VK_UP) { NavigateUp(); return true; }
+    if (!ctrl && !shift && alt && vk == VK_HOME) { NavigateTo(ExplorerViewKind::Home); return true; }
+    // Settings: Ctrl+,
+    if (ctrl && !shift && !alt && vk == VK_OEM_COMMA) { settingsDialog_.Show(); return true; }
+    // Toggle Theme: F9
+    if (!ctrl && !shift && !alt && vk == VK_F9) { InvokeCommand(L"app.toggle-theme"); return true; }
+    // Toggle Sidebar: Ctrl+B
+    if (ctrl && !shift && !alt && vk == 'B') { InvokeCommand(L"navigation.toggle-sidebar"); return true; }
+    // Toggle Hidden Files: Ctrl+H
+    if (ctrl && !shift && !alt && vk == 'H') { InvokeCommand(L"view.toggle-hidden"); return true; }
+    // Disk Map: Ctrl+Shift+D, Storage Analysis: Ctrl+Shift+S
+    if (ctrl && shift && !alt && vk == 'D') {
+        const std::wstring dir = (ActiveTab().viewKind == ExplorerViewKind::Folder) ? ActivePanePath() : L"";
+        OpenDiskMap(dir.empty() ? DefaultSystemDriveRoot() : dir);
+        return true;
+    }
+    if (ctrl && shift && !alt && vk == 'S') {
+        const std::wstring dir = (ActiveTab().viewKind == ExplorerViewKind::Folder) ? ActivePanePath() : L"";
+        OpenStorageAnalysis(dir.empty() ? DefaultSystemDriveRoot() : dir);
+        return true;
+    }
+    // Refresh: F5 or Ctrl+R
+    if ((!ctrl && !shift && !alt && vk == VK_F5) || (ctrl && !shift && !alt && vk == 'R')) {
+        RefreshActiveView();
+        return true;
+    }
+
+    if (nativeEditFocused) {
         return false;
     }
-    const CommandContext context{ClassifySelection(*liveSelection),
-        !clipboardPaths_.empty() || HasFilesOnClipboard(hwnd_), browseWorkspace,
-        fileOperations_.HasOutstandingWork()};
-    const bool accepted = commandRegistry_.Invoke(commandId, context, paths);
-    AppendUiCommandDiagnostic(commandId, accepted, workspacePaneCountBefore,
-                              navigationWorkspace_.ActivePaneCount(), activePaneBefore,
-                              navigationWorkspace_.ActivePaneIndex(), viewDualBefore,
-                              columnView_.IsDualPane());
-    if (!accepted) {
-        const std::wstring reason = (descriptor && !descriptor->disabledReason.empty())
-            ? descriptor->disabledReason : L"That command is not available for the current selection.";
-        ShowStatusNotice(reason);
-        return false;
+
+    // Active-view shortcuts (only when no native EDIT has focus).
+    if (!ctrl && !shift && !alt && vk == VK_SPACE) {
+        if (ActiveTab().viewKind != ExplorerViewKind::Folder || !ActiveFileList().HasActiveTypeAhead()) {
+            OpenQuickLookForSelection();
+            return true;
+        }
     }
-    return true;
+    if (ctrl && !shift && !alt && vk == VK_RETURN && ActiveTab().viewKind == ExplorerViewKind::Search) {
+        // Ctrl+Enter in Search -> Open file location
+        const auto items = ActiveSelectedItems();
+        if (items.size() == 1 && !items[0].parentPath.empty()) {
+            NavigateTo(ExplorerViewKind::Folder, items[0].parentPath, true, FileNameOf(items[0].fullPath));
+            return true;
+        }
+    }
+    if (!ctrl && !shift && alt && vk == VK_RETURN) {
+        ShowItemProperties(ActiveSelectedPaths());
+        return true;
+    }
+    if (!ctrl && !shift && !alt && vk == VK_F2) {
+        const HWND w = hwnd_.load(std::memory_order_acquire);
+        if (ActiveTab().viewKind == ExplorerViewKind::Folder && ActiveFileList().SelectedCount() == 1 && w) {
+            ActiveFileList().BeginInlineRename(w, ActiveFileListRect(), CurrentDpiScale(), darkTheme_);
+            return true;
+        }
+    }
+    if (ctrl && shift && !alt && vk == 'N' && ActiveTab().viewKind == ExplorerViewKind::Folder) {
+        ExecuteNewFolder(ActivePanePath());
+        return true;
+    }
+    if (ctrl && !shift && !alt && vk == 'C') { ExecuteCopy(ActiveSelectedPaths(), false); return true; }
+    if (ctrl && !shift && !alt && vk == 'X') { ExecuteCopy(ActiveSelectedPaths(), true); return true; }
+    if (ctrl && !shift && !alt && vk == 'V' && ActiveTab().viewKind == ExplorerViewKind::Folder) {
+        ExecutePaste(ActivePanePath());
+        return true;
+    }
+    if (ctrl && shift && !alt && vk == 'C') {
+        const HWND w = hwnd_.load(std::memory_order_acquire);
+        const auto paths = ActiveSelectedPaths();
+        if (w && !paths.empty() && CopyPathsToClipboard(w, paths)) {
+            ShowStatusNotice(L"Copied path to clipboard.");
+        }
+        return true;
+    }
+    if (ctrl && shift && !alt && vk == 'R') { ExecuteBatchRename(ActiveSelectedPaths()); return true; }
+    if (ctrl && !shift && !alt && vk == 'Z') { ExecuteUndo(); return true; }
+    if (ctrl && !shift && !alt && vk == 'Y') { ExecuteRedo(); return true; }
+    if (!ctrl && !alt && vk == VK_DELETE) {
+        const auto paths = ActiveSelectedPaths();
+        if (!paths.empty()) {
+            ExecuteDelete(paths, shift);
+            return true;
+        }
+    }
+    if (!ctrl && !shift && !alt && vk == VK_ESCAPE) {
+        if (quickLook_.IsOpen()) {
+            quickLook_.Close();
+            return true;
+        }
+        if (ActiveTab().viewKind == ExplorerViewKind::Search) {
+            ClearSearch(/*restoreLocation=*/true);
+            return true;
+        }
+        if (fileOpOutstanding_) {
+            fileOperations_.CancelCurrent();
+            return true;
+        }
+    }
+    return false;
 }
 
-bool WindowShell::DispatchShortcut(const MSG& message, ShortcutScope scope, bool nativeEditFocused) {
-    if (message.message != WM_KEYDOWN && message.message != WM_SYSKEYDOWN) return false;
-    if (!IsShortcutDispatchAllowed(scope, nativeEditFocused)) return false;
-    uint8_t modifiers = ModifierNone;
-    if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) modifiers |= ModifierControl;
-    if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) modifiers |= ModifierShift;
-    if ((GetKeyState(VK_MENU) & 0x8000) != 0) modifiers |= ModifierAlt;
-    const ShortcutBinding* binding = shortcuts_.FindByChord({static_cast<uint16_t>(message.wParam), modifiers}, scope);
-    return binding != nullptr && InvokeCommand(binding->commandId);
+void WindowShell::RefreshDrivesAsync() {
+    drivesRefreshThread_.request_stop();
+    const HWND targetHwnd = hwnd_.load(std::memory_order_acquire);
+    if (!targetHwnd) return;
+    drivesRefreshThread_ = std::jthread([targetHwnd](std::stop_token st) {
+        if (st.stop_requested()) return;
+        auto drives = QueryAllDriveMetadata();
+        if (st.stop_requested() || !targetHwnd) return;
+        auto* payload = new DrivesReadyPayload{std::move(drives)};
+        if (!PostMessageW(targetHwnd, WM_APP_DRIVES_READY, 0, reinterpret_cast<LPARAM>(payload))) {
+            delete payload;
+        }
+    });
 }
 
-void WindowShell::ShowContextMenu(POINT screenPoint) {
-    const auto expectedTargets = SelectionPaths(CurrentCommandSelection());
-    const bool expectedStorage = storageAnalysis_.Visible();
-    const bool expectedSearch = searchPanel_.Visible();
+std::vector<std::wstring> WindowShell::PinnedFolderPaths() const {
+    std::vector<std::wstring> paths;
+    const auto& bookmarks = navigationWorkspace_.State().bookmarks;
+    paths.reserve(bookmarks.size());
+    for (const auto& bm : bookmarks) {
+        if (!bm.path.empty()) paths.push_back(bm.path);
+    }
+    return paths;
+}
 
-    // Shift+RightClick opens the real native Windows Shell context menu directly!
-    if ((GetKeyState(VK_SHIFT) & 0x8000) != 0 && !expectedTargets.empty()) {
-        if (ShowNativeShellContextMenu(hwnd_, expectedTargets, screenPoint)) {
-            columnView_.RefreshActiveColumn();
+bool WindowShell::IsFolderPinned(const std::wstring& path) const {
+    for (const auto& bm : navigationWorkspace_.State().bookmarks) {
+        if (ffprotocol::WindowsPathEqual(bm.path, path)) return true;
+    }
+    return false;
+}
+
+void WindowShell::TogglePinFolder(const std::wstring& path) {
+    if (path.empty()) return;
+    const auto& bookmarks = navigationWorkspace_.State().bookmarks;
+    for (size_t i = 0; i < bookmarks.size(); ++i) {
+        if (ffprotocol::WindowsPathEqual(bookmarks[i].path, path)) {
+            navigationWorkspace_.RemoveBookmark(i);
+            navigationWorkspace_.FlushState();
+            RefreshPinnedAndHomeViews();
+            ShowStatusNotice(L"Unpinned from Quick Access.");
             return;
         }
     }
-
-    // Home item right-click context menu.
-    if (!expectedStorage && !expectedSearch && columnView_.IsPaneHome(columnView_.ActivePane())) {
-        POINT clientPt = screenPoint;
-        ScreenToClient(hwnd_, &clientPt);
-        const auto shellLayout = CurrentShellLayout();
-        const float scale = CurrentDpiScale();
-        D2D1_POINT_2F dipPt = D2D1::Point2F(
-            static_cast<float>(clientPt.x) / scale - shellLayout.contentRect.left,
-            static_cast<float>(clientPt.y) / scale - shellLayout.contentRect.top);
-        if (const auto hit = columnView_.HitTestHomeItem(dipPt, shellLayout.details.availableColumnWidthDip)) {
-            ShowHomeContextMenu(*hit, screenPoint);
-        }
-        return;
-    }
-
-    const CommandContext context = CurrentCommandContext();
-    std::vector<const CommandDescriptor*> commands;
-    for (const auto* command : commandRegistry_.Query(context)) {
-        if (command->category != L"File" && command->category != L"Item") continue;
-        if (command->commandId == L"file.cancel-operations" && !context.fileOperationsOutstanding) continue;
-        if (command->commandId == L"file.extract-here" &&
-            (expectedTargets.size() != 1 || !IsSupportedArchivePath(expectedTargets.front()))) continue;
-        commands.push_back(command);
-    }
-    if (commands.empty()) return;
-    HMENU menu = CreatePopupMenu();
-    if (menu == nullptr) return;
-    std::vector<std::wstring> commandIds;
-    std::wstring previousCategory;
-    for (const auto* command : commands) {
-        if (!previousCategory.empty() && previousCategory != command->category) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        const bool enabled = CommandEnabled(*command, context);
-        const UINT id = kContextCommandBase + static_cast<UINT>(commandIds.size());
-        std::wstring label = command->displayName;
-        if (const ShortcutBinding* binding = shortcuts_.FindByCommand(command->commandId)) {
-            label += L"\t" + FormatKeyChord(binding->chord);
-        }
-        AppendMenuW(menu, MF_STRING | (enabled ? MF_ENABLED : MF_GRAYED), id, label.c_str());
-        commandIds.push_back(command->commandId);
-        previousCategory = command->category;
-    }
-    if (!expectedTargets.empty()) {
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING | MF_ENABLED, kMenuMoreWindowsOptions, L"More Windows Options\u2026");
-    }
-    if (!lastOperationFailures_.empty()) {
-        if (!commandIds.empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING | MF_ENABLED, kMenuOperationDetails, L"Last operation errors\u2026");
-    }
-    const UINT selected = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                                           screenPoint.x, screenPoint.y, hwnd_, nullptr);
-    DestroyMenu(menu);
-    if (selected == kMenuMoreWindowsOptions) {
-        if (ShowNativeShellContextMenu(hwnd_, expectedTargets, screenPoint)) {
-            columnView_.RefreshActiveColumn();
-        }
-        return;
-    }
-    if (selected == kMenuOperationDetails) {
-        SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kMenuOperationDetails, 0), 0);
-        return;
-    }
-    if (selected >= kContextCommandBase && selected < kContextCommandBase + commandIds.size()) {
-        const auto& id = commandIds[selected - kContextCommandBase];
-        const auto* command = commandRegistry_.Find(id);
-        if (command != nullptr && CommandUsesSelection(*command) &&
-            (expectedStorage != storageAnalysis_.Visible() || expectedSearch != searchPanel_.Visible() ||
-             expectedTargets != SelectionPaths(CurrentCommandSelection()))) {
-            ShowStatusNotice(L"The selection changed. Select the item again to run that command.");
-            return;
-        }
-        InvokeCommand(id);
-    }
+    navigationWorkspace_.AddBookmark(path, FileNameOf(path));
+    navigationWorkspace_.FlushState();
+    RefreshPinnedAndHomeViews();
+    ShowStatusNotice(L"Pinned to Quick Access.");
 }
+
+void WindowShell::RefreshPinnedAndHomeViews() {
+    const auto pinned = PinnedFolderPaths();
+    const auto recents = navigationWorkspace_.RecentFoldersForHome(12);
+    sidebar_.Refresh(pinned);
+    homeView_.PopulateDefaults(pinned, recents);
+    RequestRepaint();
+}
+
+void WindowShell::SaveAndApplySettings() {
+    ffprotocol::SaveSettings(settings_);
+    engineClient_.ReloadIndexingConfig();
+    compactMode_ = (settings_.density == ffprotocol::DensityPreference::Compact);
+    primaryFileList_.SetCompactMode(compactMode_);
+    secondaryFileList_.SetCompactMode(compactMode_);
+    ApplyTheme();
+    RefreshActiveView();
+}
+
+void WindowShell::SaveSessionState() {
+    const HWND window = hwnd_.load(std::memory_order_acquire);
+    if (window && IsWindow(window)) {
+        WINDOWPLACEMENT wp{};
+        wp.length = sizeof(wp);
+        if (GetWindowPlacement(window, &wp)) {
+            const RECT& r = wp.rcNormalPosition;
+            navigationWorkspace_.SetWindowGeometry(
+                r.left, r.top, r.right - r.left, r.bottom - r.top,
+                IsZoomed(window) != FALSE);
+        }
+    }
+    navigationWorkspace_.State().sidebarCollapsed = !sidebarVisible_;
+    navigationWorkspace_.FlushState();
+}
+
+// ============================================================================
+// Window Procedure (Mica Alt Custom Frame + Isolated View Input Dispatch)
+// ============================================================================
 
 LRESULT CALLBACK WindowShell::WndProcThunk(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-    WindowShell* self = nullptr;
+    WindowShell* self = reinterpret_cast<WindowShell*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (message == WM_NCCREATE) {
-        auto* createStruct = reinterpret_cast<CREATESTRUCTW*>(lParam);
-        self = static_cast<WindowShell*>(createStruct->lpCreateParams);
+        const auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        self = static_cast<WindowShell*>(cs->lpCreateParams);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-    } else {
-        self = reinterpret_cast<WindowShell*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     }
-
-    if (self != nullptr) {
-        return self->HandleMessage(hwnd, message, wParam, lParam);
+    if (!self) {
+        return DefWindowProcW(hwnd, message, wParam, lParam);
     }
-    return DefWindowProcW(hwnd, message, wParam, lParam);
-}
-
-bool WindowShell::Initialize(HINSTANCE instance, int showCommand) {
-    WNDCLASSEXW windowClass{};
-    windowClass.cbSize = sizeof(windowClass);
-    // Request the native double-click message sequence so a file's ordinary
-    // file-manager gesture (select, then double-click to open) is distinct
-    // from the single-click folder activation used by Column View.
-    windowClass.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
-    windowClass.lpfnWndProc = &WindowShell::WndProcThunk;
-    windowClass.hInstance = instance;
-    constexpr int kAppIconResourceId = 101;
-    windowClass.hIcon = static_cast<HICON>(LoadImageW(
-        instance, MAKEINTRESOURCEW(kAppIconResourceId), IMAGE_ICON,
-        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR | LR_SHARED));
-    windowClass.hIconSm = static_cast<HICON>(LoadImageW(
-        instance, MAKEINTRESOURCEW(kAppIconResourceId), IMAGE_ICON,
-        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED));
-    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    windowClass.hbrBackground = nullptr; // Direct2D owns painting
-    windowClass.lpszClassName = kWindowClassName;
-    if (RegisterClassExW(&windowClass) == 0) {
-        return false;
-    }
-
-    settings_ = ffprotocol::LoadSettings();
-    galleryMode_ = ffui::IsGalleryAllowed();
-    const wchar_t* windowTitle = galleryMode_ ? L"FastFiles \u2014 Gallery (debug)" : L"FastFiles";
-    // Restore persisted window geometry if valid and visible on a current monitor.
-    int initX = CW_USEDEFAULT, initY = CW_USEDEFAULT, initW = 1240, initH = 780;
-    bool startMaximized = false;
-    if (settings_.restorePreviousSession) {
-        const auto& st = navigationWorkspace_.State();
-        if (st.windowWidth >= 560 && st.windowHeight >= 400) {
-            RECT proposed{st.windowLeft, st.windowTop, st.windowLeft + st.windowWidth, st.windowTop + st.windowHeight};
-            HMONITOR mon = MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST);
-            MONITORINFO mi{};
-            mi.cbSize = sizeof(mi);
-            if (mon && GetMonitorInfoW(mon, &mi)) {
-                initW = (std::min)(st.windowWidth, static_cast<int>(mi.rcWork.right - mi.rcWork.left));
-                initH = (std::min)(st.windowHeight, static_cast<int>(mi.rcWork.bottom - mi.rcWork.top));
-                initX = std::clamp(st.windowLeft, static_cast<int>(mi.rcWork.left),
-                                   (std::max)(static_cast<int>(mi.rcWork.left), static_cast<int>(mi.rcWork.right) - initW));
-                initY = std::clamp(st.windowTop, static_cast<int>(mi.rcWork.top),
-                                   (std::max)(static_cast<int>(mi.rcWork.top), static_cast<int>(mi.rcWork.bottom) - initH));
-                startMaximized = st.windowMaximized;
-            }
-        }
-    }
-    hwnd_ = CreateWindowExW(
-        0, kWindowClassName, windowTitle, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        initX, initY, initW, initH,
-        nullptr, nullptr, instance, this);
-    if (hwnd_ == nullptr) {
-        return false;
-    }
-
-    // final-product-completion-and-production-readiness: no native menubar.
-    // Settings, diagnostics, and last-operation errors live in the Settings
-    // dialog, command palette, and chrome gear — native menus stayed
-    // system-light on dark D2D chrome.
-    if (!renderer_.Initialize(hwnd_)) {
-        return false;
-    }
-    // Restore persisted multi-tab session when restorePreviousSession is enabled.
-    const bool restoredMultiTabs = settings_.restorePreviousSession && navigationWorkspace_.RestoreOpenTabsFromState();
-    const auto& initCtx = navigationWorkspace_.ActiveContext();
-    const NavigationLocation initialLocation = restoredMultiTabs
-        ? (initCtx.isHomeLocation ? NavigationLocation::Home() : NavigationLocation::FromPath(initCtx.currentPath))
-        : ResolveInitialNavigationLocation(settings_.restorePreviousSession, navigationWorkspace_.State(), settings_.startupLocation);
-    if (!restoredMultiTabs && !initialLocation.IsHome() && !initialLocation.path.empty() &&
-        initialLocation.path != navigationWorkspace_.ActiveContext().currentPath) {
-        navigationWorkspace_.Navigate(initialLocation.path);
-    }
-    ApplyTheme();
-    columnView_.Initialize(&engineClient_);
-    ApplyBrowseSettings();
-    columnView_.SetNavigateFolderCallback([this](const std::wstring& path) {
-        if (!path.empty()) NavigateWorkspace(path);
-    });
-    // semantic-uia-core-surfaces 2.5: pane-0 horizontal scrolling from the UIA
-    // Scroll pattern drives the same animated offset Shift+wheel uses.
-    columnView_.SetUiaHorizontalScrollWriter([this](float offset) {
-        const uint64_t now = GetTickCount64();
-        scrollAnim_.Snap(scrollAnim_.Value());
-        scrollAnim_.AnimateTo(offset, kUiAnimationDefaultMs, now);
-        HandleAnimationTimer(true);
-        RequestRepaint();
-    });
-    // selection-model-interactions click fix: pane-1 UIA Scroll-pattern writes
-    // mutate ColumnView state directly (no animation bridge), so ColumnView
-    // needs this repaint bridge to keep the painted frame, the pushed UIA
-    // geometry, and the hit-test offsets in the same generation.
-    columnView_.SetRepaintCallback([this] { RequestRepaint(); });
-    columnView_.SetPendingInlineRenameCallback([this](const std::wstring& path) {
-        if (!searchPanel_.Visible() && !storageAnalysis_.Visible()) {
-            BeginInlineRename(path);
-        }
-    });
-    // The icon cache posts WM_APP_ICON_READY to hwnd_ when a type icon resolves;
-    // the shell repaints on that message. The column view draws the cached
-    // bitmap (16 DIP) with a themed glyph placeholder until it arrives.
-    iconCache_ = std::make_unique<ffui::IconCache>(hwnd_);
-    columnView_.SetIconCache(iconCache_.get());
-    thumbnailCache_ = std::make_unique<ffui::ThumbnailCache>(hwnd_);
-    columnView_.SetThumbnailCache(thumbnailCache_.get());
-    if (!navigationChrome_.Initialize(hwnd_, &navigationWorkspace_, [this](const ffui::NavigationLocation& location, bool restoreTabState) {
-            // quick-access-home 5.2: restoreTabState restores a target tab's
-            // saved view (Home-safe); otherwise route through the single
-            // Home-aware navigation entry.
-            if (restoreTabState) {
-                RestoreActiveTabViewState();
-                SyncWorkspaceChrome();
-                RefreshHomeData();
-            } else {
-                NavigateToLocation(location);
-            }
-            RefreshSelectionPresentation();
-            RequestRepaint();
-        }, [this] { SaveActiveTabViewState(); },
-        [this](const std::wstring& commandId) { InvokeCommand(commandId); })) return false;
-    if (!navigationSidebar_.Initialize(hwnd_, &navigationWorkspace_, [this](const NavigationSidebar::NavigationTarget& target) {
-            if (target.isSearch) {
-                OpenSearchWorkspace();
-                return;
-            }
-            if (target.isStorage) {
-                OpenStorageWorkspace();
-                return;
-            }
-            // quick-access-home 5.1: a Home target routes to Home navigation
-            // (or a fresh Home tab on middle-click) before any filesystem
-            // handling -- its path is empty and must not reach ShowUnavailableLocation.
-            if (target.isHome) {
-                if (target.openInNewTab) {
-                    SaveActiveTabViewState();
-                    navigationWorkspace_.OpenTab(); // Home default
-                    RestoreActiveTabViewState();
-                } else {
-                    NavigateToLocation(NavigationLocation::Home());
-                }
-                RefreshSelectionPresentation();
-                SyncWorkspaceChrome();
-                RefreshHomeData();
-                RequestRepaint();
-                return;
-            }
-            HideToolWorkspaces();
-            if (target.path.empty()) {
-                columnView_.ShowUnavailableLocation(target.displayName);
-                RefreshSelectionPresentation();
-                RequestRepaint();
-                return;
-            }
-            if (target.openInNewTab) {
-                SaveActiveTabViewState();
-                navigationWorkspace_.OpenTab(target.path);
-                RestoreActiveTabViewState();
-                RefreshSelectionPresentation();
-                SyncWorkspaceChrome();
-                RequestRepaint();
-            } else {
-                // Route filesystem targets through NavigateToLocation so Home
-                // mode exits cleanly and breadcrumbs/sidebar/history stay synced.
-                NavigateToLocation(NavigationLocation::FromPath(target.path));
-            }
-        })) return false;
-    navigationSidebar_.SetLayoutChangedCallback([this] {
-        if (!updatingResponsiveSidebar_ && sidebarAutoCollapsed_ && !navigationSidebar_.IsCollapsed()) {
-            sidebarAutoCollapsed_ = false;
-        }
-        const auto shellLayout = CurrentShellLayout();
-        searchPanel_.Reposition(shellLayout.contentRect);
-        storageAnalysis_.Reposition(shellLayout.contentRect);
-        commandPalette_.Reposition();
-        RequestRepaint();
-    });
-    // quick-access-home 5.5: sidebar bookmark edits (context-menu rename/remove/
-    // reorder) change Home's Pinned section; refresh the Home surface.
-    navigationSidebar_.SetBookmarksChangedCallback([this] { RefreshHomeData(); });
-    navigationSidebar_.SetActionCallback([this](const std::wstring& action, const std::wstring& path) {
-        if (path.empty()) return;
-        if (action == L"analyze") {
-            searchPanel_.Hide();
-            storageAnalysis_.ShowAndFocus(path, engineActive_, CurrentShellLayout().contentRect);
-            SyncWorkspaceChrome();
-            RequestRepaint();
-        } else if (action == L"copy-path") {
-            CopyPathsToClipboard(hwnd_, {path});
-            ShowStatusNotice(L"Copied path to clipboard.");
-        } else if (action == L"terminal") {
-            LaunchTerminalHere(hwnd_, path, settings_.preferredTerminal);
-        }
-    });
-    // quick-access-home 5.4: route Home item activation from ColumnView. Folder
-    // -> navigate (new tab when flagged); Search -> open search and run the
-    // query; QuickAction -> the named command; the two Clear* kinds empty the
-    // corresponding history.
-    columnView_.SetHomeActivateCallback([this](const HomeActivation& activation) {
-        switch (activation.kind) {
-            case HomeActionKind::Folder:
-                // quick-access-home hardening (HOME-POST-02): defensive shell
-                // boundary -- a missing folder destination must NEVER collapse
-                // into the "This PC" root (which is only reachable through an
-                // explicit This PC action). ColumnView already refuses to emit
-                // empty Folder activations; this guards any other producer.
-                if (activation.value.empty()) return;
-                if (activation.openInNewTab) {
-                    SaveActiveTabViewState();
-                    navigationWorkspace_.OpenTab(activation.value);
-                    RestoreActiveTabViewState();
-                    RefreshSelectionPresentation();
-                    navigationChrome_.Refresh();
-                    navigationSidebar_.Refresh();
-                    RefreshHomeData();
-                    RequestRepaint();
-                } else {
-                    NavigateToLocation(NavigationLocation::FromPath(activation.value));
-                }
-                break;
-            case HomeActionKind::Search:
-                if (activation.openInNewTab) {
-                    SaveActiveTabViewState();
-                    navigationWorkspace_.OpenTab(); // Home default
-                    RestoreActiveTabViewState();
-                }
-                // Scope stays the user's persisted default (SetDefaultScope at
-                // init); from Home there is no folder context to fabricate, so
-                // ShowAndFocus passes an empty path and the existing selection
-                // governs the scope.
-                storageAnalysis_.Hide();
-                searchPanel_.ShowAndFocus(L"", engineActive_, CurrentShellLayout().contentRect);
-                searchPanel_.SetQueryAndDispatch(activation.value);
-                navigationChrome_.SetSearchActive(true);
-                SyncWorkspaceChrome();
-                RefreshSelectionPresentation();
-                navigationChrome_.Refresh();
-                navigationSidebar_.Refresh();
-                RefreshHomeData();
-                RequestRepaint();
-                break;
-            case HomeActionKind::QuickAction:
-                InvokeCommand(activation.value);
-                break;
-            case HomeActionKind::ClearRecentFolders:
-                navigationWorkspace_.ClearRecentFolders();
-                // quick-access-home hardening: the spec's explicit Clear action
-                // persists immediately (safe atomic flush). Normal navigation
-                // recording still rides the 500 ms debounced writer.
-                navigationWorkspace_.FlushState();
-                RefreshHomeData();
-                break;
-            case HomeActionKind::ClearRecentSearches:
-                searchPanel_.ClearHistory();
-                RefreshHomeData();
-                break;
-        }
-    });
-    const auto preReleaseState = GetOrCreatePreReleaseState(this);
-    fileOperations_.SetPreMutationHook([this, preReleaseState](const std::vector<std::wstring>& paths) {
-        if (paths.empty() || preReleaseState->shuttingDown.load(std::memory_order_acquire)) {
-            return;
-        }
-        previewController_.CancelAndWaitForPaths(paths, 1000);
-        if (thumbnailCache_) {
-            thumbnailCache_->ReleaseMatchingPaths(paths, 1000);
-        }
-        if (!preReleaseState->shuttingDown.load(std::memory_order_acquire) &&
-            !preReleaseState->uiWindowClosing.load(std::memory_order_acquire)) {
-            const HWND target = hwnd_.load(std::memory_order_acquire);
-            if (target != nullptr) {
-                uintptr_t token = 0;
-                {
-                    std::lock_guard<std::mutex> lock(preReleaseState->mutex);
-                    while (preReleaseState->pendingQuickLook.size() >= 64) {
-                        preReleaseState->pendingQuickLook.erase(preReleaseState->pendingQuickLook.begin());
-                    }
-                    token = preReleaseState->nextToken++;
-                    preReleaseState->pendingQuickLook.emplace(token, paths);
-                }
-                DWORD_PTR smtoResult = 0;
-                if (SendMessageTimeoutW(target, WM_APP_PRERELEASE_QUICKLOOK, 0,
-                                        static_cast<LPARAM>(token),
-                                        SMTO_ABORTIFHUNG, 500, &smtoResult) == 0 &&
-                    GetLastError() != ERROR_TIMEOUT) {
-                    std::lock_guard<std::mutex> lock(preReleaseState->mutex);
-                    preReleaseState->pendingQuickLook.erase(token);
-                }
-            }
-        }
-        if (!preReleaseState->shuttingDown.load(std::memory_order_acquire)) {
-            engineClient_.ReleaseDirectoryWatches(paths, 1000);
-        }
-    });
-    if (!fileOperations_.Start(hwnd_)) return false;
-    if (!InitializeCommands()) return false;
-    if (!storageAnalysis_.Initialize(hwnd_, &engineClient_,
-        [this](const std::wstring& path, bool isDirectory) {
-            if (!path.empty()) {
-                if (!isDirectory) {
-                    // semantic-treemap-uia 29.x: a file tile activation opens
-                    // the standard Column View at the file's CONTAINING
-                    // FOLDER with the file selected (canonical
-                    // storage-drilldown-and-treemap contract). The old
-                    // OpenWithDefaultApplication behavior launched the file,
-                    // contradicting the spec's navigate/select semantics.
-                    const std::filesystem::path selected(path);
-                    storageAnalysis_.Hide();
-                    NavigateWorkspace(selected.parent_path().wstring(),
-                                      selected.filename().wstring());
-                    return;
-                }
-                navigationWorkspace_.Navigate(path);
-                columnView_.SetPaneHome(static_cast<int>(navigationWorkspace_.ActivePaneIndex()), false);
-                columnView_.NavigateToPath(path);
-                EnsureColumnVisible(columnView_.FocusedColumnIndex(), NavigationViewportWidth());
-                RefreshSelectionPresentation();
-                navigationChrome_.Refresh();
-                navigationSidebar_.Refresh();
-                RefreshHomeData(); // quick-access-home 5.5: navigation records recents
-                RequestRepaint();
-            }
-        },
-        [this]() {
-            HideToolWorkspaces();
-            RequestRepaint();
-        },
-        [this](const std::wstring& commandId, const std::vector<std::wstring>& paths) {
-            if (!storageAnalysis_.IsExpectedContextAction(commandId, paths)) return;
-            InvokeCommandWithExplicitPaths(commandId, paths);
-        })) return false;
-    // semantic-treemap-uia 10.x: attach the Storage Analysis treemap surface
-    // to the Column View fragment root so the UIA tree describes the treemap
-    // while it is the visible workspace.
-    columnView_.SetUiaTreemapSurface(&storageAnalysis_);
-    storageAnalysis_.SetCategories(settings_.storageCategories);
-    if (!settingsDialog_.Initialize(hwnd_, &settings_, &commandRegistry_, &shortcuts_, &navigationWorkspace_,
-        [this]() {
-            ffui::gUiDensityProfile = settings_.density == ffprotocol::DensityPreference::Comfortable
-                ? ffui::UiDensityProfile::Comfortable
-                : ffui::UiDensityProfile::Compact;
-            SaveAndNotifySettings();
-            ApplyBrowseSettings();
-            searchPanel_.SetDefaultScope(settings_.defaultSearchScope);
-            searchPanel_.SetRetainHistory(settings_.retainSearchHistory);
-            ApplyTheme();
-            RefreshSelectionPresentation();
-            navigationChrome_.Refresh();
-            navigationSidebar_.Refresh();
-            RequestRepaint();
-        })) return false;
-    settingsDialog_.SetEngineClient(&engineClient_);
-    IDropTarget* dropTarget = nullptr;
-    if (FAILED(CreateFileDropTarget(
-            [this](POINTL point) -> std::wstring {
-                if (storageAnalysis_.Visible() || searchPanel_.Visible()) {
-                    return {};
-                }
-                const auto shellLayout = CurrentShellLayout();
-                const float scale = CurrentDpiScale();
-                POINT clientOrigin{};
-                ClientToScreen(hwnd_, &clientOrigin);
-                const float clientX = DropPointClientXDip(point, clientOrigin, scale, shellLayout.contentRect.left);
-                const float clientY = static_cast<float>(point.y - clientOrigin.y) / scale - shellLayout.contentRect.top;
-                const float viewportWidth = shellLayout.details.availableColumnWidthDip;
-                const float viewportHeight = shellLayout.details.viewportHeightDip;
-                if (clientX < 0.0f || clientX >= viewportWidth || clientY < 0.0f || clientY >= viewportHeight) {
-                    return {};
-                }
-                // Subfolder drop targeting: if hovering directly over a folder row, drop into that folder!
-                const std::wstring hoveredFolder = columnView_.FolderPathAtPoint(
-                    D2D1::Point2F(clientX, clientY), scrollOffset_, viewportWidth);
-                if (!hoveredFolder.empty()) {
-                    return hoveredFolder;
-                }
-                if (!columnView_.IsDualPane()) {
-                    return columnView_.ActivePanePath();
-                }
-                return columnView_.PanePath(PaneIndexForDropPoint(clientX, viewportWidth));
-            },
-            [this](std::vector<std::wstring> paths, DWORD effect, std::wstring destination) {
-                // stabilize-live-uia-e2e: destination comes from the drop
-                // point (the pane the user dropped on), NOT from the active
-                // pane: the drag's own mouse-down activated the source pane.
-                if (destination.empty()) return;
-                // complete-ole-drag-source-move-effect: an intra-app drop queues
-                // its own transfer here; the drag source must not additionally
-                // treat the returned MOVE as an external copy-then-delete.
-                dragDropHandledInWindow_ = true;
-                if (effect == DROPEFFECT_LINK) {
-                    FileOperationRequest request{};
-                    request.kind = FileOperationKind::Link;
-                    request.sources = std::move(paths);
-                    request.destination = destination;
-                    // complete-ole-drag-source-move-effect D3: reserve planned
-                    // destinations within the batch so two same-basename sources
-                    // get distinct .lnk names instead of one overwriting the other.
-                    const auto exists = [](const std::wstring& path) { return GetFileAttributesW(ExtendedLengthPath(path).c_str()) != INVALID_FILE_ATTRIBUTES; };
-                    request.transferPlan = BuildLinkPlan(request.sources, destination, exists);
-                    EnqueueFileOperation(std::move(request));
-                } else {
-                    QueueTransfer(paths, destination, effect == DROPEFFECT_MOVE ? FileOperationKind::Move : FileOperationKind::Copy);
-                }
-            // ui-v3 drag/drop: presentation-only feedback — the shell paints
-            // destination emphasis while the drag is over the workspace and
-            // clears it on leave/drop. No operation decisions flow through it.
-            },
-            [this](bool active, POINTL point, DWORD effect) { SetDropFeedback(active, point, effect); },
-            &dropTarget)) || FAILED(RegisterDragDrop(hwnd_, dropTarget))) {
-        if (dropTarget != nullptr) dropTarget->Release();
-        return false;
-    }
-    dropTarget_.Attach(dropTarget);
-
-    engineClient_.Start(
-        [this](uint64_t generation) {
-            // ReaderLoop must stay dedicated to draining the pipe. Snapshot
-            // parsing and owner-window/ListView work can be expensive and
-            // must run on the UI thread; doing it inline here can fill the
-            // synchronous pipe and prevent the next directory request from
-            // ever reaching UiServer.
-            uint64_t pending = pendingSnapshotGeneration_.load();
-            while (generation > pending &&
-                   !pendingSnapshotGeneration_.compare_exchange_weak(pending, generation)) {
-            }
-            if (!snapshotRefreshPosted_.exchange(true)) {
-                const HWND target = hwnd_.load();
-                if (target != nullptr) PostMessageW(target, WM_APP_SNAPSHOT_UPDATED, 0, 0);
-            }
-        },
-        [this](EngineConnectionState state, bool privilegedPathActive) {
-            columnView_.SetEngineStatus(state, privilegedPathActive);
-            const HWND target = hwnd_.load();
-            if (target != nullptr) PostMessageW(target, WM_APP_ENGINE_STATUS, static_cast<WPARAM>(state), privilegedPathActive ? 1 : 0);
-        },
-        [this](const std::wstring& path, ffprotocol::DirectoryErrorReason reason) {
-            columnView_.OnDirectoryError(path, reason);
-            const HWND target = hwnd_.load();
-            if (target != nullptr) PostMessageW(target, WM_APP_REPAINT, 0, 0);
-        });
-
-    // overnight-recovery-campaign: EngineClient drops directory requests until
-    // Start publishes its running state. Restore the initial path only after
-    // Start so a cold launch cannot strand every restored column on
-    // "Refreshing…" until the user touches the address bar.
-    if (initialLocation.IsHome()) {
-        // original-vision-journey-recovery: resolving a typed Home location
-        // must also restore its real pane/model/chrome presentation.
-        NavigateToLocation(initialLocation);
-    } else if (!initialLocation.path.empty()) {
-        columnView_.NavigateToPath(initialLocation.path);
-        // ui-overhaul phase 3: a deep startup location must reveal its leaf
-        // column immediately, exactly like an address/sidebar navigation. The
-        // window already owns its initial client size here, so the reveal uses
-        // the real viewport instead of leaving the user stranded at the root
-        // whenever the path chain is wider than the workspace.
-        EnsureColumnVisible(columnView_.FocusedColumnIndex(), NavigationViewportWidth());
-    }
-
-    // recovery-degraded-browsing 3.2: the status chip's retry affordance for
-    // the Engine unavailable state.
-    columnView_.SetRetryEngineCallback([this] { engineClient_.RetryConnect(); });
-
-    // selection-input-hardening: Enter over a focused non-directory opens the
-    // item through the same command seam as double-click (ColumnView consumes
-    // VK_RETURN before shortcut dispatch, so the shell must supply the open
-    // action explicitly).
-    columnView_.SetOpenFocusedItemCallback([this] {
-        if (ShouldOpenSelectionOnDoubleClick(columnView_.ActiveSelectionItems())) {
-            InvokeCommand(L"item.open");
-        }
-    });
-
-    uiaReady_ = true;
-    RefreshDriveMetadataAsync();
-    SyncWorkspaceChrome();
-    ShowWindow(hwnd_, startMaximized ? SW_SHOWMAXIMIZED : showCommand);
-    {
-        RECT initClient{};
-        GetClientRect(hwnd_, &initClient);
-        const float initWidthDip = static_cast<float>((std::max)(0L, initClient.right - initClient.left)) / CurrentDpiScale();
-        UpdateResponsiveSidebar(initWidthDip);
-    }
-    UpdateWindow(hwnd_);
-    SetTimer(hwnd_, kWorkspaceSaveTimer, 500, nullptr);
-    return true;
-}
-
-int WindowShell::RunMessageLoop() {
-    MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (quickLook_.IsOpen() && msg.hwnd == quickLook_.Hwnd()) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-            continue;
-        }
-        if (commandPalette_.HandleMessage(msg)) continue;
-        if (settingsDialog_.HandleMessage(msg)) continue;
-        const bool modalOpen = commandPalette_.Visible() || settingsDialog_.Visible();
-        if (!modalOpen) {
-            const HWND focused = GetFocus();
-            const bool nativeEditFocused = IsNativeTextInput(focused) || IsNativeTextInput(msg.hwnd) ||
-                (inlineRename_ != nullptr && (focused == inlineRename_ || msg.hwnd == inlineRename_));
-            // Global shortcuts are checked before child-control routing. A
-            // successful dispatch consumes this message exactly once, so it can
-            // never fall through to a second command or the native edit.
-            if (DispatchShortcut(msg, ShortcutScope::Global, nativeEditFocused)) continue;
-            // Additional standard Windows File Manager / browser keyboard shortcuts.
-            if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
-                const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-                const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-                const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-                if ((alt && !ctrl && msg.wParam == 'D') || (!ctrl && !alt && !shift && msg.wParam == VK_F4 && !nativeEditFocused)) {
-                    navigationChrome_.FocusAddressBar();
-                    continue;
-                }
-                if (alt && !ctrl && !shift && msg.wParam == VK_UP && !nativeEditFocused) {
-                    InvokeCommand(L"navigation.up");
-                    continue;
-                }
-                if (ctrl && !alt && !shift && msg.wParam >= '1' && msg.wParam <= '9') {
-                    const size_t idx = (msg.wParam == '9')
-                        ? (navigationWorkspace_.TabCount() > 0 ? navigationWorkspace_.TabCount() - 1 : 0)
-                        : static_cast<size_t>(msg.wParam - '1');
-                    if (idx < navigationWorkspace_.TabCount() && idx != navigationWorkspace_.ActiveTabIndex()) {
-                        SaveActiveTabViewState();
-                        if (navigationWorkspace_.SwitchTab(idx)) {
-                            RestoreActiveTabViewState();
-                            RefreshSelectionPresentation();
-                            SyncWorkspaceChrome();
-                            RefreshHomeData();
-                            RequestRepaint();
-                        }
-                    }
-                    continue;
-                }
-                if (ctrl && !alt && !shift && (msg.wParam == VK_PRIOR || msg.wParam == VK_NEXT)) {
-                    InvokeCommand(msg.wParam == VK_NEXT ? L"navigation.next-tab" : L"navigation.previous-tab");
-                    continue;
-                }
-            }
-            // Escape closes the search panel even while keyboard focus sits in the
-            // query box or the result list (native child controls would otherwise
-            // swallow the key before the main window's WM_KEYDOWN sees it). The
-            // command palette and settings dialog above keep precedence.
-            if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE && searchPanel_.Visible()) {
-                HideToolWorkspaces();
-                RequestRepaint();
-                continue;
-            }
-            // original-vision-journey-recovery 4.6: native child controls do not
-            // bubble WM_KEYDOWN to the shell. Preserve modal/search/edit Escape
-            // ownership, then route a running operation's cancellation through the
-            // same shell handler even when a navigation/preview child has focus.
-            if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE &&
-                fileOperations_.HasOutstandingWork() && !nativeEditFocused &&
-                msg.hwnd != hwnd_ && IsChild(hwnd_, msg.hwnd)) {
-                SendMessageW(hwnd_, WM_KEYDOWN, msg.wParam, msg.lParam);
-                continue;
-            }
-            if (DispatchShortcut(msg, ShortcutScope::ActiveView, nativeEditFocused)) continue;
-            // scan-generation-integrity-and-residual-certification-closure 6.4:
-            // the shell is not a dialog and its message loop does not call
-            // IsDialogMessage, so forward Tab focus movement to native chrome.
-            if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && !nativeEditFocused &&
-                navigationChrome_.HandleTabNavigation((GetKeyState(VK_SHIFT) & 0x8000) != 0)) {
-                continue;
-            }
-        }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-    AppendShutdownPhase(L"message-loop-exit", L"observed");
-    navigationWorkspace_.FlushState();
-    fileOperations_.Stop();
-    AppendShutdownPhase(L"engine-client-stop", L"begin");
-    engineClient_.Stop();
-    AppendShutdownPhase(L"engine-client-stop", L"end");
-    return static_cast<int>(msg.wParam);
-}
-
-void WindowShell::RequestRepaint() {
-    const HWND target = hwnd_.load();
-    if (target != nullptr) InvalidateRect(target, nullptr, FALSE);
-}
-
-bool WindowShell::IsSystemDark() const {
-    DWORD value = 1, size = sizeof(value);
-    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                 L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &value, &size);
-    return value == 0;
-}
-
-void WindowShell::ApplyTheme() {
-    const bool prevDark = darkTheme_;
-    const bool prevHighContrast = lastHighContrast_;
-    const bool highContrast = ffui::UiSystemHighContrast();
-    const bool dark = settings_.theme == ffprotocol::ThemePreference::Dark ||
-        (settings_.theme == ffprotocol::ThemePreference::FollowSystem && IsSystemDark());
-    ffui::gUiDarkTheme = dark;
-    darkTheme_ = dark;
-    lastHighContrast_ = highContrast;
-    ffui::gUiDensityProfile = settings_.density == ffprotocol::DensityPreference::Comfortable
-        ? ffui::UiDensityProfile::Comfortable
-        : ffui::UiDensityProfile::Compact;
-    // Theme and device-loss both invalidate device-dependent resources; the
-    // MarkDeviceDirty fan-out marks every surface dirty so each recreates its
-    // brushes/text-formats lazily in its own paint path. settings-and-appearance
-    // 6.2 posture: the transition is non-blocking -- ApplyTheme never waits,
-    // input stays responsive throughout; the chrome cross-fade below is the only
-    // animation and it is gated on the Windows "Show animations" setting.
-    ffui::EnableNativeDarkPopupMenus(dark && !highContrast);
-    ffui::ApplyImmersiveDarkTitleBar(hwnd_, dark && !highContrast);
-    quickLook_.ApplyTheme(dark);
-    if (inlineRename_ != nullptr) {
-        ffui::ApplyNativeExplorerTheme(inlineRename_, dark && !highContrast, ffui::NativeExplorerTheme::Combo);
-        InvalidateRect(inlineRename_, nullptr, TRUE);
-    }
-    const ffui::UiTheme currentTheme = ffui::GetUiTheme(dark);
-    const COLORREF desiredBgColor = highContrast ? GetSysColor(COLOR_WINDOW) : ffui::ToColorRef(currentTheme.background);
-    if (windowBgBrush_ == nullptr || windowBgBrushColor_ != desiredBgColor) {
-        if (windowBgBrush_ != nullptr) {
-            DeleteObject(windowBgBrush_);
-        }
-        windowBgBrush_ = CreateSolidBrush(desiredBgColor);
-        windowBgBrushColor_ = desiredBgColor;
-    }
-    const COLORREF desiredEditColor = highContrast ? GetSysColor(COLOR_WINDOW) : ffui::ToColorRef(currentTheme.surfaceElevated);
-    if (inlineRenameBgBrush_ == nullptr || inlineRenameBgBrushColor_ != desiredEditColor) {
-        if (inlineRenameBgBrush_ != nullptr) {
-            DeleteObject(inlineRenameBgBrush_);
-        }
-        inlineRenameBgBrush_ = CreateSolidBrush(desiredEditColor);
-        inlineRenameBgBrushColor_ = desiredEditColor;
-    }
-    MarkDeviceDirty();
-    // Win11 Mica backdrop; attribute id is ignored on Windows 10.
-    if (!highContrast) {
-        if (HMODULE dwmapi = GetModuleHandleW(L"dwmapi.dll")) {
-            using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-            auto dwmSetAttribute = reinterpret_cast<DwmSetWindowAttributeFn>(GetProcAddress(dwmapi, "DwmSetWindowAttribute"));
-            if (dwmSetAttribute) {
-                const DWORD backdropType = 2; // DWMWA_SYSTEMBACKDROP_TYPE_MICA
-                dwmSetAttribute(hwnd_, 38, &backdropType, sizeof(backdropType));
-            }
-        }
-    }
-    // Cross-fade the pre-change frame out over the newly themed scene (~150 ms).
-    // Skipped entirely when system animations are off or before the first frame
-    // exists (first launch paints the theme directly instead of fading from a
-    // blank canvas). ApplyTheme never blocks; the animation timer drives the
-    // repaints and stops itself once the fade completes.
-    if ((dark != prevDark || highContrast != prevHighContrast) &&
-        ffui::SystemAnimationsEnabled() && frameRendered_) {
-        crossFadeActive_ = true;
-        crossFadeStartMs_ = GetTickCount64();
-        HandleAnimationTimer(true);
-    }
-    RequestRepaint();
-}
-
-void WindowShell::UpdateResponsiveSidebar(float clientWidthDip) {
-    if (clientWidthDip <= 0.0f) return;
-    const bool narrow = (clientWidthDip <= ffui::kUiNarrowBelowDip) ||
-        (ffui::ClassifyContentWidth(clientWidthDip, false) == ffui::UiResponsiveState::Narrow);
-    if (narrow) {
-        if (!navigationSidebar_.IsCollapsed()) {
-            sidebarAutoCollapsed_ = true;
-            updatingResponsiveSidebar_ = true;
-            navigationWorkspace_.State().sidebarCollapsed = true;
-            navigationSidebar_.Refresh();
-            updatingResponsiveSidebar_ = false;
-        }
-    } else if (sidebarAutoCollapsed_) {
-        sidebarAutoCollapsed_ = false;
-        if (navigationSidebar_.IsCollapsed()) {
-            updatingResponsiveSidebar_ = true;
-            navigationWorkspace_.State().sidebarCollapsed = false;
-            navigationSidebar_.Refresh();
-            updatingResponsiveSidebar_ = false;
-        }
-    }
-}
-
-void WindowShell::MarkDeviceDirty() {
-    // Sync ColumnView theme state and unconditionally invalidate its D2D
-    // resources even when darkTheme_ has not changed so recovery from
-    // D2DERR_RECREATE_TARGET never leaves dead-device brushes intact (FF-P1-22).
-    columnView_.SetDarkTheme(darkTheme_);
-    columnView_.InvalidateDeviceResources();
-    storageAnalysis_.SetDarkTheme(darkTheme_);
-    searchPanel_.SetDarkTheme(darkTheme_);
-    navigationSidebar_.SetDarkTheme(darkTheme_);
-    navigationChrome_.SetDarkTheme(darkTheme_);
-    commandPalette_.SetDarkTheme(darkTheme_);
-    settingsDialog_.SetDarkTheme(darkTheme_);
-    // Details-pane resources are (re)created lazily in RenderDetails; the text
-    // formats are device-independent but reset for symmetry with ApplyTheme.
-    detailsBrush_.Reset();
-    detailsTextBrush_.Reset();
-    detailsSecondaryBrush_.Reset();
-    detailsTextFormat_.Reset();
-    statusLineLayout_.Reset();
-    detailsTitleFormat_.Reset();
-    previewTextFormat_.Reset();
-    // ui-v3 details: the caption format and state-panel brush cache follow the
-    // same device/theme reset ladder as the other details resources.
-    detailsCaptionFormat_.Reset();
-    detailsStateBrushes_.Reset();
-    dividerBrush_.Reset();
-    progressBrush_.Reset();
-    // Preview bitmaps are device-dependent: a bitmap created on the old
-    // device cannot be drawn by the recreated context, so drop it and let
-    // RenderDetails re-decode from the still-valid pixel snapshot.
-    previewBitmap_.Reset();
-    // ui-v3 drag/drop: the emphasis brush is device-dependent like the rest.
-    dropStrokeBrush_.Reset();
-    // Any in-flight cross-fade captured buffers on the old device; cancel it so
-    // the next paint renders the current theme directly.
-    crossFadeActive_ = false;
-    crossFadeBitmap_.Reset();
-    // Icon bitmaps are device-dependent; re-resolve them on demand after a
-    // device-loss recovery (design D5) rather than reusing stale bitmaps.
-    if (iconCache_) {
-        iconCache_->Flush();
-    }
-    if (thumbnailCache_) {
-        thumbnailCache_->Flush();
-    }
-}
-
-void WindowShell::HandleAnimationTimer(bool ensureRunning) {
-    if (ensureRunning) {
-        SetTimer(hwnd_, kUiScrollAnimTimer, 16, nullptr);
-    } else {
-        KillTimer(hwnd_, kUiScrollAnimTimer);
-    }
-}
-
-void WindowShell::SaveAndNotifySettings() {
-    const bool settingsSaved = ffprotocol::SaveSettings(settings_);
-    const auto shortcutPath = ffprotocol::ShortcutSettingsPath();
-    const bool shortcutsSaved = !shortcutPath.empty() && shortcuts_.Save(shortcutPath);
-    // Index-dependent consumers follow the general settings alone; a shortcut
-    // save failure must not suppress indexing config reloads, and is surfaced
-    // independently instead of silently swallowed.
-    if (settingsSaved) {
-        storageAnalysis_.SetCategories(settings_.storageCategories);
-        engineClient_.ReloadIndexingConfig();
-    }
-    if (!shortcutsSaved) {
-        ShowStatusNotice(L"Settings saved, but keyboard shortcuts could not be persisted.");
-    }
-}
-
-void WindowShell::ShowStatusNotice(const std::wstring& message) {
-    statusNotice_ = message;
-    statusNoticeUntilMs_ = GetTickCount64() + 8000;
-    RequestRepaint();
-}
-
-void WindowShell::SyncCutGhost() {
-    // ui-overhaul phase 3: the browse surface ghosts its own cut selection until
-    // the move is pasted. An external clipboard publication (different sequence
-    // number) supersedes the app-local cut intent, so the ghost clears with it.
-    // A copy/cut keyboard command changes no other visible state, so the ghost
-    // transition itself must schedule the repaint; otherwise the dimmed rows
-    // and dimmed icon would stay stale until the next unrelated invalidation.
-    bool ghost = clipboardIsCut_ && !clipboardPaths_.empty();
-    if (ghost && clipboardSequenceNumber_ != 0 &&
-        GetClipboardSequenceNumber() != clipboardSequenceNumber_) {
-        ghost = false;
-    }
-    const bool changed = ghost ? columnView_.SetCutPaths(clipboardPaths_) : columnView_.SetCutPaths({});
-    if (changed) RequestRepaint();
-}
-
-void WindowShell::Render() {
-    RECT clientRect{};
-    GetClientRect(hwnd_, &clientRect);
-    const float clientWidth = static_cast<float>((std::max)(0L, clientRect.right - clientRect.left));
-    const float clientHeight = static_cast<float>((std::max)(0L, clientRect.bottom - clientRect.top));
-    const auto shellLayout = CurrentShellLayout();
-    const auto& detailsLayout = shellLayout.details;
-    D2D1_SIZE_F viewportSize = D2D1::SizeF(
-        detailsLayout.availableColumnWidthDip,
-        detailsLayout.viewportHeightDip);
-
-    // The eased scroll animations are the authoritative offsets; sync the values
-    // the render/hit-test paths read so paints always reflect the eased position.
-    // Pane 1's offset lives in ColumnView and is only touched mid-flight so its
-    // idle state (tab restore, direct writes) is preserved untouched.
-    scrollOffset_ = scrollAnim_.Value();
-    if (scrollAnim2_.IsAnimating()) {
-        columnView_.SetScrollOffset2(scrollAnim2_.Value());
-    }
-    const float pane1FrameScroll = columnView_.ScrollOffset2();
-
-    // semantic-uia-core-surfaces 2.5/1.4: push the live geometry the UIA
-    // providers convert to screen coordinates. Updated every render (plain
-    // floats) so bounds always track the eased scroll offsets and layout.
-    {
-        UiaViewGeometry geometry;
-        geometry.originXDip = shellLayout.contentRect.left;
-        geometry.originYDip = shellLayout.contentRect.top;
-        geometry.widthDip = detailsLayout.availableColumnWidthDip;
-        geometry.heightDip = detailsLayout.viewportHeightDip;
-        geometry.dpiScale = CurrentDpiScale();
-        geometry.hScroll0Dip = scrollOffset_;
-        geometry.hScroll1Dip = pane1FrameScroll;
-        geometry.hwnd = hwnd_;
-        geometry.keyboardFocus = GetFocus() == hwnd_;
-        geometry.revision = ++uiaGeometryRevision_;
-        columnView_.SetUiaGeometry(geometry);
-    }
-    if (storageAnalysis_.Visible() && storageAnalysis_.GetViewMode() == StorageAnalysis::ViewMode::Treemap) {
-        const auto storageLayout = ffui::ComputeStorageSurfaceLayout(shellLayout.contentRect);
-        const auto& treemapRect = storageLayout.list;
-        UiaViewGeometry treemapGeometry;
-        treemapGeometry.originXDip = treemapRect.left;
-        treemapGeometry.originYDip = treemapRect.top;
-        treemapGeometry.widthDip = treemapRect.Width();
-        treemapGeometry.heightDip = treemapRect.Height();
-        treemapGeometry.dpiScale = CurrentDpiScale();
-        treemapGeometry.hwnd = hwnd_;
-        treemapGeometry.keyboardFocus = GetFocus() == hwnd_;
-        treemapGeometry.revision = uiaGeometryRevision_;
-        storageAnalysis_.SetTreemapGeometry(treemapGeometry);
-    }
-
-    ID2D1DeviceContext* context = renderer_.BeginFrame();
-    if (context == nullptr) {
-        return;
-    }
-
-    // Cross-fade capture: on the first frame after a theme change the swap-chain
-    // back buffer still holds the previous frame (the D2D command list is only
-    // flushed at EndDraw). Snapshot it before drawing the new theme so the fade
-    // can composite the old frame over the new one. Any failure degrades to an
-    // instant theme switch (the fade simply does not run).
-    if (crossFadeActive_ && !crossFadeBitmap_) {
-        if (SUCCEEDED(context->CreateBitmap(
-                D2D1::SizeU(static_cast<UINT32>(clientWidth), static_cast<UINT32>(clientHeight)), nullptr, 0,
-                D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,
-                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)),
-                &crossFadeBitmap_))) {
-            if (FAILED(crossFadeBitmap_->CopyFromRenderTarget(nullptr, context, nullptr))) {
-                crossFadeBitmap_.Reset();
-                crossFadeActive_ = false;
-            }
-        } else {
-            crossFadeBitmap_.Reset();
-            crossFadeActive_ = false;
-        }
-    }
-
-
-    context->SetTransform(D2D1::Matrix3x2F::Translation(shellLayout.contentRect.left,
-                                                        shellLayout.contentRect.top));
-    if (galleryMode_) {
-        const float scale = CurrentDpiScale();
-        const D2D1_RECT_F galleryRect = D2D1::RectF(0.0f, 0.0f,
-            clientWidth / scale, clientHeight / scale);
-        if (!detailsTextBrush_) {
-            context->CreateSolidColorBrush(ffui::GetUiTheme(ffui::gUiDarkTheme).text, &detailsTextBrush_);
-        }
-        if (!detailsBrush_) {
-            context->CreateSolidColorBrush(ffui::GetUiTheme(ffui::gUiDarkTheme).textSecondary, &detailsBrush_);
-        }
-        if (!detailsTextFormat_) {
-            renderer_.DWriteFactory()->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                ffui::UiTypeSize(ffui::UiTypeRole::Body), L"", &detailsTextFormat_);
-        }
-        if (!previewTextFormat_) {
-            renderer_.DWriteFactory()->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                ffui::UiTypeSize(ffui::UiTypeRole::Subtitle), L"", &previewTextFormat_);
-        }
-        if (!detailsCaptionFormat_) {
-            renderer_.DWriteFactory()->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                ffui::UiTypeSize(ffui::UiTypeRole::Caption), L"", &detailsCaptionFormat_);
-        }
-        ffui::RenderGallery(context, detailsTextBrush_.Get(), detailsBrush_.Get(),
-            previewTextFormat_.Get(), detailsTextFormat_.Get(), detailsCaptionFormat_.Get(),
-            galleryRect, ffui::gUiDarkTheme, CurrentDpiScale());
-    } else if (storageAnalysis_.Visible() && storageAnalysis_.GetViewMode() == StorageAnalysis::ViewMode::Treemap) {
-        storageAnalysis_.RenderTreemap(context, renderer_.DWriteFactory(), shellLayout.contentRect);
-    } else if (!columnView_.BrowseContentActive()) {
-        // ui-v3 hardening V3-01: search/storage own the workspace through native
-        // child controls separated by inset gutters. Rendering browse pixels
-        // beneath them leaked stale columns/headings through every gap between
-        // those controls (left gutter, row bands, right sliver, bottom strip).
-        // The alternate workspace surface paints nothing but the theme
-        // background; Clear covers the full target regardless of transform.
-        context->Clear(ffui::GetUiTheme(ffui::gUiDarkTheme).background);
-    } else {
-        columnView_.Render(context, renderer_.DWriteFactory(), viewportSize, scrollOffset_, pane1FrameScroll);
-    }
-    // Search and Storage own the alternate workspace surface, including its
-    // status/control region.  Do not leave the browse Details/status layer
-    // underneath their native children; it would create a stale overlapping
-    // strip at the bottom of their lists.
-    // quick-access-home 5.4: Home has no selection, so the details card must
-    // not draw over it. ui-overhaul phase 12: the debug component gallery owns
-    // the whole workspace and must not be overlaid by the details surface.
-    if (!searchPanel_.Visible() && !storageAnalysis_.Visible() && !galleryMode_) {
-        RenderDetails(context, detailsLayout);
-    }
-    context->SetTransform(D2D1::Matrix3x2F::Identity());
-    // ui-v3 drag/drop: DrawDropTargetFeedback paints in root client DIP space
-    // (ComputeDropFeedbackGeometry already includes shellLayout.contentRect),
-    // so it MUST run after resetting the content-translation transform (FF-P2-05).
-    DrawDropTargetFeedback(context, shellLayout);
-
-    // Cross-fade composite: draw the captured previous frame over the freshly
-    // themed scene, fading it out over ~150 ms.
-    if (crossFadeActive_ && crossFadeBitmap_) {
-        const float t = std::clamp(static_cast<float>(GetTickCount64() - crossFadeStartMs_) / kUiAnimationDefaultMs, 0.0f, 1.0f);
-        if (t >= 1.0f) {
-            crossFadeActive_ = false;
-            crossFadeBitmap_.Reset();
-        } else {
-            const float scale = CurrentDpiScale();
-            context->DrawBitmap(crossFadeBitmap_.Get(),
-                D2D1::RectF(0.0f, 0.0f, clientWidth / scale, clientHeight / scale),
-                1.0f - t, D2D1_INTERPOLATION_MODE_LINEAR);
-        }
-    }
-
-    renderer_.EndFrame();
-    frameRendered_ = true;
-
-    // Device-loss fan-out: the renderer recreated its swap chain / target
-    // bitmap during this frame; mark every surface dirty so the next paint
-    // recreates device-dependent resources lazily (the same fan-out as a theme
-    // change, without re-theming).
-    if (renderer_.ConsumeDeviceRecreated()) {
-        MarkDeviceDirty();
-        RequestRepaint();
-    }
-}
-
-void WindowShell::RefreshSelectionPresentation() {
-    previewBitmap_.Reset();
-    detailsPreviewScrollY_ = 0.0f;
-    detailsPreviewMaxScrollY_ = 0.0f;
-    attributesCachePath_.clear();
-    attributesCacheValid_ = false;
-    pendingAggregatePath_.clear();
-    pendingAggregateComplete_ = true;
-    const auto selection = columnView_.CurrentSelection();
-    // Details aggregates are keyed by folder identity, but a cleared/file
-    // selection must also invalidate the request so reselecting that folder
-    // cannot reuse an old result after the selection context changed.
-    if (!selection || !selection->isDirectory) {
-        aggregateRequest_.Invalidate();
-    }
-    // Always schedule off-thread file type + attributes lookup for any
-    // selection (even when preview is skipped or disabled) so RenderDetails
-    // never blocks WM_PAINT with synchronous GetFileAttributesExW (FF-P1-26).
-    if (selection && !selection->path.empty()) {
-        RequestFileType(selection->path, /*forceAttributeRefresh=*/true);
-    }
-    const bool isCloudPlaceholder = selection && !selection->isDirectory &&
-                                    ffui::IsCloudPlaceholderAttributes(selection->attributes);
-    const bool isTooLarge = selection && !selection->isDirectory && !isCloudPlaceholder &&
-                            selection->sizeBytes > settings_.maxAutoPreviewBytes;
-    const bool canPreview = settings_.previewEnabled && selection && !selection->isDirectory &&
-                            !isCloudPlaceholder && !isTooLarge;
-    if (!canPreview) {
-        {
-            std::lock_guard<std::mutex> lock(previewMutex_);
-            if (isCloudPlaceholder) {
-                auto cloud = std::make_shared<PreviewResult>();
-                cloud->kind = PreviewKind::None;
-                cloud->state = PreviewState::CloudPlaceholder;
-                preview_ = std::move(cloud);
-            } else if (isTooLarge) {
-                auto tooLarge = std::make_shared<PreviewResult>();
-                tooLarge->kind = PreviewKind::None;
-                tooLarge->state = PreviewState::TooLarge;
-                preview_ = std::move(tooLarge);
-            } else {
-                preview_ = nullptr;
-            }
-            activePreviewRequest_ = 0;
-            previewController_.Clear();
-        }
-        if (!settings_.previewEnabled) {
-            columnView_.SetUiaDetailsStatus(L"Preview: Disabled");
-        } else if (!selection) {
-            columnView_.SetUiaDetailsStatus(L"Preview: No selection");
-        } else if (selection->isDirectory) {
-            columnView_.SetUiaDetailsStatus(L"Preview: Select a file");
-        } else if (isCloudPlaceholder) {
-            columnView_.SetUiaDetailsStatus(L"Preview: Cloud-only file");
-        } else {
-            columnView_.SetUiaDetailsStatus(L"Preview: Too large");
-        }
-        return;
-    }
-    columnView_.SetUiaDetailsStatus(L"Preview: Loading");
-    // Forward the configured Preview Limit so text truncation follows the
-    // advertised control, not just the auto-preview gate.
-    FileDescriptor descriptor = *selection;
-    descriptor.maxBytes = settings_.maxAutoPreviewBytes;
-    {
-        std::lock_guard<std::mutex> lock(previewMutex_);
-        preview_ = nullptr;
-        activePreviewRequest_ = previewController_.Request(descriptor);
-    }
-}
-
-void WindowShell::RequestFileType(const std::wstring& path, bool forceAttributeRefresh) {
-    bool needType = false;
-    {
-        std::lock_guard<std::mutex> lock(fileTypeMutex_);
-        needType = !fileTypes_.contains(path);
-    }
-    if (!AdmitAsyncWork(fileTypeWork_, kMaxInFlightFileTypeLookups)) return;
-    const auto attrRequest = fileAttributes_.BeginLookup(path, forceAttributeRefresh);
-    if (!needType && !attrRequest.shouldDispatch) return;
-    if (needType) {
-        std::lock_guard<std::mutex> lock(fileTypeMutex_);
-        if (fileTypes_.size() >= kMaxFileTypeCacheEntries) {
-            fileTypes_.clear();
-        }
-        fileTypes_.emplace(path, L"");
-    }
-    const uint64_t requestGeneration = attrRequest.generation;
-    const bool fetchAttributes = attrRequest.shouldDispatch;
-    fileTypeWork_.push_back(std::async(std::launch::async, [this, path, needType, fetchAttributes, requestGeneration] {
-        bool updated = false;
-        if (needType) {
-            // Use SHGFI_USEFILEATTRIBUTES so cloud-only placeholders are never
-            // opened/hydrated just to query their type description (FF-P1-27).
-            SHFILEINFOW info{};
-            std::wstring description;
-            if (SHGetFileInfoW(path.c_str(), FILE_ATTRIBUTE_NORMAL, &info, sizeof(info),
-                               SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) != 0 &&
-                info.szTypeName[0] != L'\0') {
-                description = info.szTypeName;
-            }
-            std::lock_guard<std::mutex> lock(fileTypeMutex_);
-            fileTypes_[path] = std::move(description);
-            updated = true;
-        }
-        if (fetchAttributes) {
-            WIN32_FILE_ATTRIBUTE_DATA attrData{};
-            const bool attrOk = GetFileAttributesExW(ExtendedLengthPath(path).c_str(), GetFileExInfoStandard, &attrData) != FALSE;
-            if (fileAttributes_.CompleteLookup(path, requestGeneration, attrOk, attrData)) {
-                updated = true;
-            }
-        }
-        if (updated) {
-            const HWND target = hwnd_.load();
-            if (target != nullptr) PostMessageW(target, WM_APP_REPAINT, 0, 0);
-        }
-    }).share());
-}
-
-std::wstring WindowShell::FileTypeFor(const std::wstring& path) const {
-    const std::wstring extension = ExtensionOf(path);
-    const std::wstring fallback = extension.empty() ? std::wstring(L"File") : extension + L" File";
-    std::lock_guard<std::mutex> lock(fileTypeMutex_);
-    const auto found = fileTypes_.find(path);
-    return found == fileTypes_.end() || found->second.empty() ? fallback : found->second;
-}
-
-// ui-v3 drag/drop: presentation-only feedback state from the IDropTarget
-// sink. Converts the screen drop point to content-space DIP exactly like the
-// destination provider so the emphasis lands on the pane the drop would use.
-void WindowShell::SetDropFeedback(bool active, POINTL point, DWORD effect) {
-    if (!active || effect == DROPEFFECT_NONE || storageAnalysis_.Visible() || searchPanel_.Visible()) {
-        columnView_.SetDropHoverPath({});
-        if (!dropFeedbackActive_) return;
-        dropFeedbackActive_ = false;
-        dropFeedbackValid_ = false;
-        RequestRepaint();
-        return;
-    }
-    const auto shellLayout = CurrentShellLayout();
-    const float scale = CurrentDpiScale();
-    POINT clientOrigin{};
-    ClientToScreen(hwnd_, &clientOrigin);
-    const float clientX =
-        DropPointClientXDip(point, clientOrigin, scale, shellLayout.contentRect.left);
-    const float clientY =
-        static_cast<float>(point.y - clientOrigin.y) / scale - shellLayout.contentRect.top;
-    const float viewportWidth = shellLayout.details.availableColumnWidthDip;
-    const float viewportHeight = shellLayout.details.viewportHeightDip;
-    dropFeedbackXDip = clientX;
-    dropFeedbackValid_ = clientX >= 0.0f && clientX < viewportWidth &&
-                         clientY >= 0.0f && clientY < viewportHeight;
-    dropFeedbackActive_ = true;
-    if (dropFeedbackValid_) {
-        columnView_.SetDropHoverPath(columnView_.FolderPathAtPoint(D2D1::Point2F(clientX, clientY), scrollOffset_, viewportWidth));
-    } else {
-        columnView_.SetDropHoverPath({});
-    }
-    RequestRepaint();
-}
-
-// ui-v3 drag/drop: canonical destination affordance using the shared
-// dropTargetStroke token (shape + stroke redundancy; High Contrast falls back
-// to the system highlight). Dual-pane draws a strip on the pane split at the
-// drop point's x; single-pane outlines the whole column viewport. Shape
-// decisions come from the headless DropFeedbackLayout seam so they stay
-// unit-tested without a renderer.
-void WindowShell::DrawDropTargetFeedback(ID2D1DeviceContext* context,
-                                         const ffui::MainShellLayout& shellLayout) {
-    if (!dropFeedbackActive_ || !dropFeedbackValid_ || context == nullptr) {
-        return;
-    }
-    ffui::DropFeedbackInput input;
-    input.shellLayout = shellLayout;
-    input.dropXDip = dropFeedbackXDip;
-    input.activePaneCount = navigationWorkspace_.ActivePaneCount();
-    input.active = true;
-    input.valid = true;
-    const ffui::DropFeedbackGeometry shape = ffui::ComputeDropFeedbackGeometry(input);
-    if (shape.kind == ffui::DropFeedbackKind::None) {
-        return;
-    }
-    const ffui::UiTheme theme = GetUiTheme(darkTheme_);
-    D2D1_COLOR_F strokeColor =
-        ffui::UiSystemHighContrast() ? ffui::ToD2DColor(GetSysColor(COLOR_HIGHLIGHT))
-                                     : theme.dropTargetStroke;
-    if (FAILED(ffui::UiEnsureSolidBrush(context, strokeColor, &dropStrokeBrush_))) {
-        return;
-    }
-    if (shape.kind == ffui::DropFeedbackKind::PaneSplitStrip) {
-        context->FillRectangle(
-            D2D1::RectF(shape.left, shape.top, shape.right, shape.bottom),
-            dropStrokeBrush_.Get());
-    } else {
-        ffui::UiDrawRoundedRect(context,
-                                D2D1::RectF(shape.left, shape.top, shape.right, shape.bottom),
-                                dropStrokeBrush_.Get(), shape.cornerRadius,
-                                shape.strokeWidth);
-    }
-}
-
-void WindowShell::RenderDetails(ID2D1DeviceContext* context, const ffui::DetailsLayout& layout) {
-    constexpr float kStatusHeight = 26.0f;
-    constexpr float kProgressHeight = 3.0f;
-    const float sceneWidth = layout.viewportWidthDip;
-    const float sceneHeight = layout.viewportHeightDip;
-    const bool isHomeActive = navigationWorkspace_.ActiveContext().isHomeLocation;
-    const bool drawFullPane = !isHomeActive && layout.paneVisible && !layout.paneCollapsed &&
-                              layout.detailsRect.right > layout.detailsRect.left;
-    const float left = layout.detailsRect.left;
-    // Elevated details card: the pane floats ~8 DIP inside the viewport as a
-    // rounded surfaceElevated card; the status bar stays a full-width strip
-    // below it, separated by a subtle divider.
-    const float inset = ffui::UiMetrics::kSpaceS;
-    const float statusTop = sceneHeight - kStatusHeight;
-    const float cardLeft = left + inset;
-    const float cardRight = layout.detailsRect.right - inset;
-    const float cardTop = ColumnView::kBadgeHeight + inset;
-    const float cardBottom = statusTop - inset;
-    const float pad = inset;
-    const ffui::UiTheme theme = ffui::GetUiTheme(darkTheme_);
-    const bool highContrast = ffui::UiSystemHighContrast();
-    // Text formats are device-independent; recreate only after ApplyTheme reset
-    // them (brushes are handled by UiEnsureSolidBrush below, which also tracks
-    // theme/device changes without an explicit reset).
-    if (!detailsTextFormat_) {
-        renderer_.DWriteFactory()->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL, ffui::UiTypeSize(ffui::UiTypeRole::Body),
-            L"", &detailsTextFormat_);
-        renderer_.DWriteFactory()->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"", &previewTextFormat_);
-        previewTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-        // ui-v3 details: caption-size format for preview-state explanations.
-        renderer_.DWriteFactory()->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL, ffui::UiMetrics::kFontSizeCaption, L"", &detailsCaptionFormat_);
-        // ui-overhaul phase 7: the selected item name is the pane's title and
-        // must outrank every metadata row.
-        renderer_.DWriteFactory()->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-            ffui::UiTypeSize(ffui::UiTypeRole::Subtitle), L"", &detailsTitleFormat_);
-    }
-    if (highContrast) {
-        // High contrast: suppress the rounded-token styling and fall back to
-        // system colors so the user's accessibility palette is never overridden.
-        ffui::UiEnsureSolidBrush(context, ffui::ToD2DColor(GetSysColor(COLOR_WINDOW)), &detailsBrush_);
-        ffui::UiEnsureSolidBrush(context, ffui::ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)), &detailsTextBrush_);
-        ffui::UiEnsureSolidBrush(context, ffui::ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)), &detailsSecondaryBrush_);
-    } else {
-        ffui::UiEnsureSolidBrush(context, theme.surfaceElevated, &detailsBrush_);
-        ffui::UiEnsureSolidBrush(context, theme.text, &detailsTextBrush_);
-        ffui::UiEnsureSolidBrush(context, theme.textSecondary, &detailsSecondaryBrush_);
-        ffui::UiEnsureSolidBrush(context, theme.dividerSubtle, &dividerBrush_);
-    }
-    if (drawFullPane) {
-        if (highContrast) {
-            context->FillRectangle(D2D1::RectF(cardLeft, cardTop, cardRight, cardBottom), detailsBrush_.Get());
-        } else {
-            ffui::UiFillRoundedRect(context, D2D1::RectF(cardLeft, cardTop, cardRight, cardBottom), detailsBrush_.Get(), ffui::UiMetrics::kRadiusMedium);
-        }
-    } else if (!isHomeActive && layout.paneCollapsed) {
-        context->FillRectangle(D2D1::RectF(layout.detailsRect.left, 0.0f,
-                                           layout.detailsRect.right, sceneHeight), detailsBrush_.Get());
-        // ui-overhaul phase 7: the rail is a real disclosure control. A
-        // trailing chevron marks it as interactive; clicking it collapses the
-        // details surface so the workspace reclaims the rail width (the
-        // View > Toggle Details Pane command brings it back).
-        const D2D1_RECT_F rail = D2D1::RectF(layout.detailsRect.left, cardTop,
-                                             layout.detailsRect.right, cardBottom);
-        ffui::UiDrawTextCentered(context, detailsCaptionFormat_.Get(), L"\u203A", rail,
-                                 highContrast ? detailsTextBrush_.Get() : detailsSecondaryBrush_.Get());
-    }
-    const SelectionSummary summary = columnView_.CurrentSelectionSummary();
-    const bool singleSelection = summary.items.size() == 1;
-    const auto selection = singleSelection ? std::optional<FileDescriptor>(summary.items.front()) : std::nullopt;
-    const bool previewAllowed = summary.items.size() == 1;
-    if (drawFullPane) {
-        // ui-overhaul phase 7: the details pane is an information hierarchy, not
-        // a property dump. Item name (title) > type/size summary > the 4-6
-        // highest-value metadata rows > path/attributes as quiet secondary
-        // text. Every row is painted with the semantic text/caption formats so
-        // the eye lands on identification first.
-        ID2D1SolidColorBrush* primary = detailsTextBrush_.Get();
-        ID2D1SolidColorBrush* secondary =
-            detailsSecondaryBrush_ != nullptr ? detailsSecondaryBrush_.Get() : detailsTextBrush_.Get();
-        IDWriteTextFormat* const titleFormat =
-            detailsTitleFormat_ != nullptr ? detailsTitleFormat_.Get() : detailsTextFormat_.Get();
-        const float contentLeft = cardLeft + pad;
-        const float contentRight = cardRight - pad;
-        const float contentWidth = (std::max)(0.0f, contentRight - contentLeft);
-        const float captionHeight = ffui::UiMetrics::kFontSizeCaption * 1.5f;
-        const float rowHeight = 20.0f;
-        const float labelWidth = (std::min)(92.0f, contentWidth * 0.42f);
-        float y = cardTop + pad;
-
-        if (summary.items.empty()) {
-            // native-precision-workspace: keep the no-selection prompt near
-            // the top of the details card so it stays concise instead of
-            // turning a quiet state into a centered empty card.
-            const float stateBottom = (std::min)(cardBottom - pad, cardTop + pad + 96.0f);
-            ffui::DrawUiStatePanel(
-                context, D2D1::RectF(contentLeft, cardTop + pad, contentRight, stateBottom),
-                titleFormat, L"Nothing selected", detailsCaptionFormat_.Get(),
-                L"Select a file or folder to see its details and preview.", theme, highContrast,
-                &detailsStateBrushes_, renderer_.DWriteFactory());
-        } else if (!singleSelection) {
-            // Multi-selection aggregate: count + total size. No preview promise
-            // beyond an honest one-line explanation.
-            const std::wstring title = std::to_wstring(summary.items.size()) + L" items selected";
-            context->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), titleFormat,
-                               D2D1::RectF(contentLeft, y, contentRight, y + 24.0f), primary,
-                               D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-            y += 28.0f;
-            const auto drawRow = [&](const wchar_t* label, const std::wstring& value) {
-                context->DrawTextW(label, static_cast<UINT32>(wcslen(label)), detailsCaptionFormat_.Get(),
-                                   D2D1::RectF(contentLeft, y, contentLeft + labelWidth, y + rowHeight),
-                                   secondary);
-                context->DrawTextW(value.c_str(), static_cast<UINT32>(value.size()), detailsTextFormat_.Get(),
-                                   D2D1::RectF(contentLeft + labelWidth, y, contentRight, y + rowHeight),
-                                   primary, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                y += rowHeight;
-            };
-            size_t folderCount = 0;
-            size_t fileCount = 0;
-            for (const auto& item : summary.items) {
-                if (item.isDirectory) ++folderCount;
-                else ++fileCount;
-            }
-            std::wstring totalSizeLabel;
-            if (folderCount > 0 && fileCount == 0 && summary.knownSizeBytes == 0) {
-                totalSizeLabel = L"Folder size unknown";
-            } else if (folderCount > 0) {
-                totalSizeLabel = ffui::FormatSize(summary.knownSizeBytes) + L" (excludes folders)";
-            } else {
-                totalSizeLabel = ffui::FormatSize(summary.knownSizeBytes);
-            }
-            drawRow(L"Total size", totalSizeLabel);
-            y += 6.0f;
-            const wchar_t* hint = L"Preview is available for a single selection.";
-            context->DrawTextW(hint, static_cast<UINT32>(wcslen(hint)), detailsCaptionFormat_.Get(),
-                               D2D1::RectF(contentLeft, y, contentRight, y + captionHeight * 2.0f), secondary);
-            y += captionHeight * 2.0f;
-        } else {
-            const std::wstring name = FileNameOf(selection->path);
-            // Title: one bounded, character-trimmed layout per paint.
-            const float nameHeight = 24.0f;
-            Microsoft::WRL::ComPtr<IDWriteTextLayout> nameLayout;
-            if (titleFormat != nullptr && contentWidth > 0.0f &&
-                SUCCEEDED(renderer_.DWriteFactory()->CreateTextLayout(
-                    name.c_str(), static_cast<UINT32>(name.size()), titleFormat, contentWidth,
-                    nameHeight, &nameLayout)) &&
-                nameLayout != nullptr) {
-                // ui-overhaul phase 7: the layout needs the factory's ellipsis
-                // trimming sign; a bare DWRITE_TRIMMING delimiter clips silently.
-                Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis;
-                const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-                if (SUCCEEDED(renderer_.DWriteFactory()->CreateEllipsisTrimmingSign(nameLayout.Get(), &ellipsis)) &&
-                    SUCCEEDED(nameLayout->SetTrimming(&trimming, ellipsis.Get()))) {
-                    context->DrawTextLayout(D2D1::Point2F(contentLeft, y), nameLayout.Get(), primary,
-                                            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                }
-            }
-            y += nameHeight + 2.0f;
-
-            // Type + size summary: the one line a user reads before the grid.
-            std::wstring summaryLine = selection->isDirectory ? std::wstring(L"Folder")
-                                                              : FileTypeFor(selection->path);
-            if (!selection->isDirectory) {
-                summaryLine += L"  \u2022  " + ffui::FormatSize(selection->sizeBytes);
-            }
-            context->DrawTextW(summaryLine.c_str(), static_cast<UINT32>(summaryLine.size()),
-                               detailsCaptionFormat_.Get(),
-                               D2D1::RectF(contentLeft, y, contentRight, y + captionHeight), secondary,
-                               D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-            y += captionHeight + 6.0f;
-            if (!highContrast) {
-                context->DrawLine(D2D1::Point2F(contentLeft, y), D2D1::Point2F(contentRight, y),
-                                  dividerBrush_.Get(), 1.0f);
-            }
-            y += 8.0f;
-
-            const auto drawRow = [&](const wchar_t* label, const std::wstring& value) {
-                context->DrawTextW(label, static_cast<UINT32>(wcslen(label)), detailsCaptionFormat_.Get(),
-                                   D2D1::RectF(contentLeft, y, contentLeft + labelWidth, y + rowHeight),
-                                   secondary);
-                context->DrawTextW(value.c_str(), static_cast<UINT32>(value.size()), detailsTextFormat_.Get(),
-                                   D2D1::RectF(contentLeft + labelWidth, y, contentRight, y + rowHeight),
-                                   primary, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                y += rowHeight;
-            };
-
-            // Attributes are resolved asynchronously by RequestFileType; never
-            // invoke blocking GetFileAttributesExW inside WM_PAINT (FF-P1-26).
-            WIN32_FILE_ATTRIBUTE_DATA attrData{};
-            const bool haveAttributes = fileAttributes_.TryGet(selection->path, attrData);
-            attributesCache_ = attrData;
-            attributesCacheValid_ = haveAttributes;
-
-            if (selection->isDirectory) {
-                const bool useLocalSnapshotFallback =
-                    selection->volumeRowId == 0 || engineConnectionState_ != EngineConnectionState::Connected;
-                if (useLocalSnapshotFallback) {
-                    if (pendingAggregatePath_ != selection->path) {
-                        aggregateRequest_.Invalidate();
-                        pendingAggregatePath_ = selection->path;
-                        const auto snapshot = engineClient_.ReadSnapshot();
-                        if (snapshot && ffui::FindSnapshotDirectory(*snapshot, selection->path) != nullptr) {
-                            const auto agg = ffui::AggregateSnapshotDirectory(*snapshot, selection->path);
-                            pendingAggregateStatus_ = ffprotocol::FolderAggregateStatus::Resolved;
-                            pendingAggregateItemCount_ = agg.itemCount;
-                            pendingAggregateTotalSize_ = agg.totalSizeBytes;
-                            pendingAggregateAllocatedSize_ = agg.totalAllocatedSizeBytes;
-                            pendingAggregateAllocatedKnownCount_ = agg.allocatedBytesKnownCount;
-                            pendingAggregateAllocatedTotalCount_ = agg.allocatedBytesTotalCount;
-                            pendingAggregateComplete_ = agg.complete;
-                        } else {
-                            pendingAggregateStatus_ = ffprotocol::FolderAggregateStatus::NotFound;
-                            pendingAggregateItemCount_ = 0;
-                            pendingAggregateTotalSize_ = 0;
-                            pendingAggregateAllocatedSize_ = 0;
-                            pendingAggregateAllocatedKnownCount_ = 0;
-                            pendingAggregateAllocatedTotalCount_ = 0;
-                            pendingAggregateComplete_ = false;
-                        }
-                    }
-                } else {
-                    const ffui::FolderAggregateKey aggregateKey{
-                        static_cast<int64_t>(selection->volumeRowId), selection->fileIdLow, selection->fileIdHigh};
-                    if (aggregateRequest_.NeedsRequest(aggregateKey)) {
-                        aggregateRequest_.Begin(aggregateKey);
-                        pendingAggregatePath_ = selection->path;
-                        pendingAggregateComplete_ = true;
-                        uint64_t requestId = 0;
-                        pendingAggregateStatus_ = ffprotocol::FolderAggregateStatus::Pending;
-                        pendingAggregateItemCount_ = 0;
-                        pendingAggregateTotalSize_ = 0;
-                        pendingAggregateAllocatedSize_ = 0;
-                        pendingAggregateAllocatedKnownCount_ = 0;
-                        pendingAggregateAllocatedTotalCount_ = 0;
-                        requestId = engineClient_.RequestFolderAggregate(
-                            static_cast<int64_t>(selection->volumeRowId),
-                            selection->fileIdLow, selection->fileIdHigh,
-                            [this](uint64_t engineRequestId, ffprotocol::FolderAggregateStatus status, uint64_t itemCount, uint64_t totalSizeBytes,
-                                   uint64_t totalAllocatedSizeBytes, uint64_t allocatedBytesKnownCount, uint64_t allocatedBytesTotalCount) {
-                                auto payload = std::make_unique<ffprotocol::FolderAggregateResultV2Payload>(
-                                    ffprotocol::FolderAggregateResultV2Payload{engineRequestId, status, itemCount, totalSizeBytes,
-                                                                               totalAllocatedSizeBytes, allocatedBytesKnownCount,
-                                                                               allocatedBytesTotalCount});
-                                const HWND target = hwnd_.load();
-                                if (target != nullptr
-                                    && PostMessageW(target, WM_APP_FOLDER_AGGREGATE, 0,
-                                                    reinterpret_cast<LPARAM>(payload.get()))) {
-                                    payload.release();
-                                }
-                            });
-                        aggregateRequest_.SetRequestId(requestId);
-                    }
-                }
-                if (pendingAggregateStatus_ == ffprotocol::FolderAggregateStatus::Pending) {
-                    drawRow(L"Items", L"Calculating\u2026");
-                    drawRow(L"Total size", L"Calculating\u2026");
-                } else if (pendingAggregateStatus_ == ffprotocol::FolderAggregateStatus::Resolved) {
-                    std::wstring itemsText = std::to_wstring(pendingAggregateItemCount_);
-                    std::wstring totalText = ffui::FormatSize(pendingAggregateTotalSize_);
-                    if (!pendingAggregateComplete_) {
-                        itemsText += L" (partial)";
-                        totalText += L" (partial)";
-                    }
-                    drawRow(L"Items", itemsText);
-                    drawRow(L"Total size", totalText);
-                    // allocated-size-storage-accuracy 6.3: size-on-disk is shown
-                    // when known; unknown stays honestly absent, never 0 B.
-                    if (pendingAggregateAllocatedKnownCount_ > 0) {
-                        std::wstring diskText = ffui::FormatSize(pendingAggregateAllocatedSize_);
-                        if (pendingAggregateAllocatedKnownCount_ < pendingAggregateAllocatedTotalCount_) {
-                            diskText += L" (partial)";
-                        }
-                        drawRow(L"Size on disk", diskText);
-                    }
-                } else {
-                    drawRow(L"Items", L"\u2014");
-                    drawRow(L"Total size", L"\u2014");
-                }
-            } else {
-                drawRow(L"Size", ffui::FormatSize(selection->sizeBytes));
-                if (selection->allocatedSizeKnown) {
-                    drawRow(L"Size on disk", ffui::FormatSize(selection->allocatedSizeBytes));
-                }
-            }
-            // A failed attribute fetch renders em-dashes (FormatTime maps a
-            // zero FILETIME to "—"), never epoch-zero 1601 timestamps.
-            drawRow(L"Modified", haveAttributes ? FormatTime(attributesCache_.ftLastWriteTime) : L"\u2014");
-            drawRow(L"Created", haveAttributes ? FormatTime(attributesCache_.ftCreationTime) : L"\u2014");
-            if (!selection->isDirectory) {
-                drawRow(L"Accessed", haveAttributes ? FormatTime(attributesCache_.ftLastAccessTime) : L"\u2014");
-            }
-
-            // Secondary block: the path (wrapped, bounded to three caption
-            // lines) then extension/attributes. Progressively disclosed and
-            // deliberately quieter than the grid above.
-            y += 4.0f;
-            const std::wstring displayPath = ffui::NormalizeDisplayPath(selection->path);
-            float pathHeight = captionHeight;
-            Microsoft::WRL::ComPtr<IDWriteTextLayout> pathLayout;
-            if (detailsCaptionFormat_ != nullptr && contentWidth > 0.0f &&
-                SUCCEEDED(renderer_.DWriteFactory()->CreateTextLayout(
-                    displayPath.c_str(), static_cast<UINT32>(displayPath.size()),
-                    detailsCaptionFormat_.Get(), contentWidth, captionHeight * 3.0f, &pathLayout)) &&
-                pathLayout != nullptr) {
-                Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis;
-                const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-                if (SUCCEEDED(renderer_.DWriteFactory()->CreateEllipsisTrimmingSign(pathLayout.Get(), &ellipsis)) &&
-                    SUCCEEDED(pathLayout->SetTrimming(&trimming, ellipsis.Get()))) {
-                    DWRITE_TEXT_METRICS pathMetrics{};
-                    if (SUCCEEDED(pathLayout->GetMetrics(&pathMetrics))) {
-                        pathHeight = (std::min)(pathMetrics.height, captionHeight * 3.0f);
-                    }
-                    context->DrawTextLayout(D2D1::Point2F(contentLeft, y), pathLayout.Get(), secondary,
-                                            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                }
-            }
-            y += pathHeight + 4.0f;
-            const std::wstring extension = ExtensionOf(selection->path);
-            std::wstring advanced = L"Extension: " + (extension.empty() ? std::wstring(L"(none)") : extension);
-            advanced += L"  \u2022  Attributes: " + FormatAttributes(selection->attributes);
-            context->DrawTextW(advanced.c_str(), static_cast<UINT32>(advanced.size()), detailsCaptionFormat_.Get(),
-                               D2D1::RectF(contentLeft, y, contentRight, y + captionHeight * 2.0f), secondary,
-                               D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-            y += captionHeight * 2.0f;
-        }
-
-        // Preview occupies whatever remains beneath the metadata block; it never
-        // pushes the metadata off the card.
-        const float previewTop = (std::min)(cardBottom - pad, (std::max)(y + 6.0f, cardTop + 150.0f));
-        const float previewBottom = cardBottom - pad;
-        // ui-v3 details: non-Ready previews render through the shared state panel
-        // (centered title + one-line explanation) instead of flat corner text —
-        // deliberate states, never unexplained empty boxes.
-        const auto drawPreviewStatePanel = [&](ffui::PreviewState state) {
-            if (previewTop >= previewBottom - 8.0f || !detailsTextFormat_ || !detailsCaptionFormat_) {
-                return;
-            }
-            const ffui::PreviewStatePresentation presentation =
-                ffui::ResolvePreviewStatePresentation(state);
-            if (presentation.title == nullptr) {
-                return;
-            }
-            ffui::DrawUiStatePanel(context,
-                                   D2D1::RectF(cardLeft + pad, previewTop, cardRight - pad, previewBottom),
-                                   detailsTextFormat_.Get(), presentation.title,
-                                   detailsCaptionFormat_.Get(), presentation.message, theme,
-                                   highContrast, &detailsStateBrushes_, renderer_.DWriteFactory());
-        };
-        if (!previewAllowed || previewTop >= previewBottom - 8.0f) {
-            // Empty/multi selection has no preview surface; the aggregate block
-            // above already fills the pane, so nothing more is drawn.
-        } else {
-            std::shared_ptr<const PreviewResult> preview;
-            { std::lock_guard<std::mutex> lock(previewMutex_); preview = preview_; }
-            if (!settings_.previewEnabled) {
-                drawPreviewStatePanel(ffui::PreviewState::Disabled);
-            } else if (preview && preview->kind == PreviewKind::Image) {
-                if (!previewBitmap_ && !preview->pixels.empty()) {
-                    const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-                    context->CreateBitmap(D2D1::SizeU(preview->width, preview->height), preview->pixels.data(), preview->width * 4, &properties, &previewBitmap_);
-                }
-                if (previewBitmap_) {
-                    const float imgBottom = (preview->sourceWidth > 0 && preview->sourceHeight > 0)
-                        ? (std::max)(previewTop + 24.0f, previewBottom - 18.0f) : previewBottom;
-                    const D2D1_RECT_F dest = ffui::ComputeLetterboxRect(
-                        D2D1::RectF(cardLeft + pad, previewTop, cardRight - pad, imgBottom),
-                        static_cast<float>(preview->width), static_cast<float>(preview->height));
-                    context->DrawBitmap(previewBitmap_.Get(), dest);
-                    if (preview->sourceWidth > 0 && preview->sourceHeight > 0 && detailsCaptionFormat_) {
-                        const std::wstring dims = std::to_wstring(preview->sourceWidth) + L" \u00D7 " +
-                            std::to_wstring(preview->sourceHeight) + L" px  \u2022  Space for Quick Look";
-                        ffui::UiDrawTextCentered(context, detailsCaptionFormat_.Get(), dims.c_str(),
-                            D2D1::RectF(cardLeft + pad, imgBottom + 2.0f, cardRight - pad, previewBottom),
-                            detailsSecondaryBrush_.Get());
-                    }
-                }
-            } else if (preview && preview->kind == PreviewKind::Text) {
-                std::wstring text = preview->text;
-                if (preview->truncated) text += L"\n\n[Preview truncated \u2014 press Space for Quick Look]";
-                const D2D1_RECT_F textBox = D2D1::RectF(cardLeft + pad, previewTop, cardRight - pad, previewBottom);
-                const float boxWidth = (std::max)(1.0f, textBox.right - textBox.left);
-                const float boxHeight = (std::max)(0.0f, textBox.bottom - textBox.top);
-                Microsoft::WRL::ComPtr<IDWriteTextLayout> textLayout;
-                if (previewTextFormat_ != nullptr &&
-                    SUCCEEDED(renderer_.DWriteFactory()->CreateTextLayout(
-                        text.c_str(), static_cast<UINT32>(text.size()), previewTextFormat_.Get(),
-                        boxWidth, 100000.0f, &textLayout)) &&
-                    textLayout != nullptr) {
-                    DWRITE_TEXT_METRICS metrics{};
-                    if (SUCCEEDED(textLayout->GetMetrics(&metrics))) {
-                        detailsPreviewMaxScrollY_ = (std::max)(0.0f, metrics.height - boxHeight);
-                    } else {
-                        detailsPreviewMaxScrollY_ = 0.0f;
-                    }
-                    detailsPreviewScrollY_ = std::clamp(detailsPreviewScrollY_, 0.0f, detailsPreviewMaxScrollY_);
-                    context->PushAxisAlignedClip(textBox, D2D1_ANTIALIAS_MODE_ALIASED);
-                    context->DrawTextLayout(D2D1::Point2F(textBox.left, textBox.top - detailsPreviewScrollY_),
-                                            textLayout.Get(), detailsTextBrush_.Get(),
-                                            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                    context->PopAxisAlignedClip();
-                } else {
-                    detailsPreviewMaxScrollY_ = 0.0f;
-                    detailsPreviewScrollY_ = 0.0f;
-                    context->PushAxisAlignedClip(textBox, D2D1_ANTIALIAS_MODE_ALIASED);
-                    context->DrawText(text.c_str(), static_cast<UINT32>(text.size()), previewTextFormat_.Get(),
-                        D2D1::RectF(textBox.left, textBox.top, textBox.right, textBox.bottom),
-                        detailsTextBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                    context->PopAxisAlignedClip();
-                }
-            } else {
-                // No content: resolve the sharpest known cause. A
-                // provider-supplied failure wins; a pending request shows
-                // Loading; folders legitimately have no preview and stay silent
-                // rather than nagging.
-                bool haveState = true;
-                ffui::PreviewState state = ffui::PreviewState::Unsupported;
-                if (preview) {
-                    state = preview->state;
-                } else if (selection && !selection->isDirectory) {
-                    state = ffui::PreviewState::Loading;
-                } else {
-                    haveState = false;
-                }
-                if (haveState) {
-                    drawPreviewStatePanel(state);
-                }
-            }
-        }
-    }
-    std::wstring status;
-    if (isHomeActive) {
-        status = L"Home  \u2022  " + std::to_wstring(driveMetadata_.size()) + L" drive(s)  \u2022  Ctrl+Shift+P Command Palette";
-    } else {
-        const size_t totalItems = columnView_.ActiveItemCount();
-        status = std::to_wstring(totalItems) + (totalItems == 1 ? L" item" : L" items");
-        if (!summary.items.empty()) {
-            status += L"  \u2022  " + std::to_wstring(summary.items.size()) + L" selected";
-            if (summary.knownSizeBytes > 0) status += L" (" + ffui::FormatSize(summary.knownSizeBytes) + L")";
-        }
-        if (const DriveMetadata* dm = FindDriveMetadataForPath(driveMetadata_, columnView_.ActivePanePath());
-            dm && dm->spaceKnown) {
-            status += L"  \u2022  " + ffui::FormatSize(dm->freeBytes) + L" free";
-        }
-        if (!columnView_.QuickFilter().empty()) {
-            status += L"  \u2022  Filter: " + columnView_.QuickFilter();
-        }
-    }
-    // Status bar: full-width strip under the workspace.
-    context->FillRectangle(D2D1::RectF(0, statusTop, sceneWidth, sceneHeight), detailsBrush_.Get());
-    if (!highContrast) {
-        context->DrawLine(D2D1::Point2F(0, statusTop), D2D1::Point2F(sceneWidth, statusTop), dividerBrush_.Get(), 1.0f);
-    }
-    statusBarCancelVisible_ = false;
-    float statusRightLimit = sceneWidth - 10.0f;
-    if (fileOpInProgress_) {
-        statusBarCancelVisible_ = true;
-        statusCancelBtnRect_ = D2D1::RectF(sceneWidth - 72.0f, statusTop + 3.0f, sceneWidth - 8.0f, sceneHeight - 4.0f);
-        statusRightLimit = statusCancelBtnRect_.left - 8.0f;
-        if (!highContrast) {
-            D2D1_ROUNDED_RECT rr{statusCancelBtnRect_, 4.0f, 4.0f};
-            context->DrawRoundedRectangle(&rr, dividerBrush_.Get(), 1.0f);
-        }
-        if (detailsCaptionFormat_) {
-            ffui::UiDrawTextCentered(context, detailsCaptionFormat_.Get(), L"Cancel", statusCancelBtnRect_, detailsTextBrush_.Get());
-        }
-        if (fileOpProgress_ > 0.001f) {
-            const float progressWidth = sceneWidth * std::clamp(fileOpProgress_, 0.0f, 1.0f);
-            const D2D1_RECT_F progressRect = D2D1::RectF(0, statusTop + kStatusHeight - kProgressHeight, progressWidth, statusTop + kStatusHeight);
-            if (highContrast) {
-                ffui::UiEnsureSolidBrush(context, ffui::ToD2DColor(GetSysColor(COLOR_HIGHLIGHT)), &progressBrush_);
-                context->FillRectangle(progressRect, progressBrush_.Get());
-            } else {
-                ffui::UiEnsureSolidBrush(context, theme.accent, &progressBrush_);
-                ffui::UiFillRoundedRect(context, progressRect, progressBrush_.Get(), ffui::UiMetrics::kRadiusSmall);
-            }
-        } else {
-            const float phase = ffui::SystemAnimationsEnabled()
-                ? static_cast<float>((GetTickCount64() % 1200) / 1200.0)
-                : 0.5f;
-            ffui::DrawUiProgressSurface(
-                context,
-                D2D1::RectF(0, statusTop + kStatusHeight - kProgressHeight, sceneWidth, statusTop + kStatusHeight),
-                -1.0f, phase, theme, highContrast, &detailsStateBrushes_);
-        }
-    }
-    std::wstring statusText = status;
-    if (!statusNotice_.empty() && GetTickCount64() < statusNoticeUntilMs_) {
-        statusText = statusNotice_ + L"  \u2022  " + status;
-    }
-    const D2D1_RECT_F statusRect = D2D1::RectF(10, statusTop, statusRightLimit, sceneHeight);
-    const float statusWidth = statusRect.right - statusRect.left;
-    if (statusWidth <= 0.0f) {
-        statusLineLayout_.Reset();
-        statusLineText_.clear();
-        statusLineWidth_ = 0.0f;
-    } else if (statusLineLayout_ == nullptr || statusLineText_ != statusText || statusLineWidth_ != statusWidth) {
-        statusLineLayout_.Reset();
-        UiCreateSingleLineTextLayout(renderer_.DWriteFactory(), detailsTextFormat_.Get(), statusText.c_str(),
-            static_cast<UINT32>(statusText.size()), statusWidth, statusRect.bottom - statusRect.top,
-            &statusLineLayout_);
-        statusLineText_ = statusText;
-        statusLineWidth_ = statusWidth;
-    }
-    if (statusLineLayout_ && statusWidth > 0.0f) {
-        context->DrawTextLayout(D2D1::Point2F(statusRect.left, statusRect.top), statusLineLayout_.Get(),
-            detailsTextBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-    }
-}
-
-
-void WindowShell::EnsureColumnVisible(int columnIndex, float viewportWidth) {
-    EnsurePaneColumnVisible(columnView_.ActivePane(), columnIndex, viewportWidth);
-}
-
-void WindowShell::EnsurePaneColumnVisible(int pane, int columnIndex, float viewportWidth) {
-    if (viewportWidth <= 0.0f || columnIndex < 0 || pane < 0 ||
-        pane >= (columnView_.IsDualPane() ? 2 : 1) || columnView_.IsPaneHome(pane)) return;
-    const uint64_t now = GetTickCount64();
-    if (columnView_.IsDualPane()) {
-        const float paneWidth = viewportWidth / 2.0f;
-        const float paneScroll = pane == 0 ? scrollAnim_.Value()
-            : (scrollAnim2_.IsAnimating() ? scrollAnim2_.Value() : columnView_.ScrollOffset2());
-        const float target = ColumnRevealScrollOffset(columnIndex, ColumnView::kColumnWidth,
-            columnView_.PaneContentWidth(pane), paneWidth, paneScroll);
-        if (pane == 0) scrollAnim_.AnimateTo(target, kUiAnimationDefaultMs, now);
-        else {
-            if (!scrollAnim2_.IsAnimating()) scrollAnim2_.Snap(columnView_.ScrollOffset2());
-            scrollAnim2_.AnimateTo(target, kUiAnimationDefaultMs, now);
-        }
-    } else {
-        const float target = ColumnRevealScrollOffset(columnIndex, ColumnView::kColumnWidth,
-            columnView_.ContentWidth(), viewportWidth, scrollAnim_.Value());
-        scrollAnim_.AnimateTo(target, kUiAnimationDefaultMs, now);
-    }
-    HandleAnimationTimer(true);
-}
-
-void WindowShell::ReconcileBrowseInteraction(bool revealFocusedColumn) {
-    if (!columnView_.UiaBrowseContentActive()) return;
-    navigationWorkspace_.ActivatePane(static_cast<size_t>(columnView_.ActivePane()));
-    RefreshSelectionPresentation();
-    // Home has no filesystem columns and its empty path never reaches Navigate.
-    if (revealFocusedColumn && !columnView_.IsPaneHome(columnView_.ActivePane())) {
-        EnsureColumnVisible(columnView_.FocusedColumnIndex(), NavigationViewportWidth());
-    }
-    const std::wstring activePath = columnView_.ActivePanePath();
-    if (!activePath.empty() && activePath != navigationWorkspace_.ActiveContext().currentPath) {
-        navigationWorkspace_.Navigate(activePath);
-    }
-    navigationChrome_.Refresh();
-    RequestRepaint();
+    return self->HandleMessage(hwnd, message, wParam, lParam);
 }
 
 LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
-        case WM_PARENTNOTIFY:
-            if (LOWORD(wParam) == WM_CREATE) {
-                const HWND child = reinterpret_cast<HWND>(lParam);
-                if (child != nullptr && GetParent(child) == hwnd) {
-                    // original-vision-journey-recovery: stable z-order alone
-                    // does not clip native workspace paints under the palette.
-                    // Apply the sibling paint contract to future children too.
-                    const LONG_PTR style = GetWindowLongPtrW(child, GWL_STYLE);
-                    SetWindowLongPtrW(child, GWL_STYLE, style | WS_CLIPSIBLINGS);
-                }
-            }
-            return DefWindowProcW(hwnd, message, wParam, lParam);
-
-#ifdef _DEBUG
-        case WM_COPYDATA: {
-            const auto* request = reinterpret_cast<const COPYDATASTRUCT*>(lParam);
-            if (request == nullptr || request->dwData != ffui::kSelectionDiagnosticsQuery ||
-                wParam == 0 || request->cbData != 0) {
-                return DefWindowProcW(hwnd, message, wParam, lParam);
-            }
-            const std::wstring payload = FormatSelectionProbeState(columnView_.CurrentSelectionDiagnostics());
-            COPYDATASTRUCT response{};
-            response.dwData = ffui::kSelectionDiagnosticsResponse;
-            response.cbData = static_cast<DWORD>((payload.size() + 1) * sizeof(wchar_t));
-            response.lpData = const_cast<wchar_t*>(payload.c_str());
-            SendMessageW(reinterpret_cast<HWND>(wParam), WM_COPYDATA,
-                         reinterpret_cast<WPARAM>(hwnd), reinterpret_cast<LPARAM>(&response));
-            return TRUE;
-        }
-#endif
-        case WM_SIZE: {
-            if (inlineRename_ != nullptr) FinishInlineRename(false);
-            const UINT width = LOWORD(lParam);
-            const UINT height = HIWORD(lParam);
-            renderer_.Resize(width, height);
-            if (wParam != SIZE_MINIMIZED && width > 0 && height > 0) {
-                UpdateResponsiveSidebar(static_cast<float>(width) / CurrentDpiScale());
-            }
-            navigationChrome_.Reposition();
-            navigationSidebar_.Reposition();
-            const auto shellLayout = CurrentShellLayout();
-            searchPanel_.Reposition(shellLayout.contentRect);
-            storageAnalysis_.Reposition(shellLayout.contentRect);
-            // Palette last so its HWND_TOP overlay stays above Search/Storage.
-            commandPalette_.Reposition();
-            RequestRepaint();
-            return 0;
-        }
-
-        case WM_DPICHANGED: {
-            const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
-            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
-                         suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
-            // Size the swap chain from the new CLIENT rect, never from the
-            // suggested window rect: the window rect includes non-client
-            // chrome, so a composition swap chain sized from it overflows the
-            // client area after a DPI change and clips the bottom of the
-            // scene (status bar) off the visible surface. SetWindowPos above
-            // raises WM_SIZE with this same client size; the explicit read
-            // keeps the resize correct regardless of message coalescing.
-            RECT clientAfterDpi{};
-            GetClientRect(hwnd, &clientAfterDpi);
-            const UINT clientWidthPx = static_cast<UINT>((std::max)(0L, clientAfterDpi.right - clientAfterDpi.left));
-            const UINT clientHeightPx = static_cast<UINT>((std::max)(0L, clientAfterDpi.bottom - clientAfterDpi.top));
-            renderer_.Resize(clientWidthPx, clientHeightPx);
-            UpdateResponsiveSidebar(static_cast<float>(clientWidthPx) / CurrentDpiScale());
-            navigationChrome_.OnDpiChanged();
-            navigationSidebar_.OnDpiChanged();
-            searchPanel_.OnDpiChanged();
-            storageAnalysis_.OnDpiChanged();
-            commandPalette_.OnDpiChanged();
-            settingsDialog_.OnDpiChanged();
-            const auto shellLayout = CurrentShellLayout();
-            searchPanel_.Reposition(shellLayout.contentRect);
-            storageAnalysis_.Reposition(shellLayout.contentRect);
-            commandPalette_.Reposition();
-            // Type icons and thumbnails are bitmap-resolution-dependent; drop
-            // the cached bitmaps so they re-resolve at the new DPI scale.
-            if (iconCache_) {
-                iconCache_->Flush();
-            }
-            if (thumbnailCache_) {
-                thumbnailCache_->Flush();
-            }
-            RequestRepaint();
-            return 0;
-        }
-
-        // semantic-uia-core-surfaces 2.5: WM_GETOBJECT integration -- the
-        // custom Column View / Home surface answers UIAutomationCore's
-        // provider request with its fragment root (design D2).
-        case WM_GETOBJECT: {
-            if (static_cast<LONG>(lParam) == UiaRootObjectId) {
-                static thread_local int serving = 0;
-                if (!uiaReady_ || serving > 0 || UiaHostQueryGuard::Active(hwnd)) {
-                    return DefWindowProcW(hwnd, message, wParam, lParam);
-                }
-                ++serving;
-                LRESULT result = 0;
-                Microsoft::WRL::ComPtr<IRawElementProviderFragmentRoot> root =
-                    columnView_.UiaRootProvider(hwnd);
-                if (root != nullptr) {
-                    Microsoft::WRL::ComPtr<IRawElementProviderSimple> simple;
-                    if (SUCCEEDED(root.As(&simple)) && simple != nullptr) {
-                        uiaProviderHandedOut_ = true;
-                        result = UiaReturnRawElementProvider(hwnd, wParam, lParam, simple.Get());
-                    }
-                }
-                --serving;
-                return result;
-            }
-            return DefWindowProcW(hwnd, message, wParam, lParam);
-        }
-
-        // semantic-uia-core-surfaces 2.5: real keyboard-focus ownership of the
-        // main window, projected into HasKeyboardFocus by the providers.
-        case WM_SETFOCUS: {
-            columnView_.SetUiaKeyboardFocusOwned(true);
-            // ui-overhaul phase 3: re-check the clipboard on activation so a cut
-            // ghost left over an external clipboard change clears immediately.
-            SyncCutGhost();
-            return DefWindowProcW(hwnd, message, wParam, lParam);
-        }
-
-        case WM_KILLFOCUS: {
-            columnView_.SetUiaKeyboardFocusOwned(false);
-            return DefWindowProcW(hwnd, message, wParam, lParam);
-        }
-
-        case WM_THEMECHANGED:
-            ApplyTheme();
-            return 0;
-
-        case WM_SETTINGCHANGE:
-            ApplyTheme();
-            navigationWorkspace_.ReResolveKnownFolders();
-            navigationSidebar_.Refresh();
-            RefreshHomeData(); // quick-access-home 5.5: known folders may have changed
-            return 0;
-
-        case WM_PAINT: {
-            PAINTSTRUCT paint{};
-            BeginPaint(hwnd, &paint);
-            Render();
-            EndPaint(hwnd, &paint);
-            return 0;
-        }
-
-        case WM_APP_REPAINT:
-            RequestRepaint();
-            return 0;
-
-        case WM_APP_SNAPSHOT_UPDATED: {
-            snapshotRefreshPosted_ = false;
-            // Folder aggregates are derived from the published projection,
-            // so a new snapshot generation must not reuse the old Details
-            // result even when the selected folder keeps the same identity.
-            aggregateRequest_.Invalidate();
-            pendingAggregatePath_.clear();
-            pendingAggregateComplete_ = true;
-            const auto selectionBeforeSnapshot = columnView_.CurrentSelection();
-            {
-                const uint64_t generation = pendingSnapshotGeneration_.exchange(0);
-                columnView_.OnSnapshotUpdated(generation);
-            }
-            // A path activation can install a pending selection before the
-            // asynchronous directory snapshot arrives.  OnSnapshotUpdated
-            // materializes that row, but no pointer/keyboard event follows to
-            // refresh Details; detect that model transition here so preview
-            // requests cannot remain in the shell-resolved Loading state.
-            if (!PreviewSelectionEquivalent(selectionBeforeSnapshot, columnView_.CurrentSelection())) {
-                RefreshSelectionPresentation();
-            }
-            searchPanel_.OnSnapshotUpdated();
-            storageAnalysis_.OnSnapshotUpdated();
-            RequestRepaint();
-            if (pendingSnapshotGeneration_.load() != 0 && !snapshotRefreshPosted_.exchange(true)) {
-                PostMessageW(hwnd_, WM_APP_SNAPSHOT_UPDATED, 0, 0);
-            }
-            return 0;
-        }
-
-        case WM_APP_ENGINE_STATUS: {
-            // wParam carries the EngineConnectionState; lParam is the
-            // privileged-path-active flag fanned out to the index-dependent
-            // surfaces. Keep all ColumnView model work on the owner thread:
-            // this message is posted by EngineClient's management thread.
-            const EngineConnectionState state = static_cast<EngineConnectionState>(wParam);
-            const bool connectionChanged = engineConnectionState_ != state;
-            engineConnectionState_ = state;
-            if (connectionChanged) {
-                aggregateRequest_.Invalidate();
-                pendingAggregatePath_.clear();
-            }
-            columnView_.OnEngineConnectionState(state);
-            searchPanel_.OnEngineConnectionState(state);
-            if (state == EngineConnectionState::Connected) {
-                // A restarted engine owns a fresh snapshot mapping. Replay
-                // the visible columns so reconnects cannot leave the browser
-                // showing empty/stale columns indefinitely.
-                columnView_.RefreshAllColumns();
-            }
-            engineActive_ = lParam != 0;
-            searchPanel_.SetEngineActive(engineActive_);
-            settingsDialog_.SetEngineActive(engineActive_);
-            storageAnalysis_.SetEngineActive(engineActive_);
-            if (state == EngineConnectionState::Unavailable) {
-                // First-run clarity: a rejected/unlaunchable engine (e.g. the
-                // fail-closed unsigned-engine rejection in default builds) must
-                // not read as a perpetual silent "Refreshing…". Messaging only
-                // -- the fail-closed security boundary is never weakened.
-                ShowStatusNotice(
-                    L"Indexing enhancement unavailable in this configuration — browsing still works.");
-            }
-            RequestRepaint();
-            return 0;
-        }
-
-        case WM_APP_SEARCH_COMPLETE:
-            searchPanel_.HandleCompletion(lParam);
-            return 0;
-
-        case WM_APP_COLUMNVIEW_BROWSE_ACTION: {
-            if (lParam == 0) return 0;
-            const auto& request = *reinterpret_cast<const UiaBrowseActionRequest*>(lParam);
-            if (!columnView_.HandleUiaBrowseAction(request)) return 0;
-            // column-uia-identity-dispatch: owner-thread mutations must also
-            // run the same visible navigation/preview/reveal boundary as input.
-            if (request.kind == UiaBrowseActionKind::ScrollItem) {
-                EnsurePaneColumnVisible(request.pane, request.column, NavigationViewportWidth());
-                RequestRepaint();
-            } else if (request.kind != UiaBrowseActionKind::FocusRoot) {
-                if (request.kind == UiaBrowseActionKind::FocusItem) {
-                    columnView_.EnsureFocusedItemVisible(CurrentShellLayout().details.viewportHeightDip);
-                }
-                ReconcileBrowseInteraction(true);
+        case WM_ERASEBKGND: {
+            if (micaActive_ && !UiSystemHighContrast()) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                FillRect(reinterpret_cast<HDC>(wParam), &rc,
+                         static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
             }
             return 1;
         }
 
-        case WM_APP_COLUMNVIEW_HOME_ACTION:
-            return lParam != 0 && columnView_.HandleUiaHomeAction(
-                *reinterpret_cast<const UiaHomeActionRequest*>(lParam)) ? 1 : 0;
+        case WM_NCCALCSIZE: {
+            if (wParam == TRUE) {
+                auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
+                const LONG origTop = params->rgrc[0].top;
+                const LRESULT defRes = DefWindowProcW(hwnd, message, wParam, lParam);
+                if (defRes != 0) return defRes;
+                params->rgrc[0].top = origTop;
+                if (IsZoomed(hwnd)) {
+                    const int frameY = GetSystemMetrics(SM_CYFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+                    params->rgrc[0].top += frameY;
+                    APPBARDATA abd{};
+                    abd.cbSize = sizeof(abd);
+                    if ((SHAppBarMessage(ABM_GETSTATE, &abd) & ABS_AUTOHIDE) != 0) {
+                        params->rgrc[0].bottom -= 2;
+                    }
+                }
+                return 0;
+            }
+            return DefWindowProcW(hwnd, message, wParam, lParam);
+        }
 
-        case WM_APP_INDEXED_SEARCH_COMPLETE:
-            searchPanel_.HandleIndexedCompletion(lParam);
-            return 0;
+        case WM_NCHITTEST: {
+            const LRESULT defHit = DefWindowProcW(hwnd, message, wParam, lParam);
+            if (defHit == HTLEFT || defHit == HTRIGHT || defHit == HTBOTTOM ||
+                defHit == HTBOTTOMLEFT || defHit == HTBOTTOMRIGHT) {
+                return defHit;
+            }
 
-        case WM_TIMER:
-            if (wParam == kWorkspaceSaveTimer) {
-                navigationWorkspace_.FlushState();
-                // Transient status/operation notices carry a wall-clock deadline;
-                // without a repaint at expiry the text would linger on screen
-                // until the next unrelated invalidation. This timer already
-                // ticks at 500 ms, so piggyback instead of adding a new timer.
-                if (!statusNotice_.empty() && GetTickCount64() >= statusNoticeUntilMs_) {
-                    statusNotice_.clear();
-                    statusNoticeUntilMs_ = 0;
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hwnd, &pt);
+            const float scale = CurrentDpiScale();
+            const float xDip = static_cast<float>(pt.x) / scale;
+            const float yDip = static_cast<float>(pt.y) / scale;
+            const bool isMax = (IsZoomed(hwnd) != FALSE);
+
+            if (!isMax && yDip >= 0.0f && yDip < 6.0f) {
+                const float wDip = renderer_.DipWidth();
+                if (xDip < 12.0f) return HTTOPLEFT;
+                if (xDip > wDip - 12.0f) return HTTOPRIGHT;
+                return HTTOP;
+            }
+
+            return chrome_.HitTestNonClient(xDip, yDip, rects_, isMax);
+        }
+
+        case WM_NCMOUSEMOVE: {
+            if (wParam == HTMAXBUTTON) {
+                if (!ncMouseTracking_) {
+                    TRACKMOUSEEVENT tme{sizeof(tme), TME_NONCLIENT | TME_LEAVE, hwnd, 0};
+                    TrackMouseEvent(&tme);
+                    ncMouseTracking_ = true;
+                }
+                if (!chrome_.MaximizeHovered()) {
+                    chrome_.SetMaximizeHovered(true);
                     RequestRepaint();
                 }
-                return 0;
-            }
-            if (wParam == kUiScrollAnimTimer) {
-                const uint64_t now = GetTickCount64();
-                lastAnimTickMs_ = now;
-                scrollAnim_.Tick(now);
-                const bool wasAnimating2 = scrollAnim2_.IsAnimating();
-                scrollAnim2_.Tick(now);
-                // Flush the settled pane-1 offset exactly once; Render only
-                // syncs ColumnView's offset mid-flight so idle/restored state
-                // survives without an animation running.
-                if (wasAnimating2 && !scrollAnim2_.IsAnimating()) {
-                    columnView_.SetScrollOffset2(scrollAnim2_.Value());
-                }
+            } else if (chrome_.MaximizeHovered()) {
+                chrome_.SetMaximizeHovered(false);
                 RequestRepaint();
-                // Keep the timer alive only while an animation is in flight
-                // (scroll, hover, or the theme cross-fade); once everything
-                // settles it must not run while idle.
-                if (!crossFadeActive_ && !scrollAnim_.IsAnimating() && !scrollAnim2_.IsAnimating() && !columnView_.HoverAnimating()) {
-                    HandleAnimationTimer(false);
+            }
+            // Let DefWindowProcW run so Windows 11 Snap Layouts flyout triggers on HTMAXBUTTON!
+            return DefWindowProcW(hwnd, message, wParam, lParam);
+        }
+
+        case WM_NCMOUSELEAVE: {
+            ncMouseTracking_ = false;
+            if (chrome_.MaximizeHovered() || chrome_.MaximizePressed()) {
+                chrome_.SetMaximizeHovered(false);
+                chrome_.SetMaximizePressed(false);
+                RequestRepaint();
+            }
+            return 0;
+        }
+
+        case WM_NCLBUTTONDOWN: {
+            if (wParam == HTMAXBUTTON) {
+                chrome_.SetMaximizePressed(true);
+                RequestRepaint();
+                return 0;
+            }
+            return DefWindowProcW(hwnd, message, wParam, lParam);
+        }
+
+        case WM_NCLBUTTONUP: {
+            if (wParam == HTMAXBUTTON) {
+                const bool wasPressed = chrome_.MaximizePressed();
+                chrome_.SetMaximizePressed(false);
+                RequestRepaint();
+                if (wasPressed) {
+                    PostMessageW(hwnd, WM_SYSCOMMAND, IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0);
                 }
                 return 0;
             }
-            if (searchPanel_.HandleTimer(wParam)) return 0;
-            return DefWindowProcW(hwnd, message, wParam, lParam);
-
-        case WM_NOTIFY: {
-            if (searchPanel_.HandleNotify(lParam)) return 0;
-            if (storageAnalysis_.HandleNotify(lParam)) return 0;
             return DefWindowProcW(hwnd, message, wParam, lParam);
         }
 
-        case WM_DRAWITEM:
-            if (storageAnalysis_.HandleDrawItem(lParam)) return TRUE;
-            if (commandPalette_.HandleDrawItem(lParam)) return TRUE;
-            if (searchPanel_.HandleDrawItem(lParam)) return TRUE;
-            return DefWindowProcW(hwnd, message, wParam, lParam);
-
-        case WM_CTLCOLORSTATIC: {
-            HDC dc = reinterpret_cast<HDC>(wParam);
-            if (ffui::UiSystemHighContrast()) {
-                SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
-                SetBkColor(dc, GetSysColor(COLOR_WINDOW));
-                return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
-            }
-            const UiTheme theme = GetUiTheme(darkTheme_);
-            SetTextColor(dc, ToColorRef(theme.text));
-            SetBkColor(dc, ToColorRef(theme.background));
-            if (windowBgBrush_ == nullptr) {
-                windowBgBrushColor_ = ToColorRef(theme.background);
-                windowBgBrush_ = CreateSolidBrush(windowBgBrushColor_);
-            }
-            return reinterpret_cast<LRESULT>(windowBgBrush_ != nullptr ? windowBgBrush_
-                                                                       : GetSysColorBrush(COLOR_WINDOW));
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+            const float scale = CurrentDpiScale();
+            mmi->ptMinTrackSize.x = static_cast<LONG>(640.0f * scale);
+            mmi->ptMinTrackSize.y = static_cast<LONG>(440.0f * scale);
+            return 0;
         }
 
-        case WM_CTLCOLOREDIT:
+        case WM_SIZE: {
+            if (wParam == SIZE_MINIMIZED) {
+                renderer_.TrimMemory();
+                return 0;
+            }
+            const UINT w = LOWORD(lParam);
+            const UINT h = HIWORD(lParam);
+            if (w > 0 && h > 0) {
+                renderer_.Resize(w, h);
+                UpdateLayout();
+                commandPalette_.Reposition();
+                RequestRepaint();
+            }
+            return 0;
+        }
+
+        case WM_DPICHANGED: {
+            const auto* suggested = reinterpret_cast<const RECT*>(lParam);
+            SetWindowPos(hwnd, nullptr,
+                         suggested->left, suggested->top,
+                         suggested->right - suggested->left,
+                         suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            renderer_.ApplyDpi();
+            if (iconCache_) iconCache_->Flush();
+            if (thumbnailCache_) thumbnailCache_->Flush();
+            diskMapView_.ClearDeviceResources();
+            storageAnalysisView_.ClearDeviceResources();
+            settingsDialog_.OnDpiChanged();
+            commandPalette_.OnDpiChanged();
+            UpdateLayout();
+            RequestRepaint();
+            return 0;
+        }
+
+        case WM_ACTIVATE: {
+            windowActive_ = (LOWORD(wParam) != WA_INACTIVE);
+            if (!windowActive_) {
+                chrome_.SetMaximizeHovered(false);
+                chrome_.SetMaximizePressed(false);
+            }
+            RequestRepaint();
+            return 0;
+        }
+
+        case WM_SETTINGCHANGE:
+        case WM_THEMECHANGED:
+        case WM_DWMCOLORIZATIONCOLORCHANGED: {
+            ApplyTheme();
+            return 0;
+        }
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            if (micaActive_ && !UiSystemHighContrast() && hdc != nullptr) {
+                FillRect(hdc, &ps.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+            }
+            Render();
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_CTLCOLOREDIT: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            HWND editHwnd = reinterpret_cast<HWND>(lParam);
+            if (HBRUSH br = chrome_.HandleCtlColorEdit(hdc, editHwnd)) {
+                return reinterpret_cast<LRESULT>(br);
+            }
+            HBRUSH renameBrush = nullptr;
+            if (primaryFileList_.HandleCtlColorEdit(hdc, editHwnd, &renameBrush, darkTheme_) && renameBrush) {
+                return reinterpret_cast<LRESULT>(renameBrush);
+            }
+            if (secondaryFileList_.HandleCtlColorEdit(hdc, editHwnd, &renameBrush, darkTheme_) && renameBrush) {
+                return reinterpret_cast<LRESULT>(renameBrush);
+            }
+            if (LRESULT pal = commandPalette_.HandleCtlColor(message, wParam, lParam); pal != 0) {
+                return pal;
+            }
+            return DefWindowProcW(hwnd, message, wParam, lParam);
+        }
+
         case WM_CTLCOLORLISTBOX: {
-            if (message == WM_CTLCOLOREDIT && inlineRename_ != nullptr &&
-                reinterpret_cast<HWND>(lParam) == inlineRename_) {
-                HDC dc = reinterpret_cast<HDC>(wParam);
-                if (ffui::UiSystemHighContrast()) {
-                    SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
-                    SetBkColor(dc, GetSysColor(COLOR_WINDOW));
-                    return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
-                }
-                if (inlineRenameBgBrush_ != nullptr) {
-                    const UiTheme theme = GetUiTheme(darkTheme_);
-                    SetTextColor(dc, ToColorRef(theme.text));
-                    SetBkColor(dc, ToColorRef(theme.surfaceElevated));
-                    return reinterpret_cast<LRESULT>(inlineRenameBgBrush_);
-                }
+            if (LRESULT pal = commandPalette_.HandleCtlColor(message, wParam, lParam); pal != 0) {
+                return pal;
             }
-            const LRESULT paletteBrush = commandPalette_.HandleCtlColor(message, wParam, lParam);
-            if (paletteBrush != 0) return paletteBrush;
             return DefWindowProcW(hwnd, message, wParam, lParam);
         }
 
-        case WM_APP_PREVIEW_READY:
-            RequestRepaint();
-            return 0;
-
-        case WM_APP_ICON_READY:
-        case WM_APP_THUMBNAIL_READY:
-            RequestRepaint();
-            return 0;
-
-        case WM_APP_DRIVES_READY: {
-            std::unique_ptr<std::vector<DriveMetadata>> drives(
-                reinterpret_cast<std::vector<DriveMetadata>*>(lParam));
-            if (drives) {
-                driveMetadata_ = std::move(*drives);
-                navigationSidebar_.SetDriveMetadata(driveMetadata_);
-                columnView_.SetDriveMetadata(driveMetadata_);
-                RequestRepaint();
+        case WM_DRAWITEM: {
+            if (commandPalette_.HandleDrawItem(lParam)) {
+                return TRUE;
             }
-            return 0;
-        }
-
-        case WM_APP_ARCHIVE_DONE: {
-            std::unique_ptr<ArchiveOperationResult> res(
-                reinterpret_cast<ArchiveOperationResult*>(lParam));
-            if (res) {
-                ShowStatusNotice(res->summary);
-                columnView_.RefreshActiveColumn();
-                RequestRepaint();
-            }
-            return 0;
-        }
-
-        case WM_APP_PRERELEASE_QUICKLOOK: {
-            const auto preReleaseState = FindPreReleaseState(this);
-            if (!preReleaseState || preReleaseState->shuttingDown.load(std::memory_order_acquire)) {
-                return 0;
-            }
-            std::vector<std::wstring> paths;
-            {
-                std::lock_guard<std::mutex> lock(preReleaseState->mutex);
-                const auto it = preReleaseState->pendingQuickLook.find(static_cast<uintptr_t>(lParam));
-                if (it != preReleaseState->pendingQuickLook.end()) {
-                    paths = std::move(it->second);
-                    preReleaseState->pendingQuickLook.erase(it);
-                }
-            }
-            if (!paths.empty()) {
-                quickLook_.CloseIfMatchingPaths(paths);
-            }
-            return 0;
-        }
-
-        case WM_DEVICECHANGE:
-            RefreshDriveMetadataAsync();
-            navigationSidebar_.Refresh();
             return DefWindowProcW(hwnd, message, wParam, lParam);
-
-        case WM_APP_UNAVAILABLE_VOLUMES: {
-            std::unique_ptr<std::vector<ffprotocol::UnavailableVolumeRecord>> records(
-                reinterpret_cast<std::vector<ffprotocol::UnavailableVolumeRecord>*>(lParam));
-            if (!records || records->empty()) {
-                MessageBoxW(hwnd_, L"There are no unavailable drives with retained index data.",
-                            L"Forget unavailable drive", MB_OK | MB_ICONINFORMATION);
-                return 0;
-            }
-
-            HMENU choices = CreatePopupMenu();
-            if (choices == nullptr) {
-                return 0;
-            }
-            const size_t visibleCount = (std::min)(records->size(), kMaxForgetDriveMenuItems);
-            for (size_t i = 0; i < visibleCount; ++i) {
-                const std::wstring label = FormatUnavailableVolume((*records)[i]);
-                AppendMenuW(choices, MF_STRING, kForgetDriveCommandBase + static_cast<UINT>(i), label.c_str());
-            }
-            RECT windowRect{};
-            GetWindowRect(hwnd_, &windowRect);
-            const UINT command = TrackPopupMenu(
-                choices, TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                (windowRect.left + windowRect.right) / 2, (windowRect.top + windowRect.bottom) / 2,
-                0, hwnd_, nullptr);
-            DestroyMenu(choices);
-            if (command < kForgetDriveCommandBase
-                || command >= kForgetDriveCommandBase + static_cast<UINT>(visibleCount)) {
-                return 0;
-            }
-
-            const auto selected = (*records)[static_cast<size_t>(command - kForgetDriveCommandBase)];
-            const std::wstring prompt = L"Permanently remove this unavailable drive's retained index data?\n\n"
-                + FormatUnavailableVolume(selected) + L"\n\nThe drive itself will not be modified.";
-            if (MessageBoxW(hwnd_, prompt.c_str(), L"Forget unavailable drive",
-                            MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING) != IDOK) {
-                return 0;
-            }
-            engineClient_.ForgetUnavailableVolume(selected.volumeRowId, [this](auto result) {
-                auto owned = std::make_unique<ffprotocol::ForgetUnavailableVolumeResultPayload>(result);
-                const HWND target = hwnd_;
-                if (target != nullptr
-                    && PostMessageW(target, WM_APP_FORGET_VOLUME_RESULT, 0,
-                                    reinterpret_cast<LPARAM>(owned.get()))) {
-                    owned.release();
-                }
-            });
-            return 0;
         }
 
-        case WM_APP_FORGET_VOLUME_RESULT: {
-            std::unique_ptr<ffprotocol::ForgetUnavailableVolumeResultPayload> result(
-                reinterpret_cast<ffprotocol::ForgetUnavailableVolumeResultPayload*>(lParam));
-            if (!result) {
-                return 0;
-            }
-            const wchar_t* messageText = L"The retained index data could not be removed.";
-            UINT icon = MB_ICONERROR;
-            switch (result->status) {
-                case ffprotocol::ForgetUnavailableVolumeStatus::Removed:
-                    messageText = L"The unavailable drive's retained index data was removed.";
-                    icon = MB_ICONINFORMATION;
-                    break;
-                case ffprotocol::ForgetUnavailableVolumeStatus::NotFound:
-                    messageText = L"That unavailable drive is no longer present in the index.";
-                    icon = MB_ICONINFORMATION;
-                    break;
-                case ffprotocol::ForgetUnavailableVolumeStatus::VolumeAvailable:
-                    messageText = L"The drive is currently available and cannot be forgotten.";
-                    icon = MB_ICONWARNING;
-                    break;
-                case ffprotocol::ForgetUnavailableVolumeStatus::Failed:
-                    break;
-            }
-            MessageBoxW(hwnd_, messageText, L"Forget unavailable drive", MB_OK | icon);
-            return 0;
+        case WM_COMMAND: {
+            if (chrome_.HandleCommand(wParam, lParam)) return 0;
+            if (commandPalette_.HandleOwnerCommand(wParam, lParam)) return 0;
+            return DefWindowProcW(hwnd, message, wParam, lParam);
         }
 
-        case WM_APP_FOLDER_AGGREGATE: {
-            // allocated-size-storage-accuracy 6.3: the posted payload is the
-            // additive V2 shape (logical + allocated + completeness pair).
-            auto* payload = reinterpret_cast<ffprotocol::FolderAggregateResultV2Payload*>(lParam);
-            if (!payload) {
-                return 0;
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) != HTCLIENT) {
+                return DefWindowProcW(hwnd, message, wParam, lParam);
             }
-            // Stale-result gating: only accept the response that matches the
-            // request the UI still considers current.
-            if (aggregateRequest_.Accepts(payload->requestId)) {
-                if (payload->status != ffprotocol::FolderAggregateStatus::Resolved &&
-                    payload->status != ffprotocol::FolderAggregateStatus::Pending &&
-                    !pendingAggregatePath_.empty()) {
-                    const auto snapshot = engineClient_.ReadSnapshot();
-                    if (snapshot && ffui::FindSnapshotDirectory(*snapshot, pendingAggregatePath_) != nullptr) {
-                        const auto agg = ffui::AggregateSnapshotDirectory(*snapshot, pendingAggregatePath_);
-                        pendingAggregateStatus_ = ffprotocol::FolderAggregateStatus::Resolved;
-                        pendingAggregateItemCount_ = agg.itemCount;
-                        pendingAggregateTotalSize_ = agg.totalSizeBytes;
-                        pendingAggregateAllocatedSize_ = agg.totalAllocatedSizeBytes;
-                        pendingAggregateAllocatedKnownCount_ = agg.allocatedBytesKnownCount;
-                        pendingAggregateAllocatedTotalCount_ = agg.allocatedBytesTotalCount;
-                        pendingAggregateComplete_ = agg.complete;
-                        delete payload;
-                        RequestRepaint();
-                        return 0;
-                    }
-                }
-                pendingAggregateStatus_ = payload->status;
-                pendingAggregateItemCount_ = payload->itemCount;
-                pendingAggregateTotalSize_ = payload->totalSizeBytes;
-                pendingAggregateAllocatedSize_ = payload->totalAllocatedSizeBytes;
-                pendingAggregateAllocatedKnownCount_ = payload->allocatedBytesKnownCount;
-                pendingAggregateAllocatedTotalCount_ = payload->allocatedBytesTotalCount;
-                pendingAggregateComplete_ = true;
-                RequestRepaint();
-            }
-            delete payload;
-            return 0;
-        }
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            const float scale = CurrentDpiScale();
+            const float xDip = static_cast<float>(pt.x) / scale;
+            const float yDip = static_cast<float>(pt.y) / scale;
 
-        case WM_APP_STORAGE_AGGREGATE: {
-            storageAnalysis_.HandleCompletion(lParam);
-            return 0;
-        }
-
-        case WM_APP_STORAGE_RANKING:
-            storageAnalysis_.HandleRankingCompletion(lParam);
-            return 0;
-
-        case WM_APP_TREEMAP_AGGREGATE:
-            storageAnalysis_.HandleTreemapCompletion(lParam);
-            return 0;
-
-        case WM_APP_TREEMAP_NAVIGATE:
-            // semantic-treemap-uia 11.x: a UIA Invoke marshaled from a
-            // UIAutomationCore worker thread; the value-only payload is
-            // re-validated against current state on this (UI) thread.
-            storageAnalysis_.HandleTreemapUiaNavigate(lParam);
-            return 0;
-
-        case WM_APP_FILE_OPERATION_CONFLICT: {
-            // The worker posts a heap shared_ptr so the question stays alive
-            // even when Stop()/WM_DESTROY runs inside the dialog's nested
-            // message pump (close-file-ops-conflict-lifetime-and-outcome-truth D1).
-            std::unique_ptr<FileOperationConflictQuestionRef> posted(
-                reinterpret_cast<FileOperationConflictQuestionRef*>(lParam));
-            if (!posted || !*posted) return 0;
-            const FileOperationConflictQuestionRef question = *posted;
-            const ConflictDecision decision = ShowConflictDialog(hwnd_, question->source, question->destination);
-            {
-                std::lock_guard lock(question->mutex);
-                question->decision = decision;
-                question->answered = true;
-            }
-            question->answeredCondition.notify_one();
-            return 0;
-        }
-
-        case WM_APP_FILE_OPERATION_AVAILABILITY:
-            if (commandPalette_.Visible()) commandPalette_.UpdateContext(CurrentCommandContext());
-            return 0;
-
-        case WM_APP_FILE_OPERATION_EVENT: {
-            std::unique_ptr<FileOperationEvent> event(reinterpret_cast<FileOperationEvent*>(lParam));
-            if (!event) return 0;
-            // Progress cannot change availability; avoid rebuilding a potentially
-            // large selection and clipboard context for every presentation tick.
-            if (event->kind != FileOperationEventKind::Progress && commandPalette_.Visible()) {
-                commandPalette_.UpdateContext(CurrentCommandContext());
-            }
-            if (event->kind == FileOperationEventKind::Queued || event->kind == FileOperationEventKind::Started) {
-                SetWindowTextW(hwnd_, event->kind == FileOperationEventKind::Queued ? L"FastFiles — operation queued" : L"FastFiles — operation in progress");
-                fileOpInProgress_ = true;
-                fileOpProgress_ = 0.0f;
-                // An operation is genuinely outstanding: Escape may cancel it.
-                fileOpOutstanding_ = true;
-                RequestRepaint();
-            } else if (event->kind == FileOperationEventKind::Progress) {
-                std::wstring notice = L"Working\u2026 " + std::to_wstring(event->percent) + L"%";
-                if (!event->currentItem.empty()) notice += L" \u2022 " + event->currentItem;
-                ShowStatusNotice(notice);
-                fileOpProgress_ = std::clamp(static_cast<float>(event->percent) / 100.0f, 0.0f, 1.0f);
-                RequestRepaint();
-            } else if (event->kind == FileOperationEventKind::Completed || event->kind == FileOperationEventKind::Cancelled) {
-                // The operation is no longer outstanding; Escape must not claim
-                // Keep fileOpOutstanding_ aligned with live worker queue state
-                // when back-to-back operations are queued (FF-P2-09).
-                fileOpOutstanding_ = fileOperations_.HasOutstandingWork();
-                // FF-P1-13: clear Cut clipboard only after Move actually completes
-                // and only if the clipboard sequence has not changed in the meantime.
-                if (event->clearsCutClipboard && event->kind == FileOperationEventKind::Completed &&
-                    event->completed > 0 && event->failures.empty() &&
-                    (event->cutClipboardSequence == 0 || GetClipboardSequenceNumber() == event->cutClipboardSequence)) {
-                    WriteClipboardPerformedDropEffect(DROPEFFECT_MOVE, event->cutClipboardSequence);
-                    clipboardPaths_.clear();
-                    clipboardIsCut_ = false;
-                    clipboardSequenceNumber_ = 0;
-                    SyncCutGhost();
-                    if (TryOpenClipboard(hwnd_)) {
-                        EmptyClipboard();
-                        CloseClipboard();
-                    }
-                }
-                if (event->undoToken != 0) {
-                    auto it = pendingUndos_.find(event->undoToken);
-                    if (it != pendingUndos_.end()) {
-                        if (event->kind == FileOperationEventKind::Cancelled && event->completed == 0) {
-                            operationHistory_.Push(std::move(it->second));
-                        }
-                        pendingUndos_.erase(it);
-                    }
-                }
-                bool preservePriorFailures = event->preservePriorFailures;
-                if (!pendingPreservePriorFailures_.empty()) {
-                    preservePriorFailures = preservePriorFailures || pendingPreservePriorFailures_.front();
-                    pendingPreservePriorFailures_.pop_front();
-                }
-                RetainLastOperationFailures(lastOperationFailures_, *event, preservePriorFailures);
-                std::wstring title = event->kind == FileOperationEventKind::Cancelled ? L"FastFiles — cancelled" : L"FastFiles — complete";
-                if (!event->failures.empty()) {
-                    title = event->kind == FileOperationEventKind::Cancelled
-                        ? L"FastFiles — stopped with errors" : L"FastFiles — complete with errors";
-                }
-                title += L" — " + std::to_wstring(event->completed) + L" of " + std::to_wstring(event->total);
-                if (event->skipped > 0) title += L" — " + std::to_wstring(event->skipped) + L" skipped";
-                title += L" — " + std::to_wstring(event->failures.size()) + L" failed";
-                if (!event->failures.empty()) {
-                    title += L" (first: " + event->failures.front().path + L")";
-                }
-                SetWindowTextW(hwnd_, title.c_str());
-                // ui-overhaul phase 8: completion, cancellation, and failure
-                // also ride the non-modal status line, so an outcome is never
-                // visible only in the window title. Failures stay actionable
-                // through the existing last-operation-errors surface.
-                if (!event->failures.empty()) {
-                    std::wstring firstDetails;
-                    for (const auto& failure : event->failures) {
-                        if (!failure.details.empty()) {
-                            firstDetails = failure.details;
-                            break;
-                        }
-                    }
-                    std::wstring notice = std::to_wstring(event->failures.size()) + L" of " +
-                                          std::to_wstring(event->total) +
-                                          L" item(s) failed. ";
-                    if (!firstDetails.empty()) {
-                        notice += firstDetails + L". ";
-                    }
-                    if (event->kind == FileOperationEventKind::Cancelled) {
-                        notice += L"Operation stopped. ";
-                    }
-                    notice += L"Right-click for last operation errors.";
-                    ShowStatusNotice(notice);
-                } else if (event->kind == FileOperationEventKind::Cancelled) {
-                    ShowStatusNotice(L"Cancelled after " + std::to_wstring(event->completed) + L" of " +
-                                     std::to_wstring(event->total) + L" item(s).");
-                } else if (event->skipped > 0) {
-                    // Skipped items are a user decision, not a failure: an
-                    // all-skip batch must not read as "0 item(s) completed".
-                    ShowStatusNotice(std::to_wstring(event->completed) + L" item(s) completed, " +
-                                     std::to_wstring(event->skipped) + L" skipped.");
-                } else {
-                    ShowStatusNotice(std::to_wstring(event->completed) + L" item(s) completed.");
-                }
-                if (event->reversibleOperation) {
-                    auto& reversible = *event->reversibleOperation;
-                    if (reversible.kind == ReversibleOperationKind::Rename) {
-                        if (reversible.paths.size() == 1) {
-                            operationHistory_.PushRename(std::move(reversible.paths.front().originalPath),
-                                                         std::move(reversible.paths.front().resultingPath));
-                        } else if (!reversible.paths.empty()) {
-                            operationHistory_.Push(std::move(reversible));
-                        }
-                    } else if (reversible.kind == ReversibleOperationKind::Move) {
-                        operationHistory_.PushMove(std::move(reversible.paths));
-                    } else if (reversible.kind == ReversibleOperationKind::RecycleDelete) {
-                        operationHistory_.PushRecycleDelete(std::move(reversible.paths));
-                    }
-                }
-                if (event->operation == FileOperationKind::Restore && !event->failures.empty()) {
-                    // Reflect partial success accurately: some items restored
-                    // is a different message from "nothing could be restored".
-                    if (event->completed > 0) {
-                        MessageBoxW(hwnd_,
-                                    (L"Restored " + std::to_wstring(event->completed) + L" of " +
-                                     std::to_wstring(event->total) + L" item(s). " +
-                                     std::to_wstring(event->failures.size()) +
-                                     L" item(s) could no longer be restored from the Recycle Bin.").c_str(),
-                                    L"Undo partially completed", MB_OK | MB_ICONWARNING);
+            HCURSOR cursor = LoadCursorW(nullptr, IDC_ARROW);
+            if (pointerOwner_ == PointerOwner::SidebarSplitter ||
+                pointerOwner_ == PointerOwner::InspectorSplitter ||
+                RectContainsPoint(rects_.sidebarSplitter, xDip, yDip) ||
+                RectContainsPoint(rects_.inspectorSplitter, xDip, yDip)) {
+                cursor = LoadCursorW(nullptr, IDC_SIZEWE);
+            } else if (inspectorMode_ != InspectorPaneMode::None &&
+                       RectContainsPoint(rects_.inspector, xDip, yDip) &&
+                       inspectorPane_.WantsHandCursor()) {
+                cursor = LoadCursorW(nullptr, IDC_HAND);
+            } else if (!tabs_.empty() && RectContainsPoint(rects_.content, xDip, yDip)) {
+                const TabState& tab = ActiveTab();
+                if (tab.viewKind == ExplorerViewKind::Folder) {
+                    if (tab.splitPaneActive && RectContainsPoint(secondaryContentRect_, xDip, yDip)) {
+                        cursor = secondaryFileList_.GetCursorForPoint(xDip, yDip, secondaryContentRect_);
                     } else {
-                        MessageBoxW(hwnd_, L"The deleted item can no longer be restored. It may have been removed from the Recycle Bin.",
-                                    L"Undo unavailable", MB_OK | MB_ICONWARNING);
+                        cursor = primaryFileList_.GetCursorForPoint(xDip, yDip, primaryContentRect_);
                     }
+                } else if (tab.viewKind == ExplorerViewKind::Search) {
+                    cursor = primaryFileList_.GetCursorForPoint(xDip, yDip, rects_.content);
+                } else if (tab.viewKind == ExplorerViewKind::DiskMap) {
+                    cursor = diskMapView_.GetCursorForPoint(xDip, yDip);
+                } else if (tab.viewKind == ExplorerViewKind::StorageAnalysis) {
+                    cursor = storageAnalysisView_.GetCursorForPoint(xDip, yDip);
                 }
-                if (!event->createdPaths.empty()) {
-                    const std::filesystem::path created(event->createdPaths.front());
-                    columnView_.SetPendingInlineRenamePath(created.wstring());
-                    NavigateWorkspace(created.parent_path().wstring(), created.filename().wstring());
-                }
-                // The existing UI-to-engine control pipe has no blocking
-                // request/reply path here.  Requesting affected directories
-                // is deliberately best effort: it refreshes any live
-                // listing while an unavailable engine cannot delay the UI.
-                std::set<std::wstring, ffprotocol::CaseInsensitivePathLess> dirsToRefresh;
-                if (!event->destinationDirectory.empty()) {
-                    dirsToRefresh.insert(event->destinationDirectory);
-                }
-                for (const auto& affected : event->affectedPaths) {
-                    if (affected.empty()) continue;
-                    if (!event->destinationDirectory.empty() &&
-                        ffprotocol::WindowsPathEqual(affected, event->destinationDirectory)) {
-                        dirsToRefresh.insert(affected);
-                        continue;
-                    }
-                    const std::wstring parent = std::filesystem::path(affected).parent_path().wstring();
-                    if (!parent.empty()) dirsToRefresh.insert(parent);
-                }
-                for (const auto& dir : dirsToRefresh) {
-                    engineClient_.RequestDirectory(dir);
-                }
-                fileOpInProgress_ = false;
-                columnView_.OnSnapshotUpdated();
-                // ui-overhaul phase 3: a completed move/delete invalidates the
-                // cut ghost for paths that no longer exist in place.
-                SyncCutGhost();
-                navigationChrome_.Refresh();
-                RequestRepaint();
             }
+            SetCursor(cursor ? cursor : LoadCursorW(nullptr, IDC_ARROW));
+            return TRUE;
+        }
+
+        case WM_CAPTURECHANGED: {
+            pointerOwner_ = PointerOwner::None;
+            KillTimer(hwnd, kTimerMarqueeScroll);
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            if (!mouseTracking_) {
+                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&tme);
+                mouseTracking_ = true;
+            }
+            const float scale = CurrentDpiScale();
+            const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+            const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+
+            // Active splitter drags
+            if (pointerOwner_ == PointerOwner::SidebarSplitter) {
+                sidebarWidthDip_ = std::clamp(xDip, 180.0f, 360.0f);
+                UpdateLayout();
+                RequestRepaint();
+                return 0;
+            }
+            if (pointerOwner_ == PointerOwner::InspectorSplitter) {
+                inspectorWidthDip_ = std::clamp(renderer_.DipWidth() - xDip, 260.0f, 440.0f);
+                UpdateLayout();
+                RequestRepaint();
+                return 0;
+            }
+
+            bool dirty = false;
+            const TabState& tab = ActiveTab();
+
+            // Captured pointer routes exclusively to its owning control.
+            if (pointerOwner_ != PointerOwner::None) {
+                switch (pointerOwner_) {
+                    case PointerOwner::Chrome:
+                        dirty = chrome_.OnMouseMove(xDip, yDip);
+                        break;
+                    case PointerOwner::Sidebar:
+                        dirty = sidebar_.OnMouseMove(xDip, yDip, rects_.sidebar);
+                        break;
+                    case PointerOwner::Inspector:
+                        dirty = inspectorPane_.OnMouseMove(xDip, yDip, rects_.inspector);
+                        break;
+                    case PointerOwner::PrimaryFileList:
+                        dirty = primaryFileList_.OnMouseMove(xDip, yDip, primaryContentRect_, wParam);
+                        break;
+                    case PointerOwner::SecondaryFileList:
+                        dirty = secondaryFileList_.OnMouseMove(xDip, yDip, secondaryContentRect_, wParam);
+                        break;
+                    case PointerOwner::Home:
+                        dirty = homeView_.OnMouseMove(xDip, yDip);
+                        break;
+                    case PointerOwner::ThisPc:
+                        dirty = thisPcView_.OnMouseMove(xDip, yDip);
+                        break;
+                    case PointerOwner::Gallery:
+                        dirty = galleryView_.OnMouseMove(xDip, yDip);
+                        break;
+                    case PointerOwner::DiskMap:
+                        dirty = diskMapView_.OnMouseMove(xDip, yDip);
+                        break;
+                    case PointerOwner::StorageAnalysis:
+                        dirty = storageAnalysisView_.OnMouseMove(xDip, yDip);
+                        break;
+                    default:
+                        break;
+                }
+                if (dirty) RequestRepaint();
+                return 0;
+            }
+
+            // Uncaptured hover dispatch with strict view isolation.
+            dirty |= chrome_.OnMouseMove(xDip, yDip);
+
+            if (RectContainsPoint(rects_.sidebar, xDip, yDip)) {
+                dirty |= sidebar_.OnMouseMove(xDip, yDip, rects_.sidebar);
+            } else {
+                sidebar_.OnMouseLeave();
+            }
+
+            if (inspectorMode_ != InspectorPaneMode::None &&
+                RectContainsPoint(rects_.inspector, xDip, yDip)) {
+                dirty |= inspectorPane_.OnMouseMove(xDip, yDip, rects_.inspector);
+            } else {
+                inspectorPane_.OnMouseLeave();
+            }
+
+            if (RectContainsPoint(rects_.content, xDip, yDip)) {
+                switch (tab.viewKind) {
+                    case ExplorerViewKind::Home:
+                        dirty |= homeView_.OnMouseMove(xDip, yDip);
+                        break;
+                    case ExplorerViewKind::ThisPc:
+                        dirty |= thisPcView_.OnMouseMove(xDip, yDip);
+                        break;
+                    case ExplorerViewKind::Gallery:
+                        dirty |= galleryView_.OnMouseMove(xDip, yDip);
+                        break;
+                    case ExplorerViewKind::Folder:
+                        if (tab.splitPaneActive && RectContainsPoint(secondaryContentRect_, xDip, yDip)) {
+                            primaryFileList_.OnMouseLeave();
+                            dirty |= secondaryFileList_.OnMouseMove(xDip, yDip, secondaryContentRect_, wParam);
+                        } else {
+                            secondaryFileList_.OnMouseLeave();
+                            dirty |= primaryFileList_.OnMouseMove(xDip, yDip, primaryContentRect_, wParam);
+                        }
+                        break;
+                    case ExplorerViewKind::Search:
+                        dirty |= primaryFileList_.OnMouseMove(xDip, yDip, rects_.content, wParam);
+                        break;
+                    case ExplorerViewKind::DiskMap:
+                        dirty |= diskMapView_.OnMouseMove(xDip, yDip);
+                        break;
+                    case ExplorerViewKind::StorageAnalysis:
+                        dirty |= storageAnalysisView_.OnMouseMove(xDip, yDip);
+                        break;
+                }
+            } else {
+                switch (tab.viewKind) {
+                    case ExplorerViewKind::Home: dirty |= homeView_.OnMouseLeave(); break;
+                    case ExplorerViewKind::ThisPc: dirty |= thisPcView_.OnMouseLeave(); break;
+                    case ExplorerViewKind::Gallery: dirty |= galleryView_.OnMouseLeave(); break;
+                    case ExplorerViewKind::Folder:
+                        primaryFileList_.OnMouseLeave();
+                        secondaryFileList_.OnMouseLeave();
+                        break;
+                    case ExplorerViewKind::Search:
+                        primaryFileList_.OnMouseLeave();
+                        break;
+                    case ExplorerViewKind::DiskMap: dirty |= diskMapView_.OnMouseLeave(); break;
+                    case ExplorerViewKind::StorageAnalysis: dirty |= storageAnalysisView_.OnMouseLeave(); break;
+                }
+            }
+
+            if (dirty) RequestRepaint();
+            return 0;
+        }
+
+        case WM_MOUSELEAVE: {
+            mouseTracking_ = false;
+            bool dirty = chrome_.OnMouseLeave();
+            sidebar_.OnMouseLeave();
+            inspectorPane_.OnMouseLeave();
+            primaryFileList_.OnMouseLeave();
+            secondaryFileList_.OnMouseLeave();
+            dirty |= homeView_.OnMouseLeave();
+            dirty |= thisPcView_.OnMouseLeave();
+            dirty |= galleryView_.OnMouseLeave();
+            dirty |= diskMapView_.OnMouseLeave();
+            dirty |= storageAnalysisView_.OnMouseLeave();
+            if (dirty) RequestRepaint();
             return 0;
         }
 
         case WM_LBUTTONDOWN: {
-            // Custom-rendered content handles the click itself and therefore
-            // does not reach DefWindowProc's default focus activation. Keep
-            // keyboard commands (F2, Delete, Enter, and pane shortcuts)
-            // owned by the shell after a real pointer selection.
-            SetFocus(hwnd_);
-            if (storageAnalysis_.Visible() && storageAnalysis_.GetViewMode() == StorageAnalysis::ViewMode::Treemap) {
-                // Treemap layout and hit-testing use DIPs, while WM mouse
-                // coordinates are physical pixels.  Convert at the same
-                // boundary as ColumnView so hover/click targets remain
-                // aligned at 125%/150% DPI.
-                const float scale = CurrentDpiScale();
-                const int x = static_cast<int>(std::lround(static_cast<float>(GET_X_LPARAM(lParam)) / scale));
-                const int y = static_cast<int>(std::lround(static_cast<float>(GET_Y_LPARAM(lParam)) / scale));
-                if (storageAnalysis_.HandleLButtonDown(wParam, MAKELPARAM(x, y))) {
-                    return 0;
-                }
-            }
-            const auto shellLayout = CurrentShellLayout();
             const float scale = CurrentDpiScale();
-            const float clientX = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
-            const float clientY = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
-            // ui-overhaul phase 7: the collapsed details disclosure rail is a
-            // real control; clicking anywhere on its strip collapses the
-            // details surface entirely.
-            if (!navigationWorkspace_.ActiveContext().isHomeLocation &&
-                shellLayout.details.paneCollapsed && !shellLayout.detailsRect.Empty() &&
-                clientX >= shellLayout.detailsRect.left && clientX <= shellLayout.detailsRect.right &&
-                clientY >= shellLayout.contentRect.top && clientY <= shellLayout.contentRect.bottom) {
-                detailsPaneVisible_ = false;
-                RequestRepaint();
+            const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+            const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+            const bool ctrl = (wParam & MK_CONTROL) != 0;
+            const bool shift = (wParam & MK_SHIFT) != 0;
+
+            if (commandPalette_.Visible()) {
+                commandPalette_.Hide();
+            }
+            if (chrome_.IsEditingAddress() && !RectContainsPoint(rects_.navBar, xDip, yDip)) {
+                chrome_.CancelAddressEdit(/*restoreOwnerFocus=*/true);
+            }
+            if (primaryFileList_.IsRenaming()) primaryFileList_.CommitInlineRename();
+            if (secondaryFileList_.IsRenaming()) secondaryFileList_.CommitInlineRename();
+
+            SetFocus(hwnd);
+
+            // Splitters first
+            if (RectContainsPoint(rects_.sidebarSplitter, xDip, yDip)) {
+                pointerOwner_ = PointerOwner::SidebarSplitter;
+                SetCapture(hwnd);
                 return 0;
             }
-            D2D1_POINT_2F point = D2D1::Point2F(
-                static_cast<float>(GET_X_LPARAM(lParam)) / scale - shellLayout.contentRect.left,
-                static_cast<float>(GET_Y_LPARAM(lParam)) / scale - shellLayout.contentRect.top);
-            // Status-bar Cancel button click cancels running file ops immediately!
-            if (statusBarCancelVisible_ &&
-                point.x >= statusCancelBtnRect_.left && point.x <= statusCancelBtnRect_.right &&
-                point.y >= statusCancelBtnRect_.top && point.y <= statusCancelBtnRect_.bottom) {
-                CancelFileOperations();
+            if (inspectorMode_ != InspectorPaneMode::None &&
+                RectContainsPoint(rects_.inspectorSplitter, xDip, yDip)) {
+                pointerOwner_ = PointerOwner::InspectorSplitter;
+                SetCapture(hwnd);
                 return 0;
             }
-            const float viewportWidth = shellLayout.details.availableColumnWidthDip;
-            const float viewportHeight = shellLayout.details.viewportHeightDip;
-            if (point.x < 0.0f || point.x >= viewportWidth || point.y < 0.0f || point.y >= viewportHeight) {
+
+            // Chrome zones (tab bar, nav bar, command bar, search strip, status bar)
+            if (RectContainsPoint(rects_.tabBar, xDip, yDip) ||
+                RectContainsPoint(rects_.navBar, xDip, yDip) ||
+                RectContainsPoint(rects_.commandBar, xDip, yDip) ||
+                RectContainsPoint(rects_.searchStrip, xDip, yDip) ||
+                RectContainsPoint(rects_.statusBar, xDip, yDip)) {
+                if (chrome_.OnLButtonDown(xDip, yDip)) {
+                    pointerOwner_ = PointerOwner::Chrome;
+                    SetCapture(hwnd);
+                    RequestRepaint();
+                }
                 return 0;
             }
-            // Column resize drag handle
-            if (columnView_.BeginColumnResize(point, scrollOffset_, viewportWidth)) {
-                SetCapture(hwnd_);
+
+            // Sidebar
+            if (RectContainsPoint(rects_.sidebar, xDip, yDip)) {
+                if (sidebar_.OnLButtonDown(xDip, yDip, rects_.sidebar)) {
+                    pointerOwner_ = PointerOwner::Sidebar;
+                    SetCapture(hwnd);
+                    RequestRepaint();
+                }
                 return 0;
             }
-            columnView_.OnMouseDown(
-                point, scrollOffset_, viewportWidth,
-                (GetKeyState(VK_CONTROL) & 0x8000) != 0,
-                (GetKeyState(VK_SHIFT) & 0x8000) != 0);
-            navigationWorkspace_.ActivatePane(static_cast<size_t>(columnView_.ActivePane()));
-            dragOrigin_ = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            dragStartedInGesture_ = false;
-            dragArmed_ = !columnView_.ActiveSelectionPaths().empty();
-            if (!dragArmed_ && !columnView_.IsPaneHome(columnView_.ActivePane()) && point.y >= ColumnView::kBadgeHeight) {
-                if (columnView_.BeginMarquee(point, scrollOffset_, viewportWidth)) {
-                    SetCapture(hwnd_);
+
+            // Inspector pane
+            if (inspectorMode_ != InspectorPaneMode::None &&
+                RectContainsPoint(rects_.inspector, xDip, yDip)) {
+                if (inspectorPane_.OnLButtonDown(xDip, yDip, rects_.inspector)) {
+                    pointerOwner_ = PointerOwner::Inspector;
+                    SetCapture(hwnd);
+                    RequestRepaint();
+                }
+                return 0;
+            }
+
+            // Active content view (strictly isolated!)
+            if (RectContainsPoint(rects_.content, xDip, yDip)) {
+                TabState& tab = ActiveTab();
+                switch (tab.viewKind) {
+                    case ExplorerViewKind::Home:
+                        if (homeView_.OnLButtonDown(xDip, yDip, ctrl, shift)) {
+                            pointerOwner_ = PointerOwner::Home;
+                            SetCapture(hwnd);
+                            RequestRepaint();
+                        }
+                        break;
+                    case ExplorerViewKind::ThisPc:
+                        if (thisPcView_.OnLButtonDown(xDip, yDip, ctrl, shift)) {
+                            pointerOwner_ = PointerOwner::ThisPc;
+                            SetCapture(hwnd);
+                            RequestRepaint();
+                        }
+                        break;
+                    case ExplorerViewKind::Gallery:
+                        if (galleryView_.OnLButtonDown(xDip, yDip, ctrl, shift)) {
+                            pointerOwner_ = PointerOwner::Gallery;
+                            SetCapture(hwnd);
+                            RequestRepaint();
+                        }
+                        break;
+                    case ExplorerViewKind::Folder:
+                        if (tab.splitPaneActive && RectContainsPoint(secondaryContentRect_, xDip, yDip)) {
+                            if (tab.activePaneIndex != 1) {
+                                tab.activePaneIndex = 1;
+                                UpdateWindowTitle();
+                                sidebar_.SetActiveDestination(ExplorerViewKind::Folder, tab.secondaryPath);
+                            }
+                            const bool dirty = secondaryFileList_.OnLButtonDown(
+                                xDip, yDip, secondaryContentRect_, ctrl, shift);
+                            if (dirty || secondaryFileList_.IsCapturingPointer()) {
+                                pointerOwner_ = PointerOwner::SecondaryFileList;
+                                SetCapture(hwnd);
+                                if (secondaryFileList_.IsCapturingPointer()) {
+                                    SetTimer(hwnd, kTimerMarqueeScroll, kMarqueeScrollIntervalMs, nullptr);
+                                }
+                                RequestRepaint();
+                            }
+                        } else {
+                            if (tab.activePaneIndex != 0) {
+                                tab.activePaneIndex = 0;
+                                UpdateWindowTitle();
+                                sidebar_.SetActiveDestination(ExplorerViewKind::Folder, tab.currentPath);
+                            }
+                            const bool dirty = primaryFileList_.OnLButtonDown(
+                                xDip, yDip, primaryContentRect_, ctrl, shift);
+                            if (dirty || primaryFileList_.IsCapturingPointer()) {
+                                pointerOwner_ = PointerOwner::PrimaryFileList;
+                                SetCapture(hwnd);
+                                if (primaryFileList_.IsCapturingPointer()) {
+                                    SetTimer(hwnd, kTimerMarqueeScroll, kMarqueeScrollIntervalMs, nullptr);
+                                }
+                                RequestRepaint();
+                            }
+                        }
+                        break;
+                    case ExplorerViewKind::Search: {
+                        const bool dirty = primaryFileList_.OnLButtonDown(
+                            xDip, yDip, rects_.content, ctrl, shift);
+                        if (dirty || primaryFileList_.IsCapturingPointer()) {
+                            pointerOwner_ = PointerOwner::PrimaryFileList;
+                            SetCapture(hwnd);
+                            if (primaryFileList_.IsCapturingPointer()) {
+                                SetTimer(hwnd, kTimerMarqueeScroll, kMarqueeScrollIntervalMs, nullptr);
+                            }
+                            RequestRepaint();
+                        }
+                        break;
+                    }
+                    case ExplorerViewKind::DiskMap:
+                        if (diskMapView_.OnLButtonDown(xDip, yDip)) {
+                            pointerOwner_ = PointerOwner::DiskMap;
+                            SetCapture(hwnd);
+                            RequestRepaint();
+                        }
+                        break;
+                    case ExplorerViewKind::StorageAnalysis:
+                        if (storageAnalysisView_.OnLButtonDown(xDip, yDip)) {
+                            pointerOwner_ = PointerOwner::StorageAnalysis;
+                            SetCapture(hwnd);
+                            RequestRepaint();
+                        }
+                        break;
                 }
             }
-            ReconcileBrowseInteraction(true);
+            return 0;
+        }
+
+        case WM_LBUTTONUP: {
+            const float scale = CurrentDpiScale();
+            const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+            const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+            const bool ctrl = (wParam & MK_CONTROL) != 0;
+            const bool shift = (wParam & MK_SHIFT) != 0;
+
+            const PointerOwner owner = pointerOwner_;
+            pointerOwner_ = PointerOwner::None;
+            KillTimer(hwnd, kTimerMarqueeScroll);
+            if (GetCapture() == hwnd) {
+                ReleaseCapture();
+            }
+
+            bool dirty = false;
+            switch (owner) {
+                case PointerOwner::Chrome:
+                    dirty = chrome_.OnLButtonUp(xDip, yDip);
+                    break;
+                case PointerOwner::Sidebar:
+                    dirty = sidebar_.OnLButtonUp(xDip, yDip);
+                    break;
+                case PointerOwner::Inspector:
+                    dirty = inspectorPane_.OnLButtonUp(xDip, yDip);
+                    break;
+                case PointerOwner::PrimaryFileList:
+                    dirty = primaryFileList_.OnLButtonUp(xDip, yDip, primaryContentRect_, ctrl, shift);
+                    break;
+                case PointerOwner::SecondaryFileList:
+                    dirty = secondaryFileList_.OnLButtonUp(xDip, yDip, secondaryContentRect_, ctrl, shift);
+                    break;
+                case PointerOwner::Home:
+                    dirty = homeView_.OnLButtonUp(xDip, yDip);
+                    break;
+                case PointerOwner::ThisPc:
+                    dirty = thisPcView_.OnLButtonUp(xDip, yDip);
+                    break;
+                case PointerOwner::Gallery:
+                    dirty = galleryView_.OnLButtonUp(xDip, yDip);
+                    break;
+                case PointerOwner::DiskMap:
+                    dirty = diskMapView_.OnLButtonUp(xDip, yDip);
+                    break;
+                case PointerOwner::StorageAnalysis:
+                    dirty = storageAnalysisView_.OnLButtonUp(xDip, yDip);
+                    break;
+                default:
+                    break;
+            }
+            if (dirty) RequestRepaint();
             return 0;
         }
 
         case WM_LBUTTONDBLCLK: {
-            const auto shellLayout = CurrentShellLayout();
             const float scale = CurrentDpiScale();
-            D2D1_POINT_2F point = D2D1::Point2F(
-                static_cast<float>(GET_X_LPARAM(lParam)) / scale - shellLayout.contentRect.left,
-                static_cast<float>(GET_Y_LPARAM(lParam)) / scale - shellLayout.contentRect.top);
-            const float viewportWidth = shellLayout.details.availableColumnWidthDip;
-            if (columnView_.IsOverColumnResizeEdge(point, scrollOffset_, viewportWidth)) {
-                columnView_.AutoFitColumnAtEdge(point, scrollOffset_, viewportWidth);
-                RequestRepaint();
+            const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+            const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+
+            if (RectContainsPoint(rects_.sidebar, xDip, yDip)) {
+                if (sidebar_.OnLButtonDblClk(xDip, yDip, rects_.sidebar)) RequestRepaint();
                 return 0;
             }
-            columnView_.OnDoubleClick(point, scrollOffset_, viewportWidth);
-            const auto selection = columnView_.ActiveSelectionItems();
-            if (ShouldOpenSelectionOnDoubleClick(selection)) {
-                InvokeCommand(L"item.open");
+            if (RectContainsPoint(rects_.content, xDip, yDip)) {
+                const TabState& tab = ActiveTab();
+                switch (tab.viewKind) {
+                    case ExplorerViewKind::Home:
+                        if (homeView_.OnLButtonDblClk(xDip, yDip)) RequestRepaint();
+                        break;
+                    case ExplorerViewKind::ThisPc:
+                        if (thisPcView_.OnLButtonDblClk(xDip, yDip)) RequestRepaint();
+                        break;
+                    case ExplorerViewKind::Gallery:
+                        if (galleryView_.OnLButtonDblClk(xDip, yDip)) RequestRepaint();
+                        break;
+                    case ExplorerViewKind::Folder:
+                        if (tab.splitPaneActive && RectContainsPoint(secondaryContentRect_, xDip, yDip)) {
+                            if (secondaryFileList_.OnLButtonDblClk(xDip, yDip, secondaryContentRect_)) RequestRepaint();
+                        } else {
+                            if (primaryFileList_.OnLButtonDblClk(xDip, yDip, primaryContentRect_)) RequestRepaint();
+                        }
+                        break;
+                    case ExplorerViewKind::Search:
+                        if (primaryFileList_.OnLButtonDblClk(xDip, yDip, rects_.content)) RequestRepaint();
+                        break;
+                    case ExplorerViewKind::DiskMap:
+                        if (diskMapView_.OnLButtonDblClk(xDip, yDip)) RequestRepaint();
+                        break;
+                    case ExplorerViewKind::StorageAnalysis:
+                        if (storageAnalysisView_.OnLButtonDblClk(xDip, yDip)) RequestRepaint();
+                        break;
+                }
             }
-            dragArmed_ = false;
             return 0;
         }
 
-        case WM_SETCURSOR: {
-            if (LOWORD(lParam) == HTCLIENT && !storageAnalysis_.Visible() && !searchPanel_.Visible()) {
-                POINT pt{};
-                GetCursorPos(&pt);
-                ScreenToClient(hwnd_, &pt);
-                const auto shellLayout = CurrentShellLayout();
-                const float scale = CurrentDpiScale();
-                D2D1_POINT_2F dipPt = D2D1::Point2F(
-                    static_cast<float>(pt.x) / scale - shellLayout.contentRect.left,
-                    static_cast<float>(pt.y) / scale - shellLayout.contentRect.top);
-                if (columnView_.IsResizingColumn() ||
-                    columnView_.IsOverColumnResizeEdge(dipPt, scrollOffset_, shellLayout.details.availableColumnWidthDip)) {
-                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
-                    return TRUE;
+        case WM_MBUTTONUP: {
+            const float scale = CurrentDpiScale();
+            const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+            const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+
+            if (RectContainsPoint(rects_.tabBar, xDip, yDip)) {
+                if (chrome_.OnMButtonUp(xDip, yDip)) RequestRepaint();
+                return 0;
+            }
+            if (RectContainsPoint(rects_.sidebar, xDip, yDip)) {
+                if (sidebar_.OnMButtonUp(xDip, yDip, rects_.sidebar)) RequestRepaint();
+                return 0;
+            }
+            return 0;
+        }
+
+        case WM_RBUTTONDOWN: {
+            const float scale = CurrentDpiScale();
+            const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+            const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+            if (RectContainsPoint(rects_.content, xDip, yDip)) {
+                TabState& tab = ActiveTab();
+                if (tab.viewKind == ExplorerViewKind::Folder) {
+                    if (tab.splitPaneActive && RectContainsPoint(secondaryContentRect_, xDip, yDip)) {
+                        tab.activePaneIndex = 1;
+                        if (secondaryFileList_.OnRButtonDown(xDip, yDip, secondaryContentRect_)) RequestRepaint();
+                    } else {
+                        tab.activePaneIndex = 0;
+                        if (primaryFileList_.OnRButtonDown(xDip, yDip, primaryContentRect_)) RequestRepaint();
+                    }
+                } else if (tab.viewKind == ExplorerViewKind::Search) {
+                    if (primaryFileList_.OnRButtonDown(xDip, yDip, rects_.content)) RequestRepaint();
+                } else if (tab.viewKind == ExplorerViewKind::DiskMap) {
+                    if (diskMapView_.OnRButtonDown(xDip, yDip)) RequestRepaint();
+                } else if (tab.viewKind == ExplorerViewKind::StorageAnalysis) {
+                    if (storageAnalysisView_.OnRButtonDown(xDip, yDip)) RequestRepaint();
                 }
             }
+            return 0;
+        }
+
+        case WM_RBUTTONUP: {
+            const float scale = CurrentDpiScale();
+            const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+            const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+            const POINT screenPt = DipToScreen(xDip, yDip);
+
+            if (RectContainsPoint(rects_.tabBar, xDip, yDip)) {
+                chrome_.OnRButtonUp(xDip, yDip);
+                return 0;
+            }
+            if (RectContainsPoint(rects_.sidebar, xDip, yDip)) {
+                sidebar_.OnRButtonUp(xDip, yDip, rects_.sidebar, screenPt);
+                return 0;
+            }
+            if (RectContainsPoint(rects_.content, xDip, yDip)) {
+                const TabState& tab = ActiveTab();
+                switch (tab.viewKind) {
+                    case ExplorerViewKind::Home:
+                        homeView_.OnRButtonUp(xDip, yDip, screenPt);
+                        break;
+                    case ExplorerViewKind::ThisPc:
+                        thisPcView_.OnRButtonUp(xDip, yDip, screenPt);
+                        break;
+                    case ExplorerViewKind::Gallery:
+                        galleryView_.OnRButtonUp(xDip, yDip, screenPt);
+                        break;
+                    case ExplorerViewKind::Folder:
+                        if (tab.splitPaneActive && RectContainsPoint(secondaryContentRect_, xDip, yDip)) {
+                            secondaryFileList_.OnRButtonUp(xDip, yDip, secondaryContentRect_, screenPt);
+                        } else {
+                            primaryFileList_.OnRButtonUp(xDip, yDip, primaryContentRect_, screenPt);
+                        }
+                        break;
+                    case ExplorerViewKind::Search:
+                        primaryFileList_.OnRButtonUp(xDip, yDip, rects_.content, screenPt);
+                        break;
+                    case ExplorerViewKind::DiskMap:
+                        diskMapView_.OnRButtonUp(xDip, yDip, screenPt);
+                        break;
+                    case ExplorerViewKind::StorageAnalysis:
+                        storageAnalysisView_.OnRButtonUp(xDip, yDip, screenPt);
+                        break;
+                }
+            }
+            return 0;
+        }
+
+        case WM_XBUTTONUP: {
+            const WORD btn = GET_XBUTTON_WPARAM(wParam);
+            if (btn == XBUTTON1) { NavigateBack(); return TRUE; }
+            if (btn == XBUTTON2) { NavigateForward(); return TRUE; }
             return DefWindowProcW(hwnd, message, wParam, lParam);
         }
 
-        case WM_XBUTTONDOWN: {
-            const WORD xBtn = GET_XBUTTON_WPARAM(wParam);
-            if (xBtn == XBUTTON1) { InvokeCommand(L"navigation.back"); return TRUE; }
-            if (xBtn == XBUTTON2) { InvokeCommand(L"navigation.forward"); return TRUE; }
-            return DefWindowProcW(hwnd, message, wParam, lParam);
+        case WM_MOUSEWHEEL: {
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hwnd, &pt);
+            const float scale = CurrentDpiScale();
+            const float xDip = static_cast<float>(pt.x) / scale;
+            const float yDip = static_cast<float>(pt.y) / scale;
+            const int wheelDelta = GET_WHEEL_DELTA_WPARAM(wParam);
+
+            bool dirty = false;
+            if (RectContainsPoint(rects_.sidebar, xDip, yDip)) {
+                dirty = sidebar_.OnMouseWheel(xDip, yDip, static_cast<float>(wheelDelta), rects_.sidebar);
+            } else if (inspectorMode_ != InspectorPaneMode::None &&
+                       RectContainsPoint(rects_.inspector, xDip, yDip)) {
+                dirty = inspectorPane_.OnMouseWheel(xDip, yDip, static_cast<float>(wheelDelta), rects_.inspector);
+            } else if (RectContainsPoint(rects_.content, xDip, yDip)) {
+                const TabState& tab = ActiveTab();
+                switch (tab.viewKind) {
+                    case ExplorerViewKind::Home:
+                        dirty = homeView_.OnMouseWheel(xDip, yDip, wheelDelta);
+                        break;
+                    case ExplorerViewKind::ThisPc:
+                        dirty = thisPcView_.OnMouseWheel(xDip, yDip, wheelDelta);
+                        break;
+                    case ExplorerViewKind::Gallery:
+                        dirty = galleryView_.OnMouseWheel(xDip, yDip, wheelDelta);
+                        break;
+                    case ExplorerViewKind::Folder:
+                        if (tab.splitPaneActive && RectContainsPoint(secondaryContentRect_, xDip, yDip)) {
+                            dirty = secondaryFileList_.OnMouseWheel(wheelDelta, xDip, yDip, secondaryContentRect_);
+                        } else {
+                            dirty = primaryFileList_.OnMouseWheel(wheelDelta, xDip, yDip, primaryContentRect_);
+                        }
+                        break;
+                    case ExplorerViewKind::Search:
+                        dirty = primaryFileList_.OnMouseWheel(wheelDelta, xDip, yDip, rects_.content);
+                        break;
+                    case ExplorerViewKind::DiskMap:
+                        dirty = diskMapView_.OnMouseWheel(xDip, yDip, wheelDelta);
+                        break;
+                    case ExplorerViewKind::StorageAnalysis:
+                        dirty = storageAnalysisView_.OnMouseWheel(xDip, yDip, wheelDelta);
+                        break;
+                }
+            }
+            if (dirty) RequestRepaint();
+            return 0;
         }
 
-        case WM_MOUSEHWHEEL: {
-            if (inlineRename_ != nullptr) FinishInlineRename(false);
-            if (!storageAnalysis_.Visible() && !searchPanel_.Visible()) {
-                const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                const auto shellLayout = CurrentShellLayout();
-                const float viewportWidth = shellLayout.details.availableColumnWidthDip;
-                const uint64_t now = GetTickCount64();
-                const float maxScroll = (std::max)(0.0f, columnView_.ContentWidth() - viewportWidth);
-                const float newScroll = std::clamp(scrollAnim_.Value() + static_cast<float>(delta) / 2.0f, 0.0f, maxScroll);
-                scrollAnim_.AnimateTo(newScroll, kUiAnimationDefaultMs, now);
-                HandleAnimationTimer(true);
+        case WM_KEYDOWN: {
+            if (IsNativeEditFocused()) {
+                return DefWindowProcW(hwnd, message, wParam, lParam);
+            }
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const TabState& tab = ActiveTab();
+            bool handled = false;
+            switch (tab.viewKind) {
+                case ExplorerViewKind::Home:
+                    handled = homeView_.OnKeyDown(static_cast<UINT>(wParam));
+                    break;
+                case ExplorerViewKind::ThisPc:
+                    handled = thisPcView_.OnKeyDown(static_cast<UINT>(wParam));
+                    break;
+                case ExplorerViewKind::Gallery:
+                    handled = galleryView_.OnKeyDown(static_cast<UINT>(wParam));
+                    break;
+                case ExplorerViewKind::Folder:
+                    handled = ActiveFileList().OnKeyDown(wParam, ctrl, shift);
+                    break;
+                case ExplorerViewKind::Search:
+                    handled = primaryFileList_.OnKeyDown(wParam, ctrl, shift);
+                    break;
+                case ExplorerViewKind::DiskMap:
+                    handled = diskMapView_.OnKeyDown(wParam, ctrl, shift);
+                    break;
+                case ExplorerViewKind::StorageAnalysis:
+                    handled = storageAnalysisView_.OnKeyDown(wParam, ctrl, shift);
+                    break;
+            }
+            if (handled) {
                 RequestRepaint();
                 return 0;
             }
@@ -4076,13 +5610,13 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
         }
 
         case WM_CHAR: {
-            if (!storageAnalysis_.Visible() && !searchPanel_.Visible() &&
-                !commandPalette_.Visible() && inlineRename_ == nullptr) {
-                const wchar_t ch = static_cast<wchar_t>(wParam);
-                if (ch >= 33 && ch < 127 && (GetKeyState(VK_CONTROL) & 0x8000) == 0 && (GetKeyState(VK_MENU) & 0x8000) == 0) {
-                    columnView_.OnChar(ch);
-                    columnView_.EnsureFocusedItemVisible(CurrentShellLayout().details.viewportHeightDip);
-                    RefreshSelectionPresentation();
+            if (IsNativeEditFocused()) {
+                return DefWindowProcW(hwnd, message, wParam, lParam);
+            }
+            const TabState& tab = ActiveTab();
+            if (tab.viewKind == ExplorerViewKind::Folder || tab.viewKind == ExplorerViewKind::Search) {
+                if (ActiveFileList().OnChar(static_cast<wchar_t>(wParam))) {
+                    SetTimer(hwnd, kTimerTypeAheadClear, kTypeAheadCheckIntervalMs, nullptr);
                     RequestRepaint();
                     return 0;
                 }
@@ -4090,437 +5624,433 @@ LRESULT WindowShell::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARA
             return DefWindowProcW(hwnd, message, wParam, lParam);
         }
 
-        case WM_MOUSEMOVE: {
-            const bool inTreemap = storageAnalysis_.Visible() && storageAnalysis_.GetViewMode() == StorageAnalysis::ViewMode::Treemap;
-            if (inTreemap) {
-                const float scale = CurrentDpiScale();
-                const int x = static_cast<int>(std::lround(static_cast<float>(GET_X_LPARAM(lParam)) / scale));
-                const int y = static_cast<int>(std::lround(static_cast<float>(GET_Y_LPARAM(lParam)) / scale));
-                if (storageAnalysis_.HandleMouseMove(wParam, MAKELPARAM(x, y))) {
-                    RequestRepaint();
-                    return 0;
-                }
+        case WM_TIMER: {
+            if (wParam == kTimerSearchDebounce) {
+                KillTimer(hwnd, kTimerSearchDebounce);
+                TriggerSearchNow();
+                return 0;
             }
-            if (columnView_.IsResizingColumn()) {
-                const auto shellLayout = CurrentShellLayout();
-                const float scale = CurrentDpiScale();
-                D2D1_POINT_2F point = D2D1::Point2F(
-                    static_cast<float>(GET_X_LPARAM(lParam)) / scale - shellLayout.contentRect.left,
-                    static_cast<float>(GET_Y_LPARAM(lParam)) / scale - shellLayout.contentRect.top);
-                columnView_.UpdateColumnResize(point);
+            if (wParam == kTimerStatusNoticeClear) {
+                KillTimer(hwnd, kTimerStatusNoticeClear);
+                statusNotice_.clear();
+                statusNoticeUntilMs_ = 0;
                 RequestRepaint();
                 return 0;
             }
-            if (columnView_.IsMarqueeActive()) {
-                const auto shellLayout = CurrentShellLayout();
-                const float scale = CurrentDpiScale();
-                D2D1_POINT_2F point = D2D1::Point2F(
-                    static_cast<float>(GET_X_LPARAM(lParam)) / scale - shellLayout.contentRect.left,
-                    static_cast<float>(GET_Y_LPARAM(lParam)) / scale - shellLayout.contentRect.top);
-                columnView_.UpdateMarquee(point, scrollOffset_, shellLayout.details.availableColumnWidthDip);
-                RefreshSelectionPresentation();
-                RequestRepaint();
-                return 0;
-            }
-            if (dragArmed_ && (wParam & MK_LBUTTON) != 0 &&
-                (std::abs(GET_X_LPARAM(lParam) - dragOrigin_.x) >= GetSystemMetrics(SM_CXDRAG) ||
-                 std::abs(GET_Y_LPARAM(lParam) - dragOrigin_.y) >= GetSystemMetrics(SM_CYDRAG))) {
-                dragArmed_ = false;
-                dragStartedInGesture_ = true;
-                const std::vector<std::wstring> selection = columnView_.ActiveSelectionPaths();
-                ExecuteFileDragOut(selection, static_cast<DWORD>(wParam));
-                dragStartedInGesture_ = false;
-                return 0;
-            }
-            // Route hover into the column view (paint-only; hit-testing is
-            // unchanged) so rows can animate a hover overlay. TME_LEAVE is
-            // re-armed so the leave that must cancel the hover is observed.
-            if (!inTreemap) {
-                const auto shellLayout = CurrentShellLayout();
-                const float scale = CurrentDpiScale();
-                D2D1_POINT_2F point = D2D1::Point2F(
-                    static_cast<float>(GET_X_LPARAM(lParam)) / scale - shellLayout.contentRect.left,
-                    static_cast<float>(GET_Y_LPARAM(lParam)) / scale - shellLayout.contentRect.top);
-                const float viewportWidth = shellLayout.details.availableColumnWidthDip;
-                if (point.x < 0.0f || point.x >= viewportWidth || point.y < 0.0f) {
-                    columnView_.OnMouseLeave();
-                    return 0;
-                }
-                columnView_.OnMouseMove(point, scrollOffset_, viewportWidth);
-                if (columnView_.HoverAnimating()) {
-                    HandleAnimationTimer(true);
-                }
-                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd_, 0};
-                TrackMouseEvent(&tme);
-                RequestRepaint();
-            }
-            return DefWindowProcW(hwnd, message, wParam, lParam);
-        }
-
-        case WM_MOUSELEAVE: {
-            columnView_.OnMouseLeave();
-            if (columnView_.HoverAnimating()) {
-                HandleAnimationTimer(true);
-            }
-            RequestRepaint();
-            return 0;
-        }
-
-        case WM_LBUTTONUP: {
-            if (columnView_.IsResizingColumn()) {
-                columnView_.EndColumnResize();
-                ReleaseCapture();
-                RequestRepaint();
-                return 0;
-            }
-            if (columnView_.IsMarqueeActive()) {
-                columnView_.EndMarquee();
-                ReleaseCapture();
-                RefreshSelectionPresentation();
-                RequestRepaint();
-                return 0;
-            }
-            const bool dragged = dragStartedInGesture_;
-            dragArmed_ = false;
-            dragStartedInGesture_ = false;
-            columnView_.OnLeftMouseUp(dragged);
-            if (!dragged) {
-                ReconcileBrowseInteraction(false);
-            }
-            return 0;
-        }
-
-        case WM_RBUTTONDOWN: {
-            SetFocus(hwnd_);
-            if (storageAnalysis_.Visible() || searchPanel_.Visible()) {
-                return 0;
-            }
-            const auto shellLayout = CurrentShellLayout();
-            const float scale = CurrentDpiScale();
-            D2D1_POINT_2F point = D2D1::Point2F(
-                static_cast<float>(GET_X_LPARAM(lParam)) / scale - shellLayout.contentRect.left,
-                static_cast<float>(GET_Y_LPARAM(lParam)) / scale - shellLayout.contentRect.top);
-            const float viewportWidth = shellLayout.details.availableColumnWidthDip;
-            const float viewportHeight = shellLayout.details.viewportHeightDip;
-            if (point.x < 0.0f || point.x >= viewportWidth || point.y < 0.0f || point.y >= viewportHeight) {
-                return 0;
-            }
-            columnView_.OnRightMouseDown(point, scrollOffset_, viewportWidth);
-            navigationWorkspace_.ActivatePane(static_cast<size_t>(columnView_.ActivePane()));
-            navigationChrome_.Refresh();
-            RefreshSelectionPresentation();
-            RequestRepaint();
-            return 0;
-        }
-
-        case WM_MOUSEWHEEL: {
-            if (inlineRename_ != nullptr) FinishInlineRename(false);
-            const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
-            const auto shellLayout = CurrentShellLayout();
-            const float viewportWidth = shellLayout.details.availableColumnWidthDip;
-            const float viewportHeight = shellLayout.details.viewportHeightDip;
-            if ((GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT) == 0) {
-                POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-                ScreenToClient(hwnd_, &pt);
-                const float scale = CurrentDpiScale();
-                const float dipX = static_cast<float>(pt.x) / scale - shellLayout.contentRect.left;
-                const float dipY = static_cast<float>(pt.y) / scale - shellLayout.contentRect.top;
-                // Scroll Details Pane text preview if pointer is over Details Pane!
-                if (detailsPaneVisible_ && !shellLayout.details.paneCollapsed &&
-                    dipX >= shellLayout.details.detailsRect.left && dipX <= shellLayout.details.detailsRect.right) {
-                    detailsPreviewScrollY_ = std::clamp(
-                        detailsPreviewScrollY_ - static_cast<float>(delta) * 0.45f,
-                        0.0f, detailsPreviewMaxScrollY_);
-                    RequestRepaint();
-                    return 0;
-                }
-                // Independent per-column vertical scroll!
-                columnView_.ScrollVerticalAtPoint(D2D1::Point2F(dipX, dipY), scrollOffset_,
-                                                  viewportWidth, -static_cast<float>(delta) / 2.0f, viewportHeight);
-                RequestRepaint();
-                return 0;
-            }
-            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            ScreenToClient(hwnd_, &pt);
-            const float effectiveX = static_cast<float>(pt.x) / CurrentDpiScale() -
-                                     shellLayout.contentRect.left;
-            const uint64_t now = GetTickCount64();
-
-            if (columnView_.IsDualPane()) {
-                const float paneWidth = viewportWidth / 2.0f;
-                const int pane = effectiveX < paneWidth ? 0 : 1;
-                // Base the target on the currently displayed offset (the eased
-                // value mid-flight, the stored offset when idle) so re-targets
-                // never jump.
-                const float paneScroll = pane == 0 ? scrollAnim_.Value()
-                    : (scrollAnim2_.IsAnimating() ? scrollAnim2_.Value() : columnView_.ScrollOffset2());
-                const float maxScroll = std::max(0.0f, columnView_.PaneContentWidth(pane) - paneWidth);
-                const float newScroll = std::clamp(paneScroll - static_cast<float>(delta) / 2.0f, 0.0f, maxScroll);
-                if (pane == 0) {
-                    scrollAnim_.AnimateTo(newScroll, kUiAnimationDefaultMs, now);
+            if (wParam == kTimerMarqueeScroll) {
+                bool moved = false;
+                if (pointerOwner_ == PointerOwner::PrimaryFileList) {
+                    moved = primaryFileList_.TickMarqueeAutoScroll(primaryContentRect_);
+                } else if (pointerOwner_ == PointerOwner::SecondaryFileList) {
+                    moved = secondaryFileList_.TickMarqueeAutoScroll(secondaryContentRect_);
                 } else {
-                    if (!scrollAnim2_.IsAnimating()) scrollAnim2_.Snap(columnView_.ScrollOffset2());
-                    scrollAnim2_.AnimateTo(newScroll, kUiAnimationDefaultMs, now);
+                    KillTimer(hwnd, kTimerMarqueeScroll);
                 }
-            } else {
-                const float maxScroll = std::max(0.0f, columnView_.ContentWidth() - viewportWidth);
-                const float newScroll = std::clamp(scrollAnim_.Value() - static_cast<float>(delta) / 2.0f, 0.0f, maxScroll);
-                scrollAnim_.AnimateTo(newScroll, kUiAnimationDefaultMs, now);
+                if (moved) RequestRepaint();
+                return 0;
             }
-            HandleAnimationTimer(true);
+            if (wParam == kTimerTypeAheadClear) {
+                const uint64_t now = GetTickCount64();
+                const bool c0 = primaryFileList_.ClearExpiredTypeAhead(now);
+                const bool c1 = secondaryFileList_.ClearExpiredTypeAhead(now);
+                if (!primaryFileList_.HasActiveTypeAhead() && !secondaryFileList_.HasActiveTypeAhead()) {
+                    KillTimer(hwnd, kTimerTypeAheadClear);
+                }
+                if (c0 || c1) RequestRepaint();
+                return 0;
+            }
+            if (wParam == kTimerTreemapRebake) {
+                KillTimer(hwnd, kTimerTreemapRebake);
+                RequestRepaint();
+                return 0;
+            }
+            return 0;
+        }
+
+        // --- Async & Background Completion Messages ---
+
+        case WM_APP_ICON_READY:
+        case WM_APP_THUMBNAIL_READY: {
             RequestRepaint();
             return 0;
         }
 
-        case WM_CONTEXTMENU: {
-            if (storageAnalysis_.Visible()) {
-                // Preserve WM_CONTEXTMENU's screen coordinates and keyboard
-                // sentinel. Cancel/empty/summary clicks never open a hidden
-                // browsing menu as a fallback.
-                storageAnalysis_.HandleContextMenu(wParam, lParam);
-                return 0;
+        case WM_APP_GALLERY_ITEMS_READY: {
+            if (galleryView_.ConsumePendingResults()) {
+                RequestRepaint();
             }
-            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            if (point.x == -1 && point.y == -1 && searchPanel_.Visible()) {
-                RECT selected{};
-                if (!searchPanel_.ActiveSelectionRect(selected)) return 0;
-                point = {selected.left, selected.bottom};
-            } else if (point.x == -1 && point.y == -1) {
-                const auto shellLayout = CurrentShellLayout();
-                const int column = columnView_.FocusedColumnIndex();
-                const int item = columnView_.FocusedItemIndex();
-                const float rowHeight = BrowseRowHeight();
-                const float scale = CurrentDpiScale();
-                point = {static_cast<LONG>((shellLayout.contentRect.left +
-                                            column * ColumnView::kColumnWidth - scrollOffset_ + 24.0f) * scale + 0.5f),
-                         static_cast<LONG>((shellLayout.contentRect.top +
-                                            ColumnView::kBadgeHeight +
-                                            static_cast<float>((std::max)(0, item)) * rowHeight + rowHeight) * scale + 0.5f)};
-                ClientToScreen(hwnd_, &point);
-            }
-            ShowContextMenu(point);
             return 0;
         }
 
-        case WM_KEYDOWN: {
-            if (wParam == VK_ESCAPE) {
-                if (searchPanel_.Visible()) {
-                    HideToolWorkspaces();
-                    return 0;
-                }
-                // Only cancel when an operation is actually outstanding; an
-                // idle Escape must not claim "cancelling operation…".
-                CancelFileOperations();
-                return 0;
-            }
-            if (storageAnalysis_.Visible()) {
-                storageAnalysis_.HandleTreemapKeyDown(static_cast<int>(wParam));
-                return 0;
-            }
-            if (searchPanel_.Visible()) return 0;
-            columnView_.OnKeyDown(static_cast<int>(wParam));
-            if (wParam == VK_UP || wParam == VK_DOWN) {
-                columnView_.EnsureFocusedItemVisible(CurrentShellLayout().details.viewportHeightDip);
-            }
-            ReconcileBrowseInteraction(wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_RETURN);
+        case WM_APP_SNAPSHOT_UPDATED: {
+            snapshotRefreshPosted_.store(false, std::memory_order_release);
+            RefreshVisibleFolderPanesFromSnapshot();
+            RequestRepaint();
             return 0;
         }
 
-        case WM_COMMAND:
-            if (searchPanel_.HandleOwnerCommand(wParam, lParam)) return 0;
-            if (storageAnalysis_.HandleOwnerCommand(wParam, lParam)) return 0;
-            if (commandPalette_.HandleOwnerCommand(wParam, lParam)) return 0;
-            switch (LOWORD(wParam)) {
-                case kMenuThemeLight: settings_.theme = ffprotocol::ThemePreference::Light; break;
-                case kMenuThemeDark: settings_.theme = ffprotocol::ThemePreference::Dark; break;
-                case kMenuThemeSystem: settings_.theme = ffprotocol::ThemePreference::FollowSystem; break;
-                case kMenuForgetUnavailableDrive:
-                    engineClient_.RequestUnavailableVolumes([this](auto records) {
-                        auto owned = std::make_unique<std::vector<ffprotocol::UnavailableVolumeRecord>>(
-                            std::move(records));
-                        const HWND target = hwnd_.load();
-                        if (target != nullptr
-                            && PostMessageW(target, WM_APP_UNAVAILABLE_VOLUMES, 0,
-                                            reinterpret_cast<LPARAM>(owned.get()))) {
-                            owned.release();
-                        }
-                    });
-                    return 0;
-                case kMenuOperationDetails: {
-                    std::wstring details;
-                    for (const auto& failure : lastOperationFailures_) {
-                        if (!details.empty()) details += L"\n\n";
-                        details += (failure.path.empty() ? std::wstring(L"(operation)")
-                                                         : ffui::NormalizeDisplayPath(failure.path)) +
-                                    L"\n" + ffui::DescribeFileOperationFailure(failure.error);
-                        if (!failure.details.empty()) {
-                            details += L"\n" + failure.details;
-                        }
-                        if (FAILED(failure.cleanupError)) {
-                            details += L"\nThe incomplete new file could not be removed: " +
-                                       ffui::DescribeFileOperationFailure(failure.cleanupError);
-                        }
-                    }
-                    if (!details.empty()) {
-                        MessageBoxW(hwnd_, details.c_str(), L"Last operation errors", MB_OK | MB_ICONERROR);
-                    } else {
-                        ShowStatusNotice(L"No recent file-operation errors.");
-                    }
-                    return 0;
+        case WM_APP_ENGINE_STATUS: {
+            engineConnectionState_ = static_cast<EngineConnectionState>(wParam);
+            privilegedPathActive_ = (lParam != 0);
+            settingsDialog_.SetEngineActive(privilegedPathActive_);
+            RequestRepaint();
+            return 0;
+        }
+
+        case WM_APP_DIRECTORY_ERROR: {
+            std::unique_ptr<DirectoryErrorMsgPayload> payload(
+                reinterpret_cast<DirectoryErrorMsgPayload*>(lParam));
+            if (payload && ActiveTab().viewKind == ExplorerViewKind::Folder &&
+                ffprotocol::WindowsPathEqual(ActivePanePath(), payload->path)) {
+                if (payload->reason == ffprotocol::DirectoryErrorReason::AccessDenied) {
+                    ActiveFileList().SetLoading(false);
+                    ActiveFileList().SetEmptyState(L"Access is denied.");
+                } else if (payload->reason == ffprotocol::DirectoryErrorReason::NoLongerAvailable) {
+                    ActiveFileList().SetLoading(false);
+                    ActiveFileList().SetEmptyState(L"This folder is no longer available.");
                 }
-                case kMenuExportDiagnostics: {
-                    // settings-and-appearance 8.4: literal paths require an
-                    // explicit opt-in at export time; the default bundle is
-                    // aggregated/redacted. File content is excluded in both
-                    // modes (the log never holds content).
-                    const int optIn = MessageBoxW(hwnd_,
-                        L"Include literal paths and filenames in the exported bundle?\n\n"
-                        L"Yes: include literal paths (opt-in, redacted by default otherwise)\n"
-                        L"No: aggregated/redacted bundle (recommended)\n\n"
-                        L"File content is never included in either mode.",
-                        L"Export Diagnostics Bundle", MB_YESNO | MB_ICONQUESTION);
-                    const bool includeLiteralPaths = optIn == IDYES;
-                    wchar_t destination[MAX_PATH]{};
-                    const wchar_t* filter = L"Diagnostic bundle (*.txt)\0*.txt\0All files (*.*)\0*.*\0";
-                    OPENFILENAMEW ofn{};
-                    ofn.lStructSize = sizeof(ofn);
-                    ofn.hwndOwner = hwnd_;
-                    ofn.lpstrFilter = filter;
-                    ofn.lpstrFile = destination;
-                    ofn.nMaxFile = MAX_PATH;
-                    ofn.lpstrDefExt = L"txt";
-                    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-                    if (!GetSaveFileNameW(&ofn)) return 0;
-                    const bool ok = ffprotocol::ExportDiagnosticBundle(destination, includeLiteralPaths);
-                    // Distinguish an unwritable destination from a missing
-                    // diagnostic log instead of reporting every failure as
-                    // "no diagnostic log found".
-                    std::wstring failureMessage;
-                    if (!ok) {
-                        if (_waccess(destination, 02) != 0) {
-                            failureMessage = L"Export failed: the destination file could not be written.";
-                        } else if (!ffprotocol::DiagnosticLogPath().empty() &&
-                                   std::filesystem::exists(ffprotocol::DiagnosticLogPath())) {
-                            failureMessage = L"Export failed: the diagnostic bundle could not be written.";
+                RequestRepaint();
+            }
+            return 0;
+        }
+
+        case WM_APP_LOCAL_FOLDER_READY: {
+            std::unique_ptr<LocalFolderPayload> payload(reinterpret_cast<LocalFolderPayload*>(lParam));
+            if (!payload) return 0;
+
+            const auto& genAtomic = (payload->paneIndex == 1) ? secondaryFallbackGen_ : primaryFallbackGen_;
+            if (payload->generation != genAtomic.load(std::memory_order_acquire)) return 0;
+
+            const TabState& tab = ActiveTab();
+            if (tab.viewKind != ExplorerViewKind::Folder) return 0;
+            const std::wstring expectedPath = (payload->paneIndex == 1) ? tab.secondaryPath : tab.currentPath;
+            if (!ffprotocol::WindowsPathEqual(expectedPath, payload->path)) return 0;
+
+            FileListView& fl = (payload->paneIndex == 1) ? secondaryFileList_ : primaryFileList_;
+            if (payload->directory &&
+                payload->directory->status == ffprotocol::DirectoryEnumerationStatus::Success) {
+                ApplyDirectoryEntriesToPane(payload->paneIndex, payload->path, *payload->directory,
+                                            payload->preserveSelection, payload->selectName);
+            } else {
+                fl.SetLoading(false);
+                if (payload->directory &&
+                    payload->directory->status == ffprotocol::DirectoryEnumerationStatus::AccessDenied) {
+                    fl.SetEmptyState(L"Access is denied.");
+                } else {
+                    fl.SetEmptyState(L"This folder could not be opened.");
+                }
+                RequestRepaint();
+            }
+            return 0;
+        }
+
+        case WM_APP_FOLDER_AGGREGATE: {
+            std::unique_ptr<ffprotocol::FolderAggregateResultV2Payload> payload(
+                reinterpret_cast<ffprotocol::FolderAggregateResultV2Payload*>(lParam));
+            if (!payload) return 0;
+
+            const auto it = pendingAggregates_.find(payload->requestId);
+            if (it == pendingAggregates_.end()) return 0;
+            const PendingAggregateInfo meta = it->second;
+            if (payload->status != ffprotocol::FolderAggregateStatus::Pending) {
+                pendingAggregates_.erase(it);
+            }
+
+            if (payload->status == ffprotocol::FolderAggregateStatus::Resolved ||
+                payload->status == ffprotocol::FolderAggregateStatus::Incomplete) {
+                bool updated = false;
+                if (meta.paneIndex == 0) {
+                    updated = primaryFileList_.UpdateFolderSize(
+                        meta.folderPath, payload->totalSizeBytes, payload->itemCount);
+                } else if (meta.paneIndex == 1) {
+                    updated = secondaryFileList_.UpdateFolderSize(
+                        meta.folderPath, payload->totalSizeBytes, payload->itemCount);
+                }
+                const bool allocComplete = (payload->allocatedBytesTotalCount > 0 &&
+                                            payload->allocatedBytesKnownCount == payload->allocatedBytesTotalCount);
+                inspectorPane_.UpdateFolderAggregate(
+                    meta.folderPath, payload->totalSizeBytes, payload->itemCount,
+                    payload->totalAllocatedSizeBytes, allocComplete);
+                if (updated || meta.forInspector) {
+                    RequestRepaint();
+                }
+            }
+            return 0;
+        }
+
+        case WM_APP_PREVIEW_READY: {
+            std::unique_ptr<PreviewReadyPayload> payload(reinterpret_cast<PreviewReadyPayload*>(lParam));
+            if (payload && payload->requestId == activePreviewRequestId_) {
+                inspectorPane_.SetPreviewResult(payload->result);
+                RequestRepaint();
+            }
+            return 0;
+        }
+
+        case WM_APP_INDEXED_SEARCH_RESULT: {
+            std::unique_ptr<IndexedSearchPayload> payload(reinterpret_cast<IndexedSearchPayload*>(lParam));
+            if (!payload || payload->generation != searchGeneration_) return 0;
+
+            TabState& tab = ActiveTab();
+            if (tab.viewKind != ExplorerViewKind::Search) return 0;
+
+            const auto& resp = payload->response;
+            const bool everywhere = tab.search.scopeEverywhere || tab.preSearchPath.empty();
+            if (resp.status == ffprotocol::IndexedSearchStatus::Unavailable ||
+                (resp.candidates.empty() && (!engineClient_.HasPersistentCoverage() || !everywhere))) {
+                // Seamless automatic fallback to local + snapshot search (covers
+                // drives/folders not yet reached by BackgroundVolumeCrawler)!
+                const std::wstring combined = BuildCombinedSearchQuery(tab.search);
+                StartLocalFallbackSearch(payload->generation, combined, everywhere,
+                                         everywhere ? std::wstring{} : tab.preSearchPath);
+                return 0;
+            }
+            if (resp.status == ffprotocol::IndexedSearchStatus::Cancelled) {
+                return 0;
+            }
+
+            const std::wstring combined = BuildCombinedSearchQuery(tab.search);
+            const auto parsedQ = ffsearch::ParseQuery(combined, ffsearch::FilterRegistry::WithDefaults());
+
+            std::vector<ExplorerFileItem> items;
+            items.reserve(resp.candidates.size());
+            for (const auto& cand : resp.candidates) {
+                items.push_back(IndexedCandidateToExplorerItem(cand, parsedQ.primaryTerm, showFileExtensions_));
+            }
+
+            tab.search.searching = false;
+            tab.search.resultCount = items.size();
+            tab.search.truncated = resp.truncated;
+            tab.search.elapsedMs = static_cast<double>(GetTickCount64() - searchStartMs_);
+
+            primaryFileList_.SetLoading(false);
+            if (items.empty()) {
+                primaryFileList_.SetEmptyState(
+                    L"No items match \"" + tab.search.query + L"\"",
+                    tab.search.scopeEverywhere ? std::wstring{} : L"Search Everywhere");
+            }
+            primaryFileList_.SetItems(std::move(items), /*preserveSelection=*/false);
+            SyncInspectorSelection();
+            RequestRepaint();
+            return 0;
+        }
+
+        case WM_APP_LOCAL_SEARCH_RESULT: {
+            std::unique_ptr<LocalSearchPayload> payload(reinterpret_cast<LocalSearchPayload*>(lParam));
+            if (!payload || payload->generation != searchGeneration_) return 0;
+
+            TabState& tab = ActiveTab();
+            if (tab.viewKind != ExplorerViewKind::Search) return 0;
+
+            std::vector<ExplorerFileItem> items;
+            items.reserve(payload->results.size());
+            for (const auto& r : payload->results) {
+                items.push_back(SearchResultToExplorerItem(r, showFileExtensions_));
+            }
+
+            tab.search.searching = false;
+            tab.search.resultCount = items.size();
+            tab.search.truncated = payload->truncated;
+            tab.search.elapsedMs = payload->elapsedMs;
+
+            primaryFileList_.SetLoading(false);
+            if (items.empty()) {
+                primaryFileList_.SetEmptyState(
+                    L"No items match \"" + tab.search.query + L"\"",
+                    tab.search.scopeEverywhere ? std::wstring{} : L"Search Everywhere");
+            }
+            primaryFileList_.SetItems(std::move(items), /*preserveSelection=*/false);
+            SyncInspectorSelection();
+            RequestRepaint();
+            return 0;
+        }
+
+        case WM_APP_STORAGE_PROGRESS: {
+            std::unique_ptr<StorageProgressPayload> payload(reinterpret_cast<StorageProgressPayload*>(lParam));
+            if (!payload || payload->generation != storageScanGeneration_) return 0;
+
+            const bool stillScanning = !(payload->snapshot && payload->snapshot->scanComplete) &&
+                                       storageScanner_.IsScanning();
+            if (payload->snapshot) {
+                activeStorageTree_ = payload->snapshot;
+                if (payload->snapshot->scanComplete) {
+                    const std::wstring cacheRoot = payload->snapshot->rootPath.empty()
+                                                       ? activeStorageRoot_
+                                                       : payload->snapshot->rootPath;
+                    CacheStorageTree(cacheRoot, payload->snapshot);
+                }
+                diskMapView_.SetTree(activeStorageTree_);
+                storageAnalysisView_.SetTree(activeStorageTree_);
+            }
+            diskMapView_.SetScanProgress(stillScanning, payload->filesScanned,
+                                         payload->foldersScanned, payload->totalBytes);
+            storageAnalysisView_.SetScanProgress(stillScanning, payload->filesScanned,
+                                                 payload->foldersScanned, payload->totalBytes);
+            if (!stillScanning) {
+                SyncInspectorSelection();
+            }
+            RequestRepaint();
+            return 0;
+        }
+
+        case WM_APP_STORAGE_SNAPSHOT_READY: {
+            std::unique_ptr<StorageSnapshotReadyPayload> payload(
+                reinterpret_cast<StorageSnapshotReadyPayload*>(lParam));
+            if (!payload || payload->generation != storageScanGeneration_) return 0;
+
+            if (payload->status == ffprotocol::StorageSnapshotStatus::Ready &&
+                payload->tree && payload->tree->nodes.size() > 1) {
+                activeStorageTree_ = payload->tree;
+                activeStorageRoot_ = payload->tree->rootPath.empty()
+                                         ? payload->scopePath
+                                         : payload->tree->rootPath;
+                CacheStorageTree(activeStorageRoot_, activeStorageTree_);
+                diskMapView_.SetTree(activeStorageTree_);
+                storageAnalysisView_.SetTree(activeStorageTree_);
+                const auto& root = activeStorageTree_->nodes[0];
+                diskMapView_.SetScanProgress(false, root.fileCount, root.folderCount, root.logicalBytes);
+                storageAnalysisView_.SetScanProgress(false, root.fileCount, root.folderCount, root.logicalBytes);
+                SyncInspectorSelection();
+                RequestRepaint();
+            } else {
+                StartParallelDiskScan(payload->generation, payload->scopePath);
+            }
+            return 0;
+        }
+
+        case WM_APP_DRIVES_READY: {
+            std::unique_ptr<DrivesReadyPayload> payload(reinterpret_cast<DrivesReadyPayload*>(lParam));
+            if (payload) {
+                sidebar_.SetDrives(payload->drives);
+                thisPcView_.SetDrives(payload->drives);
+                storageAnalysisView_.SetDrives(payload->drives);
+                RequestRepaint();
+            }
+            return 0;
+        }
+
+        case WM_APP_ARCHIVE_DONE: {
+            std::unique_ptr<ArchiveOperationResult> payload(reinterpret_cast<ArchiveOperationResult*>(lParam));
+            if (payload) {
+                ShowStatusNotice(payload->summary.empty()
+                                     ? (payload->succeeded ? L"Archive operation completed." : L"Archive operation failed.")
+                                     : payload->summary);
+                RefreshActiveView();
+            }
+            return 0;
+        }
+
+        case WM_APP_FILE_OPERATION_CONFLICT: {
+            std::unique_ptr<FileOperationConflictQuestionRef> posted(
+                reinterpret_cast<FileOperationConflictQuestionRef*>(lParam));
+            if (posted && *posted) {
+                const ConflictDecision decision = ShowConflictDialog(hwnd, (*posted)->source, (*posted)->destination);
+                {
+                    std::lock_guard<std::mutex> lock((*posted)->mutex);
+                    (*posted)->decision = decision;
+                    (*posted)->answered = true;
+                }
+                (*posted)->answeredCondition.notify_one();
+            }
+            return 0;
+        }
+
+        case WM_APP_FILE_OPERATION_EVENT: {
+            std::unique_ptr<FileOperationEvent> ev(reinterpret_cast<FileOperationEvent*>(lParam));
+            if (!ev) return 0;
+
+            RetainLastOperationFailures(lastOperationFailures_, *ev);
+            if (ev->kind == FileOperationEventKind::Queued ||
+                ev->kind == FileOperationEventKind::Started ||
+                ev->kind == FileOperationEventKind::Progress) {
+                fileOpOutstanding_ = true;
+            } else if (ev->kind == FileOperationEventKind::Completed ||
+                       ev->kind == FileOperationEventKind::Cancelled) {
+                fileOpOutstanding_ = fileOperations_.HasOutstandingWork();
+
+                if (ev->undoToken != 0) {
+                    const auto uIt = pendingUndos_.find(ev->undoToken);
+                    if (uIt != pendingUndos_.end()) {
+                        if (ev->kind == FileOperationEventKind::Completed && ev->failures.empty()) {
+                            redoStack_.push_back(std::move(uIt->second));
                         } else {
-                            failureMessage = L"Export failed: no diagnostic log was available to export.";
+                            // Restore undo entry if undo failed/cancelled.
+                            operationHistory_.Push(std::move(uIt->second));
+                        }
+                        pendingUndos_.erase(uIt);
+                    }
+                } else if (ev->kind == FileOperationEventKind::Completed && ev->reversibleOperation) {
+                    operationHistory_.Push(std::move(*ev->reversibleOperation));
+                    redoStack_.clear();
+                }
+
+                if (ev->kind == FileOperationEventKind::Completed && ev->clearsCutClipboard) {
+                    WriteClipboardPerformedDropEffect(DROPEFFECT_MOVE, ev->cutClipboardSequence);
+                    localCutPaths_.clear();
+                    localClipboardCut_ = false;
+                }
+
+                // Surface crisp non-blocking status bar notice (NEVER touches window title!).
+                if (!ev->failures.empty()) {
+                    ShowStatusNotice(DescribeFileOperationFailure(ev->failures.front().error));
+                } else if (ev->kind == FileOperationEventKind::Cancelled) {
+                    ShowStatusNotice(L"Operation cancelled.");
+                } else if (ev->completed > 0) {
+                    const std::wstring countStr = std::to_wstring(ev->completed) +
+                                                  (ev->completed == 1 ? L" item" : L" items");
+                    switch (ev->operation) {
+                        case FileOperationKind::Copy:   ShowStatusNotice(L"Copied " + countStr); break;
+                        case FileOperationKind::Move:   ShowStatusNotice(L"Moved " + countStr); break;
+                        case FileOperationKind::Delete: ShowStatusNotice(L"Deleted " + countStr); break;
+                        case FileOperationKind::Rename:
+                        case FileOperationKind::BatchRename:
+                            ShowStatusNotice(L"Renamed " + countStr);
+                            break;
+                        case FileOperationKind::Restore: ShowStatusNotice(L"Restored " + countStr); break;
+                        default: break;
+                    }
+                }
+
+                if (ev->kind == FileOperationEventKind::Completed && ev->completed > 0) {
+                    InvalidateLocalSearchCache();
+                }
+
+                // Refresh active folder view (and select newly created item for inline rename!).
+                if (ActiveTab().viewKind == ExplorerViewKind::Folder) {
+                    const bool isCreate = (ev->operation == FileOperationKind::CreateFolder ||
+                                           ev->operation == FileOperationKind::CreateFile) &&
+                                          ev->createdPaths.size() == 1;
+                    const std::wstring createdLeaf = isCreate ? FileNameOf(ev->createdPaths[0]) : std::wstring{};
+                    const std::wstring createdDir = isCreate ? ev->destinationDirectory : std::wstring{};
+
+                    if (isCreate && ffprotocol::WindowsPathEqual(ActiveTab().currentPath, createdDir)) {
+                        StartLocalFolderFallback(0, ActiveTab().currentPath, /*preserveSelection=*/false, createdLeaf);
+                    } else {
+                        LoadFolderIntoPane(0, ActiveTab().currentPath, /*preserveSelection=*/true);
+                    }
+                    if (ActiveTab().splitPaneActive && !ActiveTab().secondaryPath.empty()) {
+                        if (isCreate && ffprotocol::WindowsPathEqual(ActiveTab().secondaryPath, createdDir)) {
+                            StartLocalFolderFallback(1, ActiveTab().secondaryPath, /*preserveSelection=*/false, createdLeaf);
+                        } else {
+                            LoadFolderIntoPane(1, ActiveTab().secondaryPath, /*preserveSelection=*/true);
                         }
                     }
-                    MessageBoxW(hwnd_, ok ? L"Diagnostic bundle exported." : failureMessage.c_str(),
-                                L"Export Diagnostics Bundle", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR));
-                    return 0;
+                } else if (ActiveTab().viewKind == ExplorerViewKind::Search && ev->completed > 0) {
+                    TriggerSearchNow();
                 }
-                case kMenuResetSettings:
-                    settings_ = ffprotocol::DefaultSettings();
-                    SaveAndNotifySettings();
-                    ApplyTheme();
-                    return 0;
-                default: return DefWindowProcW(hwnd, message, wParam, lParam);
             }
-            SaveAndNotifySettings();
-            ApplyBrowseSettings();
-            // A changed Preview Limit must take effect on the current
-            // selection immediately, not only on the next selection change.
-            RefreshSelectionPresentation();
-            ApplyTheme();
+            RequestRepaint();
             return 0;
+        }
 
-        case WM_CLOSE:
-            if (const auto preReleaseState = FindPreReleaseState(this)) {
-                preReleaseState->uiWindowClosing.store(true, std::memory_order_release);
-            }
-            SaveWindowGeometryAndTabs();
-            quickLook_.Close();
-            return DefWindowProcW(hwnd, message, wParam, lParam);
+        case WM_CLOSE: {
+            SaveSessionState();
+            DestroyWindow(hwnd);
+            return 0;
+        }
 
         case WM_DESTROY: {
-            AppendShutdownPhase(L"wm-destroy", L"begin");
-            uiaReady_ = false;
-            const auto preReleaseState = FindPreReleaseState(this);
-            if (preReleaseState) {
-                preReleaseState->shuttingDown.store(true, std::memory_order_release);
-                preReleaseState->uiWindowClosing.store(true, std::memory_order_release);
-            }
-            fileOperations_.CancelCurrent();
-            quickLook_.Close();
-            CancelAndJoinArchiveOperations();
-            storageAnalysis_.DrainPendingMessages();
-            for (auto& work : driveMetadataWork_) {
-                if (work.valid()) {
-                    work.wait();
-                }
-            }
-            driveMetadataWork_.clear();
-            for (auto& work : fileTypeWork_) {
-                if (work.valid()) {
-                    work.wait();
-                }
-            }
-            fileTypeWork_.clear();
-            KillTimer(hwnd, kWorkspaceSaveTimer);
-            KillTimer(hwnd, kUiScrollAnimTimer);
-            if (windowBgBrush_) {
-                DeleteObject(windowBgBrush_);
-                windowBgBrush_ = nullptr;
-                windowBgBrushColor_ = CLR_INVALID;
-            }
-            if (inlineRenameBgBrush_) {
-                DeleteObject(inlineRenameBgBrush_);
-                inlineRenameBgBrush_ = nullptr;
-                inlineRenameBgBrushColor_ = CLR_INVALID;
-            }
-            if (sidebarAutoCollapsed_) {
-                navigationWorkspace_.State().sidebarCollapsed = false;
-                sidebarAutoCollapsed_ = false;
-            }
-            navigationWorkspace_.FlushState();
-            if (inlineRename_ != nullptr) FinishInlineRename(false, /*restoreFocus=*/false);
-            RevokeDragDrop(hwnd);
-            dropTarget_.Reset();
-            fileOperations_.Stop();
-            pendingPreservePriorFailures_.clear();
-            if (preReleaseState) {
-                std::lock_guard<std::mutex> lock(preReleaseState->mutex);
-                preReleaseState->pendingQuickLook.clear();
-            }
-            RemovePreReleaseState(this);
-            AppendShutdownPhase(L"wm-destroy-file-operations-stop", L"end");
-            engineClient_.Stop();
-            hwnd_ = nullptr;
-            previewController_.Clear();
-            AppendShutdownPhase(L"wm-destroy-preview-clear", L"end");
-            DrainOwnedMessages(hwnd, WM_APP_ARCHIVE_DONE, [](const MSG& pending) {
-                delete reinterpret_cast<ArchiveOperationResult*>(pending.lParam);
-            });
-            DrainOwnedMessages(hwnd, WM_APP_DRIVES_READY, [](const MSG& pending) {
-                delete reinterpret_cast<std::vector<DriveMetadata>*>(pending.lParam);
-            });
-            DrainOwnedMessages(hwnd, WM_APP_FOLDER_AGGREGATE, [](const MSG& pending) {
-                delete reinterpret_cast<ffprotocol::FolderAggregateResultV2Payload*>(pending.lParam);
-            });
-            DrainOwnedMessages(hwnd, WM_APP_UNAVAILABLE_VOLUMES, [](const MSG& pending) {
-                delete reinterpret_cast<std::vector<ffprotocol::UnavailableVolumeRecord>*>(pending.lParam);
-            });
-            DrainOwnedMessages(hwnd, WM_APP_FORGET_VOLUME_RESULT, [](const MSG& pending) {
-                delete reinterpret_cast<ffprotocol::ForgetUnavailableVolumeResultPayload*>(pending.lParam);
-            });
-            // semantic-uia-core-surfaces 2.5: release the app's provider
-            // references; client-held elements become safe zombies via the
-            // owner-lifetime token before the HWND is destroyed.
-            const bool anyUiaHandedOut =
-                uiaProviderHandedOut_ ||
-                columnView_.HasUiaProvider() ||
-                searchPanel_.HasUiaProvider() ||
-                navigationSidebar_.HasUiaProvider() ||
-                storageAnalysis_.HasUiaProvider();
-            columnView_.ReleaseUiaProvider();
-            searchPanel_.ReleaseUiaProvider();
-            navigationSidebar_.ReleaseUiaProvider();
-            storageAnalysis_.ReleaseUiaProviders();
-            if (anyUiaHandedOut) {
-                UiaDisconnectAllProviders();
-            }
-            AppendShutdownPhase(L"wm-destroy-providers-release", L"end");
+            ShutdownAll();
             PostQuitMessage(0);
             return 0;
         }

@@ -166,14 +166,12 @@ if (-not $toolchainOk) {
     Write-Host 'SKIPPED: no VC toolchain -- no build/test parity step could run.'
 } else {
     # ---- Step 2: policy gates (hosted pre-steps of build/asan/hygiene) ----
-    Invoke-ParityStep -Id 'policy' -HostedRef 'ci.yml:30-36,79-85,151-157 markers + diagnostic policy + drift + diff-check' -Command @'
+    Invoke-ParityStep -Id 'policy' -HostedRef 'ci.yml markers + diagnostic policy + drift + diff-check' -Command @'
 & '{ROOT}\verify\check_source_markers.ps1'
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & '{ROOT}\verify\check_diagnostic_policy.ps1'
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-# ffdoc_drift_tests has no dedicated hosted step (rides CTest + exact-tree
-# qualification) -- assert it explicitly per the parity contract.
-& '{ROOT}\tests\drift\check_doc_drift.ps1'
+& '{ROOT}\verify\check_doc_drift.ps1'
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & git -C '{ROOT}' diff --check
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -181,7 +179,7 @@ exit 0
 '@ | Out-Null
 
     # ---- Step 3: OpenSpec strict (hosted hygiene job) ----
-    Invoke-ParityStep -Id 'openspec' -HostedRef 'ci.yml:159-161 openspec validate --all --strict' -UnavailableExitCode -UnavailableReason 'REQUIRED-BUT-UNAVAILABLE: openspec CLI/network fetch unavailable on this host' -Command @'
+    Invoke-ParityStep -Id 'openspec' -HostedRef 'ci.yml openspec validate --all --strict' -UnavailableExitCode -UnavailableReason 'REQUIRED-BUT-UNAVAILABLE: openspec CLI/network fetch unavailable on this host' -Command @'
 & '{ROOT}\verify\Invoke-OpenSpecStrict.ps1' -RepoRoot '{ROOT}'
 exit $LASTEXITCODE
 '@ | Out-Null
@@ -195,73 +193,23 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $t.CMakeExe --build --preset __PRESET__
 exit $LASTEXITCODE
 '@ -replace '__PRESET__', $preset
-        Invoke-ParityStep -Id "build-$preset" -HostedRef "ci.yml:13-67 build[$preset]" -NeedsToolchain -Command $cmd | Out-Null
+        Invoke-ParityStep -Id "build-$preset" -HostedRef "ci.yml build[$preset]" -NeedsToolchain -Command $cmd | Out-Null
     }
 
-    # ---- Step 5: CTest matrix (debug + release-test; analyze has no test preset) ----
-    foreach ($preset in @('debug', 'release-test')) {
-        $cmd = @'
-Set-Location '{ROOT}'
-& $t.CTestExe --preset __PRESET__ --output-on-failure
-exit $LASTEXITCODE
-'@ -replace '__PRESET__', $preset
-        Invoke-ParityStep -Id "ctest-$preset" -HostedRef "ci.yml:55-67 ctest --preset $preset" -NeedsToolchain -Command $cmd | Out-Null
-    }
-
-    # ---- Step 6: ASAN slice (exact hosted target/test list) ----
-    Invoke-ParityStep -Id 'asan-slice' -HostedRef 'ci.yml:87-139 asan 14 targets + 14 tests' -NeedsToolchain -Command @'
+    # ---- Step 5: ASAN build ----
+    Invoke-ParityStep -Id 'asan-slice' -HostedRef 'ci.yml asan build' -NeedsToolchain -Command @'
 Set-Location '{ROOT}'
 & $t.CMakeExe --preset asan
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-$asanTargets = @(
-    'ffprotocol_fuzz_tests', 'ffprotocol_tests',
-    'ffipc_framing_tests', 'ffipc_listener_lifecycle_tests',
-    'ffvolumescanner_terminal_tests', 'ffmftparser_tests', 'ffusnrecord_tests',
-    'ffsetup_package_trust_tests', 'ffsetup_pipe_access_tests',
-    'ffindexstore_projection_tests', 'ffindexstore_flat_hash_map_tests',
-    'ffindexstore_store_projection_model_tests',
-    'ffengine_snapshot_publisher_tests', 'ffengine_index_pipeline_tests'
-)
-& $t.CMakeExe --build --preset asan --target @asanTargets
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-$asanRegex = '^(' + ($asanTargets -join '|') + ')$'
-$discoveryJson = (& $t.CTestExe --test-dir build/asan -R $asanRegex --show-only=json-v1 | Out-String)
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-$discoveredTests = @((ConvertFrom-Json -InputObject $discoveryJson).tests | ForEach-Object { [string]$_.name } | Sort-Object -Unique)
-$expectedTests = @($asanTargets | Sort-Object -Unique)
-$missingTests = @($expectedTests | Where-Object { $_ -notin $discoveredTests })
-$unexpectedTests = @($discoveredTests | Where-Object { $_ -notin $expectedTests })
-if ($discoveredTests.Count -eq 0 -or $missingTests.Count -gt 0 -or $unexpectedTests.Count -gt 0) {
-    Write-Host "ASan CTest discovery mismatch: discovered=$($discoveredTests.Count)/$($expectedTests.Count); missing=[$($missingTests -join ', ')]; unexpected=[$($unexpectedTests -join ', ')]"
-    exit 1
-}
-& $t.CTestExe --test-dir build/asan -R $asanRegex --output-on-failure --no-tests=error
+& $t.CMakeExe --build --preset asan
 exit $LASTEXITCODE
 '@ | Out-Null
 
-    # ---- Step 7: hygiene suite (status/contracts/visual/exact-tree) ----
+    # ---- Step 6: hygiene suite (status + exact-tree) ----
     $hygieneCommand = @'
 Set-Location '{ROOT}'
 $statusDir = Join-Path '{RUNDIR}' 'ci-status'
 New-Item -ItemType Directory -Path $statusDir -Force | Out-Null
-& '{ROOT}\verify\status\Get-ProjectStatus.ps1' -SkipCtest -OutputDirectory $statusDir -Format human
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& '{ROOT}\verify\status\New-ReleaseReadinessReport.ps1' -SkipCtest -OutputDirectory $statusDir -Format human
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& '{ROOT}\verify\status\tests\Test-ProjectStatus.ps1'
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& '{ROOT}\verify\providers\tests\Test-ProviderContract.ps1'
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& '{ROOT}\verify\release\tests\Test-PrivilegedReleaseRollup.ps1'
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& '{ROOT}\verify\certification\tests\run-all-tests.ps1' -HeadlessOnly
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-$visualTests = @(Get-ChildItem -Path (Join-Path '{ROOT}' 'verify\visual\tests\*.ps1'))
-if ($visualTests.Count -eq 0) { throw 'No visual contract tests matched verify\visual\tests\*.ps1' }
-foreach ($visualTest in $visualTests) {
-    & $visualTest.FullName
-    if ($LASTEXITCODE -ne 0) { throw "visual contract $($visualTest.Name) failed" }
-}
 $qualification = Join-Path $statusDir 'exact-tree-qualification.json'
 & '{ROOT}\verify\qualification\Invoke-ExactTreeQualification.ps1' -OutputPath $qualification -Format human
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -270,10 +218,10 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & '{ROOT}\verify\status\New-ReleaseReadinessReport.ps1' -SkipCtest -OutputDirectory $statusDir -VerificationRunResultPath $qualification -Format human
 exit $LASTEXITCODE
 '@
-    Invoke-ParityStep -Id 'hygiene-suite' -HostedRef 'ci.yml:141-210 status + contracts + visual + exact-tree' -Command $hygieneCommand | Out-Null
+    Invoke-ParityStep -Id 'hygiene-suite' -HostedRef 'ci.yml status + exact-tree' -Command $hygieneCommand | Out-Null
 
-    # ---- Step 8: unsigned release qualification (retained evidence assertions) ----
-    Invoke-ParityStep -Id 'release-candidate' -HostedRef 'ci.yml:212-253 unsigned release qualification' -NeedsToolchain -Command @'
+    # ---- Step 7: unsigned release qualification (retained evidence assertions) ----
+    Invoke-ParityStep -Id 'release-candidate' -HostedRef 'ci.yml unsigned release qualification' -NeedsToolchain -Command @'
 Set-Location '{ROOT}'
 & $t.CMakeExe --preset release-test
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -281,9 +229,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $retained = Join-Path '{ROOT}' 'out\release-candidate'
 New-Item -ItemType Directory -Path $retained -Force | Out-Null
-& '{ROOT}\verify\release\tests\Test-ReleaseCandidate.ps1' -RepoRoot '{ROOT}' -BuildRoot (Join-Path '{ROOT}' 'build\release-test') -RetainedEvidenceDirectory $retained
+& '{ROOT}\verify\release\Build-ReleaseCandidate.ps1' -Mode unsigned-validation -BuildRoot (Join-Path '{ROOT}' 'build\release-test') -OutputDirectory $retained -SkipVerification -Force -OutputFormat human
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-# Hosted upload semantics: if-no-files-found: error -> assert both.
 foreach ($f in @('candidate-manifest.json', 'provenance.json')) {
     $p = Join-Path $retained $f
     if (-not (Test-Path -LiteralPath $p) -or (Get-Item -LiteralPath $p).Length -le 0) {

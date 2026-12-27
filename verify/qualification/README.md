@@ -79,9 +79,8 @@ resources, generator templates and added product inputs retain coverage checks.
 
 This proves equivalence of the Git-controlled executable inputs, not equality of
 mutable generated files, trusted cache provenance, compiler/SDK state, or binaries.
-Run `ffverify_executable_equivalence_ps_tests` for the owned positive/adversarial
-fixture matrix. Keep comparison results outside the compared source tree to avoid
-self-referential evidence commits.
+Keep comparison results outside the compared source tree to avoid self-referential
+evidence commits.
 
 Hosted GitHub Actions remains separate, stronger remote evidence for the complete CI
 matrix: each workflow checkout is bound to its `head_sha`, uses full history, and

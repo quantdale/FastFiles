@@ -157,11 +157,11 @@ struct Query {
     std::wstring primaryTerm;
     std::wstring simpleLiteralTerm;
     std::u16string simpleLiteralFolded;
-    // accelerate-startup-and-indexed-search-workloads D3: all >=3-char pure
-    // ASCII literal filename terms (from bare tokens or name: filters),
-    // ASCII-folded, for multi-term / literal+filter trigram candidate
-    // generation. Every surviving candidate is still verified by the
-    // canonical matcher.
+    // accelerate-startup-and-indexed-search-workloads D3 + Phase 1 Track 1A:
+    // pure ASCII literal filename terms (from bare tokens, name:/file:/dir:/
+    // category macros, and >=3-char literal runs from single-ext ext: and
+    // GlobName), ASCII-folded, for trigram and charMask64 candidate generation.
+    // Every surviving candidate is still verified by the canonical matcher.
     std::vector<std::u16string> foldedAsciiLiteralTerms;
     char16_t simpleLiteralAnchor = 0;
     size_t simpleLiteralAnchorIndex = 0;

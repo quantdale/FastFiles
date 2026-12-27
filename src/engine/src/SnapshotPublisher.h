@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -34,6 +35,10 @@ public:
     // fix-initial-snapshot-handshake: the generation committed by Start().
     // First content Publish() therefore returns kFirstGeneration + 1.
     static constexpr uint64_t kFirstGeneration = 1;
+    // Retain up to 4 preceding generation mappings across rapid publishes so
+    // a UI client catching up between SubscribeAck/NewGeneration and
+    // MapSnapshotGeneration never encounters a vanished mapping.
+    static constexpr size_t kMaxRetainedPreviousMappings = 4;
 
 #ifdef FF_SNAPSHOT_PUBLISHER_TESTING
     // fix-initial-snapshot-handshake failure-injection seams (test-only).
@@ -90,13 +95,17 @@ private:
     uint64_t PublishPayload(size_t payloadSize, const SnapshotWriter& writer,
                             PublishTimings* timings);
 
+    struct MappingSlot {
+        HANDLE mapping = nullptr;
+        uint8_t* view = nullptr;
+    };
+
     HANDLE mapping_ = nullptr;
     uint8_t* view_ = nullptr;
-    // Retain the immediately preceding generation mapping across one publish
-    // cycle so a client between SubscribeAck and MapSnapshotGeneration does not
-    // miss an in-flight rotation before NewGeneration catches up.
-    HANDLE previousMapping_ = nullptr;
-    uint8_t* previousView_ = nullptr;
+    // Retain the most recent previous generation mappings (up to
+    // kMaxRetainedPreviousMappings) so rapid refreshes do not invalidate a
+    // generation that a UI client is in the middle of mapping.
+    std::deque<MappingSlot> previousMappings_;
     std::wstring sectionPrefix_;
     std::atomic<uint64_t> generation_{0};
     mutable std::mutex publishMutex_;

@@ -21,11 +21,6 @@ constexpr float kHeaderHeightDip = 44.0f;
 constexpr float kCodeLineHeightDip = 18.0f;
 constexpr float kGutterWidthDip = 52.0f;
 
-float WindowDpiScale(HWND hwnd) {
-    const UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 96;
-    return dpi > 0 ? static_cast<float>(dpi) / 96.0f : 1.0f;
-}
-
 bool IsCommentLine(const std::wstring& trimmed) {
     return trimmed.rfind(L"//", 0) == 0 || trimmed.rfind(L"#", 0) == 0 ||
            trimmed.rfind(L"--", 0) == 0 || trimmed.rfind(L"/*", 0) == 0 ||
@@ -76,6 +71,21 @@ QuickLookWindow::~QuickLookWindow() {
     Close();
 }
 
+void QuickLookWindow::ApplyWindowChrome() {
+    if (!hwnd_ || !IsWindow(hwnd_)) return;
+    const bool highContrast = UiSystemHighContrast();
+    ApplyImmersiveDarkTitleBar(hwnd_, darkTheme_ && !highContrast);
+    static HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dwm) return;
+    using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    auto setAttr = reinterpret_cast<DwmSetWindowAttributeFn>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
+    if (!setAttr) return;
+    // Windows 11 compact floating utility corners: DWMWA_WINDOW_CORNER_PREFERENCE (33) = DWMWCP_ROUNDSMALL (3).
+    constexpr DWORD kDwmwaWindowCornerPreference = 33;
+    constexpr DWORD kDwmwcpRoundSmall = 3;
+    setAttr(hwnd_, kDwmwaWindowCornerPreference, &kDwmwcpRoundSmall, sizeof(kDwmwcpRoundSmall));
+}
+
 bool QuickLookWindow::Show(HWND owner, const std::vector<std::wstring>& siblingFiles, size_t initialIndex,
                            bool darkTheme, uint64_t previewLimitBytes) {
     if (siblingFiles.empty()) return false;
@@ -111,7 +121,7 @@ bool QuickLookWindow::Show(HWND owner, const std::vector<std::wstring>& siblingF
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             x, y, w, h, owner, nullptr, GetModuleHandleW(nullptr), this);
         if (!hwnd_) return false;
-        ApplyImmersiveDarkTitleBar(hwnd_, darkTheme_ && !UiSystemHighContrast());
+        ApplyWindowChrome();
 
         callbackAlive_ = std::make_shared<std::atomic<bool>>(true);
         const HWND targetHwnd = hwnd_;
@@ -125,7 +135,7 @@ bool QuickLookWindow::Show(HWND owner, const std::vector<std::wstring>& siblingF
                 }
             });
     } else {
-        ApplyImmersiveDarkTitleBar(hwnd_, darkTheme_ && !UiSystemHighContrast());
+        ApplyWindowChrome();
     }
 
     ShowWindow(hwnd_, SW_SHOW);
@@ -152,6 +162,8 @@ void QuickLookWindow::Close() {
         DestroyWindow(hwnd_);
     }
     hwnd_ = nullptr;
+    trackingMouseLeave_ = false;
+    hoveredBtn_ = -1;
     previewController_.reset();
     callbackAlive_.reset();
     if (owner_ && IsWindow(owner_) && IsWindowVisible(owner_)) {
@@ -180,7 +192,7 @@ bool QuickLookWindow::CloseIfMatchingPaths(const std::vector<std::wstring>& targ
 void QuickLookWindow::ApplyTheme(bool darkTheme) {
     darkTheme_ = darkTheme;
     if (hwnd_ && IsWindow(hwnd_)) {
-        ApplyImmersiveDarkTitleBar(hwnd_, darkTheme_ && !UiSystemHighContrast());
+        ApplyWindowChrome();
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
@@ -214,6 +226,7 @@ void QuickLookWindow::LoadCurrentFile() {
     const std::wstring title = FileNameOf(path) + L" \u2014 Quick Look";
     if (hwnd_) SetWindowTextW(hwnd_, title.c_str());
 
+    // Strict cloud-placeholder safety: never trigger OneDrive/cloud hydration.
     if (!currentIsDir_ && (IsCloudPlaceholderAttributes(fileAttrs) || IsDehydratedCloudPlaceholderPath(path))) {
         preview_.kind = PreviewKind::None;
         preview_.state = PreviewState::CloudPlaceholder;
@@ -274,21 +287,28 @@ void QuickLookWindow::EnsureD2DResources() {
             static_cast<UINT32>((std::max<LONG>)(1, rc.right - rc.left)),
             static_cast<UINT32>((std::max<LONG>)(1, rc.bottom - rc.top)));
         D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties();
-        const float dpi = 96.0f * WindowDpiScale(hwnd_);
+        const float dpi = 96.0f * UiDpiScaleForWindow(hwnd_);
         props.dpiX = dpi;
         props.dpiY = dpi;
-        d2dFactory_->CreateHwndRenderTarget(props, D2D1::HwndRenderTargetProperties(hwnd_, sz), &renderTarget_);
+        if (SUCCEEDED(d2dFactory_->CreateHwndRenderTarget(
+                props, D2D1::HwndRenderTargetProperties(hwnd_, sz), &renderTarget_)) && renderTarget_) {
+            renderTarget_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        }
     }
+    if (renderTarget_ && !solidBrush_) {
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), &solidBrush_);
+    }
+    const wchar_t* uiFont = ffui::ResolveUiTextFontFamily(dwriteFactory_.Get());
     if (!titleFormat_) {
-        dwriteFactory_->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        dwriteFactory_->CreateTextFormat(uiFont, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                          DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                         14.0f, L"", &titleFormat_);
+                                         UiMetrics::kFontSizeBody, L"", &titleFormat_);
         if (titleFormat_) titleFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
     if (!captionFormat_) {
-        dwriteFactory_->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+        dwriteFactory_->CreateTextFormat(uiFont, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                          DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                         12.0f, L"", &captionFormat_);
+                                         UiMetrics::kFontSizeCaption, L"", &captionFormat_);
         if (captionFormat_) captionFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
     if (!codeFormat_) {
@@ -321,7 +341,19 @@ void QuickLookWindow::EnsureD2DResources() {
 
 void QuickLookWindow::DiscardD2DResources() {
     previewBitmap_.Reset();
+    solidBrush_.Reset();
     renderTarget_.Reset();
+}
+
+ID2D1SolidColorBrush* QuickLookWindow::SolidBrush(D2D1_COLOR_F color) {
+    if (!solidBrush_ && renderTarget_) {
+        renderTarget_->CreateSolidColorBrush(color, &solidBrush_);
+        return solidBrush_.Get();
+    }
+    if (solidBrush_) {
+        solidBrush_->SetColor(color);
+    }
+    return solidBrush_.Get();
 }
 
 void QuickLookWindow::HitTestHeaderButton(float dipX, float dipY) {
@@ -341,50 +373,41 @@ void QuickLookWindow::HitTestHeaderButton(float dipX, float dipY) {
 
 void QuickLookWindow::Paint() {
     EnsureD2DResources();
-    if (!renderTarget_) return;
+    if (!renderTarget_ || !solidBrush_) return;
 
     const bool highContrast = UiSystemHighContrast();
     const UiTheme theme = GetUiTheme(darkTheme_);
     const D2D1_SIZE_F size = renderTarget_->GetSize();
 
+    // Resolved Fluent 2 palette colors (single cached solidBrush_ reused for all draws).
+    const D2D1_COLOR_F colCanvas = highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOW)) : theme.contentLayerOpaque;
+    const D2D1_COLOR_F colHeader = highContrast ? ToD2DColor(GetSysColor(COLOR_BTNFACE)) : theme.micaPlateOpaque;
+    const D2D1_COLOR_F colCardFill = highContrast ? ToD2DColor(GetSysColor(COLOR_BTNFACE)) : theme.cardFill;
+    const D2D1_COLOR_F colCardStroke = highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.cardStroke;
+    const D2D1_COLOR_F colHover = highContrast ? ToD2DColor(GetSysColor(COLOR_HIGHLIGHT)) : theme.controlHover;
+    const D2D1_COLOR_F colText = highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.text;
+    const D2D1_COLOR_F colTextSec = highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.textSecondary;
+    const D2D1_COLOR_F colTextTert = highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.textTertiary;
+    const D2D1_COLOR_F colTextDisabled = highContrast ? ToD2DColor(GetSysColor(COLOR_GRAYTEXT)) : theme.textDisabled;
+    const D2D1_COLOR_F colAccent = highContrast ? ToD2DColor(GetSysColor(COLOR_HIGHLIGHT)) : theme.accent;
+    const D2D1_COLOR_F colAccentHover = highContrast ? ToD2DColor(GetSysColor(COLOR_HIGHLIGHT)) : theme.accentHover;
+    const D2D1_COLOR_F colOnAccent = highContrast ? ToD2DColor(GetSysColor(COLOR_HIGHLIGHTTEXT)) : theme.textOnAccent;
+    const D2D1_COLOR_F colCloseHover = highContrast ? ToD2DColor(GetSysColor(COLOR_HIGHLIGHT)) : theme.closeHoverBg;
+    const D2D1_COLOR_F colCloseHoverText = highContrast
+        ? ToD2DColor(GetSysColor(COLOR_HIGHLIGHTTEXT))
+        : (darkTheme_ ? theme.text : theme.textOnAccent);
+    const D2D1_COLOR_F colComment = highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.success;
+    const D2D1_COLOR_F colKeyword = highContrast ? ToD2DColor(GetSysColor(COLOR_HIGHLIGHT)) : theme.accent;
+    const D2D1_COLOR_F colString = highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.warning;
+
     renderTarget_->BeginDraw();
-    renderTarget_->Clear(highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOW)) : theme.background);
-
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> surfaceBrush;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> borderBrush;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> textBrush;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> secBrush;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> accentBrush;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hoverBrush;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hoverTextBrush;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> commentBrush;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> keywordBrush;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> stringBrush;
-
-    renderTarget_->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_BTNFACE)) : theme.surfaceElevated, &surfaceBrush);
-    renderTarget_->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.dividerSubtle, &borderBrush);
-    renderTarget_->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.text, &textBrush);
-    renderTarget_->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT)) : theme.textSecondary, &secBrush);
-    renderTarget_->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_HIGHLIGHT)) : theme.accent, &accentBrush);
-    renderTarget_->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_HIGHLIGHT)) : theme.hoverOverlay, &hoverBrush);
-    renderTarget_->CreateSolidColorBrush(highContrast ? ToD2DColor(GetSysColor(COLOR_HIGHLIGHTTEXT)) : theme.text, &hoverTextBrush);
-    renderTarget_->CreateSolidColorBrush(
-        highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT))
-                     : (darkTheme_ ? D2D1::ColorF(0.45f, 0.72f, 0.45f, 1.0f) : D2D1::ColorF(0.10f, 0.48f, 0.16f, 1.0f)),
-        &commentBrush);
-    renderTarget_->CreateSolidColorBrush(
-        highContrast ? ToD2DColor(GetSysColor(COLOR_HIGHLIGHT))
-                     : (darkTheme_ ? D2D1::ColorF(0.42f, 0.68f, 0.98f, 1.0f) : D2D1::ColorF(0.05f, 0.30f, 0.72f, 1.0f)),
-        &keywordBrush);
-    renderTarget_->CreateSolidColorBrush(
-        highContrast ? ToD2DColor(GetSysColor(COLOR_WINDOWTEXT))
-                     : (darkTheme_ ? D2D1::ColorF(0.86f, 0.64f, 0.44f, 1.0f) : D2D1::ColorF(0.62f, 0.24f, 0.08f, 1.0f)),
-        &stringBrush);
+    renderTarget_->Clear(colCanvas);
 
     // Header bar
-    renderTarget_->FillRectangle(D2D1::RectF(0.0f, 0.0f, size.width, kHeaderHeightDip), surfaceBrush.Get());
+    renderTarget_->FillRectangle(D2D1::RectF(0.0f, 0.0f, size.width, kHeaderHeightDip), SolidBrush(colHeader));
     renderTarget_->DrawLine(D2D1::Point2F(0.0f, kHeaderHeightDip - 0.5f),
-                            D2D1::Point2F(size.width, kHeaderHeightDip - 0.5f), borderBrush.Get(), 1.0f);
+                            D2D1::Point2F(size.width, kHeaderHeightDip - 0.5f),
+                            SolidBrush(colCardStroke), 1.0f);
 
     // Header buttons on right
     const float btnH = 28.0f;
@@ -406,30 +429,47 @@ void QuickLookWindow::Paint() {
     headerBtnRects_[0] = D2D1::RectF(bx - 28.0f, btnY, bx, btnY + btnH);
 
     static const wchar_t* kBtnLabels[5] = {L"\uE76B", L"\uE76C", L"Open", L"Copy Path", L"\uE711"};
+    const bool hasSiblings = files_.size() > 1;
     for (int i = 0; i < 5; ++i) {
         const auto& r = headerBtnRects_[i];
-        D2D1_ROUNDED_RECT rr{r, 5.0f, 5.0f};
-        if (i == hoveredBtn_) {
-            renderTarget_->FillRoundedRectangle(&rr, hoverBrush.Get());
-        } else if (i == 2 && !highContrast) {
-            D2D1_COLOR_F accentSoft = theme.accent;
-            accentSoft.a = 0.20f;
-            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> ab;
-            if (SUCCEEDED(renderTarget_->CreateSolidColorBrush(accentSoft, &ab)) && ab) {
-                renderTarget_->FillRoundedRectangle(&rr, ab.Get());
+        const bool isHovered = (i == hoveredBtn_);
+        const bool isPrimary = (i == 2);
+        const bool isClose = (i == 4);
+        const bool isNavDisabled = (i == 0 || i == 1) && !hasSiblings;
+
+        D2D1_ROUNDED_RECT rr{r, UiMetrics::kRadiusControl, UiMetrics::kRadiusControl};
+        D2D1_COLOR_F fillCol = colCardFill;
+        D2D1_COLOR_F strokeCol = colCardStroke;
+        D2D1_COLOR_F labelCol = isNavDisabled ? colTextDisabled : colText;
+
+        if (isPrimary) {
+            fillCol = isHovered ? colAccentHover : colAccent;
+            strokeCol = fillCol;
+            labelCol = colOnAccent;
+        } else if (isClose && isHovered) {
+            fillCol = colCloseHover;
+            strokeCol = colCloseHover;
+            labelCol = colCloseHoverText;
+        } else if (isHovered && !isNavDisabled) {
+            fillCol = colHover;
+            if (highContrast) {
+                labelCol = colOnAccent;
             }
         }
-        renderTarget_->DrawRoundedRectangle(&rr, borderBrush.Get(), 1.0f);
+
+        renderTarget_->FillRoundedRectangle(&rr, SolidBrush(fillCol));
+        renderTarget_->DrawRoundedRectangle(&rr, SolidBrush(strokeCol), 1.0f);
+
         IDWriteTextFormat* fmt = (i == 0 || i == 1 || i == 4) ? glyphFormat_.Get() : captionFormat_.Get();
         if (fmt) {
-            DWRITE_TEXT_ALIGNMENT prev = fmt->GetTextAlignment();
+            const DWRITE_TEXT_ALIGNMENT prevAlign = fmt->GetTextAlignment();
+            const DWRITE_PARAGRAPH_ALIGNMENT prevPara = fmt->GetParagraphAlignment();
             fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            ID2D1SolidColorBrush* btnText = (i == hoveredBtn_ && highContrast)
-                ? hoverTextBrush.Get()
-                : ((i == 2) ? accentBrush.Get() : textBrush.Get());
-            renderTarget_->DrawText(kBtnLabels[i], static_cast<UINT32>(wcslen(kBtnLabels[i])), fmt, r, btnText);
-            fmt->SetTextAlignment(prev);
+            renderTarget_->DrawText(kBtnLabels[i], static_cast<UINT32>(wcslen(kBtnLabels[i])), fmt, r,
+                                    SolidBrush(labelCol));
+            fmt->SetTextAlignment(prevAlign);
+            fmt->SetParagraphAlignment(prevPara);
         }
     }
 
@@ -451,12 +491,12 @@ void QuickLookWindow::Paint() {
         }
         if (titleFormat_) {
             renderTarget_->DrawText(fname.c_str(), static_cast<UINT32>(fname.size()), titleFormat_.Get(),
-                                    D2D1::RectF(14.0f, 4.0f, titleRight, 24.0f), textBrush.Get(),
+                                    D2D1::RectF(14.0f, 4.0f, titleRight, 24.0f), SolidBrush(colText),
                                     D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
         if (captionFormat_) {
             renderTarget_->DrawText(meta.c_str(), static_cast<UINT32>(meta.size()), captionFormat_.Get(),
-                                    D2D1::RectF(14.0f, 23.0f, titleRight, 41.0f), secBrush.Get(),
+                                    D2D1::RectF(14.0f, 23.0f, titleRight, 41.0f), SolidBrush(colTextSec),
                                     D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
     }
@@ -466,11 +506,24 @@ void QuickLookWindow::Paint() {
     renderTarget_->PushAxisAlignedClip(bodyRect, D2D1_ANTIALIAS_MODE_ALIASED);
 
     if (loading_) {
+        const float bodyW = (std::max)(1.0f, size.width);
+        const float bodyH = (std::max)(1.0f, size.height - kHeaderHeightDip);
+        const float cardW = (std::min)(360.0f, (std::max)(160.0f, bodyW - 48.0f));
+        const float cardH = 84.0f;
+        const D2D1_RECT_F cardRect = D2D1::RectF(
+            (bodyW - cardW) * 0.5f,
+            kHeaderHeightDip + (bodyH - cardH) * 0.5f,
+            (bodyW + cardW) * 0.5f,
+            kHeaderHeightDip + (bodyH + cardH) * 0.5f);
+        const D2D1_ROUNDED_RECT cardRR{cardRect, UiMetrics::kRadiusSurface, UiMetrics::kRadiusSurface};
+        renderTarget_->FillRoundedRectangle(&cardRR, SolidBrush(colCardFill));
+        renderTarget_->DrawRoundedRectangle(&cardRR, SolidBrush(colCardStroke), 1.0f);
         if (titleFormat_) {
             titleFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             titleFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             const wchar_t* msg = L"Loading preview\u2026";
-            renderTarget_->DrawText(msg, static_cast<UINT32>(wcslen(msg)), titleFormat_.Get(), bodyRect, secBrush.Get());
+            renderTarget_->DrawText(msg, static_cast<UINT32>(wcslen(msg)), titleFormat_.Get(),
+                                    cardRect, SolidBrush(colTextSec));
             titleFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             titleFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         }
@@ -487,12 +540,15 @@ void QuickLookWindow::Paint() {
         const D2D1_RECT_F dest = D2D1::RectF(cx - drawW * 0.5f, cy - drawH * 0.5f,
                                              cx + drawW * 0.5f, cy + drawH * 0.5f);
         renderTarget_->DrawBitmap(previewBitmap_.Get(), dest, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        renderTarget_->DrawRectangle(dest, SolidBrush(colCardStroke), 1.0f);
     } else if (preview_.kind == PreviewKind::Text && !textLines_.empty() && codeFormat_) {
         const float contentH = size.height - kHeaderHeightDip;
         // Gutter background
-        renderTarget_->FillRectangle(D2D1::RectF(0.0f, kHeaderHeightDip, kGutterWidthDip, size.height), surfaceBrush.Get());
+        renderTarget_->FillRectangle(D2D1::RectF(0.0f, kHeaderHeightDip, kGutterWidthDip, size.height),
+                                     SolidBrush(colHeader));
         renderTarget_->DrawLine(D2D1::Point2F(kGutterWidthDip, kHeaderHeightDip),
-                                D2D1::Point2F(kGutterWidthDip, size.height), borderBrush.Get(), 1.0f);
+                                D2D1::Point2F(kGutterWidthDip, size.height),
+                                SolidBrush(colCardStroke), 1.0f);
         const size_t firstLine = static_cast<size_t>((std::max)(0.0f, textScrollY_ / kCodeLineHeightDip));
         const size_t visibleLines = static_cast<size_t>(contentH / kCodeLineHeightDip) + 2;
         const size_t endLine = (std::min)(textLines_.size(), firstLine + visibleLines);
@@ -501,22 +557,24 @@ void QuickLookWindow::Paint() {
             const std::wstring lnNum = std::to_wstring(ln + 1);
             codeFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
             renderTarget_->DrawText(lnNum.c_str(), static_cast<UINT32>(lnNum.size()), codeFormat_.Get(),
-                                    D2D1::RectF(4.0f, y, kGutterWidthDip - 8.0f, y + kCodeLineHeightDip), secBrush.Get());
+                                    D2D1::RectF(4.0f, y, kGutterWidthDip - 8.0f, y + kCodeLineHeightDip),
+                                    SolidBrush(colTextTert));
             codeFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
 
             const std::wstring& line = textLines_[ln];
             const std::wstring trimmed = TrimLeft(line);
-            ID2D1SolidColorBrush* lineBrush = textBrush.Get();
+            D2D1_COLOR_F lineCol = colText;
             if (!preview_.isArchiveListing) {
-                if (IsCommentLine(trimmed)) lineBrush = commentBrush.Get();
-                else if (IsHeadingOrSectionLine(trimmed) || StartsWithKeyword(trimmed)) lineBrush = keywordBrush.Get();
-                else if (!trimmed.empty() && (trimmed.front() == L'"' || trimmed.front() == L'\'')) lineBrush = stringBrush.Get();
+                if (IsCommentLine(trimmed)) lineCol = colComment;
+                else if (IsHeadingOrSectionLine(trimmed) || StartsWithKeyword(trimmed)) lineCol = colKeyword;
+                else if (!trimmed.empty() && (trimmed.front() == L'"' || trimmed.front() == L'\'')) lineCol = colString;
             } else if (ln == 0) {
-                lineBrush = accentBrush.Get();
+                lineCol = colAccent;
             }
             renderTarget_->DrawText(line.c_str(), static_cast<UINT32>(line.size()), codeFormat_.Get(),
                                     D2D1::RectF(kGutterWidthDip + 12.0f, y, size.width - 14.0f, y + kCodeLineHeightDip),
-                                    lineBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                                    SolidBrush(lineCol),
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
         // Thin scrollbar
         const float totalH = static_cast<float>(textLines_.size()) * kCodeLineHeightDip + 24.0f;
@@ -525,30 +583,65 @@ void QuickLookWindow::Paint() {
             const float maxScroll = (std::max)(1.0f, totalH - contentH);
             const float thumbY = kHeaderHeightDip + (contentH - thumbH) * std::clamp(textScrollY_ / maxScroll, 0.0f, 1.0f);
             D2D1_ROUNDED_RECT sb{D2D1::RectF(size.width - 7.0f, thumbY + 2.0f, size.width - 2.0f, thumbY + thumbH - 2.0f), 2.5f, 2.5f};
-            renderTarget_->FillRoundedRectangle(&sb, secBrush.Get());
+            renderTarget_->FillRoundedRectangle(&sb, SolidBrush(colTextTert));
         }
     } else {
-        // Metadata fallback card
+        // Fluent 2 centered metadata/state fallback card
         const std::wstring path = currentIndex_ < files_.size() ? files_[currentIndex_] : L"";
-        const std::wstring msg = preview_.state == PreviewState::CloudPlaceholder
-            ? std::wstring(ResolvePreviewStatePresentation(PreviewState::CloudPlaceholder).message)
-            : (preview_.state == PreviewState::TooLarge
-                ? L"File exceeds Quick Look preview size limit. Click Open to view."
-                : (currentIsDir_ ? L"Folder \u2014 press Enter in FastFiles to browse." : L"No inline preview available for this file type."));
+        std::wstring cardTitle;
+        std::wstring cardBody;
+        if (preview_.state == PreviewState::CloudPlaceholder) {
+            const auto pres = ResolvePreviewStatePresentation(PreviewState::CloudPlaceholder);
+            cardTitle = pres.title ? pres.title : L"Cloud file (online-only)";
+            cardBody = pres.message ? pres.message : L"Open to download this cloud file.";
+        } else if (preview_.state == PreviewState::TooLarge) {
+            cardTitle = L"Preview too large";
+            cardBody = L"File exceeds Quick Look preview size limit. Click Open to view.";
+        } else if (currentIsDir_) {
+            cardTitle = L"Folder";
+            cardBody = L"Press Enter in FastFiles to browse this folder.";
+        } else {
+            cardTitle = L"No inline preview available";
+            cardBody = L"FastFiles cannot display an inline preview for this file type.";
+        }
+
+        const float bodyW = (std::max)(1.0f, size.width);
+        const float bodyH = (std::max)(1.0f, size.height - kHeaderHeightDip);
+        const float cardW = (std::min)(540.0f, (std::max)(220.0f, bodyW - 48.0f));
+        const float cardH = 128.0f;
+        const D2D1_RECT_F cardRect = D2D1::RectF(
+            (bodyW - cardW) * 0.5f,
+            kHeaderHeightDip + (bodyH - cardH) * 0.5f,
+            (bodyW + cardW) * 0.5f,
+            kHeaderHeightDip + (bodyH + cardH) * 0.5f);
+        const D2D1_ROUNDED_RECT cardRR{cardRect, UiMetrics::kRadiusSurface, UiMetrics::kRadiusSurface};
+        renderTarget_->FillRoundedRectangle(&cardRR, SolidBrush(colCardFill));
+        renderTarget_->DrawRoundedRectangle(&cardRR, SolidBrush(colCardStroke), 1.0f);
+
+        const float padX = 20.0f;
         if (titleFormat_) {
             titleFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            renderTarget_->DrawText(msg.c_str(), static_cast<UINT32>(msg.size()), titleFormat_.Get(),
-                                    D2D1::RectF(24.0f, kHeaderHeightDip + (size.height - kHeaderHeightDip) * 0.42f,
-                                                size.width - 24.0f, size.height - 40.0f), secBrush.Get(),
-                                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            renderTarget_->DrawText(cardTitle.c_str(), static_cast<UINT32>(cardTitle.size()), titleFormat_.Get(),
+                                    D2D1::RectF(cardRect.left + padX, cardRect.top + 22.0f,
+                                                cardRect.right - padX, cardRect.top + 48.0f),
+                                    SolidBrush(colText),
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             titleFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
-        if (captionFormat_ && !path.empty()) {
+        if (captionFormat_) {
             captionFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            renderTarget_->DrawText(path.c_str(), static_cast<UINT32>(path.size()), captionFormat_.Get(),
-                                    D2D1::RectF(24.0f, kHeaderHeightDip + (size.height - kHeaderHeightDip) * 0.52f,
-                                                size.width - 24.0f, size.height - 20.0f), secBrush.Get(),
-                                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            renderTarget_->DrawText(cardBody.c_str(), static_cast<UINT32>(cardBody.size()), captionFormat_.Get(),
+                                    D2D1::RectF(cardRect.left + padX, cardRect.top + 54.0f,
+                                                cardRect.right - padX, cardRect.top + 78.0f),
+                                    SolidBrush(colTextSec),
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            if (!path.empty()) {
+                renderTarget_->DrawText(path.c_str(), static_cast<UINT32>(path.size()), captionFormat_.Get(),
+                                        D2D1::RectF(cardRect.left + padX, cardRect.top + 84.0f,
+                                                    cardRect.right - padX, cardRect.bottom - 16.0f),
+                                        SolidBrush(colTextTert),
+                                        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            }
             captionFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
     }
@@ -605,7 +698,7 @@ LRESULT QuickLookWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, L
         }
         case WM_THEMECHANGED:
         case WM_SETTINGCHANGE:
-            ApplyImmersiveDarkTitleBar(hwnd, darkTheme_ && !UiSystemHighContrast());
+            ApplyWindowChrome();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case kMsgPreviewReady: {
@@ -636,7 +729,7 @@ LRESULT QuickLookWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, L
             if (preview_.kind == PreviewKind::Text) {
                 RECT rc{};
                 GetClientRect(hwnd, &rc);
-                const float contentH = (rc.bottom - rc.top) / WindowDpiScale(hwnd) - kHeaderHeightDip;
+                const float contentH = static_cast<float>(rc.bottom - rc.top) / UiDpiScaleForWindow(hwnd) - kHeaderHeightDip;
                 const float maxScroll = (std::max)(0.0f, static_cast<float>(textLines_.size()) * kCodeLineHeightDip + 24.0f - contentH);
                 if (wParam == VK_DOWN) textScrollY_ = std::clamp(textScrollY_ + kCodeLineHeightDip * 2.0f, 0.0f, maxScroll);
                 else if (wParam == VK_UP) textScrollY_ = std::clamp(textScrollY_ - kCodeLineHeightDip * 2.0f, 0.0f, maxScroll);
@@ -661,9 +754,9 @@ LRESULT QuickLookWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, L
                 if (fitMode_ && previewBitmap_) {
                     RECT rc{};
                     GetClientRect(hwnd, &rc);
-                    const float dpi = WindowDpiScale(hwnd);
-                    const float availW = (std::max)(1.0f, (rc.right - rc.left) / dpi - 32.0f);
-                    const float availH = (std::max)(1.0f, (rc.bottom - rc.top) / dpi - kHeaderHeightDip - 32.0f);
+                    const float dpi = UiDpiScaleForWindow(hwnd);
+                    const float availW = (std::max)(1.0f, static_cast<float>(rc.right - rc.left) / dpi - 32.0f);
+                    const float availH = (std::max)(1.0f, static_cast<float>(rc.bottom - rc.top) / dpi - kHeaderHeightDip - 32.0f);
                     const D2D1_SIZE_F bs = previewBitmap_->GetSize();
                     zoom_ = (std::min)(1.0f, (std::min)(availW / bs.width, availH / bs.height));
                     fitMode_ = false;
@@ -674,7 +767,7 @@ LRESULT QuickLookWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, L
             } else if (preview_.kind == PreviewKind::Text) {
                 RECT rc{};
                 GetClientRect(hwnd, &rc);
-                const float contentH = (rc.bottom - rc.top) / WindowDpiScale(hwnd) - kHeaderHeightDip;
+                const float contentH = static_cast<float>(rc.bottom - rc.top) / UiDpiScaleForWindow(hwnd) - kHeaderHeightDip;
                 const float maxScroll = (std::max)(0.0f, static_cast<float>(textLines_.size()) * kCodeLineHeightDip + 24.0f - contentH);
                 textScrollY_ = std::clamp(textScrollY_ - (static_cast<float>(delta) / 120.0f) * kCodeLineHeightDip * 4.0f, 0.0f, maxScroll);
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -682,7 +775,7 @@ LRESULT QuickLookWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, L
             return 0;
         }
         case WM_LBUTTONDOWN: {
-            const float dpi = WindowDpiScale(hwnd);
+            const float dpi = UiDpiScaleForWindow(hwnd);
             const float x = static_cast<float>(GET_X_LPARAM(lParam)) / dpi;
             const float y = static_cast<float>(GET_Y_LPARAM(lParam)) / dpi;
             if (y <= kHeaderHeightDip) {
@@ -711,7 +804,7 @@ LRESULT QuickLookWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, L
             return 0;
         }
         case WM_LBUTTONDBLCLK: {
-            const float dpi = WindowDpiScale(hwnd);
+            const float dpi = UiDpiScaleForWindow(hwnd);
             const float y = static_cast<float>(GET_Y_LPARAM(lParam)) / dpi;
             if (y > kHeaderHeightDip && preview_.kind == PreviewKind::Image) {
                 fitMode_ = !fitMode_;
@@ -723,7 +816,16 @@ LRESULT QuickLookWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, L
             return 0;
         }
         case WM_MOUSEMOVE: {
-            const float dpi = WindowDpiScale(hwnd);
+            if (!trackingMouseLeave_) {
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                if (TrackMouseEvent(&tme) != FALSE) {
+                    trackingMouseLeave_ = true;
+                }
+            }
+            const float dpi = UiDpiScaleForWindow(hwnd);
             if (panning_) {
                 const int mx = GET_X_LPARAM(lParam);
                 const int my = GET_Y_LPARAM(lParam);
@@ -737,6 +839,13 @@ LRESULT QuickLookWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, L
             }
             return 0;
         }
+        case WM_MOUSELEAVE:
+            trackingMouseLeave_ = false;
+            if (hoveredBtn_ != -1) {
+                hoveredBtn_ = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
         case WM_LBUTTONUP:
             if (panning_) {
                 panning_ = false;
@@ -758,6 +867,8 @@ LRESULT QuickLookWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, L
             });
             DiscardD2DResources();
             hwnd_ = nullptr;
+            trackingMouseLeave_ = false;
+            hoveredBtn_ = -1;
             previewController_.reset();
             callbackAlive_.reset();
             return 0;

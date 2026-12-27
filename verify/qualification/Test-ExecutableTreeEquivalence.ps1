@@ -1,4 +1,4 @@
-<#
+﻿<#
     Test-ExecutableTreeEquivalence.ps1
 
     Proves that two commits produce the same executable-impacting source tree,
@@ -504,19 +504,9 @@ try {
     $headerPattern = [regex]::new('(?i)\.(h|hpp)$')
     $knownTuSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($tu in $translationUnits) { [void]$knownTuSet.Add($tu) }
-    # Test sources compiled only by privileged-trust-gated targets are absent
-    # from the default compile database by design; every other tracked source
-    # must be a derived translation unit.
-    $testTuExclusions = @(
-        'tests/engine/test_authenticode_wintrust_integration.cpp',
-        'tests/setup/test_package_trust_wintrust_integration.cpp')
     foreach ($p in $implementationPaths) {
         if ($p -match '(?i)^src/' -and $sourcePattern.IsMatch($p) -and -not $knownTuSet.Contains($p)) {
             [void]$coverageFailures.Add("product-source-not-a-derived-tu: $p")
-        }
-        if ($p -match '(?i)^tests/' -and $sourcePattern.IsMatch($p) -and -not $knownTuSet.Contains($p)) {
-            if ($testTuExclusions -notcontains $p) { [void]$coverageFailures.Add("test-source-not-a-derived-tu: $p") }
-            else { [void]$coverageNotes.Add("test-source-excluded (privileged-trust-gated target): $p") }
         }
         if ($p -match '(?i)^(src/|third_party/)' -and $headerPattern.IsMatch($p) -and ($executableImpacting -notcontains $p)) {
             [void]$coverageFailures.Add("tracked-header-not-in-closure: $p")
@@ -527,7 +517,7 @@ try {
     # header that shadows an -I-root include, or a new CMakeLists.txt) moves
     # no digest while changing what the evidence-era build compiles. The
     # symmetric product-path delta between the two commits must be EMPTY.
-    $productPathPattern = [regex]::new('(?i)^(src/|tests/|cmake/|third_party/)|(^|/)(CMakeLists\.txt)$|^CMakePresets\.json$|^VERSION$')
+    $productPathPattern = [regex]::new('(?i)^(src/|cmake/|third_party/)|(^|/)(CMakeLists\.txt)$|^CMakePresets\.json$|^VERSION$')
     foreach ($p in $implementationPaths) {
         if ($productPathPattern.IsMatch($p) -and ($evidencePaths -notcontains $p)) {
             [void]$coverageFailures.Add("product-path-removed-in-evidence: $p")

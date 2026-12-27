@@ -61,7 +61,7 @@
       "name": "asan",
       "inherits": "base",
       "displayName": "Debug + AddressSanitizer",
-      "description": "Debug build with MSVC AddressSanitizer for fuzz/test runs. CMAKE_CXX_FLAGS inlines the MSVC defaults (/DWIN32 /D_WINDOWS /GR /EHsc) because preset cache variables replace compiler-default flags rather than append; the repository-wide /W4 policy supplies the warning level, and /RTC1 is dropped from CMAKE_CXX_FLAGS_DEBUG (incompatible with /fsanitize=address).",
+      "description": "Debug build with MSVC AddressSanitizer. CMAKE_CXX_FLAGS inlines the MSVC defaults (/DWIN32 /D_WINDOWS /GR /EHsc) because preset cache variables replace compiler-default flags rather than append; the repository-wide /W4 policy supplies the warning level, and /RTC1 is dropped from CMAKE_CXX_FLAGS_DEBUG (incompatible with /fsanitize=address).",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_C_FLAGS": "/DWIN32 /D_WINDOWS /fsanitize=address",
@@ -82,22 +82,44 @@
   ],
   "testPresets": [
     {
-      "name": "debug",
+      "name": "tier1",
+      "displayName": "Tier 1 Fast Inner-Loop (Debug)",
       "configurePreset": "debug",
+      "filter": { "include": { "label": "^tier1$" } },
       "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error", "stopOnFailure": false, "jobs": 8 }
+      "execution": { "jobs": 8 }
     },
     {
-      "name": "release",
-      "configurePreset": "release",
+      "name": "smoke",
+      "displayName": "Tier 2 Milestone Smoke (Debug)",
+      "configurePreset": "debug",
+      "filter": { "include": { "label": "^tier2$" } },
       "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error", "stopOnFailure": false, "jobs": 8 }
+      "execution": { "jobs": 4 }
     },
     {
-      "name": "release-test",
+      "name": "release-test-tier1",
+      "displayName": "Tier 1 Fast Inner-Loop (Release-Test)",
       "configurePreset": "release-test",
+      "filter": { "include": { "label": "^tier1$" } },
       "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error", "stopOnFailure": false, "jobs": 8 }
+      "execution": { "jobs": 8 }
+    },
+    {
+      "name": "analyze-tier1",
+      "displayName": "Tier 1 Fast Inner-Loop (Analyze)",
+      "configurePreset": "analyze",
+      "filter": { "include": { "label": "^tier1$" } },
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 8 }
+    },
+    {
+      "name": "asan-tier1",
+      "displayName": "Tier 1 Fast Inner-Loop (ASan)",
+      "configurePreset": "asan",
+      "filter": { "include": { "label": "^tier1$" } },
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 8 }
     }
   ]
 }

@@ -22,12 +22,15 @@ namespace ffindexsvc {
 // Enumeration is driven by FSCTL_ENUM_USN_DATA (64 KB buffers), which
 // returns only in-use files, in MFT order -- one DeviceIoControl per
 // ~hundreds of records instead of one FSCTL_GET_NTFS_FILE_RECORD per MFT
-// slot, most of which would fail on unused slots. The full MFT record for
-// each enumerated FileReferenceNumber is still fetched individually via
-// FSCTL_GET_NTFS_FILE_RECORD (which the filesystem driver services by
-// locating and reading the correct on-disk MFT record -- this process
-// never hand-walks the $MFT's own non-resident data runs), then parsed
-// with MftParser.h's allowlisted, skip-and-continue-on-malformed-record
+// slot, most of which would fail on unused slots. When starting from
+// file reference 0 (full scan), the volume root directory (MFT record #5)
+// is explicitly fetched via FSCTL_GET_NTFS_FILE_RECORD (with a self-parented
+// fallback) because FSCTL_ENUM_USN_DATA can omit system record #5. The full
+// MFT record for each enumerated FileReferenceNumber is still fetched
+// individually via FSCTL_GET_NTFS_FILE_RECORD (which the filesystem driver
+// services by locating and reading the correct on-disk MFT record -- this
+// process never hand-walks the $MFT's own non-resident data runs), then
+// parsed with MftParser.h's allowlisted, skip-and-continue-on-malformed-record
 // logic (tasks.md 4.2/4.3). The record index still doubles as the resume
 // cursor (tasks.md 4.5/D8): resumeCursor is the 8-byte little-endian
 // opaque FSCTL_ENUM_USN_DATA file-reference cursor, empty meaning "start

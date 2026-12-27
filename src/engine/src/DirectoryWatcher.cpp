@@ -20,6 +20,10 @@ constexpr DWORD kNotifyFilter =
 // against a directory that changes faster than the buffer can drain.
 constexpr int kMaxConsecutiveWatchOverflows = 8;
 constexpr size_t kWatchBufferBytes = 64 * 1024;
+// Coalesce burst change notifications (e.g., builds or package installs) per
+// watched directory so rapid file storms cannot trigger hundreds of full
+// directory re-scans and snapshot publishes per second.
+constexpr std::chrono::milliseconds kWatchCoalesceWindow{75};
 
 using ReadDirectoryChangesExWFn = BOOL(WINAPI*)(
     HANDLE hDirectory,
@@ -266,7 +270,8 @@ bool DirectoryWatcher::WatchInternal(const std::wstring& path, ChangeCallback ch
             directoryHandle = CreateFileW(
                 apiPath.c_str(), FILE_LIST_DIRECTORY,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+                nullptr, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED | FILE_FLAG_OPEN_NO_RECALL, nullptr);
         }
         if (directoryHandle == INVALID_HANDLE_VALUE) {
             // e.g. permission-denied or path gone; the old dead entry (if
@@ -467,7 +472,57 @@ void DirectoryWatcher::WatchLoop(HANDLE directoryHandle, HANDLE stopEvent, const
     OVERLAPPED overlapped{};
     overlapped.hEvent = ioEvent;
 
-    const auto processCompletion = [&](DWORD error, DWORD bytesReturned, bool usedExtended) {
+    bool hasLastDispatch = false;
+    std::chrono::steady_clock::time_point lastDispatchAt{};
+    bool pendingNotify = false;
+    std::optional<DirectoryChangeEvent> pendingEvent;
+
+    const auto dispatchNotification = [&](const std::optional<DirectoryChangeEvent>& singleEvent) {
+        if (stopRequested->load()) return;
+        if (eventCallback) {
+            if (singleEvent.has_value()) {
+                eventCallback(*singleEvent);
+            } else {
+                DirectoryChangeEvent rescanEvent;
+                rescanEvent.directoryPath = path;
+                rescanEvent.overflowOrRescan = true;
+                eventCallback(rescanEvent);
+            }
+        } else if (changeCallback) {
+            changeCallback(path);
+        }
+        hasLastDispatch = true;
+        lastDispatchAt = std::chrono::steady_clock::now();
+    };
+
+    const auto queueOrDispatchNotification = [&](std::optional<DirectoryChangeEvent> singleEvent,
+                                                 const bool allowCoalesce) {
+        if (!allowCoalesce) {
+            pendingNotify = false;
+            pendingEvent.reset();
+            dispatchNotification(singleEvent);
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!pendingNotify && (!hasLastDispatch || (now - lastDispatchAt) >= kWatchCoalesceWindow)) {
+            dispatchNotification(singleEvent);
+            return;
+        }
+        if (!pendingNotify) {
+            pendingNotify = true;
+            pendingEvent = std::move(singleEvent);
+        } else if (pendingEvent.has_value() && singleEvent.has_value() &&
+                   !pendingEvent->overflowOrRescan && !singleEvent->overflowOrRescan &&
+                   (singleEvent->action == FILE_ACTION_ADDED || singleEvent->action == FILE_ACTION_MODIFIED) &&
+                   ffprotocol::WindowsPathEqual(pendingEvent->relativeFileName, singleEvent->relativeFileName)) {
+            pendingEvent = std::move(singleEvent);
+        } else {
+            pendingEvent.reset();
+        }
+    };
+
+    const auto processCompletion = [&](DWORD error, DWORD bytesReturned, bool usedExtended,
+                                       bool allowCoalesce) {
         if (stopRequested->load() || error == ERROR_OPERATION_ABORTED) {
             return false;
         }
@@ -479,19 +534,37 @@ void DirectoryWatcher::WatchLoop(HANDLE directoryHandle, HANDLE stopEvent, const
                 const bool parsed = usedExtended
                     ? ParseExtendedNotifications(bytePtr, bytesReturned, path, parsedEvents)
                     : ParseBasicNotifications(bytePtr, bytesReturned, path, parsedEvents);
-                if (parsed) {
-                    for (const auto& ev : parsedEvents) {
-                        if (stopRequested->load()) return false;
-                        eventCallback(ev);
+                if (parsed && !parsedEvents.empty()) {
+                    if (parsedEvents.size() == 1) {
+                        queueOrDispatchNotification(std::move(parsedEvents[0]), allowCoalesce);
+                    } else {
+                        // Deduplicate/coalesce multi-record batches to at most
+                        // one callback per buffer. Preserve single-file
+                        // metadata patching when every record in the batch
+                        // targets the exact same file; otherwise emit a single
+                        // coalesced directory rescan.
+                        const std::wstring& firstName = parsedEvents.front().relativeFileName;
+                        const bool singleFileUpdate = !firstName.empty() && std::all_of(
+                            parsedEvents.begin(), parsedEvents.end(),
+                            [&firstName](const DirectoryChangeEvent& ev) {
+                                return !ev.overflowOrRescan &&
+                                       (ev.action == FILE_ACTION_ADDED || ev.action == FILE_ACTION_MODIFIED) &&
+                                       ffprotocol::WindowsPathEqual(ev.relativeFileName, firstName);
+                            });
+                        if (singleFileUpdate) {
+                            queueOrDispatchNotification(std::move(parsedEvents.back()), allowCoalesce);
+                        } else {
+                            queueOrDispatchNotification(std::nullopt, allowCoalesce);
+                        }
                     }
                 } else {
-                    invokeRescan();
+                    queueOrDispatchNotification(std::nullopt, allowCoalesce);
                 }
             } else if (changeCallback) {
                 // Coalesced notification: the exact set of notify records
                 // isn't needed -- callers re-enumerate the whole directory
                 // and republish a snapshot generation.
-                changeCallback(path);
+                queueOrDispatchNotification(std::nullopt, allowCoalesce);
             }
             return true;
         }
@@ -511,7 +584,7 @@ void DirectoryWatcher::WatchLoop(HANDLE directoryHandle, HANDLE stopEvent, const
             ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::IndexingError,
                                           ffprotocol::DiagnosticCode::FFDIAG_WATCH_BUFFER_OVERFLOW,
                                           path, {}, L"watch-buffer-overflow", error, 0});
-            invokeRescan();
+            queueOrDispatchNotification(std::nullopt, false);
             if (stopRequested->load()) return false;
             if (consecutiveOverflows >= kMaxConsecutiveWatchOverflows) {
                 ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::IndexingError,
@@ -532,9 +605,12 @@ void DirectoryWatcher::WatchLoop(HANDLE directoryHandle, HANDLE stopEvent, const
         ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::IndexingError,
                                       ffprotocol::DiagnosticCode::FFDIAG_WATCH_TERMINAL_REFRESH,
                                       path, {}, L"watch-terminal-refresh", error, 0});
-        invokeRescan();
+        queueOrDispatchNotification(std::nullopt, false);
         return false;
     };
+
+    bool irpPending = false;
+    bool armedWithExtended = useExtendedInfo;
 
     while (!stopRequested->load()) {
 #ifdef FF_DIRECTORY_WATCHER_TESTING
@@ -542,69 +618,91 @@ void DirectoryWatcher::WatchLoop(HANDLE directoryHandle, HANDLE stopEvent, const
             const std::optional<DWORD> injectedError = testArmFailureProvider();
             if (injectedError.has_value()) {
                 signalStartup(false);
-                if (!processCompletion(*injectedError, 0, useExtendedInfo)) break;
+                if (!processCompletion(*injectedError, 0, useExtendedInfo, false)) break;
                 continue;
             }
         }
         if (testCompletionProvider) {
             const std::optional<TestCompletion> completion = testCompletionProvider();
             if (!completion.has_value()) break;
-            if (!processCompletion(completion->error, completion->bytesReturned, useExtendedInfo)) break;
+            if (!processCompletion(completion->error, completion->bytesReturned, useExtendedInfo, false)) break;
             continue;
         }
 #endif
-        ResetEvent(ioEvent);
-        overlapped = {};
-        overlapped.hEvent = ioEvent;
         DWORD bytesReturned = 0;
         BOOL started = FALSE;
         DWORD error = ERROR_SUCCESS;
-        bool armedWithExtended = useExtendedInfo;
 
-        if (useExtendedInfo && readDirChangesEx != nullptr) {
-            started = readDirChangesEx(
-                directoryHandle, buffer.data(), static_cast<DWORD>(kWatchBufferBytes), FALSE,
-                kNotifyFilter, &bytesReturned, &overlapped, nullptr,
-                ReadDirectoryNotifyExtendedInformation);
-            if (!started) {
-                error = GetLastError();
-                if (IsUnsupportedExtendedWatchError(error)) {
-                    // Fall back to standard ReadDirectoryChangesW BEFORE
-                    // signaling startup readiness, and remain on basic mode
-                    // for this watch entry.
-                    useExtendedInfo = false;
-                    armedWithExtended = false;
-                    ResetEvent(ioEvent);
-                    overlapped = {};
-                    overlapped.hEvent = ioEvent;
-                    bytesReturned = 0;
-                    error = ERROR_SUCCESS;
-                    started = ReadDirectoryChangesW(
-                        directoryHandle, buffer.data(), static_cast<DWORD>(kWatchBufferBytes), FALSE,
-                        kNotifyFilter, &bytesReturned, &overlapped, nullptr);
-                    if (!started) {
-                        error = GetLastError();
+        if (!irpPending) {
+            ResetEvent(ioEvent);
+            overlapped = {};
+            overlapped.hEvent = ioEvent;
+            armedWithExtended = useExtendedInfo;
+
+            if (useExtendedInfo && readDirChangesEx != nullptr) {
+                started = readDirChangesEx(
+                    directoryHandle, buffer.data(), static_cast<DWORD>(kWatchBufferBytes), FALSE,
+                    kNotifyFilter, &bytesReturned, &overlapped, nullptr,
+                    ReadDirectoryNotifyExtendedInformation);
+                if (!started) {
+                    error = GetLastError();
+                    if (IsUnsupportedExtendedWatchError(error)) {
+                        // Fall back to standard ReadDirectoryChangesW BEFORE
+                        // signaling startup readiness, and remain on basic mode
+                        // for this watch entry.
+                        useExtendedInfo = false;
+                        armedWithExtended = false;
+                        ResetEvent(ioEvent);
+                        overlapped = {};
+                        overlapped.hEvent = ioEvent;
+                        bytesReturned = 0;
+                        error = ERROR_SUCCESS;
+                        started = ReadDirectoryChangesW(
+                            directoryHandle, buffer.data(), static_cast<DWORD>(kWatchBufferBytes), FALSE,
+                            kNotifyFilter, &bytesReturned, &overlapped, nullptr);
+                        if (!started) {
+                            error = GetLastError();
+                        }
                     }
                 }
+            } else {
+                started = ReadDirectoryChangesW(
+                    directoryHandle, buffer.data(), static_cast<DWORD>(kWatchBufferBytes), FALSE,
+                    kNotifyFilter, &bytesReturned, &overlapped, nullptr);
+                if (!started) {
+                    error = GetLastError();
+                }
             }
-        } else {
-            started = ReadDirectoryChangesW(
-                directoryHandle, buffer.data(), static_cast<DWORD>(kWatchBufferBytes), FALSE,
-                kNotifyFilter, &bytesReturned, &overlapped, nullptr);
-            if (!started) {
-                error = GetLastError();
+
+            // Do not let callers race the first directory change with worker
+            // startup. A successful or pending call has armed the real watcher;
+            // an immediate failure has made the watch terminal and also releases
+            // the caller from the bounded startup wait.
+            signalStartup(started || error == ERROR_IO_PENDING);
+            if (started || error == ERROR_IO_PENDING) {
+                irpPending = true;
             }
         }
 
-        // Do not let callers race the first directory change with worker
-        // startup. A successful or pending call has armed the real watcher;
-        // an immediate failure has made the watch terminal and also releases
-        // the caller from the bounded startup wait.
-        signalStartup(started || error == ERROR_IO_PENDING);
+        if (irpPending) {
+            DWORD waitTimeoutMs = INFINITE;
+            if (pendingNotify) {
+                const auto now = std::chrono::steady_clock::now();
+                const auto target = lastDispatchAt + kWatchCoalesceWindow;
+                if (now >= target) {
+                    auto eventToDispatch = std::move(pendingEvent);
+                    pendingNotify = false;
+                    pendingEvent.reset();
+                    dispatchNotification(eventToDispatch);
+                    continue;
+                }
+                const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    target - now).count();
+                waitTimeoutMs = remainingMs > 0 ? static_cast<DWORD>(remainingMs) : DWORD{1};
+            }
 
-        if (started || error == ERROR_IO_PENDING) {
             const HANDLE waitHandles[] = {stopEvent, ioEvent};
-            const DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
+            const DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, waitTimeoutMs);
             if (waitResult == WAIT_OBJECT_0 || stopRequested->load()) {
                 // FF-P0-04: wait for the cancelled overlapped IRP to complete
                 // before breaking and destroying stack `overlapped` / heap `buffer`.
@@ -612,8 +710,19 @@ void DirectoryWatcher::WatchLoop(HANDLE directoryHandle, HANDLE stopEvent, const
                     DWORD unused = 0;
                     GetOverlappedResult(directoryHandle, &overlapped, &unused, TRUE);
                 }
+                irpPending = false;
                 break;
             }
+            if (waitResult == WAIT_TIMEOUT) {
+                if (pendingNotify) {
+                    auto eventToDispatch = std::move(pendingEvent);
+                    pendingNotify = false;
+                    pendingEvent.reset();
+                    dispatchNotification(eventToDispatch);
+                }
+                continue;
+            }
+            irpPending = false;
             if (waitResult != WAIT_OBJECT_0 + 1) {
                 error = GetLastError();
             } else if (!GetOverlappedResult(directoryHandle, &overlapped, &bytesReturned, FALSE)) {
@@ -628,7 +737,14 @@ void DirectoryWatcher::WatchLoop(HANDLE directoryHandle, HANDLE stopEvent, const
             continue;
         }
 
-        if (!processCompletion(error, bytesReturned, armedWithExtended)) break;
+        if (!processCompletion(error, bytesReturned, armedWithExtended, true)) break;
+    }
+    if (irpPending) {
+        if (CancelIoEx(directoryHandle, &overlapped) || GetLastError() != ERROR_NOT_FOUND) {
+            DWORD unused = 0;
+            GetOverlappedResult(directoryHandle, &overlapped, &unused, TRUE);
+        }
+        irpPending = false;
     }
     CloseHandle(ioEvent);
     finished->store(true);

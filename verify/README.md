@@ -6,17 +6,17 @@ Entry point: `verify/verify.ps1` (PowerShell 7+).
 
 ## Owner scope directive — 2026-09-04
 
-Vendor-specific VM-provider execution and testing are explicitly **out of scope** for FastFiles local completion and future verification campaigns unless the owner explicitly reverses this directive.
+Vendor-specific VM-provider execution is explicitly **out of scope** for FastFiles local completion and future verification campaigns unless the owner explicitly reverses this directive.
 
-Generic provider lifecycle/provenance/cleanup code and deterministic fake-adapter contract tests may remain repository infrastructure. They do **not** create a completion requirement for a specific VM provider, guest image, guest credential, guest channel, or end-to-end VM run.
+Generic provider lifecycle/provenance/cleanup code may remain repository infrastructure. It does **not** create a completion requirement for a specific VM provider, guest image, guest credential, guest channel, or end-to-end VM run.
 
-Do not add vendor-specific VM testing to current remaining-local-work lists, verification ladders, release-readiness gates, future-agent prompts, or operator runbooks under the current scope.
+Do not add vendor-specific VM execution to current remaining-local-work lists, verification ladders, release-readiness gates, future-agent prompts, or operator runbooks under the current scope.
 
 ## Verbs
 
 | Verb | Purpose |
 | --- | --- |
-| `build` | Configure/build/test supported local configurations. |
+| `build` | Configure and build supported local configurations. |
 | `install` | Run approved install/upgrade/repair/uninstall validation. |
 | `run` | Execute a capability suite and write a run tree. |
 | `diagnose` | Collect bounded diagnostics for a selected run. |
@@ -25,9 +25,9 @@ Do not add vendor-specific VM testing to current remaining-local-work lists, ver
 | `gate` | Resolve a change's gate policy against an explicitly selected run. |
 | `list` | Enumerate discovered capabilities and load diagnostics. |
 | `doctor` | Read-only environment/tool readiness inspection. |
-| `release-readiness` | Compose release-facing build/test/policy/runtime/external prerequisites. |
+| `release-readiness` | Compose release-facing build/policy/runtime/external prerequisites. |
 | `release-candidate` | Produce unsigned-validation candidate evidence or validate externally signed production inputs. |
-| `status` | Generate current project/frontier state from Git, OpenSpec, tests, and available evidence. |
+| `status` | Generate current project/frontier state from Git, OpenSpec, and available evidence. |
 
 Exit codes remain repository-defined: PASS, FAIL, SKIPPED/BLOCKED, HARNESS_ERROR, and explicitly not-yet-implemented states where applicable. Always trust the selected result artifact rather than console color alone.
 
@@ -49,8 +49,6 @@ The generic Environment Provider lifecycle is:
 with restore/rollback only where the selected external adapter explicitly supports it.
 
 Provider failures and cleanup failures are first-class evidence. An unavailable external provider never silently falls back to local execution. The `local` provider must remain safe and idempotent.
-
-Under current owner scope, generic provider contract/fake-adapter tests are allowed; **provider-specific VM execution is not required**.
 
 ## Hardening and destructive-operation rule
 
@@ -84,19 +82,11 @@ Authoritative evidence claiming committed provenance must bind to the intended c
 
 `verify.ps1 status` / `verify/status/Get-ProjectStatus.ps1` generate the current machine-readable project/frontier state. Current generated status and `openspec/lifecycle.json` take precedence over stale historical narrative.
 
-For in-scope certification work, distinguish:
-
-- `NOT_IMPLEMENTED` — local runner/machinery still incomplete;
-- `READY_EXTERNAL` — local machinery complete; only a real external prerequisite remains;
-- `EXECUTED` — real external evidence exists and validates.
-
-Owner-excluded vendor-specific VM work must not be projected as active local work solely because a provider-specific path is absent or unexecuted.
-
 ## Release readiness
 
-Release-facing composition must never infer production readiness from unsigned-validation, skipped lanes, test PKI, or unavailable external prerequisites.
+Release-facing composition must never infer production readiness from unsigned-validation, skipped lanes, or unavailable external prerequisites.
 
-Production signing uses only explicitly supplied authorized external material. Privileged NTFS certification must remain raw-read-only and requires real default MFT/USN observation plus fixture ground-truth comparison. Clean-host certification separates audit readiness from an actually executed candidate journey. Real vision review requires a configured real visual provider and sanitized inputs.
+Production signing uses only explicitly supplied authorized external material.
 
 ## Common commands
 
@@ -116,14 +106,10 @@ pwsh ./verify/verify.ps1 release-candidate -ReleaseMode unsigned-validation
 pwsh ./verify/status/New-ReleaseReadinessReport.ps1 -SkipCtest
 ```
 
-For fast test iteration from a plain `pwsh` shell (where `ctest` is not on `PATH`):
+For fast policy checks from a plain `pwsh` shell:
 
 ```powershell
-.\dev.ps1 check                                   # fast standalone policy & doc-drift checks
-.\dev.ps1 test-fast -Target <target>              # build & run one focused C++ test target
-.\dev.ps1 test-fast -Filter '^ffdoc_drift_tests$' # CTest-only PowerShell test without C++ rebuild
-# Or inside a Visual Studio x64 developer shell:
-ctest --test-dir build/debug -R <name> --output-on-failure
+.\dev.ps1 check
 ```
 
 Use production Release only in the authorized release workflow with real signing prerequisites.
@@ -133,5 +119,3 @@ Use production Release only in the authorized release workflow with real signing
 Live change lifecycle states (`active`, `completed`, `superseded`, `external-evidence-only`) and task dispositions are owned by `openspec/lifecycle.json` and projected by `pwsh ./verify/verify.ps1 status`. Do not hardcode frontier summaries here: `openspec/changes/` retains historical directories in-tree, so operators and agents must filter lifecycle states via `openspec/lifecycle.json` rather than inferring scope from directory presence.
 
 External-only prerequisites (elevated NTFS observation, physical display/DPI, clean-host install, production signing) remain tracked per change/task in `openspec/lifecycle.json` and are never inferred from unsigned local runs.
-
-Vendor-specific VM-provider testing is intentionally skipped and must not be reintroduced without an explicit owner scope change.

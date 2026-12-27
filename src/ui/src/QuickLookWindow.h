@@ -42,8 +42,10 @@ private:
 
     void LoadCurrentFile();
     void StepFile(int delta);
+    void ApplyWindowChrome();
     void EnsureD2DResources();
     void DiscardD2DResources();
+    ID2D1SolidColorBrush* SolidBrush(D2D1_COLOR_F color);
     void Paint();
     void RebuildLines();
     void HitTestHeaderButton(float dipX, float dipY);
@@ -72,14 +74,16 @@ private:
     bool panning_ = false;
     POINT lastMouse_{};
 
-    // Text scroll state (DIPs)
+    // Text scroll & hover state (DIPs)
     float textScrollY_ = 0.0f;
     int hoveredBtn_ = -1;
+    bool trackingMouseLeave_ = false;
 
     // D2D / DirectWrite resources
     Microsoft::WRL::ComPtr<ID2D1Factory> d2dFactory_;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwriteFactory_;
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> renderTarget_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> solidBrush_;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> previewBitmap_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> titleFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> captionFormat_;

@@ -1,6 +1,6 @@
 # FastFiles end-user acceptance
 
-This is the repeatable checklist for using FastFiles as a daily Windows file manager. It is intentionally separate from unit/CTest coverage and from the historical production-readiness audit. A scenario is only `PASS` when its stated evidence exists; `BLOCKED-EXTERNAL` is not a pass.
+This is the repeatable checklist for using FastFiles as a daily Windows file manager. A scenario is only `PASS` when its stated evidence exists; `BLOCKED-EXTERNAL` is not a pass.
 
 ## Run contract
 
@@ -67,7 +67,6 @@ Mutating scenarios MUST use a marked disposable root. After the session, reset i
 ### UA-011–UA-014: environment and scale
 
 - [ ] Record OS/build, architecture, DPI, theme, High Contrast, animations, monitor topology, service/engine state, fixture profile, and executable hashes.
-- [x] Run bounded performance/soak measurements; compare only like-for-like fixture and build configurations (see `docs/benchmarks/` summaries).
 - [ ] Mark signing, elevation, clean-host, VM, network, removable, and unavailable display settings as external rather than inferred.
 
 ## Evidence and finding rules

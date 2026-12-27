@@ -1,4 +1,8 @@
 #include "Renderer.h"
+#include "UITheme.h"
+
+#include <algorithm>
+#include <dxgi1_3.h>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -15,8 +19,12 @@ bool Renderer::Initialize(HWND hwnd) {
 
     RECT clientRect{};
     GetClientRect(hwnd, &clientRect);
-    width_ = static_cast<UINT>(clientRect.right - clientRect.left);
-    height_ = static_cast<UINT>(clientRect.bottom - clientRect.top);
+    const int rawWidth = clientRect.right - clientRect.left;
+    const int rawHeight = clientRect.bottom - clientRect.top;
+    // Minimized launches report a 0x0 client rect; clamping to >= 1x1 prevents
+    // CreateSwapChainForComposition from failing at startup.
+    width_ = static_cast<UINT>((std::max)(rawWidth, 1));
+    height_ = static_cast<UINT>((std::max)(rawHeight, 1));
 
     return CreateDeviceChain();
 }
@@ -25,8 +33,13 @@ bool Renderer::Initialize(HWND hwnd) {
 // both by Initialize() and by device-loss recovery (RecreateDeviceChain), so
 // a TDR or adapter change rebuilds everything the init path builds.
 bool Renderer::CreateDeviceChain() {
-    // Release the previous chain first: the DirectComposition target is bound
-    // to hwnd_, and a new target for the same HWND requires the old one gone.
+    width_ = (std::max)(width_, 1u);
+    height_ = (std::max)(height_, 1u);
+
+    // Release device-bound resources and the previous chain first: the
+    // DirectComposition target is bound to hwnd_, and a new target for the
+    // same HWND requires the old one gone.
+    sharedBrush_.Reset();
     d2dContext_.Reset();
     d2dDevice_.Reset();
     dxgiDevice_.Reset();
@@ -67,14 +80,15 @@ bool Renderer::CreateDeviceChain() {
     if (FAILED(d2dDevice_->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &d2dContext_))) {
         return false;
     }
-    ApplyDpi();
-    // DirectWrite factories are device-independent too; create once.
+    // DirectWrite factories are device-independent too; create once before
+    // ApplyDpi() so text rendering params are configured immediately.
     if (dwriteFactory_ == nullptr) {
         if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                         reinterpret_cast<IUnknown**>(dwriteFactory_.GetAddressOf())))) {
             return false;
         }
     }
+    ApplyDpi();
 
     ComPtr<IDXGIAdapter> adapter;
     if (FAILED(dxgiDevice_->GetAdapter(&adapter)) || FAILED(adapter->GetParent(IID_PPV_ARGS(&dxgiFactory_)))) {
@@ -115,6 +129,40 @@ bool Renderer::CreateDeviceChain() {
     dcompDevice_->Commit();
 
     return CreateTargetBitmap();
+}
+
+void Renderer::ConfigureTextRendering() {
+    if (!d2dContext_) {
+        return;
+    }
+    // Grayscale AA avoids ClearType RGB alpha fringes on premultiplied
+    // DirectComposition swap chains composited over Mica Alt.
+    d2dContext_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+    if (!dwriteFactory_) {
+        return;
+    }
+    ComPtr<IDWriteRenderingParams> monitorParams;
+    HMONITOR monitor = (hwnd_ != nullptr && IsWindow(hwnd_))
+        ? MonitorFromWindow(hwnd_, MONITOR_DEFAULTTOPRIMARY)
+        : nullptr;
+    if (monitor == nullptr ||
+        FAILED(dwriteFactory_->CreateMonitorRenderingParams(monitor, &monitorParams))) {
+        dwriteFactory_->CreateRenderingParams(&monitorParams);
+    }
+
+    const float gamma = monitorParams ? monitorParams->GetGamma() : 1.8f;
+    ComPtr<IDWriteRenderingParams> customParams;
+    if (SUCCEEDED(dwriteFactory_->CreateCustomRenderingParams(
+            gamma,
+            1.0f,
+            0.0f,
+            DWRITE_PIXEL_GEOMETRY_FLAT,
+            DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+            &customParams)) &&
+        customParams) {
+        d2dContext_->SetTextRenderingParams(customParams.Get());
+    }
 }
 
 bool Renderer::CreateTargetBitmap() {
@@ -159,6 +207,9 @@ void Renderer::Resize(UINT width, UINT height) {
 }
 
 bool Renderer::RecreateSwapChainAndTarget() {
+    width_ = (std::max)(width_, 1u);
+    height_ = (std::max)(height_, 1u);
+
     // Detach the (now stale) target bitmap before replacing the swap chain.
     d2dContext_->SetTarget(nullptr);
 
@@ -200,20 +251,132 @@ void Renderer::ApplyDpi() {
     // high-DPI displays. Querying the window rather than the system handles
     // per-monitor differences correctly when the window is moved across
     // monitors of different scales. At 100% scaling (96 DPI) this is a no-op.
-    if (d2dContext_) {
-        UINT dpi = 96;
-        if (hwnd_ != nullptr) {
-            HMODULE user32 = GetModuleHandleW(L"user32.dll");
-            if (user32) {
-                using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
-                auto getDpi = reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(user32, "GetDpiForWindow"));
-                if (getDpi) {
-                    dpi = getDpi(hwnd_);
+    UINT dpi = 96;
+    if (hwnd_ != nullptr && IsWindow(hwnd_)) {
+        HMODULE user32 = GetModuleHandleW(L"user32.dll");
+        if (user32) {
+            using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+            auto getDpi = reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(user32, "GetDpiForWindow"));
+            if (getDpi) {
+                const UINT windowDpi = getDpi(hwnd_);
+                if (windowDpi != 0) {
+                    dpi = windowDpi;
                 }
             }
         }
-        const float scale = static_cast<float>(dpi) / 96.0f;
-        d2dContext_->SetDpi(96.0f * scale, 96.0f * scale);
+    }
+    dpiScale_ = static_cast<float>(dpi) / 96.0f;
+    if (d2dContext_) {
+        const float dpiFloat = static_cast<float>(dpi);
+        d2dContext_->SetDpi(dpiFloat, dpiFloat);
+        ConfigureTextRendering();
+    }
+}
+
+ID2D1SolidColorBrush* Renderer::SolidBrush(D2D1_COLOR_F color) {
+    if (!d2dContext_) {
+        return nullptr;
+    }
+    if (!sharedBrush_) {
+        if (FAILED(d2dContext_->CreateSolidColorBrush(color, &sharedBrush_))) {
+            return nullptr;
+        }
+        return sharedBrush_.Get();
+    }
+    sharedBrush_->SetColor(color);
+    return sharedBrush_.Get();
+}
+
+IDWriteTextFormat* Renderer::GetTextFormat(TextStyle style) {
+    const size_t idx = static_cast<size_t>(style);
+    if (idx >= textFormats_.size()) {
+        return nullptr;
+    }
+    if (textFormats_[idx]) {
+        return textFormats_[idx].Get();
+    }
+    if (!dwriteFactory_) {
+        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                       reinterpret_cast<IUnknown**>(dwriteFactory_.GetAddressOf())))) {
+            return nullptr;
+        }
+    }
+
+    bool isIcon = false;
+    float sizeDip = UiMetrics::kFontSizeBody;
+    DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_REGULAR;
+    switch (style) {
+        case TextStyle::Caption:
+            sizeDip = UiMetrics::kFontSizeCaption;
+            weight = DWRITE_FONT_WEIGHT_REGULAR;
+            break;
+        case TextStyle::Body:
+            sizeDip = UiMetrics::kFontSizeBody;
+            weight = DWRITE_FONT_WEIGHT_REGULAR;
+            break;
+        case TextStyle::BodySemibold:
+            sizeDip = UiMetrics::kFontSizeBody;
+            weight = DWRITE_FONT_WEIGHT_SEMI_BOLD;
+            break;
+        case TextStyle::Subtitle:
+            sizeDip = UiMetrics::kFontSizeSubtitle;
+            weight = DWRITE_FONT_WEIGHT_SEMI_BOLD;
+            break;
+        case TextStyle::Title:
+            sizeDip = UiMetrics::kFontSizeTitle;
+            weight = DWRITE_FONT_WEIGHT_SEMI_BOLD;
+            break;
+        case TextStyle::Icon10: isIcon = true; sizeDip = 10.0f; break;
+        case TextStyle::Icon12: isIcon = true; sizeDip = 12.0f; break;
+        case TextStyle::Icon14: isIcon = true; sizeDip = 14.0f; break;
+        case TextStyle::Icon16: isIcon = true; sizeDip = 16.0f; break;
+        case TextStyle::Icon20: isIcon = true; sizeDip = 20.0f; break;
+        case TextStyle::Icon24: isIcon = true; sizeDip = 24.0f; break;
+        case TextStyle::Icon40: isIcon = true; sizeDip = 40.0f; break;
+    }
+
+    const wchar_t* primaryFamily = isIcon
+        ? ResolveUiIconFontFamily(dwriteFactory_.Get())
+        : ResolveUiTextFontFamily(dwriteFactory_.Get());
+    const wchar_t* fallbackFamily = isIcon ? L"Segoe MDL2 Assets" : L"Segoe UI";
+
+    ComPtr<IDWriteTextFormat> format;
+    HRESULT hr = dwriteFactory_->CreateTextFormat(
+        primaryFamily, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+        sizeDip, L"", &format);
+    if (FAILED(hr)) {
+        format.Reset();
+        hr = dwriteFactory_->CreateTextFormat(
+            fallbackFamily, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            sizeDip, L"", &format);
+    }
+    if (FAILED(hr) || !format) {
+        return nullptr;
+    }
+
+    format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    if (isIcon) {
+        format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    } else {
+        ComPtr<IDWriteInlineObject> ellipsis;
+        if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(format.Get(), &ellipsis)) && ellipsis) {
+            const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            format->SetTrimming(&trimming, ellipsis.Get());
+        }
+    }
+
+    textFormats_[idx] = std::move(format);
+    return textFormats_[idx].Get();
+}
+
+void Renderer::TrimMemory() {
+    if (!dxgiDevice_) {
+        return;
+    }
+    ComPtr<IDXGIDevice3> dxgiDevice3;
+    if (SUCCEEDED(dxgiDevice_.As(&dxgiDevice3)) && dxgiDevice3) {
+        dxgiDevice3->Trim();
     }
 }
 

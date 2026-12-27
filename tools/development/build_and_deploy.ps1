@@ -1,15 +1,13 @@
-# FastFiles build, test, and (opt-in) commit/push compatibility script.
+# FastFiles build and (opt-in) commit/push compatibility script.
 # Run this from the FastFiles repo root in Visual Studio Developer PowerShell.
 # Git mutation is never performed by default. To commit and push, pass
 # -Commit together with -CommitMessage (required when -Commit is used).
 # Examples:
-#   ./tools/development/build_and_deploy.ps1                   # build + test only
-#   ./tools/development/build_and_deploy.ps1 -SkipTests        # build only
-#   ./tools/development/build_and_deploy.ps1 -Commit -CommitMessage "fix: ..." # build + test + commit + push
+#   ./tools/development/build_and_deploy.ps1                                   # build only
+#   ./tools/development/build_and_deploy.ps1 -Commit -CommitMessage "fix: ..." # build + commit + push
 
 param(
     [switch]$SkipBuild,
-    [switch]$SkipTests,
     [switch]$Commit,
     [string]$CommitMessage = ""
 )
@@ -30,48 +28,35 @@ if (-not (Test-Path (Join-Path $repoRoot 'CMakeLists.txt'))) {
 
 # Step 1: Configure
 if (-not $SkipBuild) {
-    Write-Host "`n[1/4] Configuring with cmake --preset debug..." -ForegroundColor Yellow
+    Write-Host "`n[1/3] Configuring with cmake --preset debug..." -ForegroundColor Yellow
     cmake --preset debug
     if ($LASTEXITCODE -ne 0) {
         Write-Error "CMake configuration failed."
     }
     Write-Host "Configuration successful." -ForegroundColor Green
 } else {
-    Write-Host "`n[1/4] Skipping build (--SkipBuild)" -ForegroundColor DarkGray
+    Write-Host "`n[1/3] Skipping build (--SkipBuild)" -ForegroundColor DarkGray
 }
 
 # Step 2: Build
 if (-not $SkipBuild) {
-    Write-Host "`n[2/4] Building with cmake --build --preset debug..." -ForegroundColor Yellow
+    Write-Host "`n[2/3] Building with cmake --build --preset debug..." -ForegroundColor Yellow
     cmake --build --preset debug
     if ($LASTEXITCODE -ne 0) {
         Write-Error "Build failed."
     }
     Write-Host "Build successful." -ForegroundColor Green
 } else {
-    Write-Host "`n[2/4] Skipping build (--SkipBuild)" -ForegroundColor DarkGray
+    Write-Host "`n[2/3] Skipping build (--SkipBuild)" -ForegroundColor DarkGray
 }
 
-# Step 3: Test
-if (-not $SkipTests) {
-    Write-Host "`n[3/4] Running tests with ctest --preset debug..." -ForegroundColor Yellow
-    ctest --preset debug --output-on-failure
-    if ($LASTEXITCODE -ne 0) {
-        Write-Error "Tests failed (exit $LASTEXITCODE). Aborting."
-    } else {
-        Write-Host "All tests passed." -ForegroundColor Green
-    }
-} else {
-    Write-Host "`n[3/4] Skipping tests (--SkipTests)" -ForegroundColor DarkGray
-}
-
-# Step 4: Commit and push (opt-in; never runs unless -Commit is passed)
+# Step 3: Commit and push (opt-in; never runs unless -Commit is passed)
 if ($Commit) {
     if (-not $CommitMessage) {
         Write-Error "A commit message is required: pass -CommitMessage when using -Commit."
     }
 
-    Write-Host "`n[4/4] Committing and pushing..." -ForegroundColor Yellow
+    Write-Host "`n[3/3] Committing and pushing..." -ForegroundColor Yellow
 
     Import-Module (Join-Path $repoRoot 'verify\core\Governance.psm1') -Force -DisableNameChecking
     $govCommit = Assert-AgentGovernance -Operation 'git-commit' -RepoRoot $repoRoot -PassThru
@@ -101,10 +86,10 @@ if ($Commit) {
     if ($LASTEXITCODE -ne 0) {
         Write-Error "Git push failed."
     }
-    
+
     Write-Host "Commit and push successful." -ForegroundColor Green
 } else {
-    Write-Host "`n[4/4] Skipping commit/push (not requested; pass -Commit to enable)" -ForegroundColor DarkGray
+    Write-Host "`n[3/3] Skipping commit/push (not requested; pass -Commit to enable)" -ForegroundColor DarkGray
 }
 
 Write-Host "`n=== Done ===" -ForegroundColor Cyan

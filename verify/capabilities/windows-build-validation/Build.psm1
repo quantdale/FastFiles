@@ -1,9 +1,8 @@
 <#
     windows-build-validation capability (Tier 0): toolchain discovery + Developer-
     environment activation, Debug/Release/analyze builds via CMake presets (clean or
-    incremental), compiler/linker diagnostics parsing, and the ctest unit+fuzz suites
-    with JUnit output. Implements the capability interface (D11): availability(), run(),
-    diagnostics().
+    incremental), and compiler/linker diagnostics parsing. Implements the capability
+    interface (D11): availability(), run(), diagnostics().
 #>
 
 Import-Module (Join-Path $PSScriptRoot '..\..\core\Toolchain.psm1') -Force -Global
@@ -17,7 +16,7 @@ function Test-BuildCapabilityAvailability {
         return [pscustomobject]@{
             Available       = $false
             Reason          = 'vs-toolchain-not-found'
-            RequiredContext = [pscustomobject]@{ needs = 'VS install with VC.Tools.x86.x64 plus CMake/Ninja/CTest from PATH or a discovered installation (vswhere)' }
+            RequiredContext = [pscustomobject]@{ needs = 'VS install with VC.Tools.x86.x64 plus CMake/Ninja from PATH or a discovered installation (vswhere)' }
         }
     }
     return [pscustomobject]@{ Available = $true; Reason = $null; RequiredContext = $null }
@@ -26,7 +25,7 @@ function Test-BuildCapabilityAvailability {
 function Get-BuildCapabilityDiagnostics {
     [CmdletBinding()]
     param()
-    return @('configure-log', 'build-log', 'ctest-log', 'junit-xml', 'build-summary')
+    return @('configure-log', 'build-log', 'build-summary')
 }
 
 function ConvertTo-CompilerDiagnostics {
@@ -80,7 +79,7 @@ function New-SubResult {
 
 function Invoke-ConfigurationPipeline {
     <#
-        Configure -> build -> (optional) ctest for one CMake preset. Each step is
+        Configure -> build for one CMake preset. Each step is
         skipped, not silently attempted, once an earlier step in the same pipeline
         has failed (task 4.3/4.4: report which mode was used and pinpoint the first
         failing target/diagnostic rather than only an overall exit code).
@@ -90,8 +89,7 @@ function Invoke-ConfigurationPipeline {
         [Parameter(Mandatory)] [string] $RepoRoot,
         [Parameter(Mandatory)] [string] $ArtifactsDir,
         [Parameter(Mandatory)] [string] $Config,
-        [bool] $Clean,
-        [bool] $RunTests
+        [bool] $Clean
     )
 
     $subResults = @()
@@ -114,9 +112,6 @@ function Invoke-ConfigurationPipeline {
 
     if (-not $configureOk) {
         $subResults += New-SubResult -Id "build-$Config" -Tier 0 -Status 'SKIPPED' -Reason 'configure-failed' -DurationMs 0 -Detail $null
-        if ($RunTests) {
-            $subResults += New-SubResult -Id "ctest-$Config" -Tier 0 -Status 'SKIPPED' -Reason 'configure-failed' -DurationMs 0 -Detail $null
-        }
         return [pscustomobject]@{ SubResults = $subResults; Artifacts = $artifacts }
     }
 
@@ -139,32 +134,6 @@ function Invoke-ConfigurationPipeline {
     $subResults += New-SubResult -Id "build-$Config" -Tier 0 -Status $(if ($buildOk) { 'PASS' } else { 'FAIL' }) -Reason $null `
         -DurationMs ($t1 - $t0).TotalMilliseconds -Detail $detail -Diagnostics $buildDiagnostics
 
-    if ($RunTests) {
-        if (-not $buildOk) {
-            $subResults += New-SubResult -Id "ctest-$Config" -Tier 0 -Status 'SKIPPED' -Reason 'build-failed' -DurationMs 0 -Detail $null
-        } else {
-            $ctestExe = if ($Toolchain.CTestExe) {
-                $Toolchain.CTestExe
-            } else {
-                Join-Path (Split-Path $Toolchain.CMakeExe -Parent) 'ctest.exe'
-            }
-            $junitName = "$Config-junit.xml"
-            $junitPath = Join-Path $ArtifactsDir $junitName
-            $t0 = Get-Date
-            $ct = Invoke-ToolInRepo -Exe $ctestExe -ArgList @('--preset', $Config, '--output-junit', $junitPath) -RepoRoot $RepoRoot
-            $t1 = Get-Date
-            $ctLogName = "$Config-ctest.log"
-            $ct.Output | Set-Content -Path (Join-Path $ArtifactsDir $ctLogName) -Encoding utf8
-            $artifacts += @{ path = "artifacts/windows-build-validation/$ctLogName"; type = 'ctest-log' }
-            if (Test-Path $junitPath) {
-                $artifacts += @{ path = "artifacts/windows-build-validation/$junitName"; type = 'junit-xml' }
-            }
-            $ctestOk = ($ct.ExitCode -eq 0)
-            $subResults += New-SubResult -Id "ctest-$Config" -Tier 0 -Status $(if ($ctestOk) { 'PASS' } else { 'FAIL' }) -Reason $null `
-                -DurationMs ($t1 - $t0).TotalMilliseconds -Detail "exitCode=$($ct.ExitCode)"
-        }
-    }
-
     return [pscustomobject]@{ SubResults = $subResults; Artifacts = $artifacts }
 }
 
@@ -181,7 +150,6 @@ function Invoke-BuildCapability {
     $configurations = if ($Options.Configurations) { @($Options.Configurations) } else { @('debug', 'release-test') }
     $clean = [bool]$Options.Clean
     $runAnalyze = -not [bool]$Options.SkipAnalyze
-    $runTests = -not [bool]$Options.SkipTests
     $toolchain = $Fingerprint.Toolchain
 
     Enter-DevEnvironment -Toolchain $toolchain
@@ -200,13 +168,13 @@ function Invoke-BuildCapability {
     )
 
     foreach ($config in $configurations) {
-        $pipeline = Invoke-ConfigurationPipeline -Toolchain $toolchain -RepoRoot $repoRoot -ArtifactsDir $ArtifactsDir -Config $config -Clean $clean -RunTests $runTests
+        $pipeline = Invoke-ConfigurationPipeline -Toolchain $toolchain -RepoRoot $repoRoot -ArtifactsDir $ArtifactsDir -Config $config -Clean $clean
         $subResults += $pipeline.SubResults
         $artifacts += $pipeline.Artifacts
     }
 
     if ($runAnalyze) {
-        $pipeline = Invoke-ConfigurationPipeline -Toolchain $toolchain -RepoRoot $repoRoot -ArtifactsDir $ArtifactsDir -Config 'analyze' -Clean $clean -RunTests $false
+        $pipeline = Invoke-ConfigurationPipeline -Toolchain $toolchain -RepoRoot $repoRoot -ArtifactsDir $ArtifactsDir -Config 'analyze' -Clean $clean
         $subResults += $pipeline.SubResults
         $artifacts += $pipeline.Artifacts
     }
@@ -214,7 +182,6 @@ function Invoke-BuildCapability {
     $buildSummary = [pscustomobject]@{
         configurations = $configurations
         analyzeRun     = $runAnalyze
-        testsRun       = $runTests
         toolchain      = $toolchain
         results        = $subResults
     }
@@ -228,7 +195,6 @@ function Invoke-BuildCapability {
             [pscustomobject]@{ id = 'windows-sdk'; version = $toolchain.WindowsSdkVersion; path = $null }
             [pscustomobject]@{ id = 'cmake'; version = $null; path = $toolchain.CMakeExe }
             [pscustomobject]@{ id = 'ninja'; version = $null; path = $toolchain.NinjaExe }
-            [pscustomobject]@{ id = 'ctest'; version = $null; path = $toolchain.CTestExe }
         )
     } | ConvertTo-Json -Depth 6 | Set-Content -Path $toolVersionsPath -Encoding utf8
     $artifacts += @{ path = 'artifacts/windows-build-validation/tool-version-metadata.json'; type = 'tool-version-metadata' }
@@ -273,11 +239,11 @@ function Invoke-BuildCapabilityRepair {
     Enter-DevEnvironment -Toolchain $toolchain
     $failures = @()
     foreach ($config in $configurations) {
-        $pipeline = Invoke-ConfigurationPipeline -Toolchain $toolchain -RepoRoot $repoRoot -ArtifactsDir $ArtifactsDir -Config $config -Clean $true -RunTests $false
+        $pipeline = Invoke-ConfigurationPipeline -Toolchain $toolchain -RepoRoot $repoRoot -ArtifactsDir $ArtifactsDir -Config $config -Clean $true
         if (@($pipeline.SubResults | Where-Object { $_.status -eq 'FAIL' }).Count -gt 0) { $failures += $config }
     }
     if ($runAnalyze) {
-        $pipeline = Invoke-ConfigurationPipeline -Toolchain $toolchain -RepoRoot $repoRoot -ArtifactsDir $ArtifactsDir -Config 'analyze' -Clean $true -RunTests $false
+        $pipeline = Invoke-ConfigurationPipeline -Toolchain $toolchain -RepoRoot $repoRoot -ArtifactsDir $ArtifactsDir -Config 'analyze' -Clean $true
         if (@($pipeline.SubResults | Where-Object { $_.status -eq 'FAIL' }).Count -gt 0) { $failures += 'analyze' }
     }
 

@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string] $OutputDirectory = (Join-Path $PSScriptRoot 'generated'),
     [string] $ReleaseReportPath,
@@ -111,7 +111,6 @@ $lines = [System.Collections.Generic.List[string]]::new()
 [void]$lines.Add('')
 [void]$lines.Add('## Local evidence')
 [void]$lines.Add('')
-[void]$lines.Add("- CTest discovered: $($frontierReport.localEvidence.tests.discoveredCount)")
 [void]$lines.Add("- OpenSpec unchecked tasks: $($frontierReport.localEvidence.openSpec.totalOpenTasks); active local open: $($frontierReport.localEvidence.openSpec.activeLocalOpenTasks)")
 [void]$lines.Add("- OpenSpec lifecycle model: $($frontierReport.lifecycle.status)")
 [void]$lines.Add("- Lifecycle integrity diagnostics: structural=$(@($frontierReport.lifecycle.structuralErrors).Count); evidence=$(@($frontierReport.lifecycle.evidenceErrors).Count); semantic=$(@($frontierReport.lifecycle.semanticErrors).Count)")

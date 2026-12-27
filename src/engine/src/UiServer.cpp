@@ -7,6 +7,7 @@
 #include <cwctype>
 #include <iterator>
 #include <limits>
+#include <objbase.h>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -437,20 +438,27 @@ void UiServer::ClientConnection::IndexedSearchWorker() {
             // preserved byte-for-byte and still decoded as allocated-unknown.
             bool wireTruncated = false;
             auto payload = ffprotocol::SerializeIndexedSearchResponseV2(response, &wireTruncated);
-            bool wireDroppedCandidates = false;
-            if (!payload.empty() && wireTruncated && response.candidates.size() > 0) {
-                ffprotocol::IndexedSearchResultHeader wireHeader{};
-                if (payload.size() >= sizeof(wireHeader)) {
+            bool zeroFit = false;
+            if (!payload.empty()) {
+                if (payload.size() < sizeof(ffprotocol::IndexedSearchResultHeader)) {
+                    payload.clear();
+                } else {
+                    ffprotocol::IndexedSearchResultHeader wireHeader{};
                     std::memcpy(&wireHeader, payload.data(), sizeof(wireHeader));
-                    wireDroppedCandidates = wireHeader.count < response.candidates.size();
+                    zeroFit = (wireHeader.count == 0 && !response.candidates.empty());
+                    // When the 1 MiB frame cap truncates a ranked result set
+                    // with wireHeader.count > 0, keep those packed top-ranked
+                    // candidates and send Completed with truncated = true.
+                    if (wireTruncated && !zeroFit && wireHeader.truncated == 0) {
+                        wireHeader.truncated = 1;
+                        std::memcpy(payload.data(), &wireHeader, sizeof(wireHeader));
+                    }
                 }
             }
-            if ((payload.empty() || wireDroppedCandidates) &&
+            if ((payload.empty() || zeroFit) &&
                 response.status != ffprotocol::IndexedSearchStatus::Cancelled) {
-                // nonblocking-indexed-read-plane 6.4: a response that cannot
-                // fit the normal bounded frame is never silently dropped or
-                // reported as a complete result. Invalid candidate data also
-                // takes this fail-closed path instead of disappearing.
+                // Fail-closed only when serialization failed (e.g. invalid
+                // candidate data) or zero candidates fit inside the 1 MiB frame.
                 response.status = ffprotocol::IndexedSearchStatus::Unavailable;
                 response.truncated = false;
                 response.candidates.clear();
@@ -567,6 +575,17 @@ bool UiServer::Start(DWORD sessionId, const StartOptions& options) {
         return false;
     }
 
+    sessionId_ = sessionId;
+    GUID instanceGuid{};
+    wchar_t instanceBuffer[64]{};
+    if (SUCCEEDED(CoCreateGuid(&instanceGuid)) &&
+        StringFromGUID2(instanceGuid, instanceBuffer, static_cast<int>(std::size(instanceBuffer))) > 0) {
+        storageSnapshotInstanceId_ = instanceBuffer;
+    } else {
+        storageSnapshotInstanceId_ = std::to_wstring(GetCurrentProcessId());
+    }
+    nextStorageSnapshotSeq_.store(1, std::memory_order_relaxed);
+
     auto descriptor = ffsetup::BuildCurrentUserPipeSecurityDescriptor();
     if (!descriptor) {
         snapshot_.Stop();
@@ -613,6 +632,7 @@ bool UiServer::Start(DWORD sessionId, const StartOptions& options) {
         workStopping_ = false;
         reloadConfigQueued_ = false;
         pendingAggregateTasks_ = 0;
+        pendingStorageSnapshotTasks_ = 0;
         releasedSubtrees_.clear();
         workQueue_.clear();
         workerThreads_.reserve(kWorkerThreadCount);
@@ -637,16 +657,23 @@ void UiServer::WorkerLoop() {
             task = std::move(workQueue_.front());
             workQueue_.pop_front();
             if (task.kind == WorkerTask::Kind::Directory && task.client != nullptr) {
-                if (task.client->pendingDirectoryPath_.has_value()) {
-                    directoryPath = std::move(*task.client->pendingDirectoryPath_);
-                    directoryEpoch = task.client->pendingDirectoryEpoch_;
-                    task.client->pendingDirectoryPath_.reset();
+                if (!task.client->pendingDirectoryPaths_.empty()) {
+                    directoryPath = std::move(task.client->pendingDirectoryPaths_.front().path);
+                    directoryEpoch = task.client->pendingDirectoryPaths_.front().epoch;
+                    task.client->pendingDirectoryPaths_.pop_front();
                 }
-                task.client->directoryTaskQueued_ = false;
+                if (!task.client->pendingDirectoryPaths_.empty()) {
+                    workQueue_.push_back(WorkerTask{WorkerTask::Kind::Directory, task.client, {}});
+                    workCondition_.notify_one();
+                } else {
+                    task.client->directoryTaskQueued_ = false;
+                }
             } else if (task.kind == WorkerTask::Kind::ReloadConfig) {
                 reloadConfigQueued_ = false;
             } else if (task.kind == WorkerTask::Kind::FolderAggregate && pendingAggregateTasks_ > 0) {
                 --pendingAggregateTasks_;
+            } else if (task.kind == WorkerTask::Kind::StorageSnapshot && pendingStorageSnapshotTasks_ > 0) {
+                --pendingStorageSnapshotTasks_;
             }
         }
 
@@ -669,6 +696,11 @@ void UiServer::WorkerLoop() {
                     HandleRequestFolderAggregate(task.client, task.payload);
                 }
                 break;
+            case WorkerTask::Kind::StorageSnapshot:
+                if (task.client != nullptr && !task.client->IsClosing()) {
+                    HandleRequestStorageSnapshot(task.client, task.payload);
+                }
+                break;
         }
     }
 }
@@ -681,6 +713,7 @@ void UiServer::StopWorkers() {
         workQueue_.clear();
         reloadConfigQueued_ = false;
         pendingAggregateTasks_ = 0;
+        pendingStorageSnapshotTasks_ = 0;
         toJoin = std::move(workerThreads_);
     }
     workCondition_.notify_all();
@@ -729,6 +762,7 @@ void UiServer::Stop() {
         workQueue_.clear();
         reloadConfigQueued_ = false;
         pendingAggregateTasks_ = 0;
+        pendingStorageSnapshotTasks_ = 0;
     }
     workCondition_.notify_all();
 
@@ -783,6 +817,15 @@ void UiServer::Stop() {
     }
 
     StopWorkers();
+    {
+        std::lock_guard<std::mutex> lock(storageSnapshotMappingsMutex_);
+        for (HANDLE mapping : storageSnapshotMappings_) {
+            if (mapping != nullptr) {
+                CloseHandle(mapping);
+            }
+        }
+        storageSnapshotMappings_.clear();
+    }
     watcher_.UnwatchAll();
     snapshot_.Stop();
     {
@@ -1203,6 +1246,16 @@ bool UiServer::SendIndexedSearchResult(const ClientConnectionPtr& client,
                          static_cast<uint32_t>(payload.size()));
 }
 
+bool UiServer::SendStorageSnapshotReady(const ClientConnectionPtr& client,
+                                        const ffprotocol::StorageSnapshotReady& response) {
+    const auto payload = ffprotocol::SerializeStorageSnapshotReady(response);
+    if (payload.empty()) {
+        return false;
+    }
+    return client->Write(static_cast<uint16_t>(UiMessageType::StorageSnapshotReady), payload.data(),
+                         static_cast<uint32_t>(payload.size()));
+}
+
 bool UiServer::SendVolumeStatus(const ClientConnectionPtr& client) {
     const auto records = onRequestVolumeStatus
         ? onRequestVolumeStatus()
@@ -1404,18 +1457,19 @@ uint32_t UiServer::HandleReleaseDirectoryWatches(const std::vector<std::wstring>
     {
         std::lock_guard<std::mutex> workLock(workMutex_);
         for (auto& task : workQueue_) {
-            if (task.kind == WorkerTask::Kind::Directory &&
-                task.client != nullptr &&
-                task.client->pendingDirectoryPath_.has_value()) {
-                const std::wstring& pending = *task.client->pendingDirectoryPath_;
-                const bool matches = std::any_of(
-                    targetPaths.begin(), targetPaths.end(),
-                    [&pending](const std::wstring& target) {
-                        return ffprotocol::IsSameOrDescendantWindowsPath(pending, target);
-                    });
-                if (matches) {
-                    task.client->pendingDirectoryPath_.reset();
-                }
+            if (task.kind == WorkerTask::Kind::Directory && task.client != nullptr) {
+                auto& pendingQueue = task.client->pendingDirectoryPaths_;
+                pendingQueue.erase(
+                    std::remove_if(
+                        pendingQueue.begin(), pendingQueue.end(),
+                        [&targetPaths](const ClientConnection::PendingDirectoryRequest& entry) {
+                            return std::any_of(
+                                targetPaths.begin(), targetPaths.end(),
+                                [&entry](const std::wstring& target) {
+                                    return ffprotocol::IsSameOrDescendantWindowsPath(entry.path, target);
+                                });
+                        }),
+                    pendingQueue.end());
             }
         }
         const uint64_t epoch = dirRequestEpoch_;
@@ -1468,6 +1522,100 @@ void UiServer::HandleRequestFolderAggregate(const ClientConnectionPtr& client,
                                   aggregate.totalAllocatedSizeBytes, aggregate.allocatedBytesKnownCount,
                                   aggregate.allocatedBytesTotalCount);
     }
+}
+
+void UiServer::HandleRequestStorageSnapshot(const ClientConnectionPtr& client,
+                                            const std::vector<uint8_t>& framePayload) {
+    if (onActivity) {
+        onActivity();
+    }
+    const auto request = ffprotocol::ParseRequestStorageSnapshot(framePayload.data(), framePayload.size());
+    if (!request) {
+        return;
+    }
+    if (!onRequestStorageSnapshot) {
+        SendStorageSnapshotReady(client, {request->requestId, ffprotocol::StorageSnapshotStatus::NotIndexed, 0, {}});
+        return;
+    }
+
+    const auto payloadOpt = onRequestStorageSnapshot(request->scopePath);
+    if (!payloadOpt.has_value()) {
+        SendStorageSnapshotReady(client, {request->requestId, ffprotocol::StorageSnapshotStatus::NotIndexed, 0, {}});
+        return;
+    }
+
+    const uint64_t payloadBytes = ffprotocol::ComputeStorageSnapshotByteSize(
+        payloadOpt->rootPath.size(), payloadOpt->nodes.size(), payloadOpt->namePool.size());
+    if (payloadBytes == UINT64_MAX || payloadBytes == 0 ||
+        payloadBytes > ffprotocol::kStorageSnapshotMaxBytes ||
+        payloadBytes > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+        SendStorageSnapshotReady(client, {request->requestId, ffprotocol::StorageSnapshotStatus::Failed, 0, {}});
+        return;
+    }
+
+    const uint64_t seq = nextStorageSnapshotSeq_.fetch_add(1, std::memory_order_relaxed);
+    const std::wstring sectionName =
+        L"Local\\FastFiles.StorageSnapshot." + std::to_wstring(sessionId_) +
+        L"." + storageSnapshotInstanceId_ + L"." + std::to_wstring(seq);
+    if (sectionName.size() > ffprotocol::kMaxPathLengthChars) {
+        SendStorageSnapshotReady(client, {request->requestId, ffprotocol::StorageSnapshotStatus::Failed, 0, {}});
+        return;
+    }
+
+    SetLastError(ERROR_SUCCESS);
+    HANDLE mapping = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+        static_cast<DWORD>(payloadBytes >> 32),
+        static_cast<DWORD>(payloadBytes & 0xFFFFFFFFu),
+        sectionName.c_str());
+    if (mapping == nullptr) {
+        SendStorageSnapshotReady(client, {request->requestId, ffprotocol::StorageSnapshotStatus::Failed, 0, {}});
+        return;
+    }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(mapping);
+        SendStorageSnapshotReady(client, {request->requestId, ffprotocol::StorageSnapshotStatus::Failed, 0, {}});
+        return;
+    }
+
+    uint8_t* view = static_cast<uint8_t*>(MapViewOfFile(
+        mapping, FILE_MAP_ALL_ACCESS, 0, 0, static_cast<SIZE_T>(payloadBytes)));
+    if (view == nullptr) {
+        CloseHandle(mapping);
+        SendStorageSnapshotReady(client, {request->requestId, ffprotocol::StorageSnapshotStatus::Failed, 0, {}});
+        return;
+    }
+
+    const bool serialized = ffprotocol::SerializeStorageSnapshotInto(
+        *payloadOpt, view, static_cast<size_t>(payloadBytes));
+    UnmapViewOfFile(view);
+    if (!serialized) {
+        CloseHandle(mapping);
+        SendStorageSnapshotReady(client, {request->requestId, ffprotocol::StorageSnapshotStatus::Failed, 0, {}});
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(storageSnapshotMappingsMutex_);
+        if (!running_.load(std::memory_order_acquire)) {
+            CloseHandle(mapping);
+            return;
+        }
+        storageSnapshotMappings_.push_back(mapping);
+        while (storageSnapshotMappings_.size() > kMaxRetainedStorageSnapshotMappings) {
+            HANDLE expired = storageSnapshotMappings_.front();
+            storageSnapshotMappings_.pop_front();
+            if (expired != nullptr) {
+                CloseHandle(expired);
+            }
+        }
+    }
+
+    SendStorageSnapshotReady(client, {
+        request->requestId,
+        ffprotocol::StorageSnapshotStatus::Ready,
+        payloadBytes,
+        sectionName});
 }
 
 bool UiServer::HandleRequestIndexedSearch(const ClientConnectionPtr& client,
@@ -1600,8 +1748,22 @@ void UiServer::HandleConnection(HANDLE pipe, const std::shared_ptr<ConnectionGat
                 {
                     std::lock_guard<std::mutex> lock(workMutex_);
                     if (!workStopping_) {
-                        client->pendingDirectoryPath_ = std::move(path);
-                        client->pendingDirectoryEpoch_ = ++dirRequestEpoch_;
+                        const uint64_t reqEpoch = ++dirRequestEpoch_;
+                        auto existing = std::find_if(
+                            client->pendingDirectoryPaths_.begin(),
+                            client->pendingDirectoryPaths_.end(),
+                            [&path](const ClientConnection::PendingDirectoryRequest& entry) {
+                                return ffprotocol::WindowsPathEqual(entry.path, path);
+                            });
+                        if (existing != client->pendingDirectoryPaths_.end()) {
+                            existing->epoch = reqEpoch;
+                        } else {
+                            if (client->pendingDirectoryPaths_.size() >=
+                                ClientConnection::kMaxPendingDirectoryPaths) {
+                                client->pendingDirectoryPaths_.pop_front();
+                            }
+                            client->pendingDirectoryPaths_.push_back({std::move(path), reqEpoch});
+                        }
                         if (!client->directoryTaskQueued_) {
                             client->directoryTaskQueued_ = true;
                             workQueue_.push_back(WorkerTask{WorkerTask::Kind::Directory, client, {}});
@@ -1702,12 +1864,38 @@ void UiServer::HandleConnection(HANDLE pipe, const std::shared_ptr<ConnectionGat
         break;
     }
 
+    case UiMessageType::RequestStorageSnapshot: {
+        const auto request = ffprotocol::ParseRequestStorageSnapshot(
+            frame->payload.data(), frame->payload.size());
+        if (!request) goto disconnected;
+        bool queued = false;
+        {
+            std::lock_guard<std::mutex> lock(workMutex_);
+            if (!workStopping_ && pendingStorageSnapshotTasks_ < kMaxPendingStorageSnapshots) {
+                ++pendingStorageSnapshotTasks_;
+                workQueue_.push_back(WorkerTask{
+                    WorkerTask::Kind::StorageSnapshot, client, std::move(frame->payload)});
+                workCondition_.notify_one();
+                queued = true;
+            }
+        }
+        if (!queued && running_.load(std::memory_order_acquire)) {
+            SendStorageSnapshotReady(client, {
+                request->requestId, ffprotocol::StorageSnapshotStatus::Failed, 0, {}});
+        }
+        break;
+    }
+
     default:
         goto disconnected; // reply-only types are illegal from a client
         }
     }
 
 disconnected:
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        client->pendingDirectoryPaths_.clear();
+    }
     if (subscribed) {
         RemoveSubscribedClient(client);
     }

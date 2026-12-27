@@ -1,8 +1,10 @@
 #include "IndexPipeline.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cwctype>
+#include <deque>
 #include <limits>
 #include <new>
 #include <thread>
@@ -466,6 +468,7 @@ bool IndexPipeline::Open(const std::string& dbPathUtf8, bool* outIntegrityFailed
     volumeDataEpochs_.clear();
     volumeConfigurationEpochs_.clear();
     cachedVolumePrefixes_.clear();
+    cachedVolumeRootFrns_.clear();
     AdvanceQueryVisibleEpochLocked(0, QueryMutationReason::Lifecycle, true);
     return true;
 }
@@ -504,6 +507,7 @@ void IndexPipeline::Close() {
     reconciliationSeen_.clear();
     volumeRules_.clear();
     cachedVolumePrefixes_.clear();
+    cachedVolumeRootFrns_.clear();
     volumeDataEpochs_.clear();
     volumeConfigurationEpochs_.clear();
     AdvanceQueryVisibleEpochLocked(0, QueryMutationReason::Lifecycle, true);
@@ -1265,6 +1269,7 @@ bool IndexPipeline::ForgetVolume(ffindexstore::VolumeRowId id) {
         return false;
     }
     reconciliationSeen_.erase(id);
+    cachedVolumeRootFrns_.erase(id);
     // Same commit-before-apply ordering as ingestion (design.md D4): the
     // projection's copy of this volume's entries is only dropped once the
     // durable rows are actually gone, so no stale entries keep being
@@ -1407,12 +1412,11 @@ ffprotocol::PooledSnapshotMap IndexPipeline::ExportDirectorySnapshotBoundedPoole
     if (maxDirectories == 0) {
         return {};
     }
-    // Bounded publication keeps only the lexicographically smallest N
-    // directories (shallowest/top-of-tree) deterministically. To avoid
-    // building the full N=200k map then discarding the tail, insert with
-    // an in-flight bound: each insertion that would exceed maxDirectories
-    // evicts the current largest key (map's rbegin), so final size never
-    // exceeds maxDirectories and total work is O(D log max) not O(D log D).
+    // Bounded publication keeps the shallowest directories first (BFS depth
+    // ordering: root -> depth 1 -> depth 2 -> ..., lexicographical within the
+    // same depth) so top-level folders (C:\, C:\Users, C:\Windows,
+    // C:\Program Files) are always preserved instead of being evicted by deep
+    // lexicographically earlier subtrees such as C:\ProgramData\...
     //
     // performance-closure-and-multisurface-acceleration 6.1: this is the
     // single export core. Entry names land in per-directory pools
@@ -1420,9 +1424,19 @@ ffprotocol::PooledSnapshotMap IndexPipeline::ExportDirectorySnapshotBoundedPoole
     // std::wstring allocations; the owning exports below are converting
     // wrappers so the traversal and the bounded-eviction semantics exist
     // exactly once.
-    if (maxDirectories == 0) {
-        return {};
-    }
+    struct DepthPathKey {
+        size_t depth = 0;
+        std::wstring path;
+
+        bool operator<(const DepthPathKey& other) const noexcept {
+            if (depth != other.depth) return depth < other.depth;
+            return path < other.path;
+        }
+        bool operator>=(const DepthPathKey& other) const noexcept {
+            return !(*this < other);
+        }
+    };
+
     std::unique_lock<std::mutex> lock(mutex_);
     if (projection_.NeedsReload(id)) {
         const size_t lowWatermark = projection_.LowWatermarkBytes();
@@ -1466,11 +1480,12 @@ ffprotocol::PooledSnapshotMap IndexPipeline::ExportDirectorySnapshotBoundedPoole
                     return std::hash<uint64_t>{}(f.low) ^ (std::hash<uint64_t>{}(f.high) * 0x9e3779b97f4a7c15ULL);
                 }
             };
-            std::map<std::wstring, DirNode> frontier;
+            std::map<DepthPathKey, DirNode> frontier;
             std::unordered_set<ffindexstore::FileId, FileIdHash> visitedDirs;
             if (!reader->ForEachRootDirectory(id, [&](const ffindexstore::EntryRecord& root) {
-                    if (frontier.size() < maxDirectories || rootPathPrefix < std::prev(frontier.end())->first) {
-                        frontier.emplace(rootPathPrefix, DirNode{root.id, root.parentId});
+                    const DepthPathKey rootKey{0, rootPathPrefix};
+                    if (frontier.size() < maxDirectories || rootKey < std::prev(frontier.end())->first) {
+                        frontier.emplace(rootKey, DirNode{root.id, root.parentId});
                         if (frontier.size() > maxDirectories) {
                             frontier.erase(std::prev(frontier.end()));
                         }
@@ -1486,7 +1501,8 @@ ffprotocol::PooledSnapshotMap IndexPipeline::ExportDirectorySnapshotBoundedPoole
                     return {};
                 }
                 auto first = frontier.begin();
-                std::wstring dirPath = std::move(first->first);
+                const size_t dirDepth = first->first.depth;
+                std::wstring dirPath = first->first.path;
                 const DirNode dir = first->second;
                 frontier.erase(first);
                 if (!visitedDirs.insert(dir.frn).second) {
@@ -1523,8 +1539,9 @@ ffprotocol::PooledSnapshotMap IndexPipeline::ExportDirectorySnapshotBoundedPoole
                             std::wstring childPath = dirPath;
                             childPath.push_back(L'\\');
                             childPath.append(reinterpret_cast<const wchar_t*>(child.name.data()), child.name.size());
-                            if (frontier.size() < frontierCap || childPath < std::prev(frontier.end())->first) {
-                                frontier.emplace(std::move(childPath), DirNode{child.id, child.parentId});
+                            DepthPathKey childKey{dirDepth + 1, std::move(childPath)};
+                            if (frontier.size() < frontierCap || childKey < std::prev(frontier.end())->first) {
+                                frontier.emplace(std::move(childKey), DirNode{child.id, child.parentId});
                                 if (frontier.size() > frontierCap) {
                                     frontier.erase(std::prev(frontier.end()));
                                 }
@@ -1539,12 +1556,12 @@ ffprotocol::PooledSnapshotMap IndexPipeline::ExportDirectorySnapshotBoundedPoole
             return coldResult;
         }
     }
-    ffprotocol::PooledSnapshotMap result;
+    std::map<DepthPathKey, ffprotocol::PooledSnapshotDirectory> bounded;
     // accelerate-startup-and-indexed-search-workloads D4: single parent-chain
     // walk per directory (reusing one segment scratch vector) plus early
     // bounded rejection BEFORE allocating or populating child entries for
     // directories that would be immediately evicted from the top-maxDirectories
-    // map.
+    // BFS depth-first map.
     std::vector<std::u16string_view> segmentsReversed;
     segmentsReversed.reserve(32);
     struct FileIdHash {
@@ -1561,6 +1578,7 @@ ffprotocol::PooledSnapshotMap IndexPipeline::ExportDirectorySnapshotBoundedPoole
             return;
         }
         std::wstring fullPath;
+        size_t pathDepth = 0;
         if (entry.parentFrn == entry.frn) {
             fullPath = rootPathPrefix;
         } else {
@@ -1601,12 +1619,21 @@ ffprotocol::PooledSnapshotMap IndexPipeline::ExportDirectorySnapshotBoundedPoole
                 }
                 const std::u16string_view seg = projection_.Names().Get(cur->nameId);
                 segmentsReversed.push_back(seg);
+                if (!seg.empty()) {
+                    ++pathDepth;
+                }
                 totalChars += 1 + seg.size();
                 const ffindexstore::ProjectionEntry* parent = projection_.Find(id, cur->parentFrn);
                 if (parent == nullptr) {
                     break;
                 }
                 cur = parent;
+            }
+            // Fast depth-only reject before allocating fullPath or building
+            // child entries when the bounded map already holds maxDirectories
+            // shallower directories.
+            if (bounded.size() >= maxDirectories && pathDepth > bounded.rbegin()->first.depth) {
+                return;
             }
             fullPath.reserve(totalChars);
             fullPath.assign(rootPathPrefix);
@@ -1619,11 +1646,12 @@ ffprotocol::PooledSnapshotMap IndexPipeline::ExportDirectorySnapshotBoundedPoole
                 }
             }
         }
-        // Early reject: if the bounded map is already full and this path is
-        // lexicographically >= the current largest key, inserting it would
+        DepthPathKey dirKey{pathDepth, std::move(fullPath)};
+        // Early reject: if the bounded map is already full and this (depth,
+        // path) key is >= the current deepest/largest key, inserting it would
         // either be a duplicate or immediately evicted. Skip building all
         // child entries for this directory.
-        if (result.size() >= maxDirectories && fullPath >= result.rbegin()->first) {
+        if (bounded.size() >= maxDirectories && dirKey >= bounded.rbegin()->first) {
             return;
         }
         ffprotocol::PooledSnapshotDirectoryBuilder builder;
@@ -1651,12 +1679,17 @@ ffprotocol::PooledSnapshotMap IndexPipeline::ExportDirectorySnapshotBoundedPoole
                     child.parentFrn.high);
             }
         }
-        result.emplace(std::move(fullPath), std::move(builder).Build());
-        if (result.size() > maxDirectories) {
-            auto largest = std::prev(result.end());
-            result.erase(largest);
+        bounded.emplace(std::move(dirKey), std::move(builder).Build());
+        if (bounded.size() > maxDirectories) {
+            auto largest = std::prev(bounded.end());
+            bounded.erase(largest);
         }
     });
+    ffprotocol::PooledSnapshotMap result;
+    while (!bounded.empty()) {
+        auto node = bounded.extract(bounded.begin());
+        result.emplace(std::move(node.key().path), std::move(node.mapped()));
+    }
     return result;
 }
 
@@ -1707,6 +1740,379 @@ std::map<std::wstring, ffprotocol::SnapshotDirectory> IndexPipeline::ExportDirec
 std::map<std::wstring, ffprotocol::SnapshotDirectory> IndexPipeline::ExportDirectorySnapshotBounded(
     ffindexstore::VolumeRowId id, const std::wstring& rootPathPrefix, size_t maxDirectories) {
     return ToOwningSnapshotMap(ExportDirectorySnapshotBoundedPooled(id, rootPathPrefix, maxDirectories));
+}
+
+std::optional<ffindexstore::FileId> IndexPipeline::FindVolumeRootFrnLocked(
+    ffindexstore::VolumeRowId volumeId) const {
+    if (const auto cachedIt = cachedVolumeRootFrns_.find(volumeId); cachedIt != cachedVolumeRootFrns_.end()) {
+        const auto* entry = projection_.Find(volumeId, cachedIt->second);
+        if (entry != nullptr && entry->parentFrn == entry->frn) {
+            return cachedIt->second;
+        }
+        cachedVolumeRootFrns_.erase(cachedIt);
+    }
+
+    constexpr std::array<uint64_t, 2> kCommonNtfsRootFrns = {5ULL, 0x0005000000000005ULL};
+    for (const uint64_t candidateLow : kCommonNtfsRootFrns) {
+        const ffindexstore::FileId candidate{candidateLow, 0};
+        const auto* entry = projection_.Find(volumeId, candidate);
+        if (entry != nullptr && entry->parentFrn == entry->frn) {
+            cachedVolumeRootFrns_[volumeId] = candidate;
+            return candidate;
+        }
+    }
+
+    std::optional<ffindexstore::FileId> found;
+    projection_.ForEachEntryUntil(
+        [&](const ffindexstore::EntryKey& key, const ffindexstore::ProjectionEntry& entry) {
+            if (key.volumeRowId == volumeId && entry.parentFrn == entry.frn) {
+                found = entry.frn;
+            }
+        },
+        [&]() { return found.has_value(); });
+    if (found.has_value()) {
+        cachedVolumeRootFrns_[volumeId] = *found;
+    }
+    return found;
+}
+
+std::optional<IndexPipeline::SubtreeRootMatch> IndexPipeline::FindSubtreeRootLocked(
+    ffindexstore::VolumeRowId volumeId, const std::wstring& volumePrefix,
+    const std::wstring& scopePath) const {
+    if (volumePrefix.size() < 2 || volumePrefix[1] != L':' || scopePath.empty()) {
+        return std::nullopt;
+    }
+
+    std::wstring normalized = scopePath;
+    std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
+    if (normalized.starts_with(L"\\\\?\\")) {
+        normalized.erase(0, 4);
+    }
+    if (normalized.size() < 2 || normalized[1] != L':') {
+        return std::nullopt;
+    }
+    const wchar_t targetDrive = static_cast<wchar_t>(towupper(volumePrefix[0]));
+    if (static_cast<wchar_t>(towupper(normalized[0])) != targetDrive) {
+        return std::nullopt;
+    }
+    while (normalized.size() > 3 && normalized.back() == L'\\') {
+        normalized.pop_back();
+    }
+
+    const auto rootFrnOpt = FindVolumeRootFrnLocked(volumeId);
+    if (!rootFrnOpt.has_value()) {
+        return std::nullopt;
+    }
+
+    std::wstring canonicalPrefix;
+    canonicalPrefix.push_back(targetDrive);
+    canonicalPrefix.push_back(L':');
+
+    size_t pos = 2;
+    while (pos < normalized.size() && normalized[pos] == L'\\') {
+        ++pos;
+    }
+    if (pos >= normalized.size()) {
+        return SubtreeRootMatch{*rootFrnOpt, canonicalPrefix + L"\\", true};
+    }
+
+    ffindexstore::FileId currentFrn = *rootFrnOpt;
+    std::wstring canonicalPath = canonicalPrefix;
+    while (pos < normalized.size()) {
+        const size_t sep = normalized.find(L'\\', pos);
+        const size_t len = (sep == std::wstring::npos) ? (normalized.size() - pos) : (sep - pos);
+        const std::wstring_view segment(normalized.data() + pos, len);
+        if (!segment.empty()) {
+            bool matchedChild = false;
+            for (const uint32_t childSlot : projection_.ChildIndices(volumeId, currentFrn)) {
+                const auto& child = projection_.EntryAt(childSlot);
+                if (child.frn == currentFrn || (child.attributes & kFileAttributeDirectory) == 0) {
+                    continue;
+                }
+                const std::u16string_view childName = projection_.Names().Get(child.nameId);
+                if (childName.size() == segment.size() &&
+                    ffsearch::CompareOrdinal16(childName, segment) == 0) {
+                    currentFrn = child.frn;
+                    canonicalPath.push_back(L'\\');
+                    canonicalPath.append(reinterpret_cast<const wchar_t*>(childName.data()), childName.size());
+                    matchedChild = true;
+                    break;
+                }
+            }
+            if (!matchedChild) {
+                return std::nullopt;
+            }
+        }
+        if (sep == std::wstring::npos) {
+            break;
+        }
+        pos = sep + 1;
+        while (pos < normalized.size() && normalized[pos] == L'\\') {
+            ++pos;
+        }
+    }
+
+    return SubtreeRootMatch{currentFrn, std::move(canonicalPath), false};
+}
+
+std::optional<ffprotocol::StorageSnapshotPayload> IndexPipeline::ExportStorageSnapshot(
+    const std::wstring& scopePath) const {
+    if (scopePath.empty()) {
+        return std::nullopt;
+    }
+
+    std::wstring normalizedScope = scopePath;
+    std::replace(normalizedScope.begin(), normalizedScope.end(), L'/', L'\\');
+    if (normalizedScope.starts_with(L"\\\\?\\")) {
+        normalizedScope.erase(0, 4);
+    }
+    if (normalizedScope.size() < 2 || normalizedScope[1] != L':' || !iswalpha(normalizedScope[0])) {
+        return std::nullopt;
+    }
+    std::wstring targetPrefix;
+    targetPrefix.push_back(static_cast<wchar_t>(towupper(normalizedScope[0])));
+    targetPrefix.push_back(L':');
+
+    // Pre-pass: resolve any uncached volume drive letters outside mutex_.
+    {
+        std::vector<std::pair<ffindexstore::VolumeRowId, ffindexstore::VolumeKey>> unresolvedVolumes;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!store_.IsOpen()) {
+                return std::nullopt;
+            }
+            for (const auto& meta : store_.GetAllVolumesWithoutEntryCounts()) {
+                const auto ruleIt = volumeRules_.find(meta.rowId);
+                if (ruleIt != volumeRules_.end()) {
+                    if (!ruleIt->second.enabled) continue;
+                    if (!NormalizeVolumePrefix(ruleIt->second.key).empty()) continue;
+                }
+                if (cachedVolumePrefixes_.contains(meta.rowId)) continue;
+                unresolvedVolumes.emplace_back(meta.rowId, meta.key);
+            }
+        }
+        if (!unresolvedVolumes.empty()) {
+            std::vector<std::pair<ffindexstore::VolumeRowId, std::wstring>> resolved;
+            resolved.reserve(unresolvedVolumes.size());
+            for (const auto& [rowId, key] : unresolvedVolumes) {
+                const wchar_t driveLetter = ResolveDriveLetterForVolumeKey(key);
+                if (driveLetter != L'\0') {
+                    std::wstring resolvedPrefix;
+                    resolvedPrefix.push_back(static_cast<wchar_t>(towupper(driveLetter)));
+                    resolvedPrefix.push_back(L':');
+                    resolved.emplace_back(rowId, std::move(resolvedPrefix));
+                }
+            }
+            if (!resolved.empty()) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (store_.IsOpen()) {
+                    for (auto& [rowId, resolvedPrefix] : resolved) {
+                        cachedVolumePrefixes_.try_emplace(rowId, std::move(resolvedPrefix));
+                    }
+                }
+            }
+        }
+    }
+
+    constexpr uint32_t kAttrSparseFile = 0x00000200u;
+    constexpr uint32_t kAttrCompressed = 0x00000800u;
+    constexpr uint32_t kAttrOffline = 0x00001000u;
+    constexpr uint32_t kAttrRecallOnOpen = 0x00040000u;
+    constexpr uint32_t kAttrRecallOnDataAccess = 0x00400000u;
+    constexpr uint32_t kAttrCloudMask = kAttrOffline | kAttrRecallOnOpen | kAttrRecallOnDataAccess;
+    constexpr uint32_t kAttrSparseOrCompressedMask = kAttrSparseFile | kAttrCompressed;
+    constexpr size_t kMaxExportDepth = 4096;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!store_.IsOpen()) {
+        return std::nullopt;
+    }
+
+    ffindexstore::VolumeRowId targetVolumeId = 0;
+    const ffprotocol::VolumeSetting* volumeSetting = nullptr;
+    for (const auto& meta : store_.GetAllVolumesWithoutEntryCounts()) {
+        std::wstring prefix;
+        const auto ruleIt = volumeRules_.find(meta.rowId);
+        if (ruleIt != volumeRules_.end()) {
+            if (!ruleIt->second.enabled) continue;
+            prefix = NormalizeVolumePrefix(ruleIt->second.key);
+        }
+        if (prefix.empty()) {
+            const auto cachedIt = cachedVolumePrefixes_.find(meta.rowId);
+            if (cachedIt != cachedVolumePrefixes_.end()) {
+                prefix = cachedIt->second;
+            }
+        }
+        if (prefix == targetPrefix) {
+            targetVolumeId = meta.rowId;
+            if (ruleIt != volumeRules_.end() && !ruleIt->second.rules.empty()) {
+                volumeSetting = &ruleIt->second;
+            }
+            break;
+        }
+    }
+    if (targetVolumeId == 0 || projection_.NeedsReload(targetVolumeId)) {
+        return std::nullopt;
+    }
+
+    const auto rootMatch = FindSubtreeRootLocked(targetVolumeId, targetPrefix, scopePath);
+    if (!rootMatch.has_value()) {
+        return std::nullopt;
+    }
+
+    const auto* rootEntry = projection_.Find(targetVolumeId, rootMatch->frn);
+    if (rootEntry == nullptr || (rootEntry->attributes & kFileAttributeDirectory) == 0) {
+        return std::nullopt;
+    }
+    if (projection_.ChildIndices(targetVolumeId, rootMatch->frn).empty()) {
+        return std::nullopt;
+    }
+
+    ffprotocol::StorageSnapshotPayload payload;
+    payload.rootPath = rootMatch->canonicalPath;
+    payload.isPartial = false;
+
+    const std::wstring rootDisplayName = rootMatch->isVolumeRoot
+        ? rootMatch->canonicalPath
+        : ToWString(projection_.Names().Get(rootEntry->nameId));
+    if (rootDisplayName.empty() ||
+        rootDisplayName.size() > (std::numeric_limits<uint16_t>::max)()) {
+        return std::nullopt;
+    }
+
+    const uint64_t initialBytes = ffprotocol::ComputeStorageSnapshotByteSize(
+        payload.rootPath.size(), 1, rootDisplayName.size());
+    if (initialBytes == UINT64_MAX || initialBytes > ffprotocol::kStorageSnapshotMaxBytes) {
+        return std::nullopt;
+    }
+    uint64_t currentBytes = initialBytes;
+
+    payload.nodes.reserve(4096);
+    payload.namePool.reserve(65536);
+
+    uint8_t rootFlags = ffprotocol::kStorageSnapFlagDir;
+    if ((rootEntry->attributes & kAttrCloudMask) != 0) {
+        rootFlags |= ffprotocol::kStorageSnapFlagCloudPlaceholder;
+    }
+    if ((rootEntry->attributes & kAttrSparseOrCompressedMask) != 0) {
+        rootFlags |= ffprotocol::kStorageSnapFlagSparseOrCompressed;
+    }
+    payload.namePool.insert(payload.namePool.end(), rootDisplayName.begin(), rootDisplayName.end());
+    ffprotocol::StorageSnapshotNodeWire rootWire{};
+    rootWire.parentIdx = UINT32_MAX;
+    rootWire.nameOffset = 0;
+    rootWire.nameLen = static_cast<uint16_t>(rootDisplayName.size());
+    rootWire.flags = rootFlags;
+    rootWire.reserved = 0;
+    rootWire.logicalBytes = 0;
+    rootWire.allocatedBytes = 0;
+    rootWire.modifiedTime = rootEntry->lastModifiedTime;
+    payload.nodes.push_back(rootWire);
+
+    struct BfsDir {
+        ffindexstore::FileId frn{};
+        uint32_t nodeIdx = 0;
+        std::wstring dirPath;
+        size_t depth = 0;
+    };
+    std::deque<BfsDir> queue;
+    queue.push_back(BfsDir{
+        rootMatch->frn,
+        0,
+        volumeSetting != nullptr ? rootMatch->canonicalPath : std::wstring{},
+        0});
+    std::unordered_set<ffindexstore::FileId, FileIdHash> visited;
+    visited.reserve(4096);
+    visited.insert(rootMatch->frn);
+
+    bool capReached = false;
+    while (!queue.empty() && !capReached) {
+        BfsDir current = std::move(queue.front());
+        queue.pop_front();
+
+        for (const uint32_t childSlot : projection_.ChildIndices(targetVolumeId, current.frn)) {
+            const auto& child = projection_.EntryAt(childSlot);
+            if (child.frn == current.frn) {
+                continue;
+            }
+            if (!visited.insert(child.frn).second) {
+                continue;
+            }
+            const std::u16string_view rawName = projection_.Names().Get(child.nameId);
+            if (rawName.empty() || rawName.size() > (std::numeric_limits<uint16_t>::max)()) {
+                continue;
+            }
+
+            std::wstring childPath;
+            if (volumeSetting != nullptr) {
+                childPath.reserve(current.dirPath.size() + 1 + rawName.size());
+                childPath.append(current.dirPath);
+                if (!childPath.empty() && childPath.back() != L'\\') {
+                    childPath.push_back(L'\\');
+                }
+                childPath.append(reinterpret_cast<const wchar_t*>(rawName.data()), rawName.size());
+                if (!ffprotocol::IsPathIncluded(*volumeSetting, childPath)) {
+                    continue;
+                }
+            }
+
+            const uint64_t addBytes = sizeof(ffprotocol::StorageSnapshotNodeWire) +
+                static_cast<uint64_t>(rawName.size()) * sizeof(wchar_t);
+            const uint64_t nextPoolChars = static_cast<uint64_t>(payload.namePool.size()) +
+                static_cast<uint64_t>(rawName.size());
+            if (payload.nodes.size() >= ffprotocol::kStorageSnapshotMaxNodes ||
+                addBytes > ffprotocol::kStorageSnapshotMaxBytes - currentBytes ||
+                nextPoolChars > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+                payload.isPartial = true;
+                capReached = true;
+                break;
+            }
+
+            const bool isDir = (child.attributes & kFileAttributeDirectory) != 0;
+            uint8_t flags = 0;
+            if (isDir) flags |= ffprotocol::kStorageSnapFlagDir;
+            if ((child.attributes & kAttrCloudMask) != 0) {
+                flags |= ffprotocol::kStorageSnapFlagCloudPlaceholder;
+            }
+            if (child.allocatedSizeKnown) {
+                flags |= ffprotocol::kStorageSnapFlagAllocatedKnown;
+            }
+            if ((child.attributes & kAttrSparseOrCompressedMask) != 0) {
+                flags |= ffprotocol::kStorageSnapFlagSparseOrCompressed;
+            }
+
+            const uint32_t nameOffset = static_cast<uint32_t>(payload.namePool.size());
+            const auto* widePtr = reinterpret_cast<const wchar_t*>(rawName.data());
+            payload.namePool.insert(payload.namePool.end(), widePtr, widePtr + rawName.size());
+
+            ffprotocol::StorageSnapshotNodeWire node{};
+            node.parentIdx = current.nodeIdx;
+            node.nameOffset = nameOffset;
+            node.nameLen = static_cast<uint16_t>(rawName.size());
+            node.flags = flags;
+            node.reserved = 0;
+            node.logicalBytes = isDir ? 0 : child.sizeBytes;
+            node.allocatedBytes = (!isDir && child.allocatedSizeKnown) ? child.allocatedSizeBytes : 0;
+            node.modifiedTime = child.lastModifiedTime;
+
+            const uint32_t childNodeIdx = static_cast<uint32_t>(payload.nodes.size());
+            payload.nodes.push_back(node);
+            currentBytes += addBytes;
+
+            if (isDir) {
+                if (current.depth + 1 < kMaxExportDepth) {
+                    queue.push_back(BfsDir{child.frn, childNodeIdx, std::move(childPath), current.depth + 1});
+                } else {
+                    payload.isPartial = true;
+                }
+            }
+        }
+    }
+
+    if (payload.nodes.size() <= 1) {
+        return std::nullopt;
+    }
+    return payload;
 }
 
 std::optional<ffindexstore::Projection::FolderAggregate> IndexPipeline::GetFolderAggregate(ffindexstore::VolumeRowId volumeId, ffindexstore::FileId parentFrn) {
@@ -1795,6 +2201,22 @@ ffindexstore::Projection::MemoryBreakdown IndexPipeline::GetProjectionMemoryBrea
 bool IndexPipeline::IsVolumeEvicted(const ffindexstore::VolumeRowId volumeId) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return projection_.NeedsReload(volumeId);
+}
+
+bool IndexPipeline::HasIndexedEntries() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (projection_.EntryCount() > 0) {
+        return true;
+    }
+    if (!store_.IsOpen()) {
+        return false;
+    }
+    for (const auto& metadata : store_.GetAllVolumesWithoutEntryCounts()) {
+        if (store_.CountEntriesUpTo(metadata.rowId, 1) > 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void IndexPipeline::UnloadVolumeFromProjection(const ffindexstore::VolumeRowId volumeId) {
@@ -2117,16 +2539,13 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
         contextReady = captureContext(context, true);
         if (unavailable || !contextReady) break;
 
-        if (!context.ruleFilterActive) {
-            searchRequest.candidateFilter = {};
-            searchRequest.candidateFilterRequiresFolder = false;
-        } else {
-            const auto capturedRules = context.rules;
-            searchRequest.candidateFilter = [capturedRules](const ffsearch::Candidate& candidate) {
-                return CandidateIncludedByRules(capturedRules, candidate);
-            };
-            searchRequest.candidateFilterRequiresFolder = true;
-        }
+        // Keep SearchAccumulator::AdmitView enabled even when default volume
+        // exclusion rules ($Recycle.Bin, System Volume Information) are
+        // configured: rules are already enforced on ingestion/rebuild, and we
+        // still verify CandidateIncludedByRules inside `materialize` on every
+        // AdmitView survivor before it can enter the top-N heap.
+        searchRequest.candidateFilter = {};
+        searchRequest.candidateFilterRequiresFolder = false;
 
         CounterLease durableReaderLease(activeDurableReaders_, peakDurableReaders_);
         (void)durableReaderLease;
@@ -2157,15 +2576,19 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
             if (context.coldVolumes.contains(volumeId)) {
                 const bool materialized = context.reader != nullptr && MaterializeCandidateFolderDurable(
                     *context.reader, context.prefixes, candidate, isCancelled);
-                if (!materialized && context.reader != nullptr && context.reader->Failed()) {
-                    streamFailed = true;
-                } else if (!materialized && !isCancelled() && !stale) {
-                    // A durable row whose parent chain cannot be reconstructed
-                    // is not a complete response candidate. Do not silently
-                    // omit it from a supposedly completed cold search.
-                    streamFailed = true;
+                if (!materialized) {
+                    // Distinguish real SQLite/I/O reader failures from an
+                    // individual unresolvable/orphan FRN. Only abort the
+                    // search on a real reader failure; skip orphan rows.
+                    if (context.reader == nullptr || context.reader->Failed()) {
+                        streamFailed = true;
+                    }
+                    return false;
                 }
-                return materialized;
+                if (context.ruleFilterActive && !CandidateIncludedByRules(context.rules, candidate)) {
+                    return false;
+                }
+                return true;
             }
 
             bool materialized = false;
@@ -2183,18 +2606,26 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                 maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
                 lock.unlock();
             }
-            if (materialized || stale || isCancelled()) return materialized;
-            // A hot candidate can have an unavailable parent chain during a
-            // partial rebuild. Resolve that bounded fallback from the same
-            // query snapshot, outside the pipeline mutex.
-            const bool durableMaterialized = context.reader != nullptr && MaterializeCandidateFolderDurable(
-                *context.reader, context.prefixes, candidate, isCancelled);
-            if (!durableMaterialized && context.reader != nullptr && context.reader->Failed()) {
-                streamFailed = true;
-            } else if (!durableMaterialized && !isCancelled() && !stale) {
-                streamFailed = true;
+            if (stale || isCancelled()) return false;
+            if (!materialized) {
+                // A hot candidate can have an unavailable parent chain during a
+                // partial rebuild. Resolve that bounded fallback from the same
+                // query snapshot, outside the pipeline mutex.
+                materialized = context.reader != nullptr && MaterializeCandidateFolderDurable(
+                    *context.reader, context.prefixes, candidate, isCancelled);
+                if (!materialized) {
+                    // Only treat an actual reader/I/O error as fatal; an
+                    // unresolvable orphan FRN simply skips this candidate.
+                    if (context.reader == nullptr || context.reader->Failed()) {
+                        streamFailed = true;
+                    }
+                    return false;
+                }
             }
-            return durableMaterialized;
+            if (context.ruleFilterActive && !CandidateIncludedByRules(context.rules, candidate)) {
+                return false;
+            }
+            return true;
         };
 
         const auto searchStart = Clock::now();
@@ -2203,6 +2634,23 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                                                      ? &searchDiagnostics : nullptr);
         bool hotExhausted = false;
         size_t filenameIndex = 0;
+        // Speed Track P2 (Speedup A): 1-cycle charMask64 prefilter for AND-only
+        // ASCII literal queries when the trigram candidate list is unavailable
+        // (e.g., 1-2 char queries matching >16k files) or during subtree walks.
+        // Entries with bit 63 (non-ASCII) always pass through to the canonical
+        // matcher so ordinal folding never suffers false negatives.
+        uint64_t requiredCharMask = 0;
+        if (!searchRequest.query.foldedAsciiLiteralTerms.empty() &&
+            searchRequest.query.orBranches.empty()) {
+            for (const auto& term : searchRequest.query.foldedAsciiLiteralTerms) {
+                if (!term.empty()) {
+                    requiredCharMask |= ffindexstore::Projection::ComputeAsciiFoldCharMask(term);
+                }
+            }
+            requiredCharMask &= ~(uint64_t{1} << 63);
+        }
+        const uint64_t denseCharMask = !context.filenameCandidates.has_value() ? requiredCharMask : 0;
+
         // indexed-search-zero-copy-hot-path: for view-compatible queries, capture
         // a lightweight row (scalars + stable NameId + name bytes in a chunk-
         // owned buffer) under the mutex and evaluate the cheap name/metadata
@@ -2214,6 +2662,227 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
         const bool folderNeededForView =
             (searchRequest.scope != ffsearch::SearchScope::AllIndexedLocations) ||
             searchRequest.query.requiresFolder || searchRequest.candidateFilterRequiresFolder;
+
+        // Speed Track P2 (Speedup B): O(Subtree) fast path for folder-scoped
+        // searches (CurrentFolder / CurrentFolderAndSubfolders) when the target
+        // volume is resident in Projection. Walks only scopePath's subtree via
+        // ChildIndices carrying each directory's already-known folderPath so
+        // zero ReconstructPath parent-chain walks occur. If scopePath is not
+        // found in Projection, cleanly falls through to the general scan path.
+        const bool isFolderScoped =
+            searchRequest.scope == ffsearch::SearchScope::CurrentFolder ||
+            searchRequest.scope == ffsearch::SearchScope::CurrentFolderAndSubfolders;
+        if (!projectionOnly && isFolderScoped && !searchRequest.scopePath.empty() &&
+            context.coldVolumes.empty() && context.searchableVolumes.size() == 1) {
+            const ffindexstore::VolumeRowId targetVolumeId = context.searchableVolumes.front();
+            const std::wstring& targetPrefix = context.prefixes.at(targetVolumeId);
+            std::optional<SubtreeRootMatch> subtreeRoot;
+            {
+                const auto waitStart = Clock::now();
+                std::unique_lock<std::mutex> lock(mutex_);
+                lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
+                const auto holdStart = Clock::now();
+                if (!isContextCurrentLocked(context, true)) {
+                    stale = true;
+                } else {
+                    subtreeRoot = FindSubtreeRootLocked(targetVolumeId, targetPrefix, searchRequest.scopePath);
+                }
+                const double holdMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
+                maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
+                lock.unlock();
+            }
+
+            const bool useSubtreeFastPath = !stale && subtreeRoot.has_value() &&
+                !(searchRequest.scope == ffsearch::SearchScope::CurrentFolderAndSubfolders &&
+                  subtreeRoot->isVolumeRoot && context.filenameCandidates.has_value());
+            if (useSubtreeFastPath) {
+                constexpr size_t kMaxSubtreeWalkDepth = 4096;
+                const bool recurseSubfolders =
+                    searchRequest.scope == ffsearch::SearchScope::CurrentFolderAndSubfolders;
+                struct PendingSubtreeDir {
+                    ffindexstore::FileId frn{};
+                    std::wstring folderPath;
+                    size_t depth = 0;
+                };
+                struct SubtreeHotRow {
+                    LightweightHotRow base;
+                    uint32_t folderIdx = 0;
+                };
+                std::deque<PendingSubtreeDir> pendingDirs;
+                pendingDirs.push_back(PendingSubtreeDir{subtreeRoot->frn, std::move(subtreeRoot->canonicalPath), 0});
+                std::unordered_set<ffindexstore::FileId, FileIdHash> visitedDirs;
+                visitedDirs.insert(subtreeRoot->frn);
+                size_t currentChildOffset = 0;
+
+                while (!pendingDirs.empty() && !stale && !isCancelled()) {
+                    std::vector<SubtreeHotRow> rows;
+                    rows.reserve(kHotCandidateChunkRows);
+                    std::u16string nameBuffer;
+                    std::vector<std::wstring> chunkFolders;
+                    chunkFolders.reserve(16);
+                    {
+                        const auto waitStart = Clock::now();
+                        std::unique_lock<std::mutex> lock(mutex_);
+                        lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
+                        const auto holdStart = Clock::now();
+                        if (!isContextCurrentLocked(context, true)) {
+                            stale = true;
+                        } else {
+                            const auto captureStart = Clock::now();
+                            while (!pendingDirs.empty() && rows.size() < kHotCandidateChunkRows) {
+                                const auto& currentDir = pendingDirs.front();
+                                const auto children = projection_.ChildIndices(targetVolumeId, currentDir.frn);
+                                uint32_t dirFolderIdx = UINT32_MAX;
+                                while (currentChildOffset < children.size() && rows.size() < kHotCandidateChunkRows) {
+                                    const uint32_t childSlot = children[currentChildOffset++];
+                                    const auto& child = projection_.EntryAt(childSlot);
+                                    if (child.frn == currentDir.frn) continue;
+
+                                    const bool isDir = (child.attributes & kFileAttributeDirectory) != 0;
+                                    if (recurseSubfolders && isDir && currentDir.depth + 1 < kMaxSubtreeWalkDepth &&
+                                        visitedDirs.insert(child.frn).second) {
+                                        const std::u16string_view dirName = projection_.Names().Get(child.nameId);
+                                        if (!dirName.empty()) {
+                                            std::wstring childDirPath;
+                                            childDirPath.reserve(currentDir.folderPath.size() + 1 + dirName.size());
+                                            childDirPath.append(currentDir.folderPath);
+                                            if (!childDirPath.empty() && childDirPath.back() != L'\\') {
+                                                childDirPath.push_back(L'\\');
+                                            }
+                                            childDirPath.append(
+                                                reinterpret_cast<const wchar_t*>(dirName.data()), dirName.size());
+                                            pendingDirs.push_back(PendingSubtreeDir{
+                                                child.frn, std::move(childDirPath), currentDir.depth + 1});
+                                        }
+                                    }
+
+                                    if (detailedDiagnostics) ++projectionEntriesVisited;
+                                    ++projectionRowsExamined;
+                                    if (requiredCharMask != 0) {
+                                        const uint64_t slotMask = projection_.NameCharMaskAt(childSlot);
+                                        if ((slotMask & (uint64_t{1} << 63)) == 0 &&
+                                            (slotMask & requiredCharMask) != requiredCharMask) {
+                                            ++hotRowsRejectedBeforeMaterialization;
+                                            continue;
+                                        }
+                                    }
+
+                                    ++namePoolLookups;
+                                    const std::u16string_view name = projection_.Names().Get(child.nameId);
+                                    if (name.empty()) {
+                                        if (detailedDiagnostics) ++emptyNamesRejected;
+                                        continue;
+                                    }
+
+                                    if (dirFolderIdx == UINT32_MAX) {
+                                        dirFolderIdx = static_cast<uint32_t>(chunkFolders.size());
+                                        chunkFolders.push_back(currentDir.folderPath);
+                                    }
+                                    SubtreeHotRow row;
+                                    row.base.volumeRowId = child.volumeRowId;
+                                    row.base.frn = child.frn;
+                                    row.base.parentFrn = child.parentFrn;
+                                    row.base.sizeBytes = child.sizeBytes;
+                                    row.base.modifiedTime = child.lastModifiedTime;
+                                    row.base.createdTime = child.creationTime;
+                                    row.base.isDirectory = isDir;
+                                    row.base.allocatedSizeBytes = child.allocatedSizeBytes;
+                                    row.base.allocatedSizeKnown = child.allocatedSizeKnown;
+                                    row.base.nameId = child.nameId;
+                                    row.base.nameIsAscii = child.nameIsAscii;
+                                    row.base.nameOffset = nameBuffer.size();
+                                    row.base.nameLength = name.size();
+                                    nameBuffer.append(name.data(), name.size());
+                                    row.folderIdx = dirFolderIdx;
+                                    ++nameViewsConstructed;
+                                    rows.push_back(std::move(row));
+                                }
+                                if (currentChildOffset >= children.size()) {
+                                    pendingDirs.pop_front();
+                                    currentChildOffset = 0;
+                                }
+                            }
+                            lightweightCaptureMs += std::chrono::duration<double, std::milli>(
+                                Clock::now() - captureStart).count();
+                            hotLightweightRowsCaptured += rows.size();
+                            if (useViewHotPath) viewPathUsed = true;
+                        }
+                        const double holdMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
+                        maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
+                        lock.unlock();
+                    }
+
+                    if (!matchingHookCalled) {
+                        if (context.phaseHook) context.phaseHook(SearchPhase::Matching);
+                        matchingHookCalled = true;
+                    }
+                    if (stale || isCancelled() || accumulator.Cancelled()) break;
+
+                    double chunkPureViewMs = 0.0;
+                    for (const auto& row : rows) {
+                        if (stale || isCancelled() || accumulator.Cancelled()) break;
+                        const std::u16string_view name =
+                            std::u16string_view(nameBuffer).substr(row.base.nameOffset, row.base.nameLength);
+                        const std::wstring& folderPath = chunkFolders[row.folderIdx];
+                        if (useViewHotPath) {
+                            ffsearch::CandidateView view;
+                            view.name = name;
+                            view.folder = folderPath;
+                            view.sizeBytes = row.base.sizeBytes;
+                            view.modifiedTime = row.base.modifiedTime;
+                            view.isDirectory = row.base.isDirectory;
+                            view.createdTime = row.base.createdTime;
+                            view.volumeId = static_cast<int64_t>(row.base.volumeRowId);
+                            view.id = row.base.frn.low;
+                            view.parentId = row.base.parentFrn.low;
+                            view.persistentIndexed = true;
+                            view.nameAsciiLower = false;
+                            view.allocatedSizeBytes = row.base.allocatedSizeBytes;
+                            view.allocatedSizeKnown = row.base.allocatedSizeKnown;
+                            view.nameIsAscii = row.base.nameIsAscii;
+
+                            const auto viewPredStart = Clock::now();
+                            const bool viewAccepted = searchRequest.query.MatchesView(view, nullptr);
+                            chunkPureViewMs += std::chrono::duration<double, std::milli>(
+                                Clock::now() - viewPredStart).count();
+                            if (!viewAccepted) {
+                                ++hotRowsRejectedBeforeMaterialization;
+                                continue;
+                            }
+                            const auto survivorStart = Clock::now();
+                            ffsearch::Candidate candidate =
+                                MakeProjectionCandidateFromLightweight(row.base, name, targetPrefix);
+                            candidate.folder = folderPath;
+                            ++candidateNameCopies;
+                            if (context.ruleFilterActive && !CandidateIncludedByRules(context.rules, candidate)) {
+                                continue;
+                            }
+                            if (!accumulator.AddViewMatched(std::move(candidate), {})) break;
+                            ++candidateObjectsMaterialized;
+                            survivorMaterializationMs += std::chrono::duration<double, std::milli>(
+                                Clock::now() - survivorStart).count();
+                        } else {
+                            ++viewPathFallbackRows;
+                            ffsearch::Candidate candidate =
+                                MakeProjectionCandidateFromLightweight(row.base, name, targetPrefix);
+                            candidate.folder = folderPath;
+                            ++candidateNameCopies;
+                            if (context.ruleFilterActive && !CandidateIncludedByRules(context.rules, candidate)) {
+                                continue;
+                            }
+                            if (!accumulator.Add(std::move(candidate), {})) break;
+                            ++candidateObjectsMaterialized;
+                        }
+                    }
+                    viewMatchingMs += chunkPureViewMs;
+                    if (stale || isCancelled() || accumulator.Cancelled() || streamFailed) break;
+                }
+                if (!stale && pendingDirs.empty()) {
+                    hotExhausted = true;
+                }
+            }
+        }
+
         while (!hotExhausted && !stale && !isCancelled()) {
             if (useViewHotPath) {
                 std::vector<LightweightHotRow> rows;
@@ -2230,13 +2899,15 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                         const auto captureStart = Clock::now();
                         while (rows.size() < kHotCandidateChunkRows) {
                             const ffindexstore::ProjectionEntry* entry = nullptr;
+                            uint32_t slotIdx = 0;
                             if (context.filenameCandidates.has_value()) {
                                 if (filenameIndex >= context.filenameCandidates->size()) {
                                     hotExhausted = true;
                                     break;
                                 }
-                                entry = &projection_.EntryAt((*context.filenameCandidates)[filenameIndex++]);
-                            } else if (!context.cursor.Next(entry)) {
+                                slotIdx = (*context.filenameCandidates)[filenameIndex++];
+                                entry = &projection_.EntryAt(slotIdx);
+                            } else if (!context.cursor.NextWithIndex(entry, slotIdx)) {
                                 // large-index-lifecycle-and-search-scalability
                                 // review-lane C Finding 2: a disturbed layout
                                 // ends iteration early; treat it as a stale
@@ -2249,7 +2920,22 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                                 hotExhausted = true;
                                 break;
                             }
-                            if (entry == nullptr || context.coldVolumes.contains(entry->volumeRowId)) continue;
+                            if (entry == nullptr) continue;
+                            if (denseCharMask != 0 && entry->parentFrn != entry->frn) {
+                                const uint64_t slotMask = projection_.NameCharMaskAt(slotIdx);
+                                if ((slotMask & (uint64_t{1} << 63)) == 0 &&
+                                    (slotMask & denseCharMask) != denseCharMask) {
+                                    if (detailedDiagnostics &&
+                                        !context.coldVolumes.contains(entry->volumeRowId) &&
+                                        context.prefixes.contains(entry->volumeRowId)) {
+                                        ++projectionEntriesVisited;
+                                        ++projectionRowsExamined;
+                                    }
+                                    ++hotRowsRejectedBeforeMaterialization;
+                                    continue;
+                                }
+                            }
+                            if (context.coldVolumes.contains(entry->volumeRowId)) continue;
                             const auto prefixIt = context.prefixes.find(entry->volumeRowId);
                             if (prefixIt == context.prefixes.end()) continue;
                             if (detailedDiagnostics) ++projectionEntriesVisited;
@@ -2381,13 +3067,15 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                     } else {
                         while (chunk.size() < kHotCandidateChunkRows) {
                             const ffindexstore::ProjectionEntry* entry = nullptr;
+                            uint32_t slotIdx = 0;
                             if (context.filenameCandidates.has_value()) {
                                 if (filenameIndex >= context.filenameCandidates->size()) {
                                     hotExhausted = true;
                                     break;
                                 }
-                                entry = &projection_.EntryAt((*context.filenameCandidates)[filenameIndex++]);
-                            } else if (!context.cursor.Next(entry)) {
+                                slotIdx = (*context.filenameCandidates)[filenameIndex++];
+                                entry = &projection_.EntryAt(slotIdx);
+                            } else if (!context.cursor.NextWithIndex(entry, slotIdx)) {
                                 // large-index-lifecycle-and-search-scalability
                                 // review-lane C Finding 2: a disturbed layout
                                 // ends iteration early; treat it as a stale
@@ -2400,7 +3088,15 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
                                 hotExhausted = true;
                                 break;
                             }
-                            if (entry == nullptr || context.coldVolumes.contains(entry->volumeRowId)) continue;
+                            if (entry == nullptr) continue;
+                            if (!projectionOnly && denseCharMask != 0 && entry->parentFrn != entry->frn) {
+                                const uint64_t slotMask = projection_.NameCharMaskAt(slotIdx);
+                                if ((slotMask & (uint64_t{1} << 63)) == 0 &&
+                                    (slotMask & denseCharMask) != denseCharMask) {
+                                    continue;
+                                }
+                            }
+                            if (context.coldVolumes.contains(entry->volumeRowId)) continue;
                             const auto prefixIt = context.prefixes.find(entry->volumeRowId);
                             if (prefixIt == context.prefixes.end()) continue;
                             if (detailedDiagnostics) ++projectionEntriesVisited;
@@ -2587,16 +3283,10 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
             }
             SearchContext context;
             if (!captureContext(context, false)) break;
-            if (!context.ruleFilterActive) {
-                searchRequest.candidateFilter = {};
-                searchRequest.candidateFilterRequiresFolder = false;
-            } else {
-                const auto capturedRules = context.rules;
-                searchRequest.candidateFilter = [capturedRules](const ffsearch::Candidate& candidate) {
-                    return CandidateIncludedByRules(capturedRules, candidate);
-                };
-                searchRequest.candidateFilterRequiresFolder = true;
-            }
+            // Keep AdmitView enabled and verify volume rules in materializeDurable
+            // on survivors before they enter the top-N heap.
+            searchRequest.candidateFilter = {};
+            searchRequest.candidateFilterRequiresFolder = false;
             ++durableFallbackAttempts;
             if (context.phaseHook) context.phaseHook(SearchPhase::DurableFallback);
             CounterLease durableReaderLease(activeDurableReaders_, peakDurableReaders_);
@@ -2605,10 +3295,18 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
             size_t attemptRowsStreamed = 0;
             const auto materializeDurable = [&](ffsearch::Candidate& candidate) {
                 if (isCancelled()) return false;
-                const bool materialized = MaterializeCandidateFolderDurable(
+                const bool materialized = context.reader != nullptr && MaterializeCandidateFolderDurable(
                     *context.reader, context.prefixes, candidate, isCancelled);
-                if (!materialized && !isCancelled()) streamFailed = true;
-                return materialized;
+                if (!materialized) {
+                    if (context.reader == nullptr || context.reader->Failed()) {
+                        streamFailed = true;
+                    }
+                    return false;
+                }
+                if (context.ruleFilterActive && !CandidateIncludedByRules(context.rules, candidate)) {
+                    return false;
+                }
+                return true;
             };
             const auto searchStart = Clock::now();
             ffsearch::SearchAccumulator accumulator(searchRequest, isCancelled,

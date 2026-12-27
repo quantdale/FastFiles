@@ -15,6 +15,7 @@
 #include "ffprotocol/Records.h"
 #include "ffprotocol/Settings.h"
 #include "ffprotocol/SnapshotFormat.h"
+#include "ffprotocol/StorageSnapshotFormat.h"
 #include "ffprotocol/UiProtocol.h"
 #include "ffsearch/Search.h"
 
@@ -240,6 +241,7 @@ public:
     ffindexstore::VolumeRowId ResolveVolume(const ffindexstore::VolumeKey& key);
     std::optional<ffindexstore::VolumeMetadata> GetVolumeMetadata(ffindexstore::VolumeRowId id);
     std::vector<ffindexstore::VolumeMetadata> GetAllVolumes();
+    bool HasIndexedEntries() const;
 
     // zero-touch-autonomous-engineering (settings-and-appearance 2.5 /
     // subtree gating): stores the per-volume include/exclude rules + drive-
@@ -368,6 +370,13 @@ public:
         ffindexstore::VolumeRowId id, const std::wstring& rootPathPrefix,
         size_t maxDirectories);
 
+    // Exports a complete subtree StorageSnapshot directly from the resident
+    // in-RAM projection for a drive root (e.g. "C:\") or subfolder
+    // (e.g. "C:\Users\palac"). Returns std::nullopt if the volume/folder is
+    // cold, disabled, unindexed, or has no indexed descendants.
+    std::optional<ffprotocol::StorageSnapshotPayload> ExportStorageSnapshot(
+        const std::wstring& scopePath) const;
+
     // file-preview-and-properties §6.2 / storage-analysis §3.1: returns the
     // subtree aggregate for `parentFrn` from the in-memory projection if
     // the folder is known, or std::nullopt if it is not.
@@ -440,13 +449,25 @@ private:
     static bool VolumeSettingsEqual(const ffprotocol::VolumeSetting& left,
                                     const ffprotocol::VolumeSetting& right);
 
+    struct SubtreeRootMatch {
+        ffindexstore::FileId frn{};
+        std::wstring canonicalPath;
+        bool isVolumeRoot = false;
+    };
+    std::optional<ffindexstore::FileId> FindVolumeRootFrnLocked(
+        ffindexstore::VolumeRowId volumeId) const;
+    std::optional<SubtreeRootMatch> FindSubtreeRootLocked(
+        ffindexstore::VolumeRowId volumeId, const std::wstring& volumePrefix,
+        const std::wstring& scopePath) const;
+
     mutable std::mutex mutex_;
-    ffindexstore::Store store_;
+    mutable ffindexstore::Store store_;
     ffindexstore::Projection projection_;
     SearchTestHooks searchTestHooks_;
     ffindexstore::ReadSessionFaultInjector readSessionFaultInjector_;
     VolumeReconciliationCallback onVolumeReconciliationNeeded_;
-    std::unordered_map<ffindexstore::VolumeRowId, std::wstring> cachedVolumePrefixes_;
+    mutable std::unordered_map<ffindexstore::VolumeRowId, std::wstring> cachedVolumePrefixes_;
+    mutable std::unordered_map<ffindexstore::VolumeRowId, ffindexstore::FileId> cachedVolumeRootFrns_;
 #ifdef FF_INDEX_PIPELINE_TESTING
     SecondaryPruningFaultInjector secondaryPruningFaultInjector_;
     ProjectionAllocFaultInjector projectionAllocFaultInjector_;

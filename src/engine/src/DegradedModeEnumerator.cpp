@@ -59,38 +59,6 @@ EnumerationStatus ClassifyOpenError(DWORD error) {
     }
 }
 
-bool IsInaccessibleOpenError(DWORD error) noexcept {
-    switch (error) {
-        case ERROR_ACCESS_DENIED:
-        case ERROR_PRIVILEGE_NOT_HELD:
-        case ERROR_SHARING_VIOLATION:
-        case ERROR_LOCK_VIOLATION:
-        case ERROR_CANT_ACCESS_FILE:
-        case ERROR_FILE_NOT_FOUND:
-        case ERROR_PATH_NOT_FOUND:
-            return true;
-        default:
-            return false;
-    }
-}
-
-bool IsEntryAccessible(const std::wstring& entryPath, DWORD attributes) noexcept {
-    const bool isDirectory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    const bool isReparsePoint = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-    if (!isDirectory && !isReparsePoint) {
-        return true;
-    }
-    const DWORD desiredAccess = isDirectory ? FILE_LIST_DIRECTORY : FILE_READ_ATTRIBUTES;
-    const HANDLE handle = CreateFileW(
-        entryPath.c_str(), desiredAccess, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL, nullptr);
-    if (handle != INVALID_HANDLE_VALUE) {
-        CloseHandle(handle);
-        return true;
-    }
-    return !IsInaccessibleOpenError(GetLastError());
-}
-
 EnumerationResult EnumerateWithFindFirst(const std::wstring& entryPrefix) {
     EnumerationResult result;
     std::wstring searchPath = entryPrefix;
@@ -105,20 +73,16 @@ EnumerationResult EnumerateWithFindFirst(const std::wstring& entryPrefix) {
         return result;
     }
 
-    std::wstring entryPath = entryPrefix;
-    const size_t prefixLength = entryPrefix.size();
     do {
         const std::wstring name(findData.cFileName);
         if (name == L"." || name == L"..") {
             continue;
         }
-        entryPath.resize(prefixLength);
-        entryPath.append(name);
 
         DirectoryEntry entry;
         entry.name = name;
         entry.isDirectory = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        entry.accessible = IsEntryAccessible(entryPath, findData.dwFileAttributes);
+        entry.accessible = true;
         entry.sizeBytes = entry.isDirectory
             ? 0
             : ((static_cast<uint64_t>(findData.nFileSizeHigh) << 32) | findData.nFileSizeLow);
@@ -166,8 +130,6 @@ EnumerationResult EnumerateDirectoryDegraded(const std::wstring& directoryPath) 
     }
 
     auto buffer = std::make_unique<AlignedDirBuffer>();
-    std::wstring entryPath = entryPrefix;
-    const size_t prefixLength = entryPrefix.size();
     constexpr size_t kMinRecordBytes = offsetof(FILE_FULL_DIR_INFO, FileName);
     constexpr size_t kRecordAlign = alignof(FILE_FULL_DIR_INFO);
 
@@ -223,13 +185,10 @@ EnumerationResult EnumerateDirectoryDegraded(const std::wstring& directoryPath) 
             const size_t nameChars = info->FileNameLength / sizeof(WCHAR);
             std::wstring name(info->FileName, nameChars);
             if (name != L"." && name != L"..") {
-                entryPath.resize(prefixLength);
-                entryPath.append(name);
-
                 DirectoryEntry entry;
                 entry.name = std::move(name);
                 entry.isDirectory = (info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                entry.accessible = IsEntryAccessible(entryPath, info->FileAttributes);
+                entry.accessible = true;
                 if (entry.isDirectory) {
                     entry.sizeBytes = 0;
                     entry.allocatedSizeBytes = 0;

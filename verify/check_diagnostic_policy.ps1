@@ -29,8 +29,6 @@ function Check {
 
 $setupPath = Join-Path $RepoRoot 'src\setup\CMakeLists.txt'
 $setupText = Get-Content -LiteralPath $setupPath -Raw
-$uiTestPath = Join-Path $RepoRoot 'tests\ui\CMakeLists.txt'
-$uiTestText = Get-Content -LiteralPath $uiTestPath -Raw
 $rootCMakeText = Get-Content -LiteralPath (Join-Path $RepoRoot 'CMakeLists.txt') -Raw
 Check ($rootCMakeText -match 'FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED may only be enabled') `
     'top-level CMake rejects the diagnostic escape hatch before release-pin evaluation'
@@ -40,19 +38,14 @@ Check ($setupText -match 'CMAKE_BUILD_TYPE STREQUAL "Debug"' -and $setupText -ma
     'the escape hatch is limited to Debug and excluded from release-test builds'
 Check ($setupText -match 'target_compile_definitions\(ffsetup PRIVATE FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED\)') `
     'the production setup seam is the only shipped target carrying the diagnostic definition'
-Check ($uiTestText -match 'if\(FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED\)' -and
-       $uiTestText -match 'target_compile_definitions\(ffengine_discovery_tests PRIVATE FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED\)') `
-    'the only additional definition is explicitly scoped to the disposable Debug discovery test'
 Check ($rootCMakeText -notmatch 'target_compile_definitions\([^)]*FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED' -and
-       @($setupText -split "`r?`n" | Where-Object { $_ -match 'target_compile_definitions\(' -and $_ -notmatch 'target_compile_definitions\(ffsetup\b' -and $_ -match 'FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED' }).Count -eq 0 -and
-       @($uiTestText -split "`r?`n" | Where-Object { $_ -match 'target_compile_definitions\(' -and $_ -notmatch 'ffengine_discovery_tests' -and $_ -match 'FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED' }).Count -eq 0) `
+       @($setupText -split "`r?`n" | Where-Object { $_ -match 'target_compile_definitions\(' -and $_ -notmatch 'target_compile_definitions\(ffsetup\b' -and $_ -match 'FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED' }).Count -eq 0) `
     'no unrelated application target receives the diagnostic definition'
 
 $repoRootFull = [System.IO.Path]::GetFullPath($RepoRoot)
 $allowedCmakeFiles = @(
     'CMakeLists.txt',
-    'src/setup/CMakeLists.txt',
-    'tests/ui/CMakeLists.txt'
+    'src/setup/CMakeLists.txt'
 )
 $skippedDirs = @('.git', '.local', 'build', 'out', 'third_party')
 $skippedRelDirs = @('verify/runs', 'verify/baselines', 'verify/.signing')

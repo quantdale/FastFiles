@@ -32,10 +32,12 @@ enum class JournalStreamOutcome {
 // Immediately sends a MessageType::UsnJournalOpened frame carrying the
 // volume's current JournalId (tasks.md 5.2/spec "USN Journal Identity
 // Reported for Resume Validation"), then streams JournalRecordBatch
-// frames for the lifetime of the call. Each change record is re-read via
-// FSCTL_GET_NTFS_FILE_RECORD and parsed with MftParser.h (tasks.md 5.3:
-// "apply the same MFT attribute allowlist ... to journal change
-// records") rather than trusting USN_RECORD's own truncated fields
+// frames for the lifetime of the call. Repeated FRNs within each 64 KiB
+// FSCTL_READ_USN_JOURNAL read buffer are deduplicated (preserving
+// chronological USN order and bitwise-ORing reason flags) before
+// re-reading via FSCTL_GET_NTFS_FILE_RECORD and parsing with MftParser.h
+// (tasks.md 5.3: "apply the same MFT attribute allowlist ... to journal
+// change records") rather than trusting USN_RECORD's own truncated fields
 // (which have only one timestamp and no size); a record that can no
 // longer be read this way (typically because it was deleted) falls back
 // to the raw USN_RECORD fields represented by an explicit presence mask.

@@ -1243,6 +1243,7 @@ void VolumeSessionManager::OnJournalOpened(ffprotocol::VolumeId volumeId, uint64
             return;
         }
         it->second.journalId = journalId;
+        it->second.currentUsn = currentUsn;
         it->second.journalIdKnown = true;
         it->second.journalOpenRequested = true;
         durableId = it->second.durableId;
@@ -1314,6 +1315,14 @@ void VolumeSessionManager::ApplyJournalBatch(ffprotocol::VolumeId volumeId, uint
         TriggerReconciliation(volumeId, durableId);
         return;
     }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = sessionsByEphemeralId_.find(volumeId.value);
+        if (it != sessionsByEphemeralId_.end() && it->second.durableId == durableId &&
+            latestUsn > it->second.currentUsn) {
+            it->second.currentUsn = latestUsn;
+        }
+    }
     pipeline_.SetJournalPosition(durableId, journalId, latestUsn);
     RepublishSnapshot(durableId, driveLetter);
 }
@@ -1321,6 +1330,7 @@ void VolumeSessionManager::ApplyJournalBatch(ffprotocol::VolumeId volumeId, uint
 void VolumeSessionManager::OnJournalResumeInvalid(ffprotocol::VolumeId volumeId) {
     ffindexstore::VolumeRowId durableId = 0;
     uint64_t journalId = 0;
+    uint64_t currentUsn = 0;
     bool journalIdKnown = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1330,23 +1340,21 @@ void VolumeSessionManager::OnJournalResumeInvalid(ffprotocol::VolumeId volumeId)
         }
         durableId = it->second.durableId;
         journalId = it->second.journalId;
+        currentUsn = it->second.currentUsn;
         journalIdKnown = it->second.journalIdKnown;
     }
 
     // design.md D6, tasks.md 7.6: the persisted ResumeUsn falls outside
     // the journal's retained range (the journal wrapped during a long
-    // disconnection). Same policy as OnJournalOpened's JournalId-mismatch
-    // branch: stop trusting the persisted position and reconcile instead
-    // of silently missing the changes in the gap. JournalResumeInvalid
-    // carries no currentUsn, so the position resets to the journal's
-    // start and the journal is reopened from there using the existing
-    // OpenUsnJournal request -- the batches from that reopened journal
-    // plus the reconciliation pass's full scan cover the gap.
+    // disconnection). Reopen at the volume's current/latest USN reported by
+    // UsnJournalOpened (avoiding a 32 MiB historical replay storm) while
+    // TriggerReconciliation's full scan covers all changes in the gap.
+    const uint64_t reopenUsn = journalIdKnown ? currentUsn : 0;
     if (journalIdKnown) {
-        pipeline_.SetJournalPosition(durableId, journalId, 0);
+        pipeline_.SetJournalPosition(durableId, journalId, reopenUsn);
     }
     TriggerReconciliation(volumeId, durableId);
-    RequestJournalOpen(volumeId, 0, durableId);
+    RequestJournalOpen(volumeId, reopenUsn, durableId);
 }
 
 void VolumeSessionManager::RepublishSnapshot(ffindexstore::VolumeRowId durableId, wchar_t driveLetter, bool force) {
@@ -1354,6 +1362,7 @@ void VolumeSessionManager::RepublishSnapshot(ffindexstore::VolumeRowId durableId
         return;
     }
     constexpr auto kSnapshotPublishInterval = std::chrono::milliseconds(500);
+    constexpr auto kScanSnapshotPublishInterval = std::chrono::milliseconds(2000);
     const auto now = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1362,12 +1371,13 @@ void VolumeSessionManager::RepublishSnapshot(ffindexstore::VolumeRowId durableId
             [durableId](const auto& entry) {
                 return entry.second.durableId == durableId && entry.second.scanInProgress;
             });
-        if (!force && scanInProgress) {
-            return;
-        }
+        // Allow progressive snapshot publishing every ~2s during initial/
+        // reconciliation MFT scans so UI browsing and search observe growing
+        // coverage before ScanComplete arrives.
+        const auto publishInterval = scanInProgress ? kScanSnapshotPublishInterval : kSnapshotPublishInterval;
         const auto previous = lastSnapshotPublish_.find(durableId);
         if (!force && previous != lastSnapshotPublish_.end()
-            && now - previous->second < kSnapshotPublishInterval) {
+            && now - previous->second < publishInterval) {
             return;
         }
         lastSnapshotPublish_[durableId] = now;

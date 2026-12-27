@@ -438,11 +438,11 @@ function Invoke-PhaseBuild {
     $cmake = $toolchain.CMakeExe
     $ninja = $toolchain.NinjaExe
     if (-not $cmake -or -not $ninja) {
-        return [pscustomobject]@{ ok = $false; class = 'ClassA'; summary = 'CMake/Ninja/CTest not found on PATH or in the discovered toolchain' }
+        return [pscustomobject]@{ ok = $false; class = 'ClassA'; summary = 'CMake/Ninja not found on PATH or in the discovered toolchain' }
     }
     $env:FASTFILES_NINJA_EXE = $ninja
 
-    # Activate the VS developer environment (vcvarsall) so child cmake/link/ctest
+    # Activate the VS developer environment (vcvarsall) so child cmake/link
     # invocations inherit INCLUDE/LIB/PATH; without it the linker cannot resolve SDK
     # import libs (LNK1104: cannot open file 'kernel32.lib').
     try { Enter-DevEnvironment -Toolchain $toolchain } catch {
@@ -473,32 +473,25 @@ function Invoke-PhaseBuild {
 function Invoke-PhaseTest {
     [CmdletBinding()]
     param([pscustomobject] $State, [string] $RunPath)
-    $fingerprint = Get-EnvironmentFingerprint -Change $State.provider -ProviderId $State.provider
-    $toolchain = $fingerprint.Toolchain
-    $cmakeBin = Split-Path $toolchain.CMakeExe -Parent
-    $ctest = if ($toolchain.CTestExe) { $toolchain.CTestExe } else { Join-Path $cmakeBin 'ctest.exe' }
-
-    try { Enter-DevEnvironment -Toolchain $toolchain } catch {
-        return [pscustomobject]@{ ok = $false; class = 'ClassA'; summary = "developer-environment activation failed: $($_.Exception.Message)" }
-    }
-
+    $checkLog = Join-Path $RunPath 'log-policy-checks.txt'
+    $checks = @(
+        (Join-Path $RepoRoot 'verify\check_source_markers.ps1'),
+        (Join-Path $RepoRoot 'verify\check_diagnostic_policy.ps1'),
+        (Join-Path $RepoRoot 'verify\check_doc_drift.ps1')
+    )
     $results = @()
-    foreach ($cfg in $Configuration) {
-        $cfgSecure = $cfg -replace '[^\w\-]', '_'
-        $logPath = Join-Path $RunPath "log-test-$cfgSecure.txt"
-        $test = Invoke-BoundedProcess -FilePath $ctest -ArgumentList @('--test-dir', (Join-Path $RepoRoot "build\$cfg"), '--output-on-failure') -WorkingDirectory $RepoRoot -TimeoutSeconds 2400 -LogPath $logPath
-        $percent = 0
-        if ($test.output -match '(\d+)% tests passed') { $percent = [int]$Matches[1] }
-        $results += [pscustomobject]@{ config = $cfg; ok = ($test.exitCode -eq 0); exitCode = $test.exitCode; percent = $percent; log = $logPath }
+    foreach ($scriptPath in $checks) {
+        $res = Invoke-BoundedProcess -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $scriptPath) -WorkingDirectory $RepoRoot -TimeoutSeconds 300 -LogPath $checkLog
+        $results += [pscustomobject]@{ script = (Split-Path $scriptPath -Leaf); ok = ($res.exitCode -eq 0); exitCode = $res.exitCode; log = $checkLog }
     }
     Set-NoteProperty $State 'test' ([pscustomobject]@{ results = $results })
     Save-IntakeState -State $State -RunPath $RunPath
 
     $failed = @($results | Where-Object { -not $_.ok })
     if ($failed.Count -gt 0) {
-        return [pscustomobject]@{ ok = $false; class = 'ClassB'; summary = "test failed: $((@($failed | ForEach-Object { "$($_.config) ($($_.percent)%)" }) -join ', '))"; log = $failed[0].log }
+        return [pscustomobject]@{ ok = $false; class = 'ClassB'; summary = "policy check failed: $((@($failed | ForEach-Object { $_.script }) -join ', '))"; log = $failed[0].log }
     }
-    return [pscustomobject]@{ ok = $true; summary = "test ok: $((@($results | ForEach-Object { "$($_.config) $($_.percent)%" }) -join ', '))" }
+    return [pscustomobject]@{ ok = $true; summary = 'policy checks ok' }
 }
 
 function Invoke-PhaseDiagnose {

@@ -17,6 +17,7 @@
 #include "ffipc/PipeListener.h"
 #include "ffsetup/SecurityDescriptors.h"
 #include "ffprotocol/SnapshotFormat.h"
+#include "ffprotocol/StorageSnapshotFormat.h"
 #include "ffprotocol/UiProtocol.h"
 #include "ffprotocol/WindowsPath.h"
 
@@ -115,6 +116,9 @@ public:
     std::function<ffprotocol::ForgetUnavailableVolumeStatus(int64_t)> onForgetUnavailableVolume;
     using OnRequestFolderAggregate = std::function<std::optional<ffindexstore::Projection::FolderAggregate>(ffindexstore::VolumeRowId, ffindexstore::FileId)>;
     OnRequestFolderAggregate onRequestFolderAggregate;
+    using OnRequestStorageSnapshot =
+        std::function<std::optional<ffprotocol::StorageSnapshotPayload>(const std::wstring& scopePath)>;
+    OnRequestStorageSnapshot onRequestStorageSnapshot;
     using SearchCancellation = std::function<bool()>;
     using OnRequestIndexedSearch = std::function<ffprotocol::IndexedSearchResponse(
         const ffprotocol::IndexedSearchRequest&, const SearchCancellation&)>;
@@ -300,9 +304,15 @@ private:
         std::weak_ptr<ClientConnection> selfWeak_;
         std::thread broadcastThread_;
 
-        // Guarded by UiServer::workMutex_ for latest-wins RequestDirectory coalescing.
-        std::optional<std::wstring> pendingDirectoryPath_;
-        uint64_t pendingDirectoryEpoch_ = 0;
+        // Guarded by UiServer::workMutex_ for bounded deduplicated FIFO
+        // RequestDirectory queuing so rapid navigation / ancestor requests are
+        // never silently dropped.
+        static constexpr size_t kMaxPendingDirectoryPaths = 32;
+        struct PendingDirectoryRequest {
+            std::wstring path;
+            uint64_t epoch = 0;
+        };
+        std::deque<PendingDirectoryRequest> pendingDirectoryPaths_;
         bool directoryTaskQueued_ = false;
     };
 
@@ -313,6 +323,7 @@ private:
             Directory,
             ReloadConfig,
             FolderAggregate,
+            StorageSnapshot,
         };
         Kind kind = Kind::Directory;
         ClientConnectionPtr client;
@@ -328,6 +339,7 @@ private:
     void HandleRequestDirectory(const ClientConnectionPtr& client, const std::wstring& path, uint64_t dirEpoch = 0);
     uint32_t HandleReleaseDirectoryWatches(const std::vector<std::wstring>& targetPaths);
     void HandleRequestFolderAggregate(const ClientConnectionPtr& client, const std::vector<uint8_t>& framePayload);
+    void HandleRequestStorageSnapshot(const ClientConnectionPtr& client, const std::vector<uint8_t>& framePayload);
     bool HandleRequestIndexedSearch(const ClientConnectionPtr& client, const std::vector<uint8_t>& framePayload);
     void OnDirectoryChanged(const std::wstring& path);
     // recovery-degraded-browsing 4.2: returns false when the publish failed
@@ -345,6 +357,7 @@ private:
                                    uint64_t totalSizeBytes, uint64_t totalAllocatedSizeBytes,
                                    uint64_t allocatedBytesKnownCount, uint64_t allocatedBytesTotalCount);
     bool SendIndexedSearchResult(const ClientConnectionPtr& client, const ffprotocol::IndexedSearchResponse& response);
+    bool SendStorageSnapshotReady(const ClientConnectionPtr& client, const ffprotocol::StorageSnapshotReady& response);
     bool SendVolumeStatus(const ClientConnectionPtr& client);
 
     ffipc::PipeListener listener_;
@@ -388,7 +401,9 @@ private:
     void EnforceIndexedWorkingSetCapLocked();
 
     static constexpr size_t kWorkerThreadCount = 4;
-    static constexpr size_t kMaxPendingFolderAggregates = 64;
+    static constexpr size_t kMaxPendingFolderAggregates = 512;
+    static constexpr size_t kMaxPendingStorageSnapshots = 16;
+    static constexpr size_t kMaxRetainedStorageSnapshotMappings = 2;
     struct ReleasedWatchRecord {
         std::wstring path;
         uint64_t releasedAtEpoch = 0;
@@ -400,9 +415,16 @@ private:
     bool workStopping_ = false;
     bool reloadConfigQueued_ = false;
     size_t pendingAggregateTasks_ = 0;
+    size_t pendingStorageSnapshotTasks_ = 0;
     uint64_t dirRequestEpoch_ = 1;
     std::deque<ReleasedWatchRecord> releasedSubtrees_;
     std::vector<std::thread> workerThreads_;
+
+    DWORD sessionId_ = 0;
+    std::wstring storageSnapshotInstanceId_;
+    std::atomic<uint64_t> nextStorageSnapshotSeq_{1};
+    std::mutex storageSnapshotMappingsMutex_;
+    std::deque<HANDLE> storageSnapshotMappings_;
 
     mutable std::mutex clientsMutex_;
     std::vector<ClientConnectionPtr> subscribedClients_;

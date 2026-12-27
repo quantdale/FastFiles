@@ -55,6 +55,8 @@ class ProjectionEntryCursor {
 public:
     ProjectionEntryCursor() = default;
     bool Next(const ProjectionEntry*& entry);
+    bool NextWithIndex(const ProjectionEntry*& entry, uint32_t& outSlotIndex);
+    uint32_t CurrentSlotIndex() const noexcept { return currentSlotIndex_; }
     // large-index-lifecycle-and-search-scalability review-lane C Finding 2:
     // true when the layout this cursor walks was disturbed underneath it
     // (entries_ reallocated or reordered, or the id->index flat table grew).
@@ -72,6 +74,7 @@ private:
     const Projection* projection_ = nullptr;
     bool dense_ = false;
     size_t denseIndex_ = 0;
+    uint32_t currentSlotIndex_ = 0;
     EntryMap::Iterator iterator_;
     // Layout markers captured at construction (lane C Finding 2).
     const void* entriesData_ = nullptr;
@@ -191,6 +194,8 @@ public:
         size_t filenameIndexExceptionalCount = 0;  // live entries (size, not capacity)
         size_t filenameIndexExceptionalSlots = 0;
         size_t filenameIndexExceptionalBytes = 0;
+        size_t filenameIndexCharMaskSlots = 0;     // dense per-slot charMask64 capacity
+        size_t filenameIndexCharMaskBytes = 0;
         size_t filenameIndexBytes = 0;
         // ---- LRU / eviction metadata -------------------------------------
         size_t lruSlotCapacity = 0;             // dense per-slot timestamp vector
@@ -337,8 +342,10 @@ public:
     ProjectionEntryCursor BeginEntryCursor() const;
 
     // Returns a conservative candidate set for an already ASCII-folded
-    // simple literal. nullopt means the secondary accelerator is ineligible
-    // or unavailable, so callers must use the canonical live-entry scan.
+    // literal (1-2 chars via dense charMask64 prefilter, >=3 chars via
+    // trigram posting intersection). nullopt means the secondary accelerator
+    // is ineligible or unavailable, or the candidate set exceeded
+    // maximumCandidates, so callers must use the canonical live-entry scan.
     // The candidate set is a CONSERVATIVE SUPERSET of the rows the canonical
     // (CompareStringOrdinal ignore-case) matcher would accept: every row the
     // matcher accepts is present, though the set may contain false positives
@@ -346,6 +353,10 @@ public:
     // (review-remediation P2-A enforces this for every host ordinal table).
     // Returned slot indices belong to this projection generation and are
     // valid only while the caller holds the projection's synchronization.
+    static uint64_t ComputeAsciiFoldCharMask(std::u16string_view folded) noexcept;
+    uint64_t NameCharMaskAt(uint32_t index) const noexcept {
+        return index < nameCharMasks_.size() ? nameCharMasks_[index] : 0;
+    }
     std::optional<std::vector<uint32_t>> FilenameCandidateIndices(
         std::u16string_view foldedNeedle, size_t maximumCandidates = 0) const;
     std::optional<std::vector<uint32_t>> FilenameCandidateIndices(
@@ -535,6 +546,10 @@ private:
     // CompactStorage reset or remap the timestamps exactly as they did for the
     // removed map nodes, and LeastRecentlyUsedEntry reads them by slot.
     mutable std::vector<uint64_t> lastAccessTimes_;
+    // Dense per-slot 64-bit ASCII-folded character-presence bitmask (matches
+    // entries_/lastAccessTimes_ slot lifecycle; tombstoned slots are zeroed)
+    // used to accelerate 1-2 char ASCII queries cleanly with zero false negatives.
+    std::vector<uint64_t> nameCharMasks_;
     std::unordered_set<VolumeRowId> evictedVolumes_;
     bool enforcingMemoryLimit_ = true;
     uint64_t structuralMutationCounter_ = 0;

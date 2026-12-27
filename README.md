@@ -13,8 +13,6 @@ The whole product rests on one deliberately early architectural decision — a *
 - [Prerequisites](#prerequisites)
 - [Building](#building)
 - [Running FastFiles](#running-fastfiles)
-- [Testing](#testing)
-- [Real E2E verification](#real-e2e-verification)
 - [Diagnostics and troubleshooting](#diagnostics-and-troubleshooting)
 - [Runtime verification](#runtime-verification)
 - [Architecture](#architecture)
@@ -25,7 +23,7 @@ The whole product rests on one deliberately early architectural decision — a *
 
 ## Quick start
 
-In a plain PowerShell (`pwsh`) shell, `cmake`, `ctest`, `ninja`, and `cl` are **not** on `PATH`. Use `.\dev.ps1` (which auto-discovers Visual Studio's MSVC/CMake/Ninja/CTest toolchain via `vswhere`; `FASTFILES_NINJA_EXE` is honored by `verify/core/Toolchain.psm1` when set) or enter a Visual Studio x64 developer shell first:
+In a plain PowerShell (`pwsh`) shell, `cmake`, `ninja`, and `cl` are **not** on `PATH`. Use `.\dev.ps1` (which auto-discovers Visual Studio's MSVC/CMake/Ninja toolchain via `vswhere`; `FASTFILES_NINJA_EXE` is honored by `verify/core/Toolchain.psm1` when set) or enter a Visual Studio x64 developer shell first:
 
 ```powershell
 git clone https://github.com/quantdale/FastFiles.git
@@ -58,29 +56,25 @@ repository, then open the printed path in FastFiles with `Ctrl+L`:
 .\dev.ps1 fixture-clean       # marker-validated cleanup when finished
 ```
 
-For day-to-day builds and tests use the wrapper instead of memorizing presets:
+For day-to-day builds use the wrapper instead of memorizing presets:
 
 ```powershell
-.\dev.ps1 build                                   # configure + build Debug
-.\dev.ps1 test-fast -Target ffpreview_tests       # build & run one focused C++ test (^<target>$, --no-tests=error)
-.\dev.ps1 test-fast -Filter '^ffdoc_drift_tests$' # run CTest-only PowerShell tests without C++ rebuild
-.\dev.ps1 test -Preset debug                      # build + full parallel CTest (-j default up to 8; honors -SkipBuild, -Filter, -Parallel)
-.\dev.ps1 test-e2e                                # real desktop UIA E2E flows
+.\dev.ps1 test                  # Tier 1 fast inner-loop tests (default iterative verification)
+.\dev.ps1 test-smoke            # Tier 2 milestone smoke tests (WAL, named pipes, snapshots, UiServer)
+.\dev.ps1 build                 # configure + build Debug
+.\dev.ps1 build -Preset analyze # Debug + MSVC /analyze
 .\dev.ps1 clean
 .\dev.ps1 rebuild
 ```
 
-When `-Filter` matches only CTest-only PowerShell tests, `test-fast` skips C++ compilation automatically; when it matches C++ targets, it builds only the matched targets (falling back to the preset build if a matched test is flag-invoked) before running CTest with `--no-tests=error`.
-
 Advanced users can still invoke CMake presets directly from a loaded Visual
 Studio developer environment. The compatibility helper at
 `tools/development/build_and_deploy.ps1` remains an explicitly opt-in
-configure/build/test plus commit/push path; new work should start with `dev.ps1`
+configure/build plus commit/push path; new work should start with `dev.ps1`
 so toolchain discovery and safe process targeting are consistent.
 
 ```powershell
-./tools/development/build_and_deploy.ps1              # configure + build + full test suite
-./tools/development/build_and_deploy.ps1 -SkipTests   # build only
+./tools/development/build_and_deploy.ps1
 ```
 
 ## Features
@@ -92,15 +86,15 @@ so toolchain discovery and safe process targeting are consistent.
 - **File preview & properties** — in-app preview pane and property display.
 - **Command palette & shell integration** — command system, quick actions, and shell menu integration.
 - **Degraded mode is a first-class, permanent state** — when the service is absent, declined, or its connection drops, the engine falls back to unprivileged `FindFirstFileEx` tree walks plus `ReadDirectoryChangesW` watches, shown as a small non-modal status badge.
-- **Active-path resilience** — degraded watcher setup/retirement, snapshot publication, engine reconnect, and asynchronous search supersession are covered by deterministic fault-injection and marked-fixture convergence tests; the privileged path remains fail-closed.
-- **Interactive UI determinism** — dual-pane command activation and UIA provider reconstruction use semantic postconditions, direct live-child reacquisition, stale-fragment invalidation, exact scenario process ownership, and bounded cleanup. A foreign interactive foreground window is recorded as an external skip rather than a product pass or retry.
+- **Active-path resilience** — degraded watcher setup/retirement, snapshot publication, engine reconnect, and asynchronous search supersession keep browsing responsive while the privileged path remains fail-closed.
+- **Interactive UI determinism** — dual-pane command activation and UIA provider reconstruction use semantic postconditions, direct live-child reacquisition, and stale-fragment invalidation.
 
 ## Prerequisites
 
 - **Windows 10 1809+ or Windows 11, x64.** FastFiles is Windows-only by design; CMake `FATAL_ERROR`s on any other platform.
 - **Visual Studio 2022 or newer** (IDE or Build Tools) with the **Desktop development with C++** workload: the MSVC toolset, Windows SDK, CMake tools for Windows, and Ninja. `dev.ps1` discovers the installation even when its tools are not on the global `PATH`.
 - **CMake >= 3.25** and **Ninja** are resolved automatically from Visual Studio or the active developer environment. The presets use Ninja as the generator.
-- **PowerShell 7+ (`pwsh`)** — required by the verification harness and by the PowerShell-gated tests (those tests are registered with CTest only when `pwsh` is found).
+- **PowerShell 7+ (`pwsh`)** — required by `.\dev.ps1` and the verification harness.
 - **Git.**
 - Optional, only for repo-local agent/MCP tooling (see `ONBOARDING.md`): Node.js/npm and Python.
 
@@ -133,21 +127,19 @@ needed, builds it, and launches the UI. `dev.ps1 build` defaults to the normal
 
 | Preset | Build type | Output | Purpose and notes |
 | --- | --- | --- | --- |
-| `debug` | Debug | `build/debug/` | Day-to-day development and the full CTest suite. Its UI starts normally, but its lazy engine launch fails closed while the Authenticode pins are placeholders — see [Running FastFiles](#running-fastfiles). |
-| `debug-diagnostic` | Debug + `FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED=ON` | `build/debug-diagnostic/` | Disposable local run/UIA/degraded validation. Enables the existing unsigned discovery seam so the UI can launch its own engine. Debug-only; `release`/`release-test` configuration rejects the option. |
-| `release-test` | RelWithDebInfo + `FASTFILES_RELEASE_TEST_BUILD=ON` | `build/release-test/` | Optimized **unsigned** regression/performance profile used by CI. Explicitly not a production release. |
+| `debug` | Debug | `build/debug/` | Day-to-day development. Its UI starts normally, but its lazy engine launch fails closed while the Authenticode pins are placeholders — see [Running FastFiles](#running-fastfiles). |
+| `debug-diagnostic` | Debug + `FASTFILES_DIAGNOSTIC_ALLOW_UNSIGNED=ON` | `build/debug-diagnostic/` | Disposable local run/degraded validation. Enables the existing unsigned discovery seam so the UI can launch its own engine. Debug-only; `release`/`release-test` configuration rejects the option. |
+| `release-test` | RelWithDebInfo + `FASTFILES_RELEASE_TEST_BUILD=ON` | `build/release-test/` | Optimized **unsigned** validation profile used by CI. Explicitly not a production release. |
 | `release` | Release | `build/release/` | Production profile. Configuration **fails closed** unless both authorized Authenticode pins are supplied (below). |
 | `analyze` | Debug + MSVC `/analyze` | `build/analyze/` | Static analysis build. Static-analysis warnings are errors. |
-| `asan` | Debug + `/fsanitize=address` | `build/asan/` | AddressSanitizer build for the fuzz/parser tests. |
+| `asan` | Debug + `/fsanitize=address` | `build/asan/` | AddressSanitizer build. |
 
 ### Configuration options
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `FASTFILES_BUILD_TESTS` | `ON` | Builds and registers the test executables. |
 | `FASTFILES_STATIC_ANALYSIS` | `OFF` | Adds MSVC `/analyze` (set by the `analyze` preset). |
-| `FASTFILES_RELEASE_TEST_BUILD` | `OFF` | Marks an optimized unsigned test artifact (set by the `release-test` preset). |
-| `FASTFILES_ENABLE_PRIVILEGED_TRUST_TESTS` | `OFF` | Opt-in registration of the `CurrentUser\Root` WinTrust integration tests. Never required for ordinary development; see `verify/run_privileged_trust_tests.ps1`. |
+| `FASTFILES_RELEASE_TEST_BUILD` | `OFF` | Marks an optimized unsigned validation artifact (set by the `release-test` preset). |
 | `FASTFILES_ENGINE_SIGNATURE_THUMBPRINT` | empty (`0` pins) | 40-hex SHA-1 pin for the signed `FastFilesEngine` release binary; also read from the environment variable of the same name. |
 | `FASTFILES_INDEX_SVC_SIGNATURE_THUMBPRINT` | empty (`0` pins) | 40-hex SHA-1 pin for the signed `FastFilesIndexSvc` release binary; also read from the environment variable of the same name. |
 
@@ -191,7 +183,7 @@ cmake --build --preset debug
 
 `VERSION` is the single product-version source. CMake embeds canonical Windows VERSIONINFO metadata in every shipped executable and the `fftest` probe; release-kit generation and release-readiness fail closed if the final artifact metadata is missing, inconsistent, or identifies the wrong file.
 
-Compiler/linker flags are strict and non-negotiable (`/W4 /WX /permissive- /sdl /guard:cf`, `/Zc:__cplusplus`, `/utf-8`, and linker `/DYNAMICBASE /NXCOMPAT /guard:cf`); **warnings are errors**, including in new test code.
+Compiler/linker flags are strict and non-negotiable (`/W4 /WX /permissive- /sdl /guard:cf`, `/Zc:__cplusplus`, `/utf-8`, and linker `/DYNAMICBASE /NXCOMPAT /guard:cf`); **warnings are errors**.
 
 ## Running FastFiles
 
@@ -229,7 +221,7 @@ Why not a plain `debug` build? Without provisioned pins, the UI's engine-launch 
 .\dev.ps1 stop
 ```
 
-(This avoids touching unrelated FastFiles installations. An orphaned development engine holds the per-session `FastFiles.Ui.Ctrl.<session>` pipe and can break engine-client tests.)
+(This avoids touching unrelated FastFiles installations. An orphaned development engine holds the per-session `FastFiles.Ui.Ctrl.<session>` pipe.)
 
 ### Debug gallery
 
@@ -268,76 +260,6 @@ Machine-local signing state lives strictly in gitignored `.local/workstation-pin
 
 All of this is disposable development state; deleting `%LOCALAPPDATA%\FastFiles` resets the app to first-run defaults.
 
-## Testing
-
-Tests are plain C++20 executables registered with CTest — no gtest/catch. They share `tests/TestSupport.h`: `fftest::Check(condition, description)` prints automatic C++20 `[file:line]` failure diagnostics, tracks atomic pass/failure counts with a compact `PASS: N checks` summary by default (`FASTFILES_TEST_VERBOSE=1` enables per-check `ok:` lines), and provides per-process temp isolation (`fftest::FreshDbPath`, `fftest::UniqueTempDir`, `fftest::ScopedTestAppDataSandbox`). Standard C++ test names equal their CMake target names.
-
-From a plain `pwsh` shell (where `cmake`/`ctest`/`ninja`/`cl` are not on `PATH`), lead with `.\dev.ps1`:
-
-```powershell
-.\dev.ps1 check                                   # fast standalone policy & doc-drift checks (~2-3s, no VS init)
-.\dev.ps1 test-fast -Target ffprotocol_fuzz_tests # build & run ONE focused C++ test (^<target>$, --no-tests=error)
-.\dev.ps1 test-fast -Filter '^ffdoc_drift_tests$' # run CTest-only PowerShell test without C++ rebuild
-.\dev.ps1 test -Preset debug                      # build + full parallel CTest (-j default up to 8; supports -SkipBuild, -Filter, -Parallel)
-```
-
-Inside a Visual Studio x64 developer PowerShell, direct `ctest` commands also work:
-
-```powershell
-ctest --preset debug                        # full Debug suite
-ctest --test-dir build/debug -R indexstore  # focused subset (any substring)
-ctest --test-dir build/debug -N             # list registered tests
-```
-
-CTest presets exist for `debug`, `release`, and `release-test` only:
-
-<!-- ff-truth:test-presets-all -->
-`debug`, `release`, `release-test`
-<!-- /ff-truth:test-presets-all -->
-
-There is **no test preset** for `analyze`, `asan`, or `debug-diagnostic`; point CTest at the directory instead (e.g., `ctest --test-dir build/debug-diagnostic`) or pass `-Preset <preset>` to `.\dev.ps1`.
-
-Notes:
-
-- The default suite is fully portable: no Administrator, no certificate, and no trust-store mutation are required to build or test FastFiles normally.
-- **Parallel & multi-agent isolation**: `fftest::FreshDbPath` and `fftest::UniqueTempDir` isolate per-process temp files, and global pipe/clipboard tests declare CTest `RESOURCE_LOCK` (`fastfiles_ui_ctrl_pipe`, `fastfiles_svc_ctrl_pipe`, `fastfiles_desktop_clipboard`). Concurrent UI/E2E runs still share the session desktop and UI pipe unless serialized.
-- ASan fuzz/parser runs: `.\dev.ps1 test-fast -Preset asan -Target ffprotocol_fuzz_tests`.
-- The opt-in privileged trust-store suite runs only through `pwsh ./verify/run_privileged_trust_tests.ps1` (registered under the `privileged-trust` label when `FASTFILES_ENABLE_PRIVILEGED_TRUST_TESTS=ON`); it is never part of the default `ctest` run or CI.
-- `.\dev.ps1 check` runs the fast standalone source-marker, diagnostic-policy, and doc-drift checks (`tests/drift/check_doc_drift.ps1`). The full drift/identity/status CTest group (`ffdoc_drift_tests`, `ffdoc_truth_fixture_tests`, `ffsource_provenance_fixture_tests`, `ffbuild_identity_freshness_tests`, `ffbuild_identity_binding_tests`, `ffproject_status_ps_tests`) guards guidance docs, semantic truth contracts, provenance, and build-identity binding.
-- `tests/protocol/test_fuzz.cpp` must be updated whenever protocol parsing changes (frames, records, snapshot format).
-- Do **not** launch the app or a UIA probe while `verify.ps1 build` is running — a concurrent launch has made the gate report spurious assertion failures.
-
-See `tests/README.md` for conventions, `TIMEOUT`/`RESOURCE_LOCK` rules, and per-component coverage.
-
-## Real E2E verification
-
-The black-box layer launches the real `debug-diagnostic` executable, drives the
-visible UI through UI Automation and real pointer/keyboard input, and checks
-the disposable fixture on disk. It is intentionally separate from default
-CTest so ordinary edit/build loops stay fast:
-
-```powershell
-.\dev.ps1 test-e2e                         # all real UI flows
-.\dev.ps1 test-e2e -Filter navigation      # one scenario
-.\dev.ps1 test-e2e -Filter 'search,preview' # selected scenarios
-.\dev.ps1 test-full                        # CTest plus all E2E flows
-```
-
-The runner uses `build\debug-diagnostic\src\ui\FastFiles.exe` and covers
-launch readiness, directory browsing, cold restore, search supersession,
-Storage Analysis terminal/geometry state, asynchronous preview selection,
-marker-bound file operations, and repeated process lifecycle. Every bounded
-wait has a stage-specific timeout. A failure preserves
-`build\e2e-artifacts\<run-id>\` with a JSON summary, UIA tree, screenshot,
-diagnostics tail, process list, current location, and observed UI state.
-
-The fixture is created under a marker-protected per-run directory in
-`%LOCALAPPDATA%\FastFilesUiaSessions`; file-operation scenarios refuse paths
-outside that root. No real Desktop/Documents data is modified. Use
-`.\dev.ps1 dogfood` for a guided manual run, and `.\dev.ps1 stop` to terminate
-only repository-built FastFiles processes. The harness and its detailed
-scenario matrix are documented in [`docs/testing/e2e.md`](docs/testing/e2e.md).
-
 ## Diagnostics and troubleshooting
 
 ### The `fftest` probe
@@ -361,11 +283,8 @@ usage: fftest <privilege|token|acl <path>|mapping <name>|walk <root>|streams <fi
 | --- | --- |
 | UI starts but the engine stays unavailable | Plain `debug` build with placeholder pins refuses the unsigned engine. Use `debug-diagnostic`, or start `FastFilesEngine.exe` yourself first; check `FFDIAG_ENGINE_SIGNATURE_REJECTED` in `diagnostics.log`. |
 | `cmake --preset release` refuses to configure | Placeholder/missing Authenticode pins. Supply both 40-hex thumbprints; only for the authorized release workflow. |
-| `ctest --preset analyze` fails | No test preset exists for `analyze`. Use `ctest --test-dir build/analyze`. |
-| PowerShell-gated tests are missing from `ctest -N` | `pwsh` was not found at configure time. Install PowerShell 7+ and re-run CMake. |
 | Build fails on a warning | Warnings are errors (`/W4 /WX`). Fix the warning; do not lower the warning level. |
 | Weird persisted UI state | Delete `%LOCALAPPDATA%\FastFiles` (disposable development state) and relaunch. |
-| `verify.ps1 build` reports assertion failures | A concurrent app/UIA probe launch perturbs the gate. Close FastFiles and re-run. |
 
 ## Runtime verification
 
@@ -376,13 +295,12 @@ It documents exit codes, tiers, and capability composition in `verify/README.md`
 
 ```powershell
 pwsh ./verify/verify.ps1 doctor    # toolchain / prerequisite readiness
-pwsh ./verify/verify.ps1 build     # full multi-config build + test gate
+pwsh ./verify/verify.ps1 build     # multi-config build gate
 pwsh ./verify/verify.ps1 status    # machine-readable project/frontier state
-pwsh ./verify/verify.ps1 run -Capability windows-active-path-resilience-validation
 pwsh ./verify/verify.ps1 release-readiness -Mode report
 ```
 
-Use `-CapabilityOption ActivePathSoakSeconds=<seconds>` to select a shorter or longer bounded soak for the active-path capability. Tier-1 (install/service) verbs need `-Elevate` (opt-in, one-time UAC authorization).
+Tier-1 (install/service) verbs need `-Elevate` (opt-in, one-time UAC authorization).
 
 ## Architecture
 
@@ -403,7 +321,7 @@ Shared static libraries (9 first-party `STATIC` targets):
 - **`ffindexstore`** (`src/indexstore/`) — SQLite-backed durable store plus in-memory projection with WAL checkpointing, integrity verification, and crash-recovery.
 - **`ffsearch`** (`src/search/`) — instant-search query parsing, scoped search execution, path helpers, and history.
 - **`ffsetup`** (`src/setup/`) — privileged install-time operations: service registration, group setup, install-dir ACLs, hardened directories, scheduled-task registration, Authenticode/package-trust verification, and security descriptors.
-- **`ffmftparser`** (`src/indexsvc/`) — Win32-free raw MFT record byte-parsing (`MftParser`), split out for unit testing without the service executable.
+- **`ffmftparser`** (`src/indexsvc/`) — Win32-free raw MFT record byte-parsing (`MftParser`), decoupled from the service executable.
 - **`ffusnparser`** (`src/indexsvc/`) — Win32-free raw USN journal record byte-parsing (`UsnRecordParser`).
 - **`ffindexsvcprobes`** (`src/indexsvc/`) — privilege verification, volume enumeration, and client-authentication probes shared by the service and the diagnostics probe binary.
 - **`ffntfsobserve`** (`src/fftest/`) — read-only MFT/USN certification observer reusing production ioctl sequences plus `ffmftparser` and `ffusnparser`.
@@ -439,29 +357,27 @@ src/            First-party code, one CMake target per component
   ui/           Desktop interface (Direct2D/DirectComposition Column View)
   installer/    Installer/setup entry point
   fftest/       Privilege-diagnostics probe
-tests/          Plain C++ test executables mirroring components (see tests/README.md)
 verify/         PowerShell runtime-verification harness (verify.ps1)
 openspec/       OpenSpec design proposals, specs, and task tracking
 third_party/    Vendored code (SQLite amalgamation) — avoid incidental edits
-docs/           Release procedure, quality matrix, product alignment, benchmark summaries
+docs/           Release procedure, quality matrix, and product alignment
 ```
 
-Public headers live in each component's `include/ff*` directory; implementation files live in `src/`. Tests mirror components under `tests/`; benchmarks use `bench_<behavior>.cpp`.
+Public headers live in each component's `include/ff*` directory; implementation files live in `src/`.
 
 ## Project conventions & workflow
 
 This project uses **OpenSpec** (`openspec/`, schema: spec-driven). Work is organized as *changes* under `openspec/changes/<name>/`, each with `proposal.md`, `design.md`, `specs/<capability>/spec.md`, and `tasks.md` (completed changes are archived under `openspec/changes/archive/`). `tasks.md` files track implementation with `[x]`/`[ ]` checkboxes and remain the raw acceptance source of truth. Which changes are active, completed, superseded, or external-evidence-only is owned by the schema-v2 lifecycle manifest `openspec/lifecycle.json` — completed campaigns remain in-tree as historical evidence only. Code comments frequently cite task numbers (e.g. `// Task 4.10:`) that refer to the corresponding `tasks.md`.
 
-C++ style: four-space indentation, opening braces on the same line, `PascalCase` types and public methods, `camelCase` locals and parameters, trailing-underscore members, `kPascalCase` constants, and `ff<component>` namespaces. Keep headers self-contained and prefer standard C++ types at component boundaries. Run the focused test first, then the full suite, before submitting.
+C++ style: four-space indentation, opening braces on the same line, `PascalCase` types and public methods, `camelCase` locals and parameters, trailing-underscore members, `kPascalCase` constants, and `ff<component>` namespaces. Keep headers self-contained and prefer standard C++ types at component boundaries.
 
 Commit history favors imperative, outcome-oriented subjects; PRs should summarize behavior, identify affected components, link the relevant OpenSpec task, and list exact validation commands.
 
 ## Related documents
 
-- `AGENTS.md` — authoritative repository guide for contributors and coding agents (architecture, security invariants, testing, workflow).
+- `AGENTS.md` — authoritative repository guide for contributors and coding agents (architecture, security invariants, build commands, workflow).
 - `ONBOARDING.md` — fresh-machine bootstrap checklist.
 - `CODE_INDEX.md` — file-and-type-level map of the source tree.
-- `tests/README.md` — test conventions and registration patterns.
 - `verify/README.md` — verification harness verbs, tiers, exit codes, and capability contract.
 - `docs/release/README.md` — release-candidate and production-signing procedure.
 - `docs/quality/SUPPORT_MATRIX.md` — supported vs. externally validated platform matrix.

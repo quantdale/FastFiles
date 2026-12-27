@@ -29,11 +29,11 @@ public:
     bool HandleOwnerCommand(WPARAM wParam, LPARAM lParam);
     void SetDarkTheme(bool dark);
     void OnDpiChanged();
-    // WM_DRAWITEM from the owner window for the palette's owner-drawn list box.
+    // WM_DRAWITEM from the owner window or palette frame for the owner-drawn list box.
     bool HandleDrawItem(LPARAM lParam);
-    // WM_CTLCOLOREDIT / WM_CTLCOLORLISTBOX from the owner window; returns the
-    // themed background brush (never 0 on success), or 0 when the message
-    // targets a control the palette does not own.
+    // WM_CTLCOLOREDIT / WM_CTLCOLORLISTBOX; returns the themed background brush
+    // (never 0 on success), or 0 when the message targets a control the palette
+    // does not own.
     LRESULT HandleCtlColor(UINT message, WPARAM wParam, LPARAM lParam);
     void Reposition();
 
@@ -41,13 +41,19 @@ private:
     void RefreshResults();
     void ExecuteSelected();
     void ApplyDensityMetrics();
+    void ApplyWindowChrome();
+    void ResetThemeBrushes();
     void RebuildFonts();
+    void PaintFrame(HDC dc);
     bool GlyphMapped(HDC dc, wchar_t glyph) const;
+    static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleFrameMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
                                              UINT_PTR subclassId, DWORD_PTR referenceData);
     int Scaled(int dipValue) const;
 
     HWND owner_ = nullptr;
+    HWND frame_ = nullptr;
     HWND edit_ = nullptr;
     HWND list_ = nullptr;
     const CommandRegistry* registry_ = nullptr;
@@ -55,16 +61,19 @@ private:
     std::function<void(const std::wstring&)> execute_;
     CommandContext context_;
     std::vector<PaletteResult> results_;
+    std::wstring inlineStatus_;
+    RECT inputBoxRect_{};
+    int dividerY_ = 0;
+    int statusTopY_ = 0;
     bool visible_ = false;
     bool darkTheme_ = false;
-    // Themed chrome: Segoe UI 14 DIP font (created in Initialize) and cached
-    // GDI brushes (created on first paint, deleted on theme change/teardown).
+    // Themed chrome: Windows 11 Segoe UI Variable Text / Segoe UI fonts and
+    // cached GDI brushes (invalidated on theme change/teardown).
     HFONT paletteFont_ = nullptr;
     HFONT glyphFont_ = nullptr;
     HFONT badgeFont_ = nullptr;
     HBRUSH ctlEditBrush_ = nullptr;
     HBRUSH ctlListBrush_ = nullptr;
-    HBRUSH ctlAccentBrush_ = nullptr;
 };
 
 } // namespace ffui

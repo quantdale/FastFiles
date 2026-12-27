@@ -3,16 +3,15 @@
 // chrome). All UI surfaces should source their palette from GetUiTheme()
 // instead of file-local literals, so dark/light themes stay coherent.
 //
-// UI v3 reference lock: the palette intentionally follows an information-first
-// productivity-tool direction validated against Refero research (Cal.com,
-// Perplexity, shadcn/ui, Dropbox/Cake-style file managers, and Linear): quiet
-// neutral surfaces, minimal border contrast, one disciplined blue accent, and
-// stronger hierarchy through typography/spacing rather than decoration.
+// Windows 11 23H2 / 24H2 Fluent 2 Mica Alt design system: neutral charcoal
+// dark and crisp Fluent 2 light elevation rungs over tabbed Mica Alt, paired
+// with disciplined Windows accent colors and strong WCAG contrast.
 #pragma once
 
 #include <windows.h>
 #include <d2d1.h>
 #include <dwrite.h>
+#include <uxtheme.h>
 #include <mutex>
 #include <vector>
 
@@ -61,82 +60,143 @@ struct UiTheme {
     D2D1_COLOR_F warning;
     D2D1_COLOR_F info;
     D2D1_COLOR_F dropTargetStroke;
+    // Windows 11 Fluent 2 Mica Alt elevation rungs & Explorer semantic tokens.
+    D2D1_COLOR_F micaFallback;        // opaque fallback when Mica Alt unavailable
+    D2D1_COLOR_F micaPlate;           // Rung 1: active tab, nav bar, command bar, status bar
+    D2D1_COLOR_F micaPlateOpaque;     // flattened Rung 1 fallback when Mica off
+    D2D1_COLOR_F contentLayer;        // Rung 2: crisp readable main canvas over Mica Alt
+    D2D1_COLOR_F contentLayerOpaque;  // flattened Rung 2 fallback when Mica off
+    D2D1_COLOR_F cardFill;            // Rung 3: Home / Drive / Details cards
+    D2D1_COLOR_F cardStroke;          // Rung 3 hairline card border
+    D2D1_COLOR_F controlFill;         // subtle resting control surface
+    D2D1_COLOR_F controlHover;        // control hover surface
+    D2D1_COLOR_F controlPress;        // control pressed surface
+    D2D1_COLOR_F controlStroke;       // control outline stroke
+    D2D1_COLOR_F inputActiveBg;       // focused address / search input fill
+    D2D1_COLOR_F tabActiveFill;       // active tab fill (matches micaPlate)
+    D2D1_COLOR_F tabInactiveHover;    // inactive tab hover highlight
+    D2D1_COLOR_F selectionFill;       // Fluent 2 tinted row/item selection fill
+    D2D1_COLOR_F selectionStroke;     // Fluent 2 selection outline
+    D2D1_COLOR_F closeHoverBg;        // window caption close hover red
+    D2D1_COLOR_F driveBarNormal;      // drive usage bar (<75%)
+    D2D1_COLOR_F driveBarCaution;     // drive usage bar (75%-90%)
+    D2D1_COLOR_F driveBarCritical;    // drive usage bar (>90%)
 };
 
-// Calm productivity palette. Contrast is validated by tests/ui/test_ui_style.cpp.
-// The two modes intentionally share the same semantic hierarchy rather than
-// behaving as unrelated skins.
+// Windows 11 23H2 / 24H2 Fluent 2 palette with WCAG-verified contrast across
+// dark and light modes. The two modes share the same semantic hierarchy.
 inline UiTheme GetUiTheme(bool dark) {
     UiTheme t{};
     if (dark) {
-        // Refined obsidian-slate hierarchy: clear tonal separation between
-        // chrome/sidebar, active canvas, elevated cards/details, and popups.
-        t.background         = D2D1::ColorF(0x12151A);
-        t.surface            = D2D1::ColorF(0x1B2028);
-        t.border             = D2D1::ColorF(0x2E3644);
-        t.text               = D2D1::ColorF(0xF1F5F9);
-        t.textSecondary      = D2D1::ColorF(0xA6B3C6);
-        t.textOnAccent       = D2D1::ColorF(0x0B111C);
-        t.accent             = D2D1::ColorF(0x4F93FF);
-        t.accentHover        = D2D1::ColorF(0x6BA6FF);
-        t.folderGlyph        = D2D1::ColorF(0x6BA6FF);
-        t.fileGlyph          = D2D1::ColorF(0xA6B3C6);
-        t.error              = D2D1::ColorF(0xFF7B72);
-        t.badgeActiveBg      = D2D1::ColorF(0x163827);
-        t.badgeActiveText    = D2D1::ColorF(0x8BE0A8);
-        t.badgeDegradedBg    = D2D1::ColorF(0x3F3216);
-        t.badgeDegradedText  = D2D1::ColorF(0xFFD470);
-        t.treemapCalculating = D2D1::ColorF(0x524018);
-        t.searchBorder       = D2D1::ColorF(0x3B4556);
-        t.searchText         = D2D1::ColorF(0xF4F7FB);
-        t.searchPlaceholder  = D2D1::ColorF(0x98A5B9);
-        t.surfaceElevated    = D2D1::ColorF(0x222833);
-        t.surfaceSubtle      = D2D1::ColorF(0x171B22);
-        t.hoverOverlay       = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.065f);
-        t.pressOverlay       = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.115f);
-        t.selectionSoft      = D2D1::ColorF(0x4F93FF, 0.18f);
-        t.dividerSubtle      = D2D1::ColorF(0xF1F5F9, 0.085f);
-        t.focusStroke        = D2D1::ColorF(0x6BA6FF);
-        t.textTertiary       = D2D1::ColorF(0x8694A8);
-        t.textDisabled       = D2D1::ColorF(0x6C7787);
-        t.success            = D2D1::ColorF(0x6EE7B7);
-        t.warning            = D2D1::ColorF(0xFBBF24);
-        t.info               = D2D1::ColorF(0x93C5FD);
-        t.dropTargetStroke   = D2D1::ColorF(0x7CB2FF);
+        // Authentic Windows 11 Fluent 2 neutral charcoal dark hierarchy.
+        t.background         = D2D1::ColorF(0x191919);
+        t.surface            = D2D1::ColorF(0x202020);
+        t.border             = D2D1::ColorF(0x3D3D3D);
+        t.text               = D2D1::ColorF(0xFFFFFF);
+        t.textSecondary      = D2D1::ColorF(0xC8C8C8);
+        t.textOnAccent       = D2D1::ColorF(0x000000);
+        t.accent             = D2D1::ColorF(0x60CDFF);
+        t.accentHover        = D2D1::ColorF(0x76D4FF);
+        t.folderGlyph        = D2D1::ColorF(0x60CDFF);
+        t.fileGlyph          = D2D1::ColorF(0xC8C8C8);
+        t.error              = D2D1::ColorF(0xFF99A4);
+        t.badgeActiveBg      = D2D1::ColorF(0x183525);
+        t.badgeActiveText    = D2D1::ColorF(0x6CCB5F);
+        t.badgeDegradedBg    = D2D1::ColorF(0x3D3112);
+        t.badgeDegradedText  = D2D1::ColorF(0xFCE100);
+        t.treemapCalculating = D2D1::ColorF(0x4A3B14);
+        t.searchBorder       = D2D1::ColorF(0x484848);
+        t.searchText         = D2D1::ColorF(0xFFFFFF);
+        t.searchPlaceholder  = D2D1::ColorF(0xA6A6A6);
+        t.surfaceElevated    = D2D1::ColorF(0x2C2C2C);
+        t.surfaceSubtle      = D2D1::ColorF(0x242424);
+        t.hoverOverlay       = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.060f);
+        t.pressOverlay       = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.100f);
+        t.selectionSoft      = D2D1::ColorF(0x60CDFF, 0.16f);
+        t.dividerSubtle      = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.084f);
+        t.focusStroke        = D2D1::ColorF(0x60CDFF);
+        t.textTertiary       = D2D1::ColorF(0x9E9E9E);
+        t.textDisabled       = D2D1::ColorF(0x787878);
+        t.success            = D2D1::ColorF(0x6CCB5F);
+        t.warning            = D2D1::ColorF(0xFCE100);
+        t.info               = D2D1::ColorF(0x60CDFF);
+        t.dropTargetStroke   = D2D1::ColorF(0x60CDFF);
+        // Fluent 2 Mica Alt rungs & Explorer tokens (dark)
+        t.micaFallback       = D2D1::ColorF(0x0A0A0A);
+        t.micaPlate          = D2D1::ColorF(0x3A3A3A, 0.45f);
+        t.micaPlateOpaque    = D2D1::ColorF(0x202020);
+        t.contentLayer       = D2D1::ColorF(0x262626, 0.72f);
+        t.contentLayerOpaque = D2D1::ColorF(0x1E1E1E);
+        t.cardFill           = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.055f);
+        t.cardStroke         = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.075f);
+        t.controlFill        = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.060f);
+        t.controlHover       = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.085f);
+        t.controlPress       = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.035f);
+        t.controlStroke      = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.080f);
+        t.inputActiveBg      = D2D1::ColorF(0x1C1C1C, 0.88f);
+        t.tabActiveFill      = t.micaPlate;
+        t.tabInactiveHover   = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.060f);
+        t.selectionFill      = D2D1::ColorF(0x60CDFF, 0.16f);
+        t.selectionStroke    = D2D1::ColorF(0x60CDFF, 0.45f);
+        t.closeHoverBg       = D2D1::ColorF(0xC42B1C);
+        t.driveBarNormal     = D2D1::ColorF(0x60CDFF);
+        t.driveBarCaution    = D2D1::ColorF(0xFCE100);
+        t.driveBarCritical   = D2D1::ColorF(0xFF6B70);
     } else {
-        // Crisp alabaster precision light mode with clear surface separation.
-        t.background         = D2D1::ColorF(0xF6F8FB);
+        // Crisp Windows 11 Fluent 2 light hierarchy.
+        t.background         = D2D1::ColorF(0xF3F3F3);
         t.surface            = D2D1::ColorF(0xFFFFFF);
-        t.border             = D2D1::ColorF(0xD8E0EB);
-        t.text               = D2D1::ColorF(0x181C24);
-        t.textSecondary      = D2D1::ColorF(0x556274);
+        t.border             = D2D1::ColorF(0xDCDCDC);
+        t.text               = D2D1::ColorF(0x1A1A1A);
+        t.textSecondary      = D2D1::ColorF(0x5C5C5C);
         t.textOnAccent       = D2D1::ColorF(0xFFFFFF);
-        t.accent             = D2D1::ColorF(0x2563EB);
-        t.accentHover        = D2D1::ColorF(0x1D4ED8);
-        t.folderGlyph        = D2D1::ColorF(0x2563EB);
-        t.fileGlyph          = D2D1::ColorF(0x5F6C7E);
-        t.error              = D2D1::ColorF(0xB42318);
-        t.badgeActiveBg      = D2D1::ColorF(0xE6F7ED);
-        t.badgeActiveText    = D2D1::ColorF(0x146C38);
-        t.badgeDegradedBg    = D2D1::ColorF(0xFEF3C7);
-        t.badgeDegradedText  = D2D1::ColorF(0x7C4D00);
-        t.treemapCalculating = D2D1::ColorF(0xFEF3C7);
-        t.searchBorder       = D2D1::ColorF(0xC2CBD8);
-        t.searchText         = D2D1::ColorF(0x181C24);
-        t.searchPlaceholder  = D2D1::ColorF(0x5B6778);
+        t.accent             = D2D1::ColorF(0x005FB8);
+        t.accentHover        = D2D1::ColorF(0x0052A3);
+        t.folderGlyph        = D2D1::ColorF(0x005FB8);
+        t.fileGlyph          = D2D1::ColorF(0x5C5C5C);
+        t.error              = D2D1::ColorF(0xC42B1C);
+        t.badgeActiveBg      = D2D1::ColorF(0xDFF6DD);
+        t.badgeActiveText    = D2D1::ColorF(0x0F7B0F);
+        t.badgeDegradedBg    = D2D1::ColorF(0xFFF4CE);
+        t.badgeDegradedText  = D2D1::ColorF(0x835B00);
+        t.treemapCalculating = D2D1::ColorF(0xFFF4CE);
+        t.searchBorder       = D2D1::ColorF(0xCCCCCC);
+        t.searchText         = D2D1::ColorF(0x1A1A1A);
+        t.searchPlaceholder  = D2D1::ColorF(0x616161);
         t.surfaceElevated    = D2D1::ColorF(0xFFFFFF);
-        t.surfaceSubtle      = D2D1::ColorF(0xEDF1F7);
-        t.hoverOverlay       = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.042f);
-        t.pressOverlay       = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.080f);
-        t.selectionSoft      = D2D1::ColorF(0x2563EB, 0.12f);
-        t.dividerSubtle      = D2D1::ColorF(0x181C24, 0.080f);
-        t.focusStroke        = D2D1::ColorF(0x2563EB);
-        t.textTertiary       = D2D1::ColorF(0x5C687A);
-        t.textDisabled       = D2D1::ColorF(0x8D99A8);
-        t.success            = D2D1::ColorF(0x15803D);
-        t.warning            = D2D1::ColorF(0xB45309);
-        t.info               = D2D1::ColorF(0x2563EB);
-        t.dropTargetStroke   = D2D1::ColorF(0x2563EB);
+        t.surfaceSubtle      = D2D1::ColorF(0xEAEAEA);
+        t.hoverOverlay       = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.038f);
+        t.pressOverlay       = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.068f);
+        t.selectionSoft      = D2D1::ColorF(0x005FB8, 0.11f);
+        t.dividerSubtle      = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.058f);
+        t.focusStroke        = D2D1::ColorF(0x005FB8);
+        t.textTertiary       = D2D1::ColorF(0x6B6B6B);
+        t.textDisabled       = D2D1::ColorF(0x9E9E9E);
+        t.success            = D2D1::ColorF(0x0F7B0F);
+        t.warning            = D2D1::ColorF(0x9D5D00);
+        t.info               = D2D1::ColorF(0x005FB8);
+        t.dropTargetStroke   = D2D1::ColorF(0x005FB8);
+        // Fluent 2 Mica Alt rungs & Explorer tokens (light)
+        t.micaFallback       = D2D1::ColorF(0xDADADA);
+        t.micaPlate          = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.70f);
+        t.micaPlateOpaque    = D2D1::ColorF(0xF4F4F4);
+        t.contentLayer       = D2D1::ColorF(0xFCFCFC, 0.86f);
+        t.contentLayerOpaque = D2D1::ColorF(0xFFFFFF);
+        t.cardFill           = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.80f);
+        t.cardStroke         = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.065f);
+        t.controlFill        = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.72f);
+        t.controlHover       = D2D1::ColorF(0xF9F9F9, 0.55f);
+        t.controlPress       = D2D1::ColorF(0xF9F9F9, 0.35f);
+        t.controlStroke      = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.080f);
+        t.inputActiveBg      = D2D1::ColorF(0xFFFFFF);
+        t.tabActiveFill      = t.micaPlate;
+        t.tabInactiveHover   = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.45f);
+        t.selectionFill      = D2D1::ColorF(0x005FB8, 0.11f);
+        t.selectionStroke    = D2D1::ColorF(0x005FB8, 0.40f);
+        t.closeHoverBg       = D2D1::ColorF(0xC42B1C);
+        t.driveBarNormal     = D2D1::ColorF(0x0078D4);
+        t.driveBarCaution    = D2D1::ColorF(0xD88A00);
+        t.driveBarCritical   = D2D1::ColorF(0xC42B1C);
     }
     return t;
 }
@@ -179,6 +239,18 @@ constexpr float kFontSizeBody = 14.0f;
 constexpr float kFontSizeSubtitle = 16.0f;
 constexpr float kFontSizeTitle = 20.0f;
 constexpr float kFontSizeLargeTitle = 28.0f;
+// Windows 11 Explorer shell chrome & canvas metrics (DIPs)
+constexpr float kTabBarHeight = 40.0f;
+constexpr float kTabBarHeightMaximized = 32.0f;
+constexpr float kNavBarHeight = 44.0f;
+constexpr float kCommandBarHeight = 44.0f;
+constexpr float kStatusBarHeight = 28.0f;
+constexpr float kSidebarDefaultWidth = 240.0f;
+constexpr float kDetailsPaneDefaultWidth = 300.0f;
+constexpr float kExplorerRowHeight = 34.0f;
+constexpr float kExplorerHeaderHeight = 32.0f;
+constexpr float kRadiusControl = 4.0f;
+constexpr float kRadiusSurface = 8.0f;
 }  // namespace UiMetrics
 
 enum class UiTypeRole { Caption, Body, BodyStrong, Subtitle, PageTitle, LargeTitle };
@@ -362,6 +434,90 @@ private:
     std::vector<Move> moves_;
 };
 
+// Probes IDWriteFontCollection once for Windows 11's "Segoe UI Variable Text",
+// falling back to "Segoe UI Variable" and then "Segoe UI".
+inline const wchar_t* ResolveUiTextFontFamily(IDWriteFactory* dwriteFactory = nullptr) {
+    static const wchar_t* cachedFamily = nullptr;
+    static std::once_flag probeOnce;
+    std::call_once(probeOnce, [dwriteFactory]() {
+        cachedFamily = L"Segoe UI";
+        IDWriteFactory* factory = dwriteFactory;
+        IDWriteFactory* ownedFactory = nullptr;
+        if (factory == nullptr) {
+            if (HMODULE dwriteDll = LoadLibraryExW(L"dwrite.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+                using DWriteCreateFactoryFn = HRESULT(WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**);
+                auto createFactory = reinterpret_cast<DWriteCreateFactoryFn>(
+                    GetProcAddress(dwriteDll, "DWriteCreateFactory"));
+                if (createFactory != nullptr) {
+                    IUnknown* rawFactory = nullptr;
+                    if (SUCCEEDED(createFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), &rawFactory)) &&
+                        rawFactory != nullptr) {
+                        ownedFactory = static_cast<IDWriteFactory*>(rawFactory);
+                        factory = ownedFactory;
+                    }
+                }
+            }
+        }
+        if (factory != nullptr) {
+            IDWriteFontCollection* collection = nullptr;
+            if (SUCCEEDED(factory->GetSystemFontCollection(&collection, FALSE)) && collection != nullptr) {
+                UINT32 index = 0;
+                BOOL exists = FALSE;
+                if (SUCCEEDED(collection->FindFamilyName(L"Segoe UI Variable Text", &index, &exists)) && exists) {
+                    cachedFamily = L"Segoe UI Variable Text";
+                } else if (SUCCEEDED(collection->FindFamilyName(L"Segoe UI Variable", &index, &exists)) && exists) {
+                    cachedFamily = L"Segoe UI Variable";
+                }
+                collection->Release();
+            }
+        }
+        if (ownedFactory != nullptr) {
+            ownedFactory->Release();
+        }
+    });
+    return cachedFamily;
+}
+
+// Reads Windows HKCU\Software\Microsoft\Windows\DWM AccentColor (ABGR DWORD)
+// safely with contrast-preserving lift/darken and fallback to Fluent 2 defaults
+// (#60CDFF dark / #005FB8 light).
+inline D2D1_COLOR_F QuerySystemAccentColor(bool dark) {
+    const D2D1_COLOR_F fallback = dark ? D2D1::ColorF(0x60CDFF) : D2D1::ColorF(0x005FB8);
+    DWORD abgr = 0;
+    DWORD dataSize = sizeof(abgr);
+    const LONG status = RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\DWM",
+        L"AccentColor",
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &abgr,
+        &dataSize);
+    if (status != ERROR_SUCCESS || dataSize != sizeof(abgr) || (abgr & 0x00FFFFFFu) == 0u) {
+        return fallback;
+    }
+
+    float r = static_cast<float>(abgr & 0xFFu) / 255.0f;
+    float g = static_cast<float>((abgr >> 8u) & 0xFFu) / 255.0f;
+    float b = static_cast<float>((abgr >> 16u) & 0xFFu) / 255.0f;
+
+    const float luminance = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    if (dark && luminance < 0.35f) {
+        // Lift dark primary accents toward white for legibility on dark charcoal.
+        constexpr float kLift = 0.45f;
+        r = r + (1.0f - r) * kLift;
+        g = g + (1.0f - g) * kLift;
+        b = b + (1.0f - b) * kLift;
+    } else if (!dark && luminance > 0.65f) {
+        // Deepen very bright accents for legibility on light Fluent surfaces.
+        constexpr float kScale = 0.65f;
+        r *= kScale;
+        g *= kScale;
+        b *= kScale;
+    }
+    return D2D1::ColorF(r, g, b, 1.0f);
+}
+
 // Probes IDWriteFontCollection once for Windows 11's "Segoe Fluent Icons"
 // and falls back to "Segoe MDL2 Assets" on Windows 10 or stripped systems.
 inline const wchar_t* ResolveUiIconFontFamily(IDWriteFactory* dwriteFactory = nullptr) {
@@ -438,6 +594,63 @@ inline void ApplyImmersiveDarkTitleBar(HWND hwnd, bool dark) {
     // Rounded corners on Windows 11 (DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2).
     const DWORD cornerPref = 2;
     setAttr(hwnd, 33, &cornerPref, sizeof(cornerPref));
+}
+
+// Configures Windows 11 Mica Alt (DWMSBT_TABBEDWINDOW) backdrop on a top-level
+// HWND via System32-only dwmapi.dll lookup. Returns true when OS Mica Alt /
+// Mica backdrop + full-client frame extension succeeded (renderer should clear
+// transparent), or false when unavailable or High Contrast is active (renderer
+// paints opaque micaFallback).
+inline bool ApplyMicaAltBackdrop(HWND hwnd, bool dark) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    static HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dwm) return false;
+    using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    using DwmExtendFrameIntoClientAreaFn = HRESULT(WINAPI*)(HWND, const MARGINS*);
+    auto setAttr = reinterpret_cast<DwmSetWindowAttributeFn>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
+    auto extendFrame = reinterpret_cast<DwmExtendFrameIntoClientAreaFn>(
+        GetProcAddress(dwm, "DwmExtendFrameIntoClientArea"));
+    if (!setAttr) return false;
+
+    const BOOL darkValue = dark ? TRUE : FALSE;
+    // DWMWA_USE_IMMERSIVE_DARK_MODE (20 on Win10 2004+/Win11, fallback 19).
+    if (FAILED(setAttr(hwnd, 20, &darkValue, sizeof(darkValue)))) {
+        setAttr(hwnd, 19, &darkValue, sizeof(darkValue));
+    }
+    // DWMWA_WINDOW_CORNER_PREFERENCE (33) = DWMWCP_ROUND (2).
+    const DWORD cornerPref = 2;
+    setAttr(hwnd, 33, &cornerPref, sizeof(cornerPref));
+
+    if (UiSystemHighContrast()) {
+        const DWORD backdropNone = 1; // DWMSBT_NONE
+        setAttr(hwnd, 38, &backdropNone, sizeof(backdropNone));
+        return false;
+    }
+
+    // DWMWA_SYSTEMBACKDROP_TYPE (38): 4 = DWMSBT_TABBEDWINDOW (Mica Alt),
+    // fallback 2 = DWMSBT_MAINWINDOW (Mica), fallback undocumented 1029 (Win11 22000).
+    bool backdropApplied = false;
+    const DWORD micaAlt = 4;
+    if (SUCCEEDED(setAttr(hwnd, 38, &micaAlt, sizeof(micaAlt)))) {
+        backdropApplied = true;
+    } else {
+        const DWORD micaMain = 2;
+        if (SUCCEEDED(setAttr(hwnd, 38, &micaMain, sizeof(micaMain)))) {
+            backdropApplied = true;
+        } else {
+            const BOOL micaLegacy = TRUE;
+            if (SUCCEEDED(setAttr(hwnd, 1029, &micaLegacy, sizeof(micaLegacy)))) {
+                backdropApplied = true;
+            }
+        }
+    }
+
+    if (!backdropApplied || !extendFrame) {
+        return false;
+    }
+
+    const MARGINS fullSheet{-1, -1, -1, -1};
+    return SUCCEEDED(extendFrame(hwnd, &fullSheet));
 }
 
 // Harmonious category accent palette for Storage Analysis Treemap tiles.

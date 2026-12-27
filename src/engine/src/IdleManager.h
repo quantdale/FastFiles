@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -42,6 +43,13 @@ public:
     // reset the idle clock.
     void NotifyActivity();
 
+    // Reports whether any UI client is currently connected. While a UI window
+    // is connected, IdleManager never drops the privileged USN connection for
+    // idle. Transitioning to connected while dropped (or while a drop is in
+    // flight) triggers reconnection safely under the D1 epoch/in-flight rules.
+    void SetUiConnected(bool connected);
+    void NotifyActiveClients(size_t activeClientCount);
+
 private:
     void MonitorLoop();
 
@@ -53,6 +61,7 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
     std::chrono::steady_clock::time_point lastActivity_;
+    bool uiConnected_ = false;
     bool droppedForIdle_ = false;
     bool maintenanceInFlight_ = false;
     // Set while onIdleDrop_ is executing so activity cannot clear the dropped

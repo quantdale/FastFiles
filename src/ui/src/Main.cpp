@@ -1,10 +1,10 @@
-// FastFiles: native Windows desktop shell (Direct2D/DirectComposition).
+// FastFiles: native Windows 11 File Explorer desktop shell (Direct2D/DirectComposition).
 //
 // Connects to FastFilesEngine over the UI control pipe and reads immutable
-// generation-named snapshots in-process (supporting both indexed NTFS
-// snapshots and degraded-mode fallback), providing Home/Quick Access,
-// multi-view browsing (Column, Details, List, Tiles), indexed search,
-// file preview/Quick Look, storage analysis, and shell file operations.
+// generation-named snapshots in-process (with instant local fallback),
+// providing Home, Gallery, This PC, multi-tab & split-pane browsing,
+// integrated instant search, WizTree-style Disk Map & Storage Analysis,
+// live Preview/Details pane, Quick Look, and native shell file operations.
 #include <windows.h>
 #include <objbase.h>
 #include <cstdio>
@@ -12,7 +12,6 @@
 
 #include "ffprotocol/Diagnostics.h"
 #include "ffsetup/PinnedSignatures.h"
-#include "Gallery.h"
 #include "WindowShell.h"
 #include "ShutdownDiagnostics.h"
 
@@ -20,12 +19,6 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, _I
     // Restrict implicit DLL search paths to System32 before any dynamic load
     // (defense against DLL search-order hijacking, design.md D4 / FF-P1-04).
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
-
-    // Gallery is debug-only: refuse in release even if the flag is present.
-    if (ffui::IsGalleryRequested() && !ffui::IsGalleryAllowed()) {
-        std::fwprintf(stderr, L"FastFiles: --gallery is only available in debug builds.\n");
-        return 1;
-    }
 
 #if !defined(_DEBUG) && !defined(FASTFILES_RELEASE_TEST_BUILD)
     if (!ffsetup::ArePinnedSignaturesConfigured()) {

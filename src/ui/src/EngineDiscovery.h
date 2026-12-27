@@ -18,8 +18,9 @@ namespace ffui {
 //   1. Same directory as the UI executable (installed layout: all
 //      executables staged together under the ACL-locked install dir).
 //   2. Sibling "engine" directory of the UI's parent (development layout:
-//      build/<config>/src/ui -> build/<config>/src/engine), normalized so
-//      embedded ".." can never escape the derived tree.
+//      build/<config>/src/ui -> build/<config>/src/engine, or Visual Studio
+//      multi-config build/src/ui/<Config> -> build/src/engine/<Config>),
+//      normalized so embedded ".." can never escape the derived tree.
 //   3. %ProgramFiles%\FastFiles (installer layout).
 std::vector<std::wstring> EngineDiscoveryCandidates(const std::wstring& uiExecutablePath);
 

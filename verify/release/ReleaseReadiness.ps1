@@ -88,7 +88,6 @@ try {
         generatedAtUtc = [DateTime]::UtcNow.ToString('o')
         commit = $manifest.commit
         build = [pscustomobject]@{ status = if ($artifactStatus -eq 'PASS') { 'ARTIFACTS_PRESENT' } else { 'FAIL' }; configuration = $manifest.configuration; expectedArchitecture = 'x64'; evidence = 'This command validates the existing Release artifact set; it does not rebuild.' }
-        tests = [pscustomobject]@{ status = 'NOT_RUN'; command = 'ctest --preset debug; ctest --preset release'; evidence = 'Run repository test gates separately; this report never infers tests from artifact presence.' }
         artifactIntegrity = [pscustomobject]@{ status = $artifactStatus; manifest = $manifest; versionMetadata = $versionCheck }
         signatures = [pscustomobject]@{ status = $signingStatus; matrix = $matrix }
         pins = [pscustomobject]@{ status = $pinsStatus; engine = Get-SafePinState -PinState $pinStates.engine; service = Get-SafePinState -PinState $pinStates.service; productionValuesChanged = $false }

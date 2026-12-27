@@ -5,6 +5,7 @@
 #include <limits>
 
 #include "ffprotocol/Dispatch.h"
+#include "ffprotocol/StorageSnapshotFormat.h"
 
 namespace ffprotocol {
 
@@ -33,6 +34,8 @@ std::optional<UiMessageType> ToUiMessageType(uint16_t raw) noexcept {
         case UiMessageType::IndexedSearchResultV2:
         case UiMessageType::ReleaseDirectoryWatches:
         case UiMessageType::ReleaseDirectoryWatchesAck:
+        case UiMessageType::RequestStorageSnapshot:
+        case UiMessageType::StorageSnapshotReady:
             return static_cast<UiMessageType>(raw);
         default:
             return std::nullopt;
@@ -92,6 +95,17 @@ bool IsIndexedSearchSortValid(uint8_t sortField) noexcept {
     switch (sortField) {
         case 0: case 1: case 2: case 3: case 4: case 5: case 6: return true;
         default: return false;
+    }
+}
+
+bool IsStorageSnapshotStatusValid(StorageSnapshotStatus status) noexcept {
+    switch (status) {
+        case StorageSnapshotStatus::Ready:
+        case StorageSnapshotStatus::NotIndexed:
+        case StorageSnapshotStatus::Failed:
+            return true;
+        default:
+            return false;
     }
 }
 
@@ -612,6 +626,152 @@ std::vector<uint8_t> SerializeReleaseDirectoryWatchesRequest(
             !AppendBytes(payload, path.data(), pathBytes, kMaxPayload)) {
             return {};
         }
+    }
+    return payload;
+}
+
+std::optional<RequestStorageSnapshot> ParseRequestStorageSnapshot(
+    const uint8_t* payload, size_t payloadSize) {
+    if (payload == nullptr || payloadSize < sizeof(RequestStorageSnapshotHeader) ||
+        payloadSize > kMaxFrameSize - sizeof(FrameHeader)) {
+        return std::nullopt;
+    }
+
+    RequestStorageSnapshotHeader header{};
+    std::memcpy(&header, payload, sizeof(header));
+    if (header.requestId == 0 || !IsUiPathLengthValid(header.scopePathLengthChars)) {
+        return std::nullopt;
+    }
+
+    size_t pathBytes = 0;
+    size_t expectedSize = sizeof(header);
+    if (!LengthBytes(header.scopePathLengthChars, &pathBytes) ||
+        !AddBytes(expectedSize, pathBytes, &expectedSize) ||
+        expectedSize != payloadSize) {
+        return std::nullopt;
+    }
+
+    RequestStorageSnapshot result;
+    result.requestId = header.requestId;
+    result.scopePath.resize(header.scopePathLengthChars);
+    std::memcpy(result.scopePath.data(), payload + sizeof(header), pathBytes);
+    return result;
+}
+
+std::vector<uint8_t> SerializeRequestStorageSnapshot(
+    const RequestStorageSnapshot& request) {
+    if (request.requestId == 0 || request.scopePath.empty() ||
+        request.scopePath.size() > kMaxPathLengthChars) {
+        return {};
+    }
+
+    constexpr size_t kMaxPayload = kMaxFrameSize - sizeof(FrameHeader);
+    const uint16_t pathLenChars = static_cast<uint16_t>(request.scopePath.size());
+    size_t pathBytes = 0;
+    size_t totalBytes = sizeof(RequestStorageSnapshotHeader);
+    if (!LengthBytes(pathLenChars, &pathBytes) ||
+        !AddBytes(totalBytes, pathBytes, &totalBytes) ||
+        totalBytes > kMaxPayload) {
+        return {};
+    }
+
+    RequestStorageSnapshotHeader header{};
+    header.requestId = request.requestId;
+    header.scopePathLengthChars = pathLenChars;
+
+    std::vector<uint8_t> payload;
+    payload.reserve(totalBytes);
+    if (!AppendBytes(payload, &header, sizeof(header), kMaxPayload) ||
+        !AppendBytes(payload, request.scopePath.data(), pathBytes, kMaxPayload)) {
+        return {};
+    }
+    return payload;
+}
+
+std::optional<StorageSnapshotReady> ParseStorageSnapshotReady(
+    const uint8_t* payload, size_t payloadSize) {
+    if (payload == nullptr || payloadSize < sizeof(StorageSnapshotReadyHeader) ||
+        payloadSize > kMaxFrameSize - sizeof(FrameHeader)) {
+        return std::nullopt;
+    }
+
+    StorageSnapshotReadyHeader header{};
+    std::memcpy(&header, payload, sizeof(header));
+    if (header.requestId == 0 || !IsStorageSnapshotStatusValid(header.status)) {
+        return std::nullopt;
+    }
+    if (header.status == StorageSnapshotStatus::Ready) {
+        if (!IsUiPathLengthValid(header.sectionNameLengthChars) ||
+            header.payloadBytes == 0 || header.payloadBytes > kStorageSnapshotMaxBytes) {
+            return std::nullopt;
+        }
+    } else {
+        if (header.sectionNameLengthChars != 0 || header.payloadBytes != 0) {
+            return std::nullopt;
+        }
+    }
+
+    size_t sectionNameBytes = 0;
+    size_t expectedSize = sizeof(header);
+    if (!LengthBytes(header.sectionNameLengthChars, &sectionNameBytes) ||
+        !AddBytes(expectedSize, sectionNameBytes, &expectedSize) ||
+        expectedSize != payloadSize) {
+        return std::nullopt;
+    }
+
+    StorageSnapshotReady result;
+    result.requestId = header.requestId;
+    result.status = header.status;
+    result.payloadBytes = header.payloadBytes;
+    if (sectionNameBytes > 0) {
+        result.sectionName.resize(header.sectionNameLengthChars);
+        std::memcpy(result.sectionName.data(), payload + sizeof(header), sectionNameBytes);
+    }
+    return result;
+}
+
+std::vector<uint8_t> SerializeStorageSnapshotReady(
+    const StorageSnapshotReady& response) {
+    if (response.requestId == 0 || !IsStorageSnapshotStatusValid(response.status)) {
+        return {};
+    }
+
+    constexpr size_t kMaxPayload = kMaxFrameSize - sizeof(FrameHeader);
+    StorageSnapshotReadyHeader header{};
+    header.requestId = response.requestId;
+    header.status = response.status;
+
+    size_t sectionNameBytes = 0;
+    if (response.status == StorageSnapshotStatus::Ready) {
+        if (response.sectionName.empty() ||
+            response.sectionName.size() > kMaxPathLengthChars ||
+            response.payloadBytes == 0 ||
+            response.payloadBytes > kStorageSnapshotMaxBytes) {
+            return {};
+        }
+        header.sectionNameLengthChars = static_cast<uint16_t>(response.sectionName.size());
+        header.payloadBytes = response.payloadBytes;
+        if (!LengthBytes(header.sectionNameLengthChars, &sectionNameBytes)) {
+            return {};
+        }
+    } else {
+        header.sectionNameLengthChars = 0;
+        header.payloadBytes = 0;
+    }
+
+    size_t totalBytes = sizeof(header);
+    if (!AddBytes(totalBytes, sectionNameBytes, &totalBytes) || totalBytes > kMaxPayload) {
+        return {};
+    }
+
+    std::vector<uint8_t> payload;
+    payload.reserve(totalBytes);
+    if (!AppendBytes(payload, &header, sizeof(header), kMaxPayload)) {
+        return {};
+    }
+    if (sectionNameBytes > 0 &&
+        !AppendBytes(payload, response.sectionName.data(), sectionNameBytes, kMaxPayload)) {
+        return {};
     }
     return payload;
 }

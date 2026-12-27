@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -83,6 +84,7 @@ bool WaitForNamedPipe(const std::wstring& pipeName, const std::atomic<bool>& run
     return false;
 }
 
+#if defined(FASTFILES_RELEASE_TEST_BUILD) || (defined(_DEBUG) && !defined(NDEBUG))
 std::wstring NormalizeLexicalPath(const std::wstring& path) {
     wchar_t full[MAX_PATH * 4]{};
     const DWORD len = GetFullPathNameW(path.c_str(), static_cast<DWORD>(std::size(full)), full, nullptr);
@@ -105,8 +107,119 @@ bool IsLocalUiOrSiblingCandidate(const std::wstring& uiExePath, const std::wstri
     const std::wstring sameDir = NormalizeLexicalPath(uiDir + L"\\" + ffsetup::kEngineExeName);
     const std::wstring siblingDir = NormalizeLexicalPath(uiDir + L"\\..\\engine\\" + ffsetup::kEngineExeName);
     const std::wstring normalizedCandidate = NormalizeLexicalPath(candidatePath);
-    return _wcsicmp(normalizedCandidate.c_str(), sameDir.c_str()) == 0 ||
-           _wcsicmp(normalizedCandidate.c_str(), siblingDir.c_str()) == 0;
+    if (_wcsicmp(normalizedCandidate.c_str(), sameDir.c_str()) == 0 ||
+        _wcsicmp(normalizedCandidate.c_str(), siblingDir.c_str()) == 0) {
+        return true;
+    }
+    const size_t configSlash = uiDir.find_last_of(L"\\/");
+    if (configSlash != std::wstring::npos && configSlash + 1 < uiDir.size()) {
+        const std::wstring configName = uiDir.substr(configSlash + 1);
+        if (configName != L"." && configName != L"..") {
+            const std::wstring multiConfigSibling = NormalizeLexicalPath(
+                uiDir + L"\\..\\..\\engine\\" + configName + L"\\" + ffsetup::kEngineExeName);
+            if (_wcsicmp(normalizedCandidate.c_str(), multiConfigSibling.c_str()) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+#endif
+
+constexpr size_t kLocalFallbackEnumBufferSize = 64 * 1024;
+
+struct alignas(FILE_FULL_DIR_INFO) AlignedLocalFallbackDirBuffer {
+    uint8_t bytes[kLocalFallbackEnumBufferSize];
+};
+
+bool IsLocalFallbackDirInfoError(DWORD error) noexcept {
+    return error == ERROR_INVALID_PARAMETER ||
+           error == ERROR_NOT_SUPPORTED ||
+           error == ERROR_INVALID_FUNCTION;
+}
+
+std::wstring ExtendedLocalFallbackPath(const std::wstring& path) {
+    std::wstring normalized = path;
+    std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
+    if (normalized.starts_with(L"\\\\?\\") || normalized.starts_with(L"\\\\.\\")) {
+        return normalized;
+    }
+    if (normalized.starts_with(L"\\\\")) {
+        return L"\\\\?\\UNC\\" + normalized.substr(2);
+    }
+    if (normalized.size() >= 2 && normalized[1] == L':') {
+        if (normalized.size() == 2) {
+            normalized.push_back(L'\\');
+        }
+        return L"\\\\?\\" + normalized;
+    }
+    return normalized;
+}
+
+ffprotocol::DirectoryEnumerationStatus ClassifyLocalFallbackError(DWORD error) noexcept {
+    switch (error) {
+        case ERROR_ACCESS_DENIED:
+        case ERROR_PRIVILEGE_NOT_HELD:
+            return ffprotocol::DirectoryEnumerationStatus::AccessDenied;
+        case ERROR_FILE_NOT_FOUND:
+        case ERROR_PATH_NOT_FOUND:
+        case ERROR_INVALID_NAME:
+        case ERROR_BAD_NETPATH:
+        case ERROR_BAD_NET_NAME:
+        case ERROR_DEVICE_NOT_CONNECTED:
+            return ffprotocol::DirectoryEnumerationStatus::NotFound;
+        default:
+            return ffprotocol::DirectoryEnumerationStatus::IoError;
+    }
+}
+
+ffprotocol::SnapshotDirectory EnumerateLocalFallbackWithFindFirst(const std::wstring& entryPrefix) {
+    ffprotocol::SnapshotDirectory directory;
+    std::wstring searchPath = entryPrefix;
+    searchPath += L'*';
+
+    WIN32_FIND_DATAW findData{};
+    HANDLE handle = FindFirstFileExW(
+        searchPath.c_str(), FindExInfoBasic, &findData, FindExSearchNameMatch, nullptr,
+        FIND_FIRST_EX_LARGE_FETCH);
+    if (handle == INVALID_HANDLE_VALUE) {
+        directory.status = ClassifyLocalFallbackError(GetLastError());
+        return directory;
+    }
+
+    do {
+        const std::wstring name(findData.cFileName);
+        if (name == L"." || name == L"..") {
+            continue;
+        }
+        ffprotocol::SnapshotDirectoryEntry entry;
+        entry.name = name;
+        entry.isDirectory = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        entry.sizeBytes = entry.isDirectory
+            ? 0
+            : ((static_cast<uint64_t>(findData.nFileSizeHigh) << 32) | findData.nFileSizeLow);
+        entry.allocatedSizeBytes = 0;
+        entry.allocatedSizeKnown = false;
+        entry.attributes = findData.dwFileAttributes;
+        ULARGE_INTEGER created{}, modified{};
+        created.LowPart = findData.ftCreationTime.dwLowDateTime;
+        created.HighPart = findData.ftCreationTime.dwHighDateTime;
+        modified.LowPart = findData.ftLastWriteTime.dwLowDateTime;
+        modified.HighPart = findData.ftLastWriteTime.dwHighDateTime;
+        entry.creationTime = created.QuadPart;
+        entry.lastModifiedTime = modified.QuadPart;
+        directory.entries.push_back(std::move(entry));
+    } while (FindNextFileW(handle, &findData));
+
+    const DWORD finalError = GetLastError();
+    FindClose(handle);
+    if (finalError == ERROR_NO_MORE_FILES) {
+        directory.status = ffprotocol::DirectoryEnumerationStatus::Success;
+    } else {
+        directory.entries.clear();
+        directory.status = ClassifyLocalFallbackError(finalError);
+    }
+    return directory;
 }
 }
 
@@ -205,14 +318,14 @@ void EngineClient::LaunchEngineIfNotRunning(const std::wstring& pipeName) {
         }
 
         bool permitted = validation.Accepted();
-        bool releaseTestLocalOverride = false;
-#if defined(FASTFILES_RELEASE_TEST_BUILD)
+        bool localDevOverride = false;
+#if defined(FASTFILES_RELEASE_TEST_BUILD) || (defined(_DEBUG) && !defined(NDEBUG))
         if (!permitted &&
             (validation.status == EngineExecutableValidationStatus::Unsigned ||
              validation.status == EngineExecutableValidationStatus::PinsUnconfigured) &&
             IsLocalUiOrSiblingCandidate(uiExecutablePath, candidate)) {
             permitted = true;
-            releaseTestLocalOverride = true;
+            localDevOverride = true;
         }
 #endif
 
@@ -278,8 +391,12 @@ void EngineClient::LaunchEngineIfNotRunning(const std::wstring& pipeName) {
             launchedEvent.code = ffprotocol::DiagnosticCode::FFDIAG_ENGINE_LAUNCHED;
             launchedEvent.path = launchPath;
             launchedEvent.state = L"engine-launched";
-            if (releaseTestLocalOverride) {
+            if (localDevOverride) {
+#if defined(FASTFILES_RELEASE_TEST_BUILD)
                 launchedEvent.signatureThumbprint = L"<release-test-local>";
+#else
+                launchedEvent.signatureThumbprint = L"<debug-local-sibling>";
+#endif
             } else if (validation.signerThumbprint.has_value()) {
                 launchedEvent.signatureThumbprint = ffsetup::ThumbprintToHex(*validation.signerThumbprint);
             } else {
@@ -315,8 +432,12 @@ void EngineClient::LaunchEngineIfNotRunning(const std::wstring& pipeName) {
         launchFailure.path = launchPath;
         launchFailure.state = L"engine-launch-failed";
         launchFailure.errorCode = lastError;
-        if (releaseTestLocalOverride) {
+        if (localDevOverride) {
+#if defined(FASTFILES_RELEASE_TEST_BUILD)
             launchFailure.signatureThumbprint = L"<release-test-local>";
+#else
+            launchFailure.signatureThumbprint = L"<debug-local-sibling>";
+#endif
         } else if (validation.signerThumbprint.has_value()) {
             launchFailure.signatureThumbprint = ffsetup::ThumbprintToHex(*validation.signerThumbprint);
         } else {
@@ -351,68 +472,89 @@ bool EngineClient::MapSnapshotGeneration(const std::wstring& sectionPrefix, uint
     }
     HANDLE previousMapping = nullptr;
     const uint8_t* previousView = nullptr;
+    std::shared_ptr<const SnapshotReadResult> previousCached;
     {
         std::lock_guard<std::mutex> lock(mappingMutex_);
         previousMapping = mappingHandle_;
         previousView = mappedView_;
+        if (mappedGeneration_ != generation) {
+            previousCached = std::move(cachedSnapshot_);
+            cachedCoverageGeneration_ = 0;
+            cachedPersistentCoverage_ = false;
+        }
         mappingHandle_ = mapping;
         mappedView_ = view;
         snapshotSectionPrefix_ = sectionPrefix;
         mappedGeneration_ = generation;
     }
+    previousCached.reset();
     if (previousView != nullptr) UnmapViewOfFile(previousView);
     if (previousMapping != nullptr) CloseHandle(previousMapping);
     return true;
 }
 
 void EngineClient::UnmapSnapshotSection() {
-    std::lock_guard<std::mutex> lock(mappingMutex_);
-    if (mappedView_ != nullptr) {
-        UnmapViewOfFile(mappedView_);
-        mappedView_ = nullptr;
+    std::shared_ptr<const SnapshotReadResult> previousCached;
+    {
+        std::lock_guard<std::mutex> lock(mappingMutex_);
+        if (mappedView_ != nullptr) {
+            UnmapViewOfFile(mappedView_);
+            mappedView_ = nullptr;
+        }
+        if (mappingHandle_ != nullptr) {
+            CloseHandle(mappingHandle_);
+            mappingHandle_ = nullptr;
+        }
+        snapshotSectionPrefix_.clear();
+        mappedGeneration_ = 0;
+        previousCached = std::move(cachedSnapshot_);
+        cachedCoverageGeneration_ = 0;
+        cachedPersistentCoverage_ = false;
     }
-    if (mappingHandle_ != nullptr) {
-        CloseHandle(mappingHandle_);
-        mappingHandle_ = nullptr;
-    }
-    snapshotSectionPrefix_.clear();
-    mappedGeneration_ = 0;
-    cachedCoverageGeneration_ = 0;
-    cachedPersistentCoverage_ = false;
+    previousCached.reset();
 }
 
 std::optional<std::map<std::wstring, ffprotocol::SnapshotDirectory>> EngineClient::ReadSnapshot() const {
-    auto result = ReadSnapshotWithGeneration();
-    if (!result) return std::nullopt;
-    return std::move(result->directories);
+    const auto cached = ReadSnapshotCached();
+    if (!cached) return std::nullopt;
+    return cached->directories;
 }
 
 std::optional<SnapshotReadResult> EngineClient::ReadSnapshotWithGeneration() const {
+    const auto cached = ReadSnapshotCached();
+    if (!cached) return std::nullopt;
+    return *cached;
+}
+
+std::shared_ptr<const SnapshotReadResult> EngineClient::ReadSnapshotCached() const {
     std::lock_guard<std::mutex> lock(mappingMutex_);
-    if (mappedView_ == nullptr) {
-        return std::nullopt;
+    if (mappedView_ == nullptr || mappedGeneration_ == 0) {
+        return nullptr;
+    }
+    if (cachedSnapshot_ && cachedSnapshot_->generation == mappedGeneration_) {
+        return cachedSnapshot_;
     }
     const auto* header = reinterpret_cast<const ffprotocol::SnapshotSharedHeader*>(mappedView_);
     if (!ffprotocol::IsSnapshotFormatCompatible(LoadSharedU32(&header->formatVersion))) {
-        return std::nullopt;
+        return nullptr;
     }
     const uint64_t generation = LoadSharedU64(&header->generation);
     if (generation == 0 || generation != mappedGeneration_) {
-        return std::nullopt;
+        return nullptr;
     }
     const uint64_t payloadSize = LoadSharedU64(&header->payloadSizeBytes);
     if (payloadSize > ffprotocol::kSnapshotMaximumPayloadBytes ||
         payloadSize > static_cast<uint64_t>(std::numeric_limits<size_t>::max() - sizeof(*header))) {
-        return std::nullopt;
+        return nullptr;
     }
 
     // The generation mapping is immutable after the final commit marker is
-    // published. Parse the actual payload in place instead of copying it into
-    // a second UI-owned buffer; the mapping remains held by mappingMutex_
-    // until parsing has completed.
+    // published. Parse the payload once per generation and retain the
+    // immutable result in cachedSnapshot_ so repeated UI reads at the same
+    // generation avoid re-parsing the entire shared-memory buffer.
     const size_t dataSize = static_cast<size_t>(payloadSize);
     auto parsed = ffprotocol::ParseSnapshot(mappedView_ + sizeof(*header), dataSize);
-    if (!parsed) return std::nullopt;
+    if (!parsed) return nullptr;
     bool hasPersistent = false;
     for (const auto& [path, directory] : *parsed) {
         (void)path;
@@ -421,9 +563,13 @@ std::optional<SnapshotReadResult> EngineClient::ReadSnapshotWithGeneration() con
             break;
         }
     }
+    auto snapshot = std::make_shared<SnapshotReadResult>();
+    snapshot->generation = generation;
+    snapshot->directories = std::move(*parsed);
+    cachedSnapshot_ = snapshot;
     cachedCoverageGeneration_ = generation;
     cachedPersistentCoverage_ = hasPersistent;
-    return SnapshotReadResult{generation, std::move(*parsed)};
+    return cachedSnapshot_;
 }
 
 bool EngineClient::HasPersistentCoverage() const {
@@ -436,12 +582,135 @@ bool EngineClient::HasPersistentCoverage() const {
             return cachedPersistentCoverage_;
         }
     }
-    // Cache miss (called before ReadSnapshotWithGeneration on this generation):
+    // Cache miss (called before ReadSnapshotCached on this generation):
     // parse once to populate the per-generation cache.
-    const auto snapshot = ReadSnapshotWithGeneration();
+    const auto snapshot = ReadSnapshotCached();
     if (!snapshot) return false;
     std::lock_guard<std::mutex> lock(mappingMutex_);
     return cachedPersistentCoverage_;
+}
+
+std::optional<ffprotocol::SnapshotDirectory> EngineClient::EnumerateDirectoryLocalFallback(const std::wstring& path) {
+    if (path.empty()) {
+        return std::nullopt;
+    }
+
+    const std::wstring dirApiPath = ExtendedLocalFallbackPath(path);
+    std::wstring entryPrefix = dirApiPath;
+    if (!entryPrefix.empty() && entryPrefix.back() != L'\\' && entryPrefix.back() != L'/') {
+        entryPrefix += L'\\';
+    }
+
+    const HANDLE dirHandle = CreateFileW(
+        dirApiPath.c_str(),
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL,
+        nullptr);
+    if (dirHandle == INVALID_HANDLE_VALUE) {
+        const DWORD openError = GetLastError();
+        if (IsLocalFallbackDirInfoError(openError)) {
+            return EnumerateLocalFallbackWithFindFirst(entryPrefix);
+        }
+        ffprotocol::SnapshotDirectory directory;
+        directory.status = ClassifyLocalFallbackError(openError);
+        return directory;
+    }
+
+    ffprotocol::SnapshotDirectory directory;
+    auto buffer = std::make_unique<AlignedLocalFallbackDirBuffer>();
+    constexpr size_t kMinRecordBytes = offsetof(FILE_FULL_DIR_INFO, FileName);
+    constexpr size_t kRecordAlign = alignof(FILE_FULL_DIR_INFO);
+
+    for (;;) {
+        if (!GetFileInformationByHandleEx(dirHandle, FileFullDirectoryInfo, buffer->bytes,
+                                          static_cast<DWORD>(kLocalFallbackEnumBufferSize))) {
+            const DWORD enumError = GetLastError();
+            if (enumError == ERROR_NO_MORE_FILES) {
+                directory.status = ffprotocol::DirectoryEnumerationStatus::Success;
+                break;
+            }
+            if (IsLocalFallbackDirInfoError(enumError)) {
+                CloseHandle(dirHandle);
+                return EnumerateLocalFallbackWithFindFirst(entryPrefix);
+            }
+            directory.entries.clear();
+            directory.status = ClassifyLocalFallbackError(enumError);
+            break;
+        }
+
+        size_t offset = 0;
+        for (;;) {
+            if (offset > kLocalFallbackEnumBufferSize || kLocalFallbackEnumBufferSize - offset < kMinRecordBytes) {
+                directory.entries.clear();
+                directory.status = ffprotocol::DirectoryEnumerationStatus::IoError;
+                CloseHandle(dirHandle);
+                return directory;
+            }
+            const auto* info = reinterpret_cast<const FILE_FULL_DIR_INFO*>(buffer->bytes + offset);
+            const size_t remainingBytes = kLocalFallbackEnumBufferSize - offset;
+            size_t recordLimit = remainingBytes;
+            if (info->NextEntryOffset != 0) {
+                if (info->NextEntryOffset < kMinRecordBytes ||
+                    (info->NextEntryOffset % kRecordAlign) != 0 ||
+                    info->NextEntryOffset > remainingBytes) {
+                    directory.entries.clear();
+                    directory.status = ffprotocol::DirectoryEnumerationStatus::IoError;
+                    CloseHandle(dirHandle);
+                    return directory;
+                }
+                recordLimit = info->NextEntryOffset;
+            }
+
+            if (info->FileNameLength == 0 ||
+                (info->FileNameLength % sizeof(WCHAR)) != 0 ||
+                info->FileNameLength > recordLimit - kMinRecordBytes) {
+                directory.entries.clear();
+                directory.status = ffprotocol::DirectoryEnumerationStatus::IoError;
+                CloseHandle(dirHandle);
+                return directory;
+            }
+
+            const size_t nameChars = info->FileNameLength / sizeof(WCHAR);
+            std::wstring name(info->FileName, nameChars);
+            if (name != L"." && name != L"..") {
+                ffprotocol::SnapshotDirectoryEntry entry;
+                entry.name = std::move(name);
+                entry.isDirectory = (info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                if (entry.isDirectory) {
+                    entry.sizeBytes = 0;
+                    entry.allocatedSizeBytes = 0;
+                    entry.allocatedSizeKnown = false;
+                } else {
+                    entry.sizeBytes = info->EndOfFile.QuadPart >= 0
+                        ? static_cast<uint64_t>(info->EndOfFile.QuadPart)
+                        : 0;
+                    entry.allocatedSizeKnown = info->AllocationSize.QuadPart >= 0;
+                    entry.allocatedSizeBytes = entry.allocatedSizeKnown
+                        ? static_cast<uint64_t>(info->AllocationSize.QuadPart)
+                        : 0;
+                }
+                entry.attributes = info->FileAttributes;
+                entry.creationTime = info->CreationTime.QuadPart >= 0
+                    ? static_cast<uint64_t>(info->CreationTime.QuadPart)
+                    : 0;
+                entry.lastModifiedTime = info->LastWriteTime.QuadPart >= 0
+                    ? static_cast<uint64_t>(info->LastWriteTime.QuadPart)
+                    : 0;
+                directory.entries.push_back(std::move(entry));
+            }
+
+            if (info->NextEntryOffset == 0) {
+                break;
+            }
+            offset += info->NextEntryOffset;
+        }
+    }
+
+    CloseHandle(dirHandle);
+    return directory;
 }
 
 bool EngineClient::ConnectAndSubscribe() {
@@ -575,6 +844,13 @@ bool EngineClient::ConnectAndSubscribe() {
     ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::VolumeStateTransition,
                                   ffprotocol::DiagnosticCode::FFDIAG_ENGINE_CONNECT_SUCCEEDED,
                                   {}, {}, L"engine-connect-succeeded", 0, 0});
+    // Announce the initially mapped SubscribeAck generation outside all locks
+    // so the UI immediately observes HasPersistentCoverage() and any
+    // already-published snapshot data at launch without waiting for a second
+    // generation broadcast.
+    if (mappedGeneration != 0 && onNewGeneration_) {
+        onNewGeneration_(mappedGeneration);
+    }
     return true;
 }
 
@@ -893,6 +1169,56 @@ void EngineClient::ReaderLoop() {
                 break;
             }
 
+            case UiMessageType::StorageSnapshotReady: {
+                const auto ready = ffprotocol::ParseStorageSnapshotReady(
+                    frame.payload.data(), frame.payload.size());
+                if (!ready) {
+                    break;
+                }
+                StorageSnapshotCallback callback;
+                {
+                    std::lock_guard<std::mutex> lock(storageSnapshotCallbackMutex_);
+                    auto it = storageSnapshotCallbacks_.find(ready->requestId);
+                    if (it != storageSnapshotCallbacks_.end()) {
+                        callback = std::move(it->second);
+                        storageSnapshotCallbacks_.erase(it);
+                    }
+                }
+                if (!callback) {
+                    break;
+                }
+
+                ffprotocol::StorageSnapshotStatus snapshotStatus = ready->status;
+                std::optional<ffprotocol::StorageSnapshotPayload> parsedPayload;
+                if (ready->status == ffprotocol::StorageSnapshotStatus::Ready) {
+                    if (!ready->sectionName.empty() &&
+                        ready->payloadBytes > 0 &&
+                        ready->payloadBytes <= ffprotocol::kStorageSnapshotMaxBytes) {
+                        HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, ready->sectionName.c_str());
+                        if (hMap != nullptr) {
+                            const SIZE_T mapBytes = static_cast<SIZE_T>(ready->payloadBytes);
+                            const auto* view = static_cast<const uint8_t*>(
+                                MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, mapBytes));
+                            if (view != nullptr) {
+                                MEMORY_BASIC_INFORMATION mbi{};
+                                if (VirtualQuery(view, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+                                    static_cast<uint64_t>(mbi.RegionSize) >= ready->payloadBytes) {
+                                    parsedPayload = ffprotocol::ParseStorageSnapshot(
+                                        view, static_cast<size_t>(ready->payloadBytes));
+                                }
+                                UnmapViewOfFile(view);
+                            }
+                            CloseHandle(hMap);
+                        }
+                    }
+                    if (!parsedPayload) {
+                        snapshotStatus = ffprotocol::StorageSnapshotStatus::Failed;
+                    }
+                }
+                callback(ready->requestId, snapshotStatus, std::move(parsedPayload));
+                break;
+            }
+
             default:
                 break; // ignore anything unexpected rather than tearing down the UI
         }
@@ -947,6 +1273,7 @@ void EngineClient::ManagementLoop() {
 
         ClosePipe();
         FailIndexedSearchCallbacks();
+        FailStorageSnapshotCallbacks();
         FailFolderAggregateCallbacks();
         FailVolumeAndStatusCallbacks();
         FailReleaseWatchAcks();
@@ -984,6 +1311,22 @@ void EngineClient::FailIndexedSearchCallbacks() {
         response.requestId = requestId;
         response.status = ffprotocol::IndexedSearchStatus::Unavailable;
         callback(std::move(response));
+    }
+}
+
+void EngineClient::FailStorageSnapshotCallbacks() {
+    std::vector<std::pair<uint64_t, StorageSnapshotCallback>> callbacks;
+    {
+        std::lock_guard<std::mutex> lock(storageSnapshotCallbackMutex_);
+        callbacks.reserve(storageSnapshotCallbacks_.size());
+        for (auto& [requestId, callback] : storageSnapshotCallbacks_) {
+            callbacks.emplace_back(requestId, std::move(callback));
+        }
+        storageSnapshotCallbacks_.clear();
+    }
+    for (auto& [requestId, callback] : callbacks) {
+        if (!callback) continue;
+        callback(requestId, ffprotocol::StorageSnapshotStatus::Failed, std::nullopt);
     }
 }
 
@@ -1169,6 +1512,7 @@ void EngineClient::Stop() {
         invalidationThread_.join();
     }
     FailIndexedSearchCallbacks();
+    FailStorageSnapshotCallbacks();
     FailFolderAggregateCallbacks();
     FailVolumeAndStatusCallbacks();
     UnmapSnapshotSection();
@@ -1602,6 +1946,35 @@ uint64_t EngineClient::RequestIndexedSearch(const std::wstring& query, uint8_t s
             response.status = ffprotocol::IndexedSearchStatus::Unavailable;
             failed(std::move(response));
         }
+    }
+    return requestId;
+}
+
+uint64_t EngineClient::RequestStorageSnapshot(const std::wstring& scopePath,
+                                              StorageSnapshotCallback callback) {
+    if (scopePath.empty() || !running_.load(std::memory_order_acquire)) {
+        return 0;
+    }
+
+    const uint64_t requestId = ++lastRequestId_;
+    const ffprotocol::RequestStorageSnapshot request{requestId, scopePath};
+    const auto payload = ffprotocol::SerializeRequestStorageSnapshot(request);
+    if (payload.empty()) {
+        return 0;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(storageSnapshotCallbackMutex_);
+        storageSnapshotCallbacks_[requestId] = std::move(callback);
+    }
+
+    const bool sent = WriteCurrentFrame(
+        static_cast<uint16_t>(UiMessageType::RequestStorageSnapshot),
+        payload.data(), static_cast<uint32_t>(payload.size()));
+    if (!sent) {
+        std::lock_guard<std::mutex> lock(storageSnapshotCallbackMutex_);
+        storageSnapshotCallbacks_.erase(requestId);
+        return 0;
     }
     return requestId;
 }

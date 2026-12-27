@@ -113,14 +113,15 @@ void SnapshotPublisher::Stop() {
         CloseHandle(mapping_);
         mapping_ = nullptr;
     }
-    if (previousView_ != nullptr) {
-        UnmapViewOfFile(previousView_);
-        previousView_ = nullptr;
+    for (auto& slot : previousMappings_) {
+        if (slot.view != nullptr) {
+            UnmapViewOfFile(slot.view);
+        }
+        if (slot.mapping != nullptr) {
+            CloseHandle(slot.mapping);
+        }
     }
-    if (previousMapping_ != nullptr) {
-        CloseHandle(previousMapping_);
-        previousMapping_ = nullptr;
-    }
+    previousMappings_.clear();
     sectionPrefix_.clear();
     generation_.store(0);
 }
@@ -283,16 +284,20 @@ uint64_t SnapshotPublisher::PublishPayload(size_t payloadSize, const SnapshotWri
         return 0;
     }
 
-    HANDLE expiredMapping = previousMapping_;
-    uint8_t* expiredView = previousView_;
-    previousMapping_ = mapping_;
-    previousView_ = view_;
+    if (mapping_ != nullptr || view_ != nullptr) {
+        previousMappings_.push_back(MappingSlot{mapping_, view_});
+    }
     mapping_ = nextMapping;
     view_ = nextView;
     generation_.store(newGeneration);
 
-    if (expiredView != nullptr) UnmapViewOfFile(expiredView);
-    if (expiredMapping != nullptr) CloseHandle(expiredMapping);
+    while (previousMappings_.size() > kMaxRetainedPreviousMappings) {
+        uint8_t* expiredView = previousMappings_.front().view;
+        HANDLE expiredMapping = previousMappings_.front().mapping;
+        previousMappings_.pop_front();
+        if (expiredView != nullptr) UnmapViewOfFile(expiredView);
+        if (expiredMapping != nullptr) CloseHandle(expiredMapping);
+    }
 
     if (timings != nullptr) {
         timings->serializationMs = serializationMs;

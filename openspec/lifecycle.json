@@ -928,10 +928,6 @@
           "path": "openspec/changes/archive/2026-12-19-external-certification-readiness-and-evidence-convergence/evidence/external-frontier-summary.json"
         },
         {
-          "kind": "repository-path",
-          "path": "verify/certification/external-frontier.json"
-        },
-        {
           "kind": "git-commit",
           "sha": "7b4315ea267acfc7c29c9c46cdfe29b79437e02d"
         },
@@ -1246,10 +1242,6 @@
         {
           "kind": "repository-path",
           "path": "openspec/changes/archive/2026-12-19-structural-cleanup-real-e2e/evidence/implementation-and-validation.md"
-        },
-        {
-          "kind": "repository-path",
-          "path": "verify/e2e/Run-FastFilesE2E.ps1"
         }
       ],
       "supersededBy": null,

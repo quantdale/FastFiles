@@ -1,6 +1,7 @@
 add_executable(FastFilesEngine WIN32
   src/Main.cpp
   src/FastFilesEngine.rc
+  src/BackgroundVolumeCrawler.cpp
   src/PrivilegedConnection.cpp
   src/DegradedModeEnumerator.cpp
   src/DirectoryWatcher.cpp
@@ -13,6 +14,7 @@ add_executable(FastFilesEngine WIN32
 )
 
 set(FF_ENGINE_PRIVATE_HEADERS
+  src/BackgroundVolumeCrawler.h
   src/DegradedModeEnumerator.h
   src/DirectoryWatcher.h
   src/IdleManager.h
@@ -25,10 +27,10 @@ set(FF_ENGINE_PRIVATE_HEADERS
 )
 target_sources(FastFilesEngine PRIVATE ${FF_ENGINE_PRIVATE_HEADERS})
 source_group("Engine/Implementation" FILES
-  src/Main.cpp src/PrivilegedConnection.cpp src/DegradedModeEnumerator.cpp
-  src/DirectoryWatcher.cpp src/SnapshotPublisher.cpp src/UiServer.cpp
-  src/IdleManager.cpp src/IndexPipeline.cpp src/VolumeIdentity.cpp
-  src/VolumeSessionManager.cpp)
+  src/Main.cpp src/BackgroundVolumeCrawler.cpp src/PrivilegedConnection.cpp
+  src/DegradedModeEnumerator.cpp src/DirectoryWatcher.cpp
+  src/SnapshotPublisher.cpp src/UiServer.cpp src/IdleManager.cpp
+  src/IndexPipeline.cpp src/VolumeIdentity.cpp src/VolumeSessionManager.cpp)
 source_group("Engine/Private Headers" FILES ${FF_ENGINE_PRIVATE_HEADERS})
 set_target_properties(FastFilesEngine PROPERTIES FOLDER "App/Engine")
 

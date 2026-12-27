@@ -88,6 +88,7 @@ private:
         ffindexstore::VolumeRowId durableId = 0;
         wchar_t driveLetter = L'\0';
         uint64_t journalId = 0;
+        uint64_t currentUsn = 0;
         bool journalIdKnown = false;
         bool journalOpenRequested = false;
         // close-independent-validation-gaps 4.6: an initial or

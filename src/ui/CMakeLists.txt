@@ -3,6 +3,13 @@ set(FF_UI_SHELL_SOURCES
   src/FastFiles.rc
   src/WindowShell.cpp
   src/WindowShell.h
+  src/ExplorerTypes.h
+  src/ExplorerChrome.cpp
+  src/ExplorerChrome.h
+  src/ExplorerSidebar.cpp
+  src/ExplorerSidebar.h
+  src/ExplorerInspectorPane.cpp
+  src/ExplorerInspectorPane.h
   src/Renderer.cpp
   src/Renderer.h
   src/EngineClient.cpp
@@ -10,9 +17,6 @@ set(FF_UI_SHELL_SOURCES
   src/EngineDiscovery.cpp
   src/EngineDiscovery.h
   src/EngineStatusPolicy.h
-  src/NativeChrome.h
-  src/NativeChromePaint.h
-  src/UiComponents.h
 )
 
 set(FF_UI_NAVIGATION_SOURCES
@@ -20,51 +24,31 @@ set(FF_UI_NAVIGATION_SOURCES
   src/NavigationWorkspace.h
   src/RecentFolders.cpp
   src/RecentFolders.h
-  src/NavigationChrome.cpp
-  src/NavigationChrome.h
-  src/NavigationSidebar.cpp
-  src/NavigationSidebar.h
   src/NavigationLocation.h
   src/HomeData.h
 )
 
 set(FF_UI_BROWSER_SOURCES
-  src/ColumnView.cpp
-  src/ColumnView.h
+  src/FileListView.cpp
+  src/FileListView.h
+  src/ExplorerSpecialViews.cpp
+  src/ExplorerSpecialViews.h
   src/SelectionModel.h
-)
-
-set(FF_UI_ACCESSIBILITY_SOURCES
-  src/UiaProviderBase.cpp
-  src/UiaProviderBase.h
-  src/UiaHostQuery.cpp
-  src/UiaHostQuery.h
-  src/ColumnViewUiaProvider.cpp
-  src/ColumnViewUiaProvider.h
-  src/UiaGeometry.h
-  src/UiaNotifications.h
-  src/UiaRuntimeIds.h
-)
-
-set(FF_UI_SEARCH_SOURCES
-  src/SearchPanel.cpp
-  src/SearchPanel.h
-  src/SearchUiaProvider.cpp
-  src/SearchUiaProvider.h
-  src/SearchButtonUiaProvider.cpp
-  src/SearchButtonUiaProvider.h
 )
 
 set(FF_UI_STORAGE_SOURCES
   src/CategoryEngine.cpp
   src/CategoryEngine.h
-  src/StorageAnalysis.cpp
-  src/StorageAnalysis.h
-  src/TreemapFilter.h
-  src/TreemapView.cpp
-  src/TreemapView.h
-  src/TreemapUiaProvider.cpp
-  src/TreemapUiaProvider.h
+  src/StorageTree.cpp
+  src/StorageTree.h
+  src/ParallelStorageScanner.cpp
+  src/ParallelStorageScanner.h
+  src/CushionTreemap.cpp
+  src/CushionTreemap.h
+  src/DiskMapView.cpp
+  src/DiskMapView.h
+  src/StorageAnalysisView.cpp
+  src/StorageAnalysisView.h
 )
 
 set(FF_UI_FILE_OPERATION_SOURCES
@@ -104,8 +88,6 @@ set(FF_UI_COMMAND_SOURCES
   src/CommandPalette.h
   src/SettingsDialog.cpp
   src/SettingsDialog.h
-  src/Gallery.cpp
-  src/Gallery.h
   src/UiStatePalette.h
 )
 
@@ -176,8 +158,6 @@ add_executable(FastFiles WIN32
   ${FF_UI_SHELL_SOURCES}
   ${FF_UI_NAVIGATION_SOURCES}
   ${FF_UI_BROWSER_SOURCES}
-  ${FF_UI_ACCESSIBILITY_SOURCES}
-  ${FF_UI_SEARCH_SOURCES}
   ${FF_UI_STORAGE_SOURCES}
   ${FF_UI_FILE_OPERATION_SOURCES}
   ${FF_UI_PREVIEW_SOURCES}
@@ -189,8 +169,6 @@ add_executable(FastFiles WIN32
 source_group("UI/Shell" FILES ${FF_UI_SHELL_SOURCES})
 source_group("UI/Navigation" FILES ${FF_UI_NAVIGATION_SOURCES})
 source_group("UI/Browser" FILES ${FF_UI_BROWSER_SOURCES})
-source_group("UI/Accessibility" FILES ${FF_UI_ACCESSIBILITY_SOURCES})
-source_group("UI/Search" FILES ${FF_UI_SEARCH_SOURCES})
 source_group("UI/Storage Analysis" FILES ${FF_UI_STORAGE_SOURCES})
 source_group("UI/File Operations" FILES ${FF_UI_FILE_OPERATION_SOURCES})
 source_group("UI/Preview" FILES ${FF_UI_PREVIEW_SOURCES})
@@ -206,11 +184,6 @@ target_include_directories(FastFiles PRIVATE include)
 # PerMonitorV2, and longPathAware declarations.  Disable MSVC's automatic
 # second manifest resource so the linker does not emit a duplicate RT_MANIFEST.
 target_link_options(FastFiles PRIVATE "/MANIFEST:NO")
-# Debug HandleMessage + in-process UIA host queries nest a very large
-# unoptimized frame; the default 1 MiB stack overflows (STATUS_STACK_OVERFLOW)
-# a few seconds after launch when a UIA client attaches. 8 MiB matches the
-# headroom used by other Direct2D shells without changing frame layout.
-target_link_options(FastFiles PRIVATE "/STACK:8388608")
 
 fastfiles_add_version_resource(FastFiles "FastFiles.exe" "FastFiles desktop shell")
 
@@ -227,9 +200,9 @@ target_link_libraries(FastFiles PRIVATE
   windowscodecs
   cldapi
   shell32
+  shlwapi
   ole32
   comctl32
   comdlg32
   rstrtmgr
-  uiautomationcore
 )

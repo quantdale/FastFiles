@@ -2,11 +2,15 @@
 
 #include <winioctl.h>
 
+#include <algorithm>
 #include <cstring>
+#include <limits>
 #include <new>
+#include <optional>
 #include <vector>
 
 #include "ffprotocol/Diagnostics.h"
+#include "ffprotocol/Frame.h"
 #include "ffprotocol/Records.h"
 
 #include "MftParser.h"
@@ -18,11 +22,113 @@ namespace ffindexsvc {
 
 namespace {
 
-constexpr uint32_t kBatchSize = 64;
+constexpr uint32_t kBatchSize = 1024;
+static_assert(kBatchSize <= ffprotocol::kMaxBatchRecordCount,
+              "kBatchSize must not exceed protocol kMaxBatchRecordCount");
 constexpr size_t kEnumBufferSize = 64 * 1024;
+constexpr size_t kSequentialReadBufferBytes = 4u * 1024u * 1024u;
 constexpr uint32_t kMaxMftRecordSize = 64 * 1024;
 constexpr uint64_t kMftSegmentNumberMask = 0x0000FFFFFFFFFFFFull;
+constexpr uint64_t kNtfsRootSegmentNumber = 5ull;
+constexpr uint64_t kNtfsFirstUserSegmentNumber = 16ull;
+constexpr uint64_t kNtfsDefaultRootFrn = (5ull << 48) | kNtfsRootSegmentNumber;
 constexpr size_t kMftSequenceNumberOffset = 16;
+
+ffprotocol::MftRecordV2 BuildFallbackRootRecord() {
+    ffprotocol::MftRecordV2 fallback{};
+    fallback.fixed.fileReferenceNumber = kNtfsDefaultRootFrn;
+    fallback.fixed.parentFileReferenceNumber = kNtfsDefaultRootFrn;
+    fallback.fixed.creationTime = 0;
+    fallback.fixed.lastModifiedTime = 0;
+    fallback.fixed.lastAccessTime = 0;
+    fallback.fixed.sizeBytes = 0;
+    fallback.fixed.allocatedSizeBytes = 0;
+    fallback.fixed.fileAttributes = FILE_ATTRIBUTE_DIRECTORY;
+    fallback.fileName = u".";
+    fallback.fixed.fileNameLengthChars = static_cast<uint16_t>(fallback.fileName.size());
+    return fallback;
+}
+
+size_t MaxScanBatchRecordsBytes(ffprotocol::ProtocolVersion negotiatedVersion) noexcept {
+    const size_t batchHeaderSize = ffprotocol::ProtocolSupportsAllocatedSize(negotiatedVersion)
+        ? sizeof(ffprotocol::ScanRecordBatchV2Header)
+        : sizeof(ffprotocol::ScanRecordBatchHeader);
+    // Keep total frame size (FrameHeader + batch header + 8-byte cursor + records)
+    // strictly below ffprotocol::kMaxFrameSize (1 MiB).
+    return static_cast<size_t>(ffprotocol::kMaxFrameSize)
+        - sizeof(ffprotocol::FrameHeader)
+        - batchHeaderSize
+        - sizeof(uint64_t)
+        - 1u;
+}
+
+size_t RecordWireSizeBytes(const ffprotocol::MftRecordV2& record,
+                           ffprotocol::ProtocolVersion negotiatedVersion) noexcept {
+    const size_t fixedSize = ffprotocol::ProtocolSupportsAllocatedSize(negotiatedVersion)
+        ? sizeof(ffprotocol::MftRecordFixedV2)
+        : sizeof(ffprotocol::MftRecordFixedV1);
+    return fixedSize + record.fileName.size() * sizeof(char16_t);
+}
+
+// Explicitly fetch NTFS volume root directory (MFT record #5) via
+// FSCTL_GET_NTFS_FILE_RECORD so top-level entries always have a valid
+// self-parented root entry even when FSCTL_ENUM_USN_DATA omits record #5.
+// Falls back to synthesizing a valid root record (0x0005000000000005, ".")
+// if record #5 cannot be read or parsed.
+ffprotocol::MftRecordV2 FetchVolumeRootRecord(
+    HANDLE volumeHandle, uint32_t recordSize, uint32_t bytesPerSector,
+    std::vector<uint8_t>& outputBuffer, std::vector<uint8_t>& recordScratch) {
+    NTFS_FILE_RECORD_INPUT_BUFFER input{};
+    input.FileReferenceNumber.QuadPart = static_cast<LONGLONG>(kNtfsRootSegmentNumber);
+
+    DWORD recordBytesReturned = 0;
+    const BOOL ok = DeviceIoControl(
+        volumeHandle, FSCTL_GET_NTFS_FILE_RECORD, &input, sizeof(input),
+        outputBuffer.data(), static_cast<DWORD>(outputBuffer.size()),
+        &recordBytesReturned, nullptr);
+    constexpr size_t kOutputHeaderBytes = offsetof(NTFS_FILE_RECORD_OUTPUT_BUFFER, FileRecordBuffer);
+    if (ok && recordBytesReturned >= kOutputHeaderBytes) {
+        const auto* output = reinterpret_cast<const NTFS_FILE_RECORD_OUTPUT_BUFFER*>(outputBuffer.data());
+        const uint32_t returnedRecordLength = output->FileRecordLength;
+        if ((static_cast<uint64_t>(output->FileReferenceNumber.QuadPart) & kMftSegmentNumberMask)
+                == kNtfsRootSegmentNumber &&
+            returnedRecordLength > 0 && returnedRecordLength <= recordSize &&
+            returnedRecordLength <= static_cast<uint32_t>(recordBytesReturned - kOutputHeaderBytes)) {
+            std::memcpy(recordScratch.data(), output->FileRecordBuffer, returnedRecordLength);
+            if (ApplyFixupAndValidate(recordScratch.data(), returnedRecordLength, bytesPerSector) == FixupResult::Ok) {
+                uint16_t actualSequence = 0;
+                if (returnedRecordLength >= kMftSequenceNumberOffset + sizeof(uint16_t)) {
+                    std::memcpy(&actualSequence, recordScratch.data() + kMftSequenceNumberOffset,
+                                sizeof(actualSequence));
+                }
+                if (auto parsed = ParseMftAttributes(recordScratch.data(), returnedRecordLength)) {
+                    uint64_t rootFrn = kNtfsDefaultRootFrn;
+                    if (actualSequence != 0) {
+                        rootFrn = (static_cast<uint64_t>(actualSequence) << 48) | kNtfsRootSegmentNumber;
+                    } else if ((parsed->parentFileReferenceNumber & kMftSegmentNumberMask)
+                               == kNtfsRootSegmentNumber) {
+                        rootFrn = parsed->parentFileReferenceNumber;
+                    }
+
+                    ffprotocol::MftRecordV2 root{};
+                    root.fixed.fileReferenceNumber = rootFrn;
+                    root.fixed.parentFileReferenceNumber = rootFrn;
+                    root.fixed.creationTime = parsed->creationTime;
+                    root.fixed.lastModifiedTime = parsed->lastModifiedTime;
+                    root.fixed.lastAccessTime = parsed->lastAccessTime;
+                    root.fixed.sizeBytes = 0;
+                    root.fixed.allocatedSizeBytes = 0;
+                    root.fixed.fileAttributes = parsed->fileAttributes | FILE_ATTRIBUTE_DIRECTORY;
+                    root.fileName = parsed->fileName.empty() ? std::u16string(u".") : std::move(parsed->fileName);
+                    root.fixed.fileNameLengthChars = static_cast<uint16_t>(root.fileName.size());
+                    return root;
+                }
+            }
+        }
+    }
+
+    return BuildFallbackRootRecord();
+}
 
 uint64_t DecodeCursor(const std::vector<uint8_t>& cursor) {
     if (cursor.size() != sizeof(uint64_t)) {
@@ -73,8 +179,14 @@ bool SendScanBatch(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId vol
     header.recordCount = serializedCount;
     header.resumeCursorLengthBytes = static_cast<uint16_t>(cursor.size());
 
+    const uint64_t totalPayloadSize =
+        static_cast<uint64_t>(sizeof(header)) + cursor.size() + serializedRecords.size();
+    if (static_cast<uint64_t>(sizeof(ffprotocol::FrameHeader)) + totalPayloadSize > ffprotocol::kMaxFrameSize) {
+        return false;
+    }
+
     std::vector<uint8_t> payload;
-    payload.reserve(sizeof(header) + cursor.size() + serializedRecords.size());
+    payload.reserve(static_cast<size_t>(totalPayloadSize));
     const auto* headerBytes = reinterpret_cast<const uint8_t*>(&header);
     payload.insert(payload.end(), headerBytes, headerBytes + sizeof(header));
     payload.insert(payload.end(), cursor.begin(), cursor.end());
@@ -106,8 +218,14 @@ bool SendScanBatchV2(HANDLE pipe, std::mutex& writeMutex, ffprotocol::VolumeId v
     header.resumeCursorLengthBytes = static_cast<uint16_t>(cursor.size());
     header.recordFormatVersion = 2;
 
+    const uint64_t totalPayloadSize =
+        static_cast<uint64_t>(sizeof(header)) + cursor.size() + serializedRecords.size();
+    if (static_cast<uint64_t>(sizeof(ffprotocol::FrameHeader)) + totalPayloadSize > ffprotocol::kMaxFrameSize) {
+        return false;
+    }
+
     std::vector<uint8_t> payload;
-    payload.reserve(sizeof(header) + cursor.size() + serializedRecords.size());
+    payload.reserve(static_cast<size_t>(totalPayloadSize));
     const auto* headerBytes = reinterpret_cast<const uint8_t*>(&header);
     payload.insert(payload.end(), headerBytes, headerBytes + sizeof(header));
     payload.insert(payload.end(), cursor.begin(), cursor.end());
@@ -170,22 +288,48 @@ public:
           shouldStop_(shouldStop), transportFailed_(transportFailed) {}
 
     bool SendBatch(const std::vector<ffprotocol::MftRecordV2>& records, uint64_t nextFileReference) {
-        bool sent = false;
-        if (ffprotocol::ProtocolSupportsAllocatedSize(negotiatedVersion_)) {
-            sent = SendScanBatchV2(pipe_, writeMutex_, volumeId_, records, nextFileReference, transportFailed_);
-        } else {
-            std::vector<ffprotocol::MftRecordV1> legacyRecords;
-            legacyRecords.reserve(records.size());
+        if (records.empty()) {
+            return SendSingleFrame(records, nextFileReference);
+        }
+
+        const size_t maxRecordsBytes = MaxScanBatchRecordsBytes(negotiatedVersion_);
+        size_t totalWireBytes = 0;
+        bool needsSplit = records.size() > ffprotocol::kMaxBatchRecordCount;
+        if (!needsSplit) {
             for (const auto& record : records) {
-                legacyRecords.push_back(DowngradeMftRecordV2(record));
+                const size_t recordBytes = RecordWireSizeBytes(record, negotiatedVersion_);
+                if (recordBytes > maxRecordsBytes - totalWireBytes) {
+                    needsSplit = true;
+                    break;
+                }
+                totalWireBytes += recordBytes;
             }
-            sent = SendScanBatch(pipe_, writeMutex_, volumeId_, legacyRecords, nextFileReference, transportFailed_);
         }
-        if (!sent) {
-            writeFailed_ = true;
-            writeError_ = GetLastError();
+        if (!needsSplit) {
+            return SendSingleFrame(records, nextFileReference);
         }
-        return sent;
+
+        std::vector<ffprotocol::MftRecordV2> chunk;
+        chunk.reserve(kBatchSize);
+        size_t chunkBytes = 0;
+        for (const auto& record : records) {
+            const size_t recordBytes = RecordWireSizeBytes(record, negotiatedVersion_);
+            if (!chunk.empty() &&
+                (chunk.size() >= ffprotocol::kMaxBatchRecordCount ||
+                 recordBytes > maxRecordsBytes - chunkBytes)) {
+                if (!SendSingleFrame(chunk, nextFileReference)) {
+                    return false;
+                }
+                chunk.clear();
+                chunkBytes = 0;
+            }
+            chunk.push_back(record);
+            chunkBytes += recordBytes;
+        }
+        if (!chunk.empty()) {
+            return SendSingleFrame(chunk, nextFileReference);
+        }
+        return true;
     }
 
     bool Failed() const noexcept { return writeFailed_; }
@@ -221,6 +365,24 @@ public:
     }
 
 private:
+    bool SendSingleFrame(const std::vector<ffprotocol::MftRecordV2>& records, uint64_t nextFileReference) {
+        bool sent = false;
+        if (ffprotocol::ProtocolSupportsAllocatedSize(negotiatedVersion_)) {
+            sent = SendScanBatchV2(pipe_, writeMutex_, volumeId_, records, nextFileReference, transportFailed_);
+        } else {
+            std::vector<ffprotocol::MftRecordV1> legacyRecords;
+            legacyRecords.reserve(records.size());
+            for (const auto& record : records) {
+                legacyRecords.push_back(DowngradeMftRecordV2(record));
+            }
+            sent = SendScanBatch(pipe_, writeMutex_, volumeId_, legacyRecords, nextFileReference, transportFailed_);
+        }
+        if (!sent) {
+            writeFailed_ = true;
+            writeError_ = GetLastError();
+        }
+        return sent;
+    }
     void RecordFailureDiagnostic(const wchar_t* state, DWORD error) const noexcept {
         try {
             ffprotocol::DiagnosticEvent event{};
@@ -277,6 +439,314 @@ public:
 private:
     bool enabled_ = false;
 };
+
+// Fast sequential $MFT extent scanner for fresh full-volume scans
+// (nextFileReference == 0): decodes MFT record #0's non-resident $DATA
+// runlist via 1 FSCTL_GET_NTFS_FILE_RECORD and streams the $MFT extents in
+// 4 MiB aligned ReadFile chunks instead of issuing one IOCTL per file.
+// Returns std::nullopt if sequential scanning cannot start (or fails before
+// any batch has been sent on the wire) so RunVolumeScan transparently falls
+// back to FSCTL_ENUM_USN_DATA. Once at least one batch is sent, all terminal
+// outcomes (completion, cancellation, transport error, or mid-stream I/O error)
+// are returned directly.
+std::optional<ScanRunResult> TryRunSequentialMftScan(
+    ScopedVolumeHandle& volumeHandle,
+    const NTFS_VOLUME_DATA_BUFFER& volumeData,
+    uint32_t recordSize,
+    uint32_t bytesPerSector,
+    bool lowPriority,
+    ffprotocol::ProtocolVersion negotiatedVersion,
+    const std::atomic<bool>& shouldStop,
+    std::vector<uint8_t>& outputBuffer,
+    std::vector<uint8_t>& recordScratch,
+    ScanOutput& scanOutput) {
+    const uint32_t bytesPerCluster = static_cast<uint32_t>(volumeData.BytesPerCluster);
+    const int64_t totalClustersSigned = volumeData.TotalClusters.QuadPart;
+    const int64_t mftValidDataLengthSigned = volumeData.MftValidDataLength.QuadPart;
+    if (bytesPerCluster == 0 || totalClustersSigned <= 0 || mftValidDataLengthSigned < 0) {
+        return std::nullopt;
+    }
+    if ((bytesPerCluster % recordSize) != 0 && (recordSize % bytesPerCluster) != 0) {
+        return std::nullopt;
+    }
+    if ((bytesPerCluster % bytesPerSector) != 0) {
+        return std::nullopt;
+    }
+
+    const size_t alignUnit = (std::max)(static_cast<size_t>(bytesPerCluster), static_cast<size_t>(recordSize));
+    if (alignUnit == 0 || alignUnit > kSequentialReadBufferBytes) {
+        return std::nullopt;
+    }
+    const size_t readBufferBytes = (kSequentialReadBufferBytes / alignUnit) * alignUnit;
+    if (readBufferBytes == 0) {
+        return std::nullopt;
+    }
+
+    // Fetch MFT record #0 ($MFT) via a single FSCTL_GET_NTFS_FILE_RECORD.
+    NTFS_FILE_RECORD_INPUT_BUFFER input{};
+    input.FileReferenceNumber.QuadPart = 0;
+    DWORD recordBytesReturned = 0;
+    const BOOL gotMft0 = DeviceIoControl(
+        volumeHandle.get(), FSCTL_GET_NTFS_FILE_RECORD, &input, sizeof(input),
+        outputBuffer.data(), static_cast<DWORD>(outputBuffer.size()),
+        &recordBytesReturned, nullptr);
+    constexpr size_t kOutputHeaderBytes = offsetof(NTFS_FILE_RECORD_OUTPUT_BUFFER, FileRecordBuffer);
+    if (!gotMft0 || recordBytesReturned < kOutputHeaderBytes) {
+        return std::nullopt;
+    }
+    const auto* output = reinterpret_cast<const NTFS_FILE_RECORD_OUTPUT_BUFFER*>(outputBuffer.data());
+    const uint32_t returnedRecordLength = output->FileRecordLength;
+    if ((static_cast<uint64_t>(output->FileReferenceNumber.QuadPart) & kMftSegmentNumberMask) != 0 ||
+        returnedRecordLength != recordSize ||
+        returnedRecordLength > static_cast<uint32_t>(recordBytesReturned - kOutputHeaderBytes)) {
+        return std::nullopt;
+    }
+
+    std::memcpy(recordScratch.data(), output->FileRecordBuffer, returnedRecordLength);
+    if (ApplyFixupAndValidate(recordScratch.data(), returnedRecordLength, bytesPerSector) != FixupResult::Ok) {
+        return std::nullopt;
+    }
+
+    const uint64_t totalClusters = static_cast<uint64_t>(totalClustersSigned);
+    uint64_t mftDataSize = 0;
+    const auto extentsOpt = ParseMftDataRuns(recordScratch.data(), returnedRecordLength, totalClusters, &mftDataSize);
+    if (!extentsOpt || extentsOpt->empty()) {
+        return std::nullopt;
+    }
+
+    const uint64_t maxBytesToScan = (mftValidDataLengthSigned > 0)
+        ? (std::min)(mftDataSize, static_cast<uint64_t>(mftValidDataLengthSigned))
+        : mftDataSize;
+    const uint64_t alignedMaxBytesToScan = (maxBytesToScan / recordSize) * recordSize;
+    if (alignedMaxBytesToScan < kNtfsFirstUserSegmentNumber * static_cast<uint64_t>(recordSize)) {
+        return std::nullopt;
+    }
+
+    // Pre-validate every extent's byte offset/length against 64-bit signed
+    // SetFilePointerEx limits, recordSize divisibility, and total coverage
+    // before issuing any disk reads or sending any frames.
+    uint64_t totalExtentBytes = 0;
+    for (const MftExtent& extent : *extentsOpt) {
+        if (extent.clusterCount == 0 ||
+            extent.lcn > (std::numeric_limits<uint64_t>::max)() / bytesPerCluster ||
+            extent.clusterCount > (std::numeric_limits<uint64_t>::max)() / bytesPerCluster) {
+            return std::nullopt;
+        }
+        const uint64_t extentOffsetBytes = extent.lcn * bytesPerCluster;
+        const uint64_t extentLengthBytes = extent.clusterCount * bytesPerCluster;
+        if (extentOffsetBytes > static_cast<uint64_t>((std::numeric_limits<LONGLONG>::max)()) ||
+            extentLengthBytes > static_cast<uint64_t>((std::numeric_limits<LONGLONG>::max)()) - extentOffsetBytes ||
+            (extentLengthBytes % recordSize) != 0) {
+            return std::nullopt;
+        }
+        if (extentLengthBytes > (std::numeric_limits<uint64_t>::max)() - totalExtentBytes) {
+            return std::nullopt;
+        }
+        totalExtentBytes += extentLengthBytes;
+    }
+    if (totalExtentBytes < alignedMaxBytesToScan) {
+        return std::nullopt;
+    }
+
+    if (shouldStop.load()) {
+        volumeHandle.reset();
+        return scanOutput.Finish(false);
+    }
+
+    std::vector<uint8_t> readBuffer(readBufferBytes);
+    std::vector<ffprotocol::MftRecordV2> batch;
+    batch.reserve(kBatchSize);
+    const size_t maxBatchRecordsBytes = MaxScanBatchRecordsBytes(negotiatedVersion);
+    size_t batchSerializedBytes = 0;
+
+    bool anyBatchSent = false;
+    bool writeFailed = false;
+    bool readFailed = false;
+    uint64_t recordIndex = 0;
+    uint64_t bytesConsumed = 0;
+
+    auto pushRecord = [&](ffprotocol::MftRecordV2&& record, uint64_t currentRecIdx, uint64_t nextRecIdx) -> bool {
+        const size_t recordWireBytes = RecordWireSizeBytes(record, negotiatedVersion);
+        if (!batch.empty() &&
+            (batch.size() >= kBatchSize ||
+             recordWireBytes > maxBatchRecordsBytes - batchSerializedBytes)) {
+            anyBatchSent = true;
+            if (!scanOutput.SendBatch(batch, currentRecIdx)) {
+                writeFailed = true;
+                return false;
+            }
+            batch.clear();
+            batchSerializedBytes = 0;
+        }
+        batchSerializedBytes += recordWireBytes;
+        batch.push_back(std::move(record));
+        if (batch.size() >= kBatchSize) {
+            anyBatchSent = true;
+            if (!scanOutput.SendBatch(batch, nextRecIdx)) {
+                writeFailed = true;
+                return false;
+            }
+            batch.clear();
+            batchSerializedBytes = 0;
+        }
+        return true;
+    };
+
+    for (const MftExtent& extent : *extentsOpt) {
+        if (bytesConsumed >= alignedMaxBytesToScan || shouldStop.load() || writeFailed || readFailed) {
+            break;
+        }
+
+        const uint64_t extentOffsetBytes = extent.lcn * bytesPerCluster;
+        const uint64_t extentLengthBytes = extent.clusterCount * bytesPerCluster;
+
+        LARGE_INTEGER seekPos{};
+        seekPos.QuadPart = static_cast<LONGLONG>(extentOffsetBytes);
+        if (!SetFilePointerEx(volumeHandle.get(), seekPos, nullptr, FILE_BEGIN)) {
+            if (shouldStop.load()) {
+                break;
+            }
+            if (!anyBatchSent) {
+                return std::nullopt;
+            }
+            readFailed = true;
+            break;
+        }
+
+        uint64_t extentBytesConsumed = 0;
+        while (extentBytesConsumed < extentLengthBytes &&
+               bytesConsumed < alignedMaxBytesToScan &&
+               !shouldStop.load() && !writeFailed && !readFailed) {
+            const uint64_t extentBytesRemaining = extentLengthBytes - extentBytesConsumed;
+            const uint64_t remainingScanBytes = alignedMaxBytesToScan - bytesConsumed;
+            const uint64_t bytesWanted = (std::min)(
+                extentBytesRemaining,
+                (std::min)(remainingScanBytes, static_cast<uint64_t>(readBufferBytes)));
+            // Raw volume ReadFile requires sector-aligned read lengths; round
+            // up to bytesPerSector (bounded by extentBytesRemaining and
+            // readBufferBytes, both of which are cluster/sector aligned).
+            const uint64_t sectorRem = bytesWanted % bytesPerSector;
+            uint64_t readRequestBytes = (sectorRem == 0)
+                ? bytesWanted
+                : (bytesWanted + (static_cast<uint64_t>(bytesPerSector) - sectorRem));
+            readRequestBytes = (std::min)(readRequestBytes, extentBytesRemaining);
+            readRequestBytes = (std::min)(readRequestBytes, static_cast<uint64_t>(readBufferBytes));
+
+            DWORD bytesRead = 0;
+            const BOOL readOk = ReadFile(
+                volumeHandle.get(), readBuffer.data(), static_cast<DWORD>(readRequestBytes),
+                &bytesRead, nullptr);
+            if (!readOk || bytesRead == 0 ||
+                (bytesRead % bytesPerSector) != 0 ||
+                (bytesRead % recordSize) != 0) {
+                if (shouldStop.load()) {
+                    break;
+                }
+                if (!anyBatchSent) {
+                    return std::nullopt;
+                }
+                readFailed = true;
+                break;
+            }
+
+            const size_t bytesToProcess = static_cast<size_t>(
+                (std::min)(static_cast<uint64_t>(bytesRead), remainingScanBytes));
+            for (size_t sliceOffset = 0; sliceOffset < bytesToProcess; sliceOffset += recordSize) {
+                if (shouldStop.load() || writeFailed) {
+                    break;
+                }
+                const uint64_t currentRecordIndex = recordIndex++;
+                if (currentRecordIndex < kNtfsFirstUserSegmentNumber &&
+                    currentRecordIndex != kNtfsRootSegmentNumber) {
+                    continue;
+                }
+
+                uint8_t* slice = readBuffer.data() + sliceOffset;
+                if (currentRecordIndex == kNtfsRootSegmentNumber) {
+                    ffprotocol::MftRecordV2 rootRecord{};
+                    bool parsedRoot = false;
+                    if (ApplyFixupAndValidate(slice, recordSize, bytesPerSector) == FixupResult::Ok) {
+                        uint16_t seqNum = 0;
+                        std::memcpy(&seqNum, slice + kMftSequenceNumberOffset, sizeof(seqNum));
+                        if (auto parsed = ParseMftAttributes(slice, recordSize)) {
+                            uint64_t rootFrn = kNtfsDefaultRootFrn;
+                            if (seqNum != 0) {
+                                rootFrn = (static_cast<uint64_t>(seqNum) << 48) | kNtfsRootSegmentNumber;
+                            } else if ((parsed->parentFileReferenceNumber & kMftSegmentNumberMask)
+                                       == kNtfsRootSegmentNumber) {
+                                rootFrn = parsed->parentFileReferenceNumber;
+                            }
+                            rootRecord.fixed.fileReferenceNumber = rootFrn;
+                            rootRecord.fixed.parentFileReferenceNumber = rootFrn;
+                            rootRecord.fixed.creationTime = parsed->creationTime;
+                            rootRecord.fixed.lastModifiedTime = parsed->lastModifiedTime;
+                            rootRecord.fixed.lastAccessTime = parsed->lastAccessTime;
+                            rootRecord.fixed.sizeBytes = 0;
+                            rootRecord.fixed.allocatedSizeBytes = 0;
+                            rootRecord.fixed.fileAttributes = parsed->fileAttributes | FILE_ATTRIBUTE_DIRECTORY;
+                            rootRecord.fileName = parsed->fileName.empty()
+                                ? std::u16string(u".")
+                                : std::move(parsed->fileName);
+                            rootRecord.fixed.fileNameLengthChars = static_cast<uint16_t>(rootRecord.fileName.size());
+                            parsedRoot = true;
+                        }
+                    }
+                    if (!parsedRoot) {
+                        rootRecord = BuildFallbackRootRecord();
+                    }
+                    if (!pushRecord(std::move(rootRecord), currentRecordIndex, recordIndex)) {
+                        break;
+                    }
+                    continue;
+                }
+
+                if (ApplyFixupAndValidate(slice, recordSize, bytesPerSector) != FixupResult::Ok) {
+                    continue;
+                }
+
+                uint16_t seqNum = 0;
+                std::memcpy(&seqNum, slice + kMftSequenceNumberOffset, sizeof(seqNum));
+                const uint64_t fullFrn = (static_cast<uint64_t>(seqNum) << 48) |
+                                         (currentRecordIndex & kMftSegmentNumberMask);
+
+                auto parsed = ParseMftAttributes(slice, recordSize);
+                if (!parsed) {
+                    continue;
+                }
+
+                ffprotocol::MftRecordV2 record{};
+                record.fixed.fileReferenceNumber = fullFrn;
+                record.fixed.parentFileReferenceNumber = parsed->parentFileReferenceNumber;
+                record.fixed.creationTime = parsed->creationTime;
+                record.fixed.lastModifiedTime = parsed->lastModifiedTime;
+                record.fixed.lastAccessTime = parsed->lastAccessTime;
+                record.fixed.sizeBytes = parsed->sizeBytes;
+                record.fixed.allocatedSizeBytes = parsed->allocatedSizeBytes;
+                record.fixed.fileAttributes = parsed->fileAttributes;
+                record.fixed.fileNameLengthChars = static_cast<uint16_t>(parsed->fileName.size());
+                record.fileName = std::move(parsed->fileName);
+
+                if (!pushRecord(std::move(record), currentRecordIndex, recordIndex)) {
+                    break;
+                }
+            }
+
+            extentBytesConsumed += bytesRead;
+            bytesConsumed += bytesToProcess;
+
+            if (lowPriority && !shouldStop.load() && !writeFailed && !readFailed) {
+                Sleep(1);
+            }
+        }
+    }
+
+    if (!batch.empty() && !writeFailed && !readFailed && !shouldStop.load()) {
+        (void)scanOutput.SendBatch(batch, recordIndex);
+    }
+
+    volumeHandle.reset();
+    return scanOutput.Finish(readFailed);
+}
 
 } // namespace
 
@@ -408,10 +878,7 @@ ScanRunResult RunVolumeScan(
     const size_t outputBufferSize = sizeof(NTFS_FILE_RECORD_OUTPUT_BUFFER) - 1 + recordSize;
     std::vector<uint8_t> outputBuffer(outputBufferSize);
     std::vector<uint8_t> recordScratch(recordSize);
-    std::vector<uint8_t> enumBuffer(kEnumBufferSize);
 
-    std::vector<ffprotocol::MftRecordV2> batch;
-    batch.reserve(kBatchSize);
     // allocated-size-storage-accuracy D3/2.4: one shared output path selects
     // the V2 record format for {2,1}+ peers and downgrades older peers to the
     // byte-compatible V1 format. The same output state also owns the
@@ -422,6 +889,32 @@ ScanRunResult RunVolumeScan(
     // required by its next call as the first 8 bytes of each output
     // buffer. Preserve it verbatim in the resume cursor.
     uint64_t nextFileReference = DecodeCursor(resumeCursor);
+    if (nextFileReference == 0 && !shouldStop.load()) {
+        if (const auto sequentialResult = TryRunSequentialMftScan(
+                volumeHandle, volumeData, recordSize, bytesPerSector, lowPriority,
+                negotiatedVersion, shouldStop, outputBuffer, recordScratch, scanOutput)) {
+            return *sequentialResult;
+        }
+    }
+
+    std::vector<uint8_t> enumBuffer(kEnumBufferSize);
+    std::vector<ffprotocol::MftRecordV2> batch;
+    batch.reserve(kBatchSize);
+    const size_t maxBatchRecordsBytes = MaxScanBatchRecordsBytes(negotiatedVersion);
+    size_t batchSerializedBytes = 0;
+
+    bool rootEmitted = false;
+    if (nextFileReference == 0 && !shouldStop.load()) {
+        // Explicitly emit the NTFS volume root directory (MFT record #5) at
+        // the start of a full scan because FSCTL_ENUM_USN_DATA commonly omits
+        // system record #5, which would otherwise orphan top-level children.
+        ffprotocol::MftRecordV2 rootRecord = FetchVolumeRootRecord(
+            volumeHandle.get(), recordSize, bytesPerSector, outputBuffer, recordScratch);
+        batchSerializedBytes += RecordWireSizeBytes(rootRecord, negotiatedVersion);
+        batch.push_back(std::move(rootRecord));
+        rootEmitted = true;
+    }
+
     size_t recordsSinceYield = 0;
     bool writeFailed = false;
     bool enumerationEnded = false;
@@ -479,6 +972,9 @@ ScanRunResult RunVolumeScan(
             }
 
             const uint64_t frn = decodedUsn->fileReferenceNumber;
+            if (rootEmitted && (frn & kMftSegmentNumberMask) == kNtfsRootSegmentNumber) {
+                continue; // volume root record #5 was already emitted at scan start
+            }
             NTFS_FILE_RECORD_INPUT_BUFFER input{};
             input.FileReferenceNumber.QuadPart = static_cast<LONGLONG>(frn);
 
@@ -537,20 +1033,32 @@ ScanRunResult RunVolumeScan(
             record.fixed.lastModifiedTime = parsed->lastModifiedTime;
             record.fixed.lastAccessTime = parsed->lastAccessTime;
             record.fixed.sizeBytes = parsed->sizeBytes;
-            // allocated-size-storage-accuracy D2: both cached $FILE_NAME
-            // sizes flow from the same allowlisted parse.
             record.fixed.allocatedSizeBytes = parsed->allocatedSizeBytes;
             record.fixed.fileAttributes = parsed->fileAttributes;
             record.fixed.fileNameLengthChars = static_cast<uint16_t>(parsed->fileName.size());
             record.fileName = std::move(parsed->fileName);
-            batch.push_back(std::move(record));
-            if (batch.size() >= kBatchSize) {
+
+            const size_t recordWireBytes = RecordWireSizeBytes(record, negotiatedVersion);
+            if (!batch.empty() &&
+                (batch.size() >= kBatchSize ||
+                 recordWireBytes > maxBatchRecordsBytes - batchSerializedBytes)) {
                 // A mid-buffer cursor stays at the buffer start. A crash
                 // can replay a bounded prefix, which ingestion safely
                 // upserts; advancing to the buffer's next cursor here
                 // could skip records not processed yet.
                 writeFailed = !scanOutput.SendBatch(batch, bufferStartFileReference);
                 batch.clear();
+                batchSerializedBytes = 0;
+                if (writeFailed) {
+                    break;
+                }
+            }
+            batchSerializedBytes += recordWireBytes;
+            batch.push_back(std::move(record));
+            if (batch.size() >= kBatchSize) {
+                writeFailed = !scanOutput.SendBatch(batch, bufferStartFileReference);
+                batch.clear();
+                batchSerializedBytes = 0;
             }
         }
         // The buffer is consumed (or abandoned on cancellation); advance
@@ -571,13 +1079,16 @@ ScanRunResult RunVolumeScan(
             nextFileReference = bufferNextFileReference;
         }
 
-        if (!writeFailed && bufferHadRecords) {
-            writeFailed = !scanOutput.SendBatch(batch, nextFileReference);
-            batch.clear();
+        if (!bufferAbandoned && bufferHadRecords) {
+            if (batch.empty() || batch.size() >= kBatchSize) {
+                writeFailed = !scanOutput.SendBatch(batch, nextFileReference);
+                batch.clear();
+                batchSerializedBytes = 0;
+            }
         }
     }
 
-    if (!batch.empty() && !writeFailed) {
+    if (!batch.empty() && !writeFailed && !shouldStop.load() && !enumerationFailed) {
         writeFailed = !scanOutput.SendBatch(batch, nextFileReference);
     }
 

@@ -13,6 +13,7 @@
 #include <windows.h>
 
 #include "ffprotocol/SnapshotFormat.h"
+#include "ffprotocol/StorageSnapshotFormat.h"
 #include "ffprotocol/UiProtocol.h"
 
 namespace ffui {
@@ -62,6 +63,10 @@ public:
                            uint64_t allocatedBytesKnownCount, uint64_t allocatedBytesTotalCount)>;
     using VolumeStatusCallback = std::function<void(std::vector<ffprotocol::VolumeStatusRecord>)>;
     using IndexedSearchCallback = std::function<void(ffprotocol::IndexedSearchResponse)>;
+    using StorageSnapshotCallback = std::function<void(
+        uint64_t requestId,
+        ffprotocol::StorageSnapshotStatus status,
+        std::optional<ffprotocol::StorageSnapshotPayload> payload)>;
 
     void Start(GenerationCallback onNewGeneration, StatusCallback onStatus, DirectoryErrorCallback onDirectoryError,
                const std::wstring& pipeNameOverride = {});
@@ -91,6 +96,7 @@ public:
                                   bool descending, uint32_t maxResults,
                                   IndexedSearchCallback callback);
     void CancelIndexedSearch(uint64_t requestId);
+    uint64_t RequestStorageSnapshot(const std::wstring& scopePath, StorageSnapshotCallback callback);
     uint32_t ReleaseDirectoryWatches(const std::vector<std::wstring>& paths, uint32_t timeoutMs = 1000);
     uint64_t LastRequestId() const { return lastRequestId_.load(); }
 
@@ -100,10 +106,20 @@ public:
     // Same read with the committed generation, used by the browser freshness
     // model to reject an older/out-of-order mapping read.
     std::optional<SnapshotReadResult> ReadSnapshotWithGeneration() const;
+    // Zero-copy generation-cached snapshot read: returns the immutable parsed
+    // snapshot for the currently mapped generation, avoiding repeated parsing
+    // of the shared-memory buffer at the same generation.
+    std::shared_ptr<const SnapshotReadResult> ReadSnapshotCached() const;
     // Lightweight per-generation cached check for persistent volume coverage
     // (volumeRowId != 0), avoiding redundant full-snapshot re-parsing in hidden
     // surfaces on WM_APP_SNAPSHOT_UPDATED (FF-P2-22).
     bool HasPersistentCoverage() const;
+
+    // Cloud-placeholder-safe local directory enumeration fallback
+    // (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL +
+    // FileFullDirectoryInfo) so the UI can browse any local directory
+    // instantaneously even while FastFilesEngine is starting or offline.
+    static std::optional<ffprotocol::SnapshotDirectory> EnumerateDirectoryLocalFallback(const std::wstring& path);
 
     // recovery-degraded-browsing 2.3: restarts the bounded connect cycle
     // from the Unavailable state (invoked by the status-chip retry
@@ -134,6 +150,7 @@ private:
     // HANDLE that the invalidation worker is using.
     void ClosePipe();
     void FailIndexedSearchCallbacks();
+    void FailStorageSnapshotCallbacks();
     // Fails every in-flight FolderAggregate callback with NotFound so a UI
     // folder-size cell never spins forever after the engine disconnects.
     void FailFolderAggregateCallbacks();
@@ -169,6 +186,7 @@ private:
     mutable const uint8_t* mappedView_ = nullptr;
     mutable std::wstring snapshotSectionPrefix_;
     mutable uint64_t mappedGeneration_ = 0;
+    mutable std::shared_ptr<const SnapshotReadResult> cachedSnapshot_;
     mutable uint64_t cachedCoverageGeneration_ = 0;
     mutable bool cachedPersistentCoverage_ = false;
     mutable std::mutex mappingMutex_;
@@ -222,6 +240,8 @@ private:
     std::map<uint8_t, bool> desiredPausedStates_;
     std::mutex indexedSearchCallbackMutex_;
     std::map<uint64_t, IndexedSearchCallback> indexedSearchCallbacks_;
+    std::mutex storageSnapshotCallbackMutex_;
+    std::map<uint64_t, StorageSnapshotCallback> storageSnapshotCallbacks_;
     struct PendingReleaseAck {
         uint32_t releasedCount = 0;
         bool completed = false;

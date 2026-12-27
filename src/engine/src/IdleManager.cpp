@@ -71,6 +71,33 @@ void IdleManager::NotifyActivity() {
     }
 }
 
+void IdleManager::SetUiConnected(const bool connected) {
+    bool shouldReconnect = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        uiConnected_ = connected;
+        lastActivity_ = std::chrono::steady_clock::now();
+        if (connected) {
+            ++activityGeneration_;
+            if (droppedForIdle_) {
+                if (dropInFlight_) {
+                    reconnectPending_ = true;
+                } else {
+                    droppedForIdle_ = false;
+                    shouldReconnect = true;
+                }
+            }
+        }
+    }
+    if (shouldReconnect && onReconnectNeeded_) {
+        onReconnectNeeded_();
+    }
+}
+
+void IdleManager::NotifyActiveClients(const size_t activeClientCount) {
+    SetUiConnected(activeClientCount > 0);
+}
+
 void IdleManager::MonitorLoop() {
     std::unique_lock<std::mutex> lock(mutex_);
     while (running_) {
@@ -80,15 +107,15 @@ void IdleManager::MonitorLoop() {
         }
 
         const auto idleFor = std::chrono::steady_clock::now() - lastActivity_;
-        // The idle condition is activity-based only. A designed "no UI window
-        // open" conjunct (NotifyUiWindowOpen) was never wired to any
-        // UI->engine signal, so it was removed rather than kept as dead code
-        // that could never be true.
-        if (!droppedForIdle_ && !maintenanceInFlight_ && idleFor >= idleTimeout_) {
+        // Never drop the privileged connection while any UI window is
+        // actively connected; only enter idle maintenance/drop once no UI
+        // clients remain and the full idle timeout has elapsed.
+        if (!uiConnected_ && !droppedForIdle_ && !maintenanceInFlight_ && idleFor >= idleTimeout_) {
             maintenanceInFlight_ = true;
-            // D1: epoch of this idle decision. Activity during the unlocked
-            // maintenance callback invalidates the drop for this epoch without
-            // falsely triggering a reconnect before onIdleDrop_ has ever run.
+            // D1: epoch of this idle decision. Activity (or a UI connecting)
+            // during the unlocked maintenance callback invalidates the drop
+            // for this epoch without falsely triggering a reconnect before
+            // onIdleDrop_ has ever run.
             const unsigned long long epoch = activityGeneration_;
             lock.unlock();
             if (onIdleTimeout_) {
@@ -96,7 +123,7 @@ void IdleManager::MonitorLoop() {
             }
             lock.lock();
             maintenanceInFlight_ = false;
-            if (running_ && activityGeneration_ == epoch && !droppedForIdle_) {
+            if (running_ && !uiConnected_ && activityGeneration_ == epoch && !droppedForIdle_) {
                 // Maintenance finished without activity and Stop() was not called.
                 // Run the drop outside the mutex, keeping dropInFlight_ set under
                 // it so activity arriving during the drop defers its reconnect.

@@ -34,6 +34,7 @@
 #include "ffprotocol/Diagnostics.h"
 #include "ffprotocol/Settings.h"
 
+#include "BackgroundVolumeCrawler.h"
 #include "IdleManager.h"
 #include "IndexPipeline.h"
 #include "PrivilegedConnection.h"
@@ -308,13 +309,16 @@ int wmain(int argc, wchar_t** argv) {
     ffengine::IndexPipeline indexPipeline;
     ffengine::PrivilegedConnection privilegedConnection;
     ffengine::VolumeSessionManager volumeSessions(indexPipeline, privilegedConnection);
+    ffengine::BackgroundVolumeCrawler backgroundCrawler(indexPipeline);
     ffengine::IdleManager idleManager;
     ffengine::UiServer uiServer;
 
     // The engine owns applying indexing decisions. Reload is notify-then-pull:
     // settings.json is atomically written by the UI before this message.
-    uiServer.onReloadIndexingConfig = [&volumeSessions] {
-        volumeSessions.ReloadConfiguration(ffprotocol::LoadSettings(false).indexing);
+    uiServer.onReloadIndexingConfig = [&volumeSessions, &backgroundCrawler] {
+        const auto indexing = ffprotocol::LoadSettings(false).indexing;
+        volumeSessions.ReloadConfiguration(indexing);
+        backgroundCrawler.ReloadSettings(indexing);
     };
     uiServer.onRequestUnavailableVolumes = [&indexPipeline] {
         std::vector<ffprotocol::UnavailableVolumeRecord> records;
@@ -346,6 +350,9 @@ int wmain(int argc, wchar_t** argv) {
     uiServer.onRequestFolderAggregate = [&indexPipeline](ffindexstore::VolumeRowId volumeId, ffindexstore::FileId parentFrn) -> std::optional<ffindexstore::Projection::FolderAggregate> {
         return indexPipeline.GetFolderAggregate(volumeId, parentFrn);
     };
+    uiServer.onRequestStorageSnapshot = [&indexPipeline](const std::wstring& scopePath) {
+        return indexPipeline.ExportStorageSnapshot(scopePath);
+    };
     uiServer.onRequestIndexedSearch = [&indexPipeline](const ffprotocol::IndexedSearchRequest& request,
                                                        const ffengine::UiServer::SearchCancellation& cancelled) {
         return indexPipeline.SearchIndexed(request, nullptr, cancelled);
@@ -353,8 +360,9 @@ int wmain(int argc, wchar_t** argv) {
     uiServer.onRequestVolumeStatus = [&volumeSessions] {
         return volumeSessions.CollectVolumeStatus();
     };
-    uiServer.onSetIndexingPaused = [&volumeSessions](uint8_t scope, bool paused) {
+    uiServer.onSetIndexingPaused = [&volumeSessions, &backgroundCrawler](uint8_t scope, bool paused) {
         volumeSessions.SetIndexingPaused(scope, paused);
+        backgroundCrawler.SetIndexingPaused(scope, paused);
     };
     uiServer.onActivity = [&idleManager, &indexPipeline] {
         idleManager.NotifyActivity();
@@ -363,16 +371,15 @@ int wmain(int argc, wchar_t** argv) {
 
     std::atomic<bool> uiEverConnected{false};
     HANDLE uiWakeEvent = uiOwnedParentPid.has_value() ? CreateEventW(nullptr, FALSE, FALSE, nullptr) : nullptr;
-    if (uiOwnedParentPid.has_value()) {
-        uiServer.onClientCountChanged = [&uiEverConnected, uiWakeEvent](size_t activeClients) {
-            if (activeClients > 0) {
-                uiEverConnected.store(true, std::memory_order_release);
-            }
-            if (uiWakeEvent != nullptr) {
-                SetEvent(uiWakeEvent);
-            }
-        };
-    }
+    uiServer.onClientCountChanged = [&idleManager, &uiEverConnected, uiWakeEvent](size_t activeClients) {
+        idleManager.NotifyActiveClients(activeClients);
+        if (activeClients > 0) {
+            uiEverConnected.store(true, std::memory_order_release);
+        }
+        if (uiWakeEvent != nullptr) {
+            SetEvent(uiWakeEvent);
+        }
+    };
 
     ffengine::UiServer::StartOptions uiServerOptions;
     uiServerOptions.pipeNameOverride = cli.uiPipeOverride;
@@ -402,6 +409,7 @@ int wmain(int argc, wchar_t** argv) {
     }
 #endif
 
+    bool indexDatabaseOpened = false;
     const std::string dbPathUtf8 = GetIndexDatabasePathUtf8(cli.dataDirOverride);
     if (!dbPathUtf8.empty()) {
         // index-durability-false-success-closure D6 (PA-006): the
@@ -444,6 +452,7 @@ int wmain(int argc, wchar_t** argv) {
                                               {}, {}, L"index-database-open-inconclusive-retry", ERROR_RETRY, 0});
             }
         }
+        indexDatabaseOpened = opened;
         if (!opened) {
             ffprotocol::AppendDiagnostic({ffprotocol::DiagnosticCategory::DatabaseError,
                                           ffprotocol::DiagnosticCode::FFDIAG_DATABASE_OPEN_FAILED,
@@ -461,6 +470,7 @@ int wmain(int argc, wchar_t** argv) {
 
     const auto initialSettings = ffprotocol::LoadSettings(false);
     volumeSessions.ReloadConfiguration(initialSettings.indexing);
+    backgroundCrawler.ReloadSettings(initialSettings.indexing);
 
     volumeSessions.SetSnapshotReadyCallback([&uiServer](ffindexstore::VolumeRowId,
                                                           ffprotocol::PooledSnapshotMap directories) {
@@ -469,6 +479,11 @@ int wmain(int argc, wchar_t** argv) {
     volumeSessions.SetVolumeUnavailableCallback(
         [&uiServer](ffindexstore::VolumeRowId, wchar_t driveLetter) { uiServer.RemoveVolumeDirectories(driveLetter); });
     volumeSessions.Start();
+
+    backgroundCrawler.SetProgressPublishCallback([&uiServer](ffindexstore::VolumeRowId,
+                                                              ffprotocol::PooledSnapshotMap directories) {
+        uiServer.MergeIndexDirectories(std::move(directories));
+    });
 
     // task 3.1/3.2: rebuild every already-known volume from the durable
     // store before the privileged connection even comes up, so a UI
@@ -503,8 +518,9 @@ int wmain(int argc, wchar_t** argv) {
             volumeId, prefix, ffengine::IndexPipeline::kInitialIndexedExportDirectories));
     });
 
-    privilegedConnection.Start(installDir, [&uiServer, &volumeSessions](ffengine::ConnectionState state,
-                                                                         ffengine::UnavailableReason reason) {
+    privilegedConnection.Start(installDir, [&uiServer, &volumeSessions, &backgroundCrawler](
+                                               ffengine::ConnectionState state,
+                                               ffengine::UnavailableReason reason) {
         // Keep the privileged-path failure stage visible in the metadata-only
         // diagnostic log. The UI intentionally exposes only degraded mode;
         // support and verification need to distinguish service absence from
@@ -516,9 +532,15 @@ int wmain(int argc, wchar_t** argv) {
                                           ffprotocol::DiagnosticCode::FFDIAG_ENGINE_CONNECT_FAILED,
                                           {}, {}, detail, ERROR_INVALID_DATA, 0});
         }
-        uiServer.SetEngineStatus(state == ffengine::ConnectionState::Active);
+        const bool privilegedActive = state == ffengine::ConnectionState::Active;
+        uiServer.SetEngineStatus(privilegedActive);
+        backgroundCrawler.PauseForPrivilegedService(privilegedActive);
         volumeSessions.OnConnectionStateChanged(state);
     });
+
+    if (indexDatabaseOpened) {
+        backgroundCrawler.Start();
+    }
 
     idleManager.Start(
         kIdleTimeout,
@@ -543,6 +565,7 @@ int wmain(int argc, wchar_t** argv) {
                                       ownPath, {}, L"engine-park-event-failed", GetLastError(), 0});
         if (scheduledTaskThread.joinable()) scheduledTaskThread.join();
         idleManager.Stop();
+        backgroundCrawler.Stop();
         uiServer.Stop();
         volumeSessions.Stop();
         privilegedConnection.Stop();
@@ -691,12 +714,13 @@ int wmain(int argc, wchar_t** argv) {
     });
 
     // Deterministic teardown order:
-    // 1) Task Scheduler helper -> 2) idleManager -> 3) uiServer ->
-    // 4) volumeSessions -> 5) privilegedConnection -> 6) indexPipeline
+    // 1) Task Scheduler helper -> 2) idleManager -> 3) backgroundCrawler ->
+    // 4) uiServer -> 5) volumeSessions -> 6) privilegedConnection -> 7) indexPipeline
     if (scheduledTaskThread.joinable()) {
         scheduledTaskThread.join();
     }
     idleManager.Stop();
+    backgroundCrawler.Stop();
     uiServer.Stop();
     volumeSessions.Stop();
     privilegedConnection.Stop();

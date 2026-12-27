@@ -1,6 +1,6 @@
 <#
     Toolchain discovery (task 4.1 / D3): locate a VC-capable VS install via vswhere,
-    resolve CMake/Ninja/CTest from PATH or a discovered installation-local fallback,
+    resolve CMake/Ninja from PATH or a discovered installation-local fallback,
     and activate the Developer environment into the current process. The compiler
     toolset is tied to Visual Studio; the build front ends are intentionally not tied
     to one VS product layout because hosted runner images and local installations may
@@ -114,15 +114,6 @@ function Find-VSToolchain {
         return $null
     }
 
-    $ctestCandidates = @()
-    if ($cmakeExe) {
-        $ctestCandidates += Join-Path (Split-Path $cmakeExe -Parent) 'ctest.exe'
-    }
-    $ctestExe = Resolve-ToolExecutable -Names @('ctest.exe', 'ctest') -Candidates $ctestCandidates
-    if (-not $ctestExe) {
-        return $null
-    }
-
     $sdkVersion = $null
     $sdkRegRoot = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Microsoft SDKs\Windows\v10.0'
     if (Test-Path $sdkRegRoot) {
@@ -137,7 +128,6 @@ function Find-VSToolchain {
         VsDevCmdPath       = $vsDevCmd
         CMakeExe           = $cmakeExe
         NinjaExe           = $ninjaExe
-        CTestExe           = $ctestExe
         WindowsSdkVersion  = $sdkVersion
     }
 }
@@ -249,28 +239,21 @@ function Enter-DevEnvironment {
     } else {
         Resolve-ToolExecutable -Names @('ninja.exe', 'ninja') -Candidates @($Toolchain.NinjaExe)
     }
-    $ctestCandidates = @($Toolchain.CTestExe)
-    if ($cmakeExe) {
-        $ctestCandidates += Join-Path (Split-Path $cmakeExe -Parent) 'ctest.exe'
-    }
-    $ctestExe = Resolve-ToolExecutable -Names @('ctest.exe', 'ctest') -Candidates $ctestCandidates
-    if (-not $cmakeExe -or -not $ninjaExe -or -not $ctestExe) {
-        throw 'CMake, Ninja, and CTest were not resolvable from PATH or the discovered toolchain.'
+    if (-not $cmakeExe -or -not $ninjaExe) {
+        throw 'CMake and Ninja were not resolvable from PATH or the discovered toolchain.'
     }
     $Toolchain.CMakeExe = $cmakeExe
     $Toolchain.NinjaExe = $ninjaExe
-    $Toolchain.CTestExe = $ctestExe
 
     $toolDirectories = @(
         (Split-Path $cmakeExe -Parent),
-        (Split-Path $ninjaExe -Parent),
-        (Split-Path $ctestExe -Parent)
+        (Split-Path $ninjaExe -Parent)
     )
     $env:PATH = Merge-ProcessPathEntries -PrependDirectories $toolDirectories -CurrentPath $env:PATH
 
     # GetTempPathW can reject an 8.3-form TEMP/TMP value on this host even when
     # the corresponding long directory exists. Canonicalize only existing
-    # process-local directories so CTest child processes see the same usable
+    # process-local directories so child processes see the same usable
     # temp root as interactive PowerShell, without changing the user's profile.
     foreach ($temporaryVariable in @('TEMP', 'TMP')) {
         $temporaryPath = [Environment]::GetEnvironmentVariable($temporaryVariable, 'Process')

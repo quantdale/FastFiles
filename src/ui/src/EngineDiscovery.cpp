@@ -36,6 +36,23 @@ void AppendCandidate(std::vector<std::wstring>& candidates, std::wstring candida
     }
 }
 
+std::wstring ReadEnvironmentVariable(const wchar_t* name) {
+    wchar_t stackBuf[MAX_PATH];
+    DWORD length = GetEnvironmentVariableW(name, stackBuf, static_cast<DWORD>(std::size(stackBuf)));
+    if (length == 0) {
+        return {};
+    }
+    if (length < static_cast<DWORD>(std::size(stackBuf))) {
+        return std::wstring(stackBuf, length);
+    }
+    std::vector<wchar_t> heapBuf(static_cast<size_t>(length));
+    length = GetEnvironmentVariableW(name, heapBuf.data(), static_cast<DWORD>(heapBuf.size()));
+    if (length == 0 || length >= static_cast<DWORD>(heapBuf.size())) {
+        return {};
+    }
+    return std::wstring(heapBuf.data(), length);
+}
+
 std::wstring NormalizePathForComparison(const std::wstring& path) {
     std::wstring normalized = path;
     if (normalized.rfind(L"\\\\?\\UNC\\", 0) == 0) {
@@ -152,20 +169,47 @@ std::vector<std::wstring> EngineDiscoveryCandidates(const std::wstring& uiExecut
         AppendCandidate(candidates, uiDir + L"\\" + ffsetup::kEngineExeName);
 
         // 2. Development layout: the engine lives in the sibling "engine"
-        //    directory of the UI's parent (build/<config>/src/ui ->
-        //    build/<config>/src/engine). GetFullPathNameW normalizes the
-        //    ".." lexically, so the result stays inside the derived tree.
+        //    directory of the UI's parent (single-config build/<config>/src/ui
+        //    -> build/<config>/src/engine, or Visual Studio multi-config
+        //    build/src/ui/<Config> -> build/src/engine/<Config>).
+        //    GetFullPathNameW normalizes ".." lexically so the result stays
+        //    inside the derived build tree.
         const std::wstring sibling = uiDir + L"\\..\\engine\\" + ffsetup::kEngineExeName;
         wchar_t normalized[MAX_PATH * 4];
         if (GetFullPathNameW(sibling.c_str(), static_cast<DWORD>(std::size(normalized)), normalized, nullptr) != 0) {
             AppendCandidate(candidates, normalized);
         }
+
+        const size_t configSlash = uiDir.find_last_of(L"\\/");
+        if (configSlash != std::wstring::npos && configSlash + 1 < uiDir.size()) {
+            const std::wstring configName = uiDir.substr(configSlash + 1);
+            if (configName != L"." && configName != L"..") {
+                const std::wstring multiConfigSibling =
+                    uiDir + L"\\..\\..\\engine\\" + configName + L"\\" + ffsetup::kEngineExeName;
+                if (GetFullPathNameW(multiConfigSibling.c_str(), static_cast<DWORD>(std::size(normalized)),
+                                     normalized, nullptr) != 0) {
+                    AppendCandidate(candidates, normalized);
+                }
+            }
+        }
     }
 
     // 3. Installer layout: %ProgramFiles%\FastFiles.
-    wchar_t programFiles[MAX_PATH];
-    if (GetEnvironmentVariableW(L"ProgramFiles", programFiles, static_cast<DWORD>(std::size(programFiles))) != 0) {
-        AppendCandidate(candidates, std::wstring(programFiles) + L"\\FastFiles\\" + ffsetup::kEngineExeName);
+    std::wstring programFiles = ReadEnvironmentVariable(L"ProgramFiles");
+    while (programFiles.size() > 3 && (programFiles.back() == L'\\' || programFiles.back() == L'/')) {
+        programFiles.pop_back();
+    }
+    if (!programFiles.empty()) {
+        AppendCandidate(candidates, programFiles + L"\\FastFiles\\" + ffsetup::kEngineExeName);
+    }
+
+    // 4. Local user-staged layout: %LOCALAPPDATA%\Programs\FastFiles.
+    std::wstring localAppData = ReadEnvironmentVariable(L"LOCALAPPDATA");
+    while (localAppData.size() > 3 && (localAppData.back() == L'\\' || localAppData.back() == L'/')) {
+        localAppData.pop_back();
+    }
+    if (!localAppData.empty()) {
+        AppendCandidate(candidates, localAppData + L"\\Programs\\FastFiles\\" + ffsetup::kEngineExeName);
     }
 
     return candidates;

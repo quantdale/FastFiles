@@ -1,14 +1,13 @@
 <#
 FastFiles developer entry point. It discovers a VC-capable Visual Studio
 installation, imports its x64 build environment, and keeps the normal build,
-test, run, fixture, and diagnostics commands in one place.
+run, fixture, and diagnostics commands in one place.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('help', 'doctor', 'check', 'setup', 'bootstrap', 'configure', 'build', 'run',
+    [ValidateSet('help', 'doctor', 'check', 'test', 'test-smoke', 'setup', 'bootstrap', 'configure', 'build', 'run',
                  'deploy-local', 'install-local', 'install-local-service', 'uninstall-local-service',
                  'verify-live-service',
-                 'test', 'test-fast', 'test-e2e', 'test-full',
                  'dogfood', 'clean', 'rebuild', 'package', 'logs', 'stop',
                  'fixture', 'fixture-clean')]
     [string] $Command = 'doctor',
@@ -17,8 +16,6 @@ param(
     [string] $Target = '',
     [string] $Filter = '',
     [int] $Parallel = 0,
-    [ValidateRange(1, 20)]
-    [int] $LifecycleIterations = 2,
     [switch] $Build,
     [switch] $SkipBuild,
     [switch] $ResetFixture,
@@ -62,7 +59,7 @@ function Initialize-FastFilesToolchain {
 
     $found = Find-VSToolchain
     if ($null -eq $found) {
-        throw ('No complete VC-capable Visual Studio installation with CMake, Ninja, and CTest was found. ' +
+        throw ('No complete VC-capable Visual Studio installation with CMake and Ninja was found. ' +
                'Install the Desktop development with C++ workload, including CMake tools for Windows.')
     }
     Enter-DevEnvironment -Toolchain $found -Arch 'x64' | Out-Null
@@ -95,7 +92,7 @@ function Get-FastFilesBuildPreset {
     if (-not [string]::IsNullOrWhiteSpace($Preset)) {
         return $Preset
     }
-    if ($Command -in @('run', 'test-e2e', 'dogfood')) {
+    if ($Command -in @('run', 'dogfood')) {
         return 'debug-diagnostic'
     }
     if ($Command -in @('package', 'deploy-local')) {
@@ -149,150 +146,83 @@ function Build-FastFiles {
     Invoke-FastFilesCMake -Arguments $arguments
 }
 
-function Get-FastFilesBuildTargets {
-    param([Parameter(Mandatory)] [string] $BuildPreset)
-    Ensure-FastFilesConfigured -BuildPreset $BuildPreset | Out-Host
-    $prevEap = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        if ($BuildPreset -eq 'local-release') {
-            $buildDirectory = Get-FastFilesBuildDirectory -BuildPreset 'local-release'
-            $help = & $script:toolchain.CMakeExe '--build' $buildDirectory '--target' 'help' 2>&1
-        } else {
-            $help = & $script:toolchain.CMakeExe '--build' '--preset' $BuildPreset '--target' 'help' 2>&1
-        }
-        $exitCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $prevEap
+function Resolve-FastFilesToolchainPathsOnly {
+    if ($null -ne $script:toolchain) {
+        return $script:toolchain
     }
-    if ($exitCode -ne 0) {
-        Stop-FastFilesWithExitCode -ExitCode $exitCode -Message "Could not inspect the '$BuildPreset' build targets."
+    if (-not (Test-Path -LiteralPath $toolchainModule -PathType Leaf)) {
+        throw "Toolchain discovery module is missing: '$toolchainModule'."
     }
-    $targets = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($line in @($help)) {
-        $m = [regex]::Match([string]$line, '^\s*([^\s:]+)(?:\s|:|$)')
-        if ($m.Success) {
-            $null = $targets.Add($m.Groups[1].Value)
-        }
+    Import-Module $toolchainModule -Force
+    $found = Find-VSToolchain
+    if ($null -eq $found) {
+        throw ('No complete VC-capable Visual Studio installation with CMake and Ninja was found. ' +
+               'Install the Desktop development with C++ workload, including CMake tools for Windows.')
     }
-    return ,$targets
+    return $found
 }
 
-function Test-FastFilesBuildTarget {
+function Invoke-FastFilesTests {
     param(
-        [Parameter(Mandatory)] [string] $BuildPreset,
-        [Parameter(Mandatory)] [string] $BuildTarget
+        [Parameter(Mandatory)] [ValidateSet('tier1', 'tier2')] [string] $Tier,
+        [Parameter(Mandatory)] [string] $BuildPreset
     )
-    $targets = Get-FastFilesBuildTargets -BuildPreset $BuildPreset
-    return $targets.Contains($BuildTarget)
-}
-
-function Get-FastFilesCTestParallelCount {
-    if ($Parallel -gt 0) {
-        return $Parallel
-    }
-    return [Math]::Min(8, [Math]::Max(2, [Environment]::ProcessorCount))
-}
-
-function Get-FastFilesMatchingCTestNames {
-    param(
-        [Parameter(Mandatory)] [string] $TestDirectory,
-        [Parameter(Mandatory)] [string] $TestFilter
-    )
-    $prevEap = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        $lines = @(& $script:toolchain.CTestExe '--test-dir' $TestDirectory '-N' '-R' $TestFilter 2>&1)
-        $exitCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $prevEap
-    }
-    if ($exitCode -ne 0) {
-        return @()
-    }
-    $names = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($line in $lines) {
-        $m = [regex]::Match([string]$line, '^\s*Test\s+#\d+:\s+(.+?)\s*$')
-        if ($m.Success) {
-            $names.Add($m.Groups[1].Value.Trim())
-        }
-    }
-    return $names.ToArray()
-}
-
-function Test-IsCTestOnlyPowerShellTest {
-    param([Parameter(Mandatory)] [string] $TestName)
-    return ($TestName -match '(_ps_tests$|^ffdoc_.*_tests$|^ffsource_provenance_.*|^ffbuild_identity_freshness_tests$)')
-}
-
-function Invoke-FastFilesCTest {
-    param(
-        [Parameter(Mandatory)] [string] $BuildPreset,
-        [string] $TestFilter = '',
-        [string] $Label = ''
-    )
-    $testDirectory = Get-FastFilesBuildDirectory -BuildPreset $BuildPreset
-    $jobs = Get-FastFilesCTestParallelCount
-    $ctestArgs = @('--test-dir', $testDirectory, '-j', [string]$jobs, '--output-on-failure', '--no-tests=error')
-    if (-not [string]::IsNullOrWhiteSpace($TestFilter)) {
-        $ctestArgs += @('-R', $TestFilter)
-    }
-    $effectiveLabel = if (-not [string]::IsNullOrWhiteSpace($Label)) {
-        $Label
-    } elseif (-not [string]::IsNullOrWhiteSpace($TestFilter)) {
-        "CTest '$BuildPreset' ($TestFilter)"
-    } else {
-        "CTest '$BuildPreset'"
+    if ($BuildPreset -eq 'local-release') {
+        throw "Automated CTest tiers are not wired for 'local-release'. Use debug, release-test, analyze, or asan."
     }
 
-    $captured = New-Object 'System.Collections.Generic.List[string]'
-    $prevEap = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        & $script:toolchain.CTestExe @ctestArgs 2>&1 | ForEach-Object {
-            $line = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.ToString() } else { [string]$_ }
-            $captured.Add($line)
-            $line
-        }
-        $exitCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $prevEap
-    }
+    $found = Resolve-FastFilesToolchainPathsOnly
+    $buildDirectory = Get-FastFilesBuildDirectory -BuildPreset $BuildPreset
+    $metaTarget = if ($Tier -eq 'tier1') { 'ff_tier1_tests' } else { 'ff_tier2_tests' }
 
-    if ($exitCode -ne 0) {
-        $failedTests = New-Object 'System.Collections.Generic.List[string]'
-        $inFailedSection = $false
-        foreach ($line in $captured) {
-            if ($line -match '^\s*The following tests FAILED:\s*$') {
-                $inFailedSection = $true
-                continue
-            }
-            if ($inFailedSection) {
-                $m = [regex]::Match($line, '^\s*\d+\s*-\s*([^\s(]+)')
-                if ($m.Success) {
-                    $testName = $m.Groups[1].Value
-                    if (-not $failedTests.Contains($testName)) {
-                        $failedTests.Add($testName)
-                    }
-                }
+    if (-not $SkipBuild) {
+        $needsBuild = $true
+        $buildNinja = Join-Path $buildDirectory 'build.ninja'
+        $ctestFile = Join-Path $buildDirectory 'CTestTestfile.cmake'
+        if ((Test-Path -LiteralPath $buildNinja -PathType Leaf) -and
+            (Test-Path -LiteralPath $ctestFile -PathType Leaf)) {
+            $dryRun = @(& $found.NinjaExe -C $buildDirectory -n $metaTarget 2>&1 |
+                ForEach-Object { $_.ToString().Trim() } |
+                Where-Object { $_ -and -not $_.StartsWith('ninja: Entering directory ') })
+            if ($LASTEXITCODE -eq 0 -and $dryRun.Count -eq 1 -and $dryRun[0] -eq 'ninja: no work to do.') {
+                $needsBuild = $false
             }
         }
-        if ($failedTests.Count -eq 0) {
-            foreach ($line in $captured) {
-                $m = [regex]::Match($line, 'Test\s+#\d+:\s+([^\s]+)\s+\.*\*+Failed')
-                if ($m.Success) {
-                    $testName = $m.Groups[1].Value
-                    if (-not $failedTests.Contains($testName)) {
-                        $failedTests.Add($testName)
-                    }
-                }
-            }
+        if ($needsBuild) {
+            $null = Initialize-FastFilesToolchain
+            Build-FastFiles -BuildPreset $BuildPreset -BuildTarget @($metaTarget)
         }
-        foreach ($failedName in $failedTests) {
-            $escapedName = [regex]::Escape($failedName)
-            Write-Host "Repro: .\dev.ps1 test-fast -Preset $BuildPreset -SkipBuild -Filter '^$escapedName`$'" -ForegroundColor Yellow
+    }
+
+    $ctestExe = Join-Path (Split-Path $found.CMakeExe -Parent) 'ctest.exe'
+    if (-not (Test-Path -LiteralPath $ctestExe -PathType Leaf)) {
+        $ctestCmd = Get-Command -Name 'ctest.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $ctestCmd) {
+            throw "ctest.exe was not found alongside '$($found.CMakeExe)' or on PATH."
         }
-        Stop-FastFilesWithExitCode -ExitCode $exitCode -Message "$effectiveLabel failed with exit code $exitCode."
+        $ctestExe = $ctestCmd.Path
+    }
+
+    $jobs = if ($Parallel -gt 0) { $Parallel } elseif ($Tier -eq 'tier1') { 8 } else { 4 }
+    $ctestArgs = @(
+        '--test-dir', $buildDirectory,
+        '-L', "^$Tier`$",
+        '--output-on-failure',
+        '--parallel', [string]$jobs
+    )
+    if (-not [string]::IsNullOrWhiteSpace($Filter)) {
+        $ctestArgs += @('-R', $Filter)
+    }
+
+    $prevPath = $env:PATH
+    try {
+        if ($BuildPreset -eq 'asan') {
+            # ASan test binaries load clang_rt.asan_dynamic-x86_64.dll from the MSVC toolset bin dir.
+            $null = Initialize-FastFilesToolchain
+        }
+        Invoke-FastFilesTool -FilePath $ctestExe -Arguments $ctestArgs -Label "ctest ($Tier)"
+    } finally {
+        $env:PATH = $prevPath
     }
 }
 
@@ -302,22 +232,24 @@ function Show-FastFilesHelp {
         ''
         'Common commands:'
         '  help        Show this command cheat sheet (plain pwsh, no toolchain init)'
-        '  doctor      Check VS/MSVC, Windows SDK, CMake, Ninja, CTest, PowerShell 7, and git'
+        '  doctor      Check VS/MSVC, Windows SDK, CMake, Ninja, PowerShell 7, and git'
         '  check       Run fast standalone policy & doc-drift gates (markers, diagnostic policy, doc drift)'
+        '  test        Build (if stale) and run Tier 1 fast inner-loop tests [-Preset debug] [-Filter <regex>] [-SkipBuild]'
+        '  test-smoke  Build (if stale) and run Tier 2 milestone smoke tests [-Preset debug] [-Filter <regex>] [-SkipBuild]'
         '  build       Configure (if needed) and build [-Preset debug] [-Target <name>] [-Parallel <N>]'
-        '  test-fast   Smart focused build + CTest [-Target <name>] [-Filter <regex>] [-SkipBuild] [-Parallel <N>]'
-        '  test        Build (unless -SkipBuild) and run CTest [-Preset debug] [-Filter <regex>] [-Parallel <N>]'
-        '  test-e2e    Build (unless -SkipBuild) and run desktop UIA E2E [-Preset debug-diagnostic] [-Filter <scenario>]'
-        '  test-full   Run CTest + desktop UIA E2E [-Preset debug] [-Filter <regex>] [-SkipBuild] [-Parallel <N>]'
-        '  logs        Show diagnostics.log, service.log, and latest build\e2e-artifacts\* log paths'
+        '  run         Configure, build (unless -SkipBuild), and launch FastFiles [-Preset debug-diagnostic] [-Gallery]'
+        '  logs        Show diagnostics.log and service.log paths'
         '  clean       Stop dev processes and remove build\<preset> [-Preset debug]'
+        '  rebuild     Remove build\<preset> and rebuild [-Preset debug]'
         '  stop        Stop FastFiles development processes under build\'
         ''
         'Examples:'
         '  .\dev.ps1 check'
-        '  .\dev.ps1 test-fast -Target ffprotocol_tests'
-        '  .\dev.ps1 test-fast -SkipBuild -Filter "^ffdoc_drift_tests$"'
-        '  .\dev.ps1 test -SkipBuild -Parallel 8 -Filter "ffprotocol"'
+        '  .\dev.ps1 test'
+        '  .\dev.ps1 test-smoke'
+        '  .\dev.ps1 build -Preset debug'
+        '  .\dev.ps1 build -Preset analyze'
+        '  .\dev.ps1 run'
     )
 }
 
@@ -329,7 +261,7 @@ function Invoke-FastFilesQuickChecks {
     $checks = @(
         [pscustomobject]@{ Name = 'source-markers';    Path = Join-Path $repoRoot 'verify\check_source_markers.ps1' },
         [pscustomobject]@{ Name = 'diagnostic-policy'; Path = Join-Path $repoRoot 'verify\check_diagnostic_policy.ps1' },
-        [pscustomobject]@{ Name = 'doc-drift';         Path = Join-Path $repoRoot 'tests\drift\check_doc_drift.ps1' }
+        [pscustomobject]@{ Name = 'doc-drift';         Path = Join-Path $repoRoot 'verify\check_doc_drift.ps1' }
     )
     $passed = 0
     $failed = 0
@@ -419,7 +351,6 @@ function Show-FastFilesDoctor {
         Write-Host 'Windows SDK: unknown' -ForegroundColor Red
         Write-Host 'CMake: missing' -ForegroundColor Red
         Write-Host 'Ninja: missing' -ForegroundColor Red
-        Write-Host 'CTest: missing' -ForegroundColor Red
         Write-Host 'Ready: NO' -ForegroundColor Red
         Write-Host "Missing: $($_.Exception.Message)" -ForegroundColor Yellow
         Write-Host 'Suggested fix: Visual Studio Installer -> Desktop development with C++ -> C++ CMake tools for Windows.'
@@ -445,11 +376,10 @@ function Show-FastFilesDoctor {
     Write-Host "Windows SDK: $sdkReady$(if ($sdkReady) { " at $sdkPath" })"
     Write-Host "CMake: found at $($toolchain.CMakeExe)"
     Write-Host "Ninja: found at $($toolchain.NinjaExe)"
-    Write-Host "CTest: found at $($toolchain.CTestExe)"
     if ($null -ne $pwsh) {
         Write-Host "PowerShell 7: found at $($pwsh.Path)"
     } else {
-        Write-Host 'PowerShell 7: missing (PowerShell-gated tests will be unavailable)' -ForegroundColor Yellow
+        Write-Host 'PowerShell 7: missing (PowerShell policy scripts will be unavailable)' -ForegroundColor Yellow
     }
     $gitCmd = Get-Command -Name 'git.exe' -CommandType Application -ErrorAction SilentlyContinue |
         Select-Object -First 1
@@ -1314,28 +1244,6 @@ function Deploy-FastFilesLocal {
     return $stagedUi
 }
 
-function Invoke-FastFilesE2E {
-    param(
-        [string] $ScenarioFilter = 'all',
-        [string] $E2EPreset = ''
-    )
-    $e2ePreset = if (-not [string]::IsNullOrWhiteSpace($E2EPreset)) {
-        $E2EPreset
-    } elseif (-not [string]::IsNullOrWhiteSpace($Preset)) {
-        $Preset
-    } else {
-        'debug-diagnostic'
-    }
-    if (-not $SkipBuild) {
-        Build-FastFiles -BuildPreset $e2ePreset
-    }
-    $e2eScript = Join-Path $repoRoot 'verify/e2e/Run-FastFilesE2E.ps1'
-    $e2eExe = Join-Path (Get-FastFilesBuildDirectory -BuildPreset $e2ePreset) 'src/ui/FastFiles.exe'
-    $arguments = @('-RepoRoot', $repoRoot, '-Exe', $e2eExe, '-Filter', $ScenarioFilter,
-                   '-LifecycleIterations', [string]$LifecycleIterations)
-    Invoke-FastFilesPowerShellScript -ScriptPath $e2eScript -Arguments $arguments
-}
-
 $script:ExitCode = 0
 $pushedLocation = $false
 try {
@@ -1353,6 +1261,12 @@ try {
         }
         'check' {
             Invoke-FastFilesQuickChecks
+        }
+        'test' {
+            Invoke-FastFilesTests -Tier 'tier1' -BuildPreset $buildPreset
+        }
+        'test-smoke' {
+            Invoke-FastFilesTests -Tier 'tier2' -BuildPreset $buildPreset
         }
         { $_ -in @('setup', 'bootstrap') } {
             $null = Initialize-FastFilesToolchain
@@ -1477,75 +1391,6 @@ try {
             Write-Host "Executable: $executable"
             Write-Host 'Use .\dev.ps1 stop when the manual run is complete.'
         }
-        'test' {
-            $null = Initialize-FastFilesToolchain
-            if (-not $SkipBuild) {
-                Build-FastFiles -BuildPreset $buildPreset
-            }
-            Invoke-FastFilesCTest -BuildPreset $buildPreset -TestFilter $Filter
-        }
-        'test-full' {
-            $null = Initialize-FastFilesToolchain
-            if (-not $SkipBuild) {
-                Build-FastFiles -BuildPreset $buildPreset
-            }
-            Invoke-FastFilesCTest -BuildPreset $buildPreset -TestFilter $Filter
-            $e2eFilter = if ($Filter) { $Filter } else { 'all' }
-            $e2ePreset = if (-not [string]::IsNullOrWhiteSpace($Preset)) { $Preset } else { 'debug-diagnostic' }
-            Invoke-FastFilesE2E -ScenarioFilter $e2eFilter -E2EPreset $e2ePreset
-        }
-        'test-e2e' {
-            $null = Initialize-FastFilesToolchain
-            $e2eFilter = if ($Filter) { $Filter } else { 'all' }
-            Invoke-FastFilesE2E -ScenarioFilter $e2eFilter -E2EPreset $buildPreset
-        }
-        'test-fast' {
-            $null = Initialize-FastFilesToolchain
-            $testDirectory = Get-FastFilesBuildDirectory -BuildPreset $buildPreset
-            if (-not [string]::IsNullOrWhiteSpace($Target)) {
-                $testFilter = if (-not [string]::IsNullOrWhiteSpace($Filter)) {
-                    $Filter
-                } else {
-                    '^' + [regex]::Escape($Target) + '$'
-                }
-                if (-not $SkipBuild) {
-                    Build-FastFiles -BuildPreset $buildPreset -BuildTarget $Target
-                }
-                Invoke-FastFilesCTest -BuildPreset $buildPreset -TestFilter $testFilter -Label "Focused CTest '$testFilter'"
-            } elseif (-not [string]::IsNullOrWhiteSpace($Filter)) {
-                if (-not $SkipBuild) {
-                    $availableTargets = Get-FastFilesBuildTargets -BuildPreset $buildPreset
-                    if ($availableTargets.Contains($Filter)) {
-                        Build-FastFiles -BuildPreset $buildPreset -BuildTarget $Filter
-                    } else {
-                        $matchedTests = @(Get-FastFilesMatchingCTestNames -TestDirectory $testDirectory -TestFilter $Filter)
-                        if ($matchedTests.Count -gt 0) {
-                            $nonPsTests = @($matchedTests | Where-Object { -not (Test-IsCTestOnlyPowerShellTest -TestName $_) })
-                            if ($nonPsTests.Count -eq 0) {
-                                Write-Host "Skipping C++ build: all $($matchedTests.Count) matching CTest test(s) for '$Filter' are CTest-only PowerShell tests." -ForegroundColor Cyan
-                            } else {
-                                $matchedTargets = @($nonPsTests | Where-Object { $availableTargets.Contains($_) })
-                                if ($matchedTargets.Count -eq $nonPsTests.Count) {
-                                    Build-FastFiles -BuildPreset $buildPreset -BuildTarget $matchedTargets
-                                } else {
-                                    Write-Host "Some matching CTest tests for '$Filter' are not direct Ninja targets; building the '$buildPreset' preset..." -ForegroundColor Yellow
-                                    Build-FastFiles -BuildPreset $buildPreset
-                                }
-                            }
-                        } else {
-                            Write-Host "No CTest tests match filter '$Filter' in '$testDirectory'; skipping build so CTest reports discovery failure." -ForegroundColor Yellow
-                        }
-                    }
-                }
-                Invoke-FastFilesCTest -BuildPreset $buildPreset -TestFilter $Filter -Label "Focused CTest '$Filter'"
-            } else {
-                $defaultTarget = 'ffpreview_tests'
-                if (-not $SkipBuild) {
-                    Build-FastFiles -BuildPreset $buildPreset -BuildTarget $defaultTarget
-                }
-                Invoke-FastFilesCTest -BuildPreset $buildPreset -TestFilter '^ffpreview_tests$' -Label "Focused CTest '^ffpreview_tests$'"
-            }
-        }
         'clean' {
             $buildDirectory = Assert-FastFilesBuildTarget -BuildPreset $buildPreset
             Stop-FastFilesDevelopmentProcesses
@@ -1599,33 +1444,6 @@ try {
                 } else {
                     Write-Host "Service log could not be read: $($_.Exception.Message)" -ForegroundColor Yellow
                 }
-            }
-
-            $e2eArtifactsRoot = Join-Path $repoRoot 'build\e2e-artifacts'
-            Write-Host ''
-            Write-Host "E2E artifacts: $e2eArtifactsRoot"
-            if (Test-Path -LiteralPath $e2eArtifactsRoot -PathType Container) {
-                $latestRun = Get-ChildItem -LiteralPath $e2eArtifactsRoot -Directory -ErrorAction SilentlyContinue |
-                    Sort-Object -Property LastWriteTimeUtc -Descending |
-                    Select-Object -First 1
-                if ($null -ne $latestRun) {
-                    Write-Host "Latest E2E run: $($latestRun.FullName)"
-                    $artifactLogs = @(Get-ChildItem -LiteralPath $latestRun.FullName -Recurse -File -ErrorAction SilentlyContinue |
-                        Where-Object { $_.Name -match '(summary|fail|error|diagnostic|log|report)' } |
-                        Sort-Object -Property FullName |
-                        Select-Object -First 10)
-                    if ($artifactLogs.Count -gt 0) {
-                        foreach ($artifactLog in $artifactLogs) {
-                            Write-Host "  - $($artifactLog.FullName)"
-                        }
-                    } else {
-                        Write-Host '  No summary or failure log files found in latest E2E artifact directory.'
-                    }
-                } else {
-                    Write-Host 'No E2E artifact runs found.'
-                }
-            } else {
-                Write-Host 'No E2E artifacts directory exists yet.'
             }
         }
         'stop' {

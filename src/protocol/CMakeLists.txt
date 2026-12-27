@@ -21,6 +21,7 @@ set(FF_PROTOCOL_PUBLIC_HEADERS
   include/ffprotocol/Records.h
   include/ffprotocol/Settings.h
   include/ffprotocol/SnapshotFormat.h
+  include/ffprotocol/StorageSnapshotFormat.h
   include/ffprotocol/UiProtocol.h
   include/ffprotocol/Version.h
   include/ffprotocol/WindowsPath.h
