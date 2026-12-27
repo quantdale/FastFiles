@@ -135,6 +135,24 @@ private:
     static constexpr uint32_t kGridCols = 64;
     static constexpr uint32_t kGridRows = 64;
 
+    struct ChildWeight {
+        uint32_t nodeIdx;
+        uint64_t bytes;
+        double weight;
+    };
+
+    struct NodeRectSlot {
+        uint32_t nodeIdx = UINT32_MAX;
+        uint32_t encodedIdx = 0; // bit 31: 1 = folderRegions_, 0 = leafTiles_
+    };
+
+    struct TileCellBounds {
+        uint8_t x0;
+        uint8_t y0;
+        uint8_t x1;
+        uint8_t y1;
+    };
+
     void LayoutDirectory(const StorageTree& tree,
                          uint32_t dirNodeIdx,
                          double x,
@@ -148,9 +166,12 @@ private:
                          const D2D1_RECT_F& enclosingParentRect);
 
     void BuildSpatialGrid();
+    void BuildNodeRectIndex();
 
     float width_ = 0.0f;
     float height_ = 0.0f;
+    float invCellW_ = 0.0f;
+    float invCellH_ = 0.0f;
     uint32_t rootNodeIdx_ = 0;
     uint64_t totalBytes_ = 0;
 
@@ -158,6 +179,11 @@ private:
     std::vector<TreemapFolderRegion> folderRegions_;
     std::vector<uint32_t> gridOffsets_;
     std::vector<uint32_t> gridTileIndices_;
+    std::vector<ChildWeight> layoutScratch_;
+    std::vector<TileCellBounds> gridCellBoundsScratch_;
+    std::vector<uint32_t> nodeRectDirect_;
+    std::vector<NodeRectSlot> nodeRectTable_;
+    uint32_t nodeRectTableMask_ = 0;
 };
 
 } // namespace ffui
