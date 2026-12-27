@@ -3031,15 +3031,221 @@ ffprotocol::IndexedSearchResponse IndexPipeline::SearchIndexedReadPlane(
         std::vector<LightweightHotRow> hotRows;
         std::u16string hotNameBuffer;
         std::vector<ffsearch::Candidate> hotOwnedChunk;
-        if (useViewHotPath) {
+        std::vector<ffsearch::Candidate> deferredOrphans;
+        const bool useDirectHotViewScan = useViewHotPath && !projectionOnly && !context.phaseHook;
+        if (useViewHotPath && !useDirectHotViewScan) {
             hotRows.reserve(kHotCandidateChunkRows);
             hotNameBuffer.reserve(kHotCandidateChunkRows * 32);
-        } else {
+        } else if (!useViewHotPath) {
             hotOwnedChunk.reserve(kHotCandidateChunkRows);
         }
 
         while (!hotExhausted && !stale && !isCancelled()) {
-            if (useViewHotPath) {
+            if (useDirectHotViewScan) {
+                deferredOrphans.clear();
+                {
+                    const auto waitStart = timings != nullptr ? Clock::now() : Clock::time_point{};
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    if (timings != nullptr) {
+                        lockWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
+                    }
+                    const auto holdStart = timings != nullptr ? Clock::now() : Clock::time_point{};
+                    if (!isContextCurrentLocked(context, true)) {
+                        stale = true;
+                    } else {
+                        const auto& names = projection_.Names();
+                        const bool fullViewEvaluation = !folderNeededForView;
+                        constexpr size_t kDirectHotScanSliceRows = 4096;
+                        size_t sliceExamined = 0;
+                        std::u16string rootNameStorage;
+                        viewPathUsed = true;
+                        while (sliceExamined < kDirectHotScanSliceRows) {
+                            const ffindexstore::ProjectionEntry* entry = nullptr;
+                            uint32_t slotIdx = 0;
+                            if (context.filenameCandidates.has_value()) {
+                                if (filenameIndex >= context.filenameCandidates->size()) {
+                                    hotExhausted = true;
+                                    break;
+                                }
+                                slotIdx = (*context.filenameCandidates)[filenameIndex++];
+                                entry = &projection_.EntryAt(slotIdx);
+                            } else if (!context.cursor.NextWithIndex(entry, slotIdx)) {
+                                if (context.cursor.Stale()) {
+                                    stale = true;
+                                    break;
+                                }
+                                hotExhausted = true;
+                                break;
+                            }
+                            if (entry == nullptr) continue;
+                            ++sliceExamined;
+                            const bool isVolumeRoot = (entry->parentFrn == entry->frn);
+                            if (denseCharMask != 0 && !isVolumeRoot) {
+                                const uint64_t slotMask = projection_.NameCharMaskAt(slotIdx);
+                                if ((slotMask & (uint64_t{1} << 63)) == 0 &&
+                                    (slotMask & denseCharMask) != denseCharMask) {
+                                    if (detailedDiagnostics &&
+                                        (singleHotVolume
+                                             ? entry->volumeRowId == singleHotVolumeId
+                                             : (!context.coldVolumes.contains(entry->volumeRowId) &&
+                                                context.prefixes.contains(entry->volumeRowId)))) {
+                                        ++projectionEntriesVisited;
+                                        ++projectionRowsExamined;
+                                    }
+                                    ++hotRowsRejectedBeforeMaterialization;
+                                    continue;
+                                }
+                            }
+                            if (singleHotVolume) {
+                                if (entry->volumeRowId != singleHotVolumeId) continue;
+                            } else {
+                                if (!context.coldVolumes.empty() &&
+                                    context.coldVolumes.contains(entry->volumeRowId)) continue;
+                                if (!context.prefixes.contains(entry->volumeRowId)) continue;
+                            }
+                            if (detailedDiagnostics) ++projectionEntriesVisited;
+                            ++projectionRowsExamined;
+
+                            std::u16string_view name;
+                            bool viewNameIsAscii = entry->nameIsAscii;
+                            bool viewNameAsciiLower = entry->nameAsciiLower;
+                            if (isVolumeRoot) {
+                                const auto& prefix = singleHotVolume ? *singleHotPrefixPtr : context.prefixes.at(entry->volumeRowId);
+                                rootNameStorage.clear();
+                                rootNameStorage.reserve(prefix.size() + 1);
+                                viewNameIsAscii = true;
+                                viewNameAsciiLower = false;
+                                for (const wchar_t ch : prefix) {
+                                    const char16_t u16 = static_cast<char16_t>(ch);
+                                    if (u16 > 0x7f) viewNameIsAscii = false;
+                                    rootNameStorage.push_back(u16);
+                                }
+                                rootNameStorage.push_back(u'\\');
+                                name = rootNameStorage;
+                            } else {
+                                ++namePoolLookups;
+                                name = names.Get(entry->nameId);
+                                if (name.empty()) {
+                                    if (detailedDiagnostics) ++emptyNamesRejected;
+                                    continue;
+                                }
+                            }
+                            ++nameViewsConstructed;
+                            ++hotLightweightRowsCaptured;
+
+                            ffsearch::CandidateView view;
+                            view.name = name;
+                            view.sizeBytes = entry->sizeBytes;
+                            view.modifiedTime = entry->lastModifiedTime;
+                            view.isDirectory = (entry->attributes & kFileAttributeDirectory) != 0;
+                            view.createdTime = entry->creationTime;
+                            view.volumeId = static_cast<int64_t>(entry->volumeRowId);
+                            view.id = entry->frn.low;
+                            view.parentId = entry->parentFrn.low;
+                            view.persistentIndexed = true;
+                            view.nameAsciiLower = viewNameAsciiLower;
+                            view.allocatedSizeBytes = entry->allocatedSizeBytes;
+                            view.allocatedSizeKnown = entry->allocatedSizeKnown;
+                            view.nameIsAscii = viewNameIsAscii;
+
+                            const bool prePruned = fullViewEvaluation && !isVolumeRoot &&
+                                                   accumulator.CanPrePruneBeforeMatch();
+                            if (prePruned && !accumulator.WouldAdmitView(view)) {
+                                ++hotRowsRejectedBeforeMaterialization;
+                                continue;
+                            }
+
+                            const auto viewPredStart = timings != nullptr ? Clock::now() : Clock::time_point{};
+                            const bool viewAccepted = folderNeededForView
+                                ? searchRequest.query.MatchesViewWithoutFolder(view, nullptr)
+                                : searchRequest.query.MatchesView(view, nullptr);
+                            if (timings != nullptr) {
+                                viewMatchingMs += std::chrono::duration<double, std::milli>(
+                                    Clock::now() - viewPredStart).count();
+                            }
+                            if (!viewAccepted) {
+                                ++hotRowsRejectedBeforeMaterialization;
+                                continue;
+                            }
+                            if (!prePruned && fullViewEvaluation && !isVolumeRoot && !accumulator.AdmitView(view)) {
+                                ++hotRowsRejectedBeforeMaterialization;
+                                continue;
+                            }
+
+                            const auto survivorStart = timings != nullptr ? Clock::now() : Clock::time_point{};
+                            const auto& prefix = singleHotVolume ? *singleHotPrefixPtr : context.prefixes.at(entry->volumeRowId);
+                            ffsearch::Candidate candidate;
+                            candidate.name.assign(reinterpret_cast<const wchar_t*>(name.data()), name.size());
+                            candidate.folder = prefix;
+                            candidate.sizeBytes = entry->sizeBytes;
+                            candidate.modifiedTime = entry->lastModifiedTime;
+                            candidate.isDirectory = view.isDirectory;
+                            candidate.createdTime = entry->creationTime;
+                            candidate.volumeId = static_cast<int64_t>(entry->volumeRowId);
+                            candidate.id = entry->frn.low;
+                            candidate.parentId = entry->parentFrn.low;
+                            candidate.persistentIndexed = true;
+                            candidate.allocatedSizeBytes = entry->allocatedSizeBytes;
+                            candidate.allocatedSizeKnown = entry->allocatedSizeKnown;
+                            ++candidateNameCopies;
+
+                            bool folderResolved = isVolumeRoot;
+                            if (!isVolumeRoot) {
+                                const ffindexstore::EntryKey parentKey{entry->volumeRowId, entry->parentFrn};
+                                if (const auto cachedIt = parentFolderCache.find(parentKey);
+                                    cachedIt != parentFolderCache.end()) {
+                                    candidate.folder = cachedIt->second;
+                                    folderResolved = true;
+                                } else if (ReconstructParentFolderNoRoot(
+                                               projection_, entry->volumeRowId, entry->parentFrn,
+                                               prefix, candidate.folder, isCancelled)) {
+                                    if (parentFolderCache.size() < kMaxParentFolderCacheEntries) {
+                                        parentFolderCache.emplace(parentKey, candidate.folder);
+                                    }
+                                    folderResolved = true;
+                                }
+                            }
+                            if (isCancelled()) break;
+
+                            if (!folderResolved) {
+                                // Rare hot-orphan fallback: process outside mutex_ via lazy SQLite reader.
+                                deferredOrphans.push_back(std::move(candidate));
+                                continue;
+                            }
+                            if (context.ruleFilterActive && !CandidateIncludedByRules(context.rules, candidate)) {
+                                continue;
+                            }
+                            const bool continueSearch = (fullViewEvaluation && !isVolumeRoot)
+                                ? accumulator.AddViewMatched(std::move(candidate), {})
+                                : accumulator.Add(std::move(candidate), {});
+                            ++candidateObjectsMaterialized;
+                            if (timings != nullptr) {
+                                survivorMaterializationMs += std::chrono::duration<double, std::milli>(
+                                    Clock::now() - survivorStart).count();
+                            }
+                            if (!continueSearch) break;
+                        }
+                    }
+                    if (timings != nullptr) {
+                        const double holdMs = std::chrono::duration<double, std::milli>(Clock::now() - holdStart).count();
+                        maxLockHoldMs = (std::max)(maxLockHoldMs, holdMs);
+                    }
+                    lock.unlock();
+                }
+                if (!deferredOrphans.empty() && !stale && !isCancelled() && !accumulator.Cancelled()) {
+                    const bool fullViewEvaluation = !folderNeededForView;
+                    for (auto& candidate : deferredOrphans) {
+                        if (stale || isCancelled() || accumulator.Cancelled() || streamFailed) break;
+                        const bool isVolumeRoot = (candidate.parentId == candidate.id);
+                        const bool continueSearch = (fullViewEvaluation && !isVolumeRoot)
+                            ? accumulator.AddViewMatched(std::move(candidate), materialize)
+                            : accumulator.Add(std::move(candidate), materialize);
+                        ++candidateObjectsMaterialized;
+                        if (!continueSearch) break;
+                    }
+                }
+                if (stale || isCancelled() || accumulator.Cancelled() || streamFailed) break;
+            } else if (useViewHotPath) {
                 hotRows.clear();
                 hotNameBuffer.clear();
                 {

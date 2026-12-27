@@ -732,6 +732,73 @@ FF_TEST(SearchExecution, NoisePenaltyEdgeCasesAndTopNOrderInvariance) {
     FF_EXPECT_EQ(bwd.results[1].candidate.id, 3u);
 }
 
+FF_TEST(SearchExecution, PrePruneBeforeMatchParityAcrossSortsAndOrders) {
+    const auto& reg = FilterRegistry::WithDefaults();
+    std::vector<Candidate> items;
+    const std::vector<std::wstring> names = {
+        L"a", L"a.cpp", L"a.tar.gz", L"ab.h", L"alpha.cpp", L"alpha_long_file.cpp",
+        L"beta_a.cpp", L"my_a_tool.h", L"zzz_a.txt", L"a_noisy.cpp", L"a_clean.cpp",
+        L"index.js", L"readme.md", L"WindowShell.cpp", L"x.py", L"y.rs", L"z.ts"
+    };
+    uint64_t nextId = 1;
+    for (size_t i = 0; i < names.size(); ++i) {
+        const std::wstring folder = (i % 3 == 0) ? L"C:\\Proj\\node_modules\\pkg" : L"C:\\Proj\\src";
+        items.push_back(MakeCandidate(names[i], folder, 100 + i * 500, 4096 * ((i % 4) + 1),
+                                      (i % 5) != 0, false, nextId++));
+    }
+
+    const std::vector<std::wstring> queries = {L"a", L"kind:code", L"ext:cpp;h", L"ab"};
+    const std::vector<SortField> sorts = {
+        SortField::Relevance, SortField::Filename, SortField::Size, SortField::AllocatedSize
+    };
+    for (const auto& q : queries) {
+        for (const SortField sort : sorts) {
+            for (const bool desc : {false, true}) {
+                for (const bool reversed : {false, true}) {
+                    std::vector<Candidate> input = items;
+                    if (reversed) std::reverse(input.begin(), input.end());
+                    SearchRequest req{};
+                    req.query = ParseQuery(q, reg);
+                    req.sortField = sort;
+                    req.descending = desc;
+                    req.maxResults = 4;
+
+                    const auto expected = ExecuteSearch(input, req);
+                    SearchAccumulator acc(req);
+                    for (const auto& cand : input) {
+                        std::u16string u16(reinterpret_cast<const char16_t*>(cand.name.data()), cand.name.size());
+                        CandidateView view{};
+                        view.name = u16;
+                        view.sizeBytes = cand.sizeBytes;
+                        view.modifiedTime = cand.modifiedTime;
+                        view.createdTime = cand.createdTime;
+                        view.isDirectory = cand.isDirectory;
+                        view.volumeId = cand.volumeId;
+                        view.id = cand.id;
+                        view.parentId = cand.parentId;
+                        view.persistentIndexed = cand.persistentIndexed;
+                        view.allocatedSizeBytes = cand.allocatedSizeBytes;
+                        view.allocatedSizeKnown = cand.allocatedSizeKnown;
+                        view.nameIsAscii = true;
+
+                        const bool prePruned = acc.CanPrePruneBeforeMatch();
+                        if (prePruned && !acc.WouldAdmitView(view)) continue;
+                        if (!req.query.MatchesView(view)) continue;
+                        if (!prePruned && !acc.AdmitView(view)) continue;
+                        FF_REQUIRE_TRUE(acc.AddViewMatched(cand));
+                    }
+                    const auto actual = acc.Finish();
+                    FF_REQUIRE_EQ(actual.truncated, expected.truncated);
+                    FF_REQUIRE_EQ(actual.results.size(), expected.results.size());
+                    for (size_t i = 0; i < expected.results.size(); ++i) {
+                        FF_EXPECT_EQ(actual.results[i].candidate.id, expected.results[i].candidate.id);
+                    }
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 FF_TEST_MAIN("tier1:search")

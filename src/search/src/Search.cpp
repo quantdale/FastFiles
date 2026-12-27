@@ -516,7 +516,14 @@ bool SearchAccumulator::AddViewMatched(Candidate candidate, const CandidateMater
     return AddImpl(std::move(candidate), materialize, true);
 }
 
-bool SearchAccumulator::AdmitView(const CandidateView& candidate) {
+bool SearchAccumulator::CanPrePruneBeforeMatch() const noexcept {
+    return !response_.cancelled && response_.truncated && diagnostics_ == nullptr &&
+           request_.maxResults != 0 && rankedResults_.size() >= request_.maxResults &&
+           !request_.candidateFilter && !request_.candidateFilterRequiresFolder &&
+           !folderNeededForEvaluation_ && request_.sortField != SortField::Path;
+}
+
+bool SearchAccumulator::WouldAdmitView(const CandidateView& candidate) const noexcept {
     if (response_.cancelled) return false;
     if (request_.maxResults == 0) return true;
     if (rankedResults_.size() < request_.maxResults) return true;
@@ -527,62 +534,89 @@ bool SearchAccumulator::AdmitView(const CandidateView& candidate) {
     const RankedResult& worstRanked = rankedResults_.front();
     const SearchResult& worst = worstRanked.result;
     const bool descending = request_.descending;
-    const auto verdict = [this](const bool admit) {
-        if (!admit) response_.truncated = true;
-        return admit;
-    };
     switch (request_.sortField) {
         case SortField::Relevance: {
+            const int worstNoise = worstRanked.folderNoisePenalty;
+            if (request_.query.primaryTerm.empty()) {
+                // Empty primary term always classifies as MatchTier::Substring.
+                if (!descending) {
+                    return worstNoise > 0 || candidate.name.size() <= worst.candidate.name.size();
+                }
+                return worstNoise < kMaxFolderNoisePenalty || candidate.name.size() >= worst.candidate.name.size();
+            }
+            if (!descending && primaryTermAscii_ && !primaryTermFolded_.empty()) {
+                const size_t termLen = primaryTermFolded_.size();
+                if (worst.tier == MatchTier::Exact) {
+                    if (worstNoise == 0 && candidate.name.size() > worst.candidate.name.size()) {
+                        return false;
+                    }
+                    if (candidate.name.size() < termLen ||
+                        FoldAsciiUnit(candidate.name[0]) != primaryTermFolded_[0]) {
+                        return false;
+                    }
+                } else if (worst.tier == MatchTier::Prefix) {
+                    if (candidate.name.size() < termLen ||
+                        FoldAsciiUnit(candidate.name[0]) != primaryTermFolded_[0]) {
+                        return false;
+                    }
+                    if (worstNoise == 0 && candidate.name.size() > worst.candidate.name.size() &&
+                        candidate.name[termLen] != u'.') {
+                        return false;
+                    }
+                }
+            }
             const MatchTier viewTier = ClassifyNamePrepared(
                 candidate.name, request_.query.primaryTerm, primaryTermAscii_, primaryTermFolded_);
             const int tierDiff = static_cast<int>(viewTier) - static_cast<int>(worst.tier);
             if (tierDiff != 0) {
-                return verdict(descending ? tierDiff >= 0 : tierDiff <= 0);
+                return descending ? tierDiff >= 0 : tierDiff <= 0;
             }
-            const int worstNoise = worstRanked.folderNoisePenalty;
             if (!descending) {
                 if (worstNoise > 0) return true;
-                const int nameDiff = candidate.name.size() < worst.candidate.name.size() ? -1
-                    : candidate.name.size() > worst.candidate.name.size() ? 1 : 0;
-                return verdict(nameDiff <= 0);
+                return candidate.name.size() <= worst.candidate.name.size();
             }
             if (worstNoise < kMaxFolderNoisePenalty) return true;
-            const int nameDiff = candidate.name.size() < worst.candidate.name.size() ? -1
-                : candidate.name.size() > worst.candidate.name.size() ? 1 : 0;
-            return verdict(nameDiff >= 0);
+            return candidate.name.size() >= worst.candidate.name.size();
         }
         case SortField::Filename: {
             const int primary = CompareOrdinal16(candidate.name, worst.candidate.name);
-            return verdict(descending ? primary >= 0 : primary <= 0);
+            return descending ? primary >= 0 : primary <= 0;
         }
         case SortField::Size: {
             const int primary = candidate.sizeBytes < worst.candidate.sizeBytes ? -1
                 : candidate.sizeBytes > worst.candidate.sizeBytes ? 1 : 0;
-            return verdict(descending ? primary >= 0 : primary <= 0);
+            return descending ? primary >= 0 : primary <= 0;
         }
         case SortField::Modified: {
             const int primary = candidate.modifiedTime < worst.candidate.modifiedTime ? -1
                 : candidate.modifiedTime > worst.candidate.modifiedTime ? 1 : 0;
-            return verdict(descending ? primary >= 0 : primary <= 0);
+            return descending ? primary >= 0 : primary <= 0;
         }
         case SortField::Created: {
             const int primary = candidate.createdTime < worst.candidate.createdTime ? -1
                 : candidate.createdTime > worst.candidate.createdTime ? 1 : 0;
-            return verdict(descending ? primary >= 0 : primary <= 0);
+            return descending ? primary >= 0 : primary <= 0;
         }
         case SortField::AllocatedSize: {
             const bool viewKnown = candidate.allocatedSizeKnown;
             const bool worstKnown = worst.candidate.allocatedSizeKnown;
-            if (viewKnown != worstKnown) return verdict(viewKnown);
+            if (viewKnown != worstKnown) return viewKnown;
             if (!viewKnown) return true;
             const int primary = candidate.allocatedSizeBytes < worst.candidate.allocatedSizeBytes ? -1
                 : candidate.allocatedSizeBytes > worst.candidate.allocatedSizeBytes ? 1 : 0;
-            return verdict(descending ? primary >= 0 : primary <= 0);
+            return descending ? primary >= 0 : primary <= 0;
         }
         case SortField::Path:
             return true;
     }
     return true;
+}
+
+bool SearchAccumulator::AdmitView(const CandidateView& candidate) {
+    if (response_.cancelled) return false;
+    if (WouldAdmitView(candidate)) return true;
+    response_.truncated = true;
+    return false;
 }
 
 bool SearchAccumulator::AddImpl(Candidate candidate, const CandidateMaterializer& materialize,

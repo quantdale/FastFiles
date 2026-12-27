@@ -96,6 +96,13 @@ public:
     // which candidates are accepted, only whether a hopeless one is
     // materialized.
     bool AdmitView(const CandidateView& candidate);
+    // Returns true once the bounded top-N set is already full and truncated
+    // (with no diagnostics/folder-eval/filter requirements), allowing callers
+    // to run WouldAdmitView() before MatchesView() with identical results and
+    // identical truncated state.
+    bool CanPrePruneBeforeMatch() const noexcept;
+    // Const admission check matching AdmitView() without mutating truncated_.
+    bool WouldAdmitView(const CandidateView& candidate) const noexcept;
     // Add() for callers that already evaluated the full query predicate set
     // on the candidate's view; scope, filter, classification, materialization
     // for result display, and the bounded heap are unchanged.
